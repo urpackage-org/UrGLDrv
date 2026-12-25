@@ -1,0 +1,75 @@
+// GLSL 450 Core uber-shader compilation and cached uniform locations.
+#pragma once
+
+#include "gl_loader.h"
+#include "gl_types.h"
+
+namespace urgl {
+
+struct alignas(16) ViewFogUBO {
+    Mat4 view{};
+    Mat4 proj{};
+    float camWorldPos[4]{};
+    float fogParams[4]{}; // x = fogStart, y = fogEnd
+    float fogColor[4]{};
+    std::int32_t viewFlags[4]{}; // x = flipY, y = fogEnabled
+};
+static_assert(sizeof(ViewFogUBO) == 192);
+
+struct alignas(16) ObjectLightUBO {
+    Mat4 model{};
+    float ambientColor[4]{};
+    float globalColor[4]{};
+    std::int32_t lightFlags[4]{};  // x = useStatic, y = useDynamic, z = mod2X, w = hasLightmap
+    std::int32_t objectFlags[4]{}; // x = lightmapUVSlot
+    float lightPos[kMaxLights][4]{};
+    float lightDir[kMaxLights][4]{};
+    float lightColor[kMaxLights][4]{};
+    std::int32_t lightEnabled[2][4]{};
+    std::int32_t lightDirectional[2][4]{};
+};
+static_assert(sizeof(ObjectLightUBO) == 576);
+
+struct alignas(16) MaterialUBO {
+    Mat4 texMatrix[kMaxTexStages]{};
+    float texConstColor[kMaxTexStages][4]{};
+    float constantColor[4]{};
+    float colorModTint[4]{};
+    float matParams[4]{}; // x = alphaRef, y = detailScale
+    std::int32_t texCoordSource[2][4]{};
+    std::int32_t texValid[2][4]{};
+    std::int32_t texIsCube[2][4]{};
+    std::int32_t texProjected[2][4]{};
+    std::int32_t texHasConst[2][4]{};
+    std::int32_t matFlags0[4]{}; // x = mode, y = blendMode, z = alphaTest, w = useVertexColor
+    std::int32_t matFlags1[4]{}; // x = useConstantColor, y = combineOp, z = alphaOp, w = invertMask
+    std::int32_t matFlags2[4]{}; // x = mod2X, y = mod4X, z = performLightingOnSpecular, w = modulateSpecular2X
+};
+static_assert(sizeof(MaterialUBO) == 816);
+
+struct UberUniforms {
+    GLint tex2D[kMaxTexStages]{};
+    GLint texCube[kMaxTexStages]{};
+    GLint lightmap = -1;
+};
+
+class ShaderProgram {
+public:
+    using LogFn = void (*)(const char*);
+
+    bool Init(const GLApi& gl, LogFn log);
+    void Destroy(const GLApi& gl);
+    void Reset();
+
+    GLuint Handle() const { return program_; }
+    const UberUniforms& Uniforms() const { return uniforms_; }
+
+private:
+    static GLuint CompileStage(const GLApi& gl, GLenum stage, const char* source, LogFn log);
+    void CacheUniforms(const GLApi& gl);
+
+    GLuint program_ = 0;
+    UberUniforms uniforms_{};
+};
+
+} // namespace urgl

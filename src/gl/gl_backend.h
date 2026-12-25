@@ -1,0 +1,269 @@
+// Platform-independent OpenGL 4.5 Core backend. State is tracked even without a
+// context, so the logic can be unit tested headless.
+#pragma once
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <unordered_map>
+#include <vector>
+
+#include "gl_loader.h"
+#include "gl_shaders.h"
+#include "gl_types.h"
+
+namespace urgl {
+
+struct Rect {
+    int x = 0, y = 0, w = 0, h = 0; // top-left origin, as the engine supplies it
+};
+
+struct RenderState {
+    Rect viewport;
+    int cullMode = 0;
+    int zBias = 0;
+    std::uint32_t globalColor = 0xffffffffu;
+    bool offscreenTarget = false;
+
+    Mat4 model = Mat4::Identity();
+    Mat4 view = Mat4::Identity();
+    Mat4 proj = Mat4::Identity();
+
+    Color4f ambientLight{0.0f, 0.0f, 0.0f, 1.0f};
+    bool useDynamicLighting = false;
+    bool useStaticLighting = false;
+    bool modulateLighting2X = false;
+    bool lightingOnly = false;
+    std::uint64_t lightmapCacheId = 0;
+    std::array<LightDesc, kMaxLights> lights{};
+
+    FogDesc fog{};
+    StencilDesc stencil{};
+    MaterialDesc material{};
+
+    StreamLayout streams{};
+    std::uint64_t indexBufferCacheId = 0;
+    GLuint indexBufferHandle = 0;
+    std::int32_t indexSize = 2;
+    std::int32_t baseIndex = 0;
+    std::int32_t indexBufferByteOffset = 0;
+
+    std::uint64_t renderTargetCacheId = 0;
+};
+
+class UrGLBackend {
+public:
+    using LogFn = void (*)(const char*);
+    static constexpr std::size_t kMaxStateDepth = 256;
+    static constexpr std::uint32_t kMaxQuads = 65536;
+
+    explicit UrGLBackend(LogFn log = nullptr) : log_(log) {}
+
+    bool Init(GetProcFn getProc);
+    // Releases GL objects. Call while the context is still current.
+    void Shutdown();
+    bool Ready() const { return ready_; }
+
+    void Resize(int w, int h);
+    void BeginFrame(int w, int h);
+    void SetViewport(int x, int y, int w, int h);
+    void Clear(bool useColor, float r, float g, float b, float a, bool useDepth, float depth,
+               bool useStencil, std::uint32_t stencil);
+    // Call just before swapping: keeps a copy so ReadPixels works after present.
+    void EndFrame();
+    // out_bgra must hold w*h*4 bytes. flipped=false gives top row first.
+    void ReadPixels(int w, int h, std::uint8_t* out_bgra, bool flipped);
+
+    void PushState();
+    void PopState();
+    RenderState& State() { return state_; }
+    const RenderState& State() const { return state_; }
+    std::size_t StateDepth() const { return stack_.size() + overflow_; }
+
+    // State setters (all stored in RenderState for PushState/PopState).
+    void SetTransform(TransformType type, const Mat4& matrix);
+    void SetGlobalColor(const Color4f& color);
+    void SetAmbientLight(const Color4f& color);
+    void SetLighting(bool useDynamic, bool useStatic, bool modulate2X,
+                     std::uint64_t lightmapCacheId, bool lightingOnly);
+    void SetLight(int index, const LightDesc& light);
+    void SetFog(const FogDesc& fog);
+    void SetStencil(const StencilDesc& stencil);
+    void SetMaterial(const MaterialDesc& material);
+    void BindVertexStreams(const StreamLayout& layout);
+    void BindIndexBuffer(std::uint64_t cacheId, GLuint handle, std::int32_t indexSize,
+                         std::int32_t baseIndex, std::int32_t byteOffset = 0);
+
+    // Resource caches keyed by engine CacheId.
+    GLuint UploadVertexBuffer(std::uint64_t cacheId, std::int32_t revision, const void* data,
+                              std::size_t sizeBytes);
+    GLuint UploadDynamicVertexBuffer(const void* data, std::size_t sizeBytes,
+                                     std::int32_t* outByteOffset = nullptr);
+    GLuint UploadIndexBuffer(std::uint64_t cacheId, std::int32_t revision, const void* data,
+                             std::size_t sizeBytes, std::int32_t indexSize);
+    GLuint UploadDynamicIndexBuffer(const void* data, std::size_t sizeBytes,
+                                    std::int32_t indexSize,
+                                    std::int32_t* outByteOffset = nullptr);
+    GLuint UploadTexture2D(const TextureUploadDesc& desc);
+    GLuint UploadCubemap(const TextureUploadDesc& desc);
+    GLuint LookupTexture(std::uint64_t cacheId, bool* outIsCubemap = nullptr) const;
+    bool IsTextureCached(std::uint64_t cacheId, std::int32_t revision,
+                         bool* outIsCubemap = nullptr) const;
+    bool IsBufferCached(std::uint64_t cacheId, std::int32_t revision, bool isIndex,
+                        std::size_t minSize = 0) const;
+    GLuint LookupBuffer(std::uint64_t cacheId, bool isIndex,
+                        std::int32_t* outIndexSize = nullptr) const;
+    GLuint QuadIndexBuffer() const { return quadIbo_; }
+
+    bool EnsureRenderTarget(std::uint64_t cacheId, std::int32_t width, std::int32_t height);
+    bool SetRenderTarget(std::uint64_t cacheId, std::int32_t width, std::int32_t height);
+    void ResolveRenderTarget(std::uint64_t cacheId);
+
+    void FlushResource(std::uint64_t cacheId);
+    bool ResourceCached(std::uint64_t cacheId) const;
+    void FlushAllResources();
+
+    // Draw entrypoints.
+    void DrawPrimitive(PrimitiveType type, std::int32_t firstIndex, std::int32_t numPrimitives,
+                       std::int32_t minIndex, std::int32_t maxIndex);
+    void DrawDynQuads(std::int32_t numQuads, std::int32_t vertexStride,
+                      std::uint32_t componentFlags);
+    void DrawQuads(std::int32_t firstVertex, std::int32_t numQuads);
+
+    // Scratch memory for the engine's dynamic vertex writes; returns granted vertex count.
+    int LockScratch(std::uint8_t** outBuf, int numVerts, int componentSize);
+    void UnlockScratch();
+    std::size_t ScratchSize() const { return scratch_.size(); }
+
+    int Width() const { return width_; }
+    int Height() const { return height_; }
+    GLuint ShaderHandle() const { return shader_.Handle(); }
+
+private:
+    struct BufferEntry {
+        GLuint handle = 0;
+        std::int32_t revision = -1;
+        std::size_t size = 0;
+        std::int32_t indexSize = 2;
+    };
+
+    struct TextureEntry {
+        GLuint handle = 0;
+        std::int32_t revision = -1;
+        std::int32_t width = 0;
+        std::int32_t height = 0;
+        bool isCubemap = false;
+        TexClamp uClamp = TexClamp::Wrap;
+        TexClamp vClamp = TexClamp::Wrap;
+    };
+
+    struct RenderTargetEntry {
+        GLuint fbo = 0;
+        GLuint colorTex = 0;
+        GLuint depthStencilRbo = 0;
+        std::int32_t width = 0;
+        std::int32_t height = 0;
+    };
+
+    struct CachedGLState {
+        bool valid = false;
+        bool programBound = false;
+        GLuint program = 0;
+        bool cullEnabled = false;
+        GLenum cullFace = 0;
+        bool wireframe = false;
+        bool depthTestEnabled = false;
+        GLenum depthFunc = 0;
+        bool depthMask = true;
+        bool polyOffsetEnabled = false;
+        int zBias = 0;
+        bool blendEnabled = false;
+        BlendMode blendMode = BlendMode::Overwrite;
+        bool colorMask = true;
+        bool stencilEnabled = false;
+        StencilDesc stencil{};
+        std::uint32_t activeTexUnit = 0;
+        std::array<GLuint, 8> boundTex2D{};
+        std::array<GLuint, 7> boundTexCube{};
+        std::array<GLuint, 15> boundSampler{};
+        bool vaoBound = false;
+        std::uint32_t enabledAttribsMask = 0;
+        GLuint boundElementArray = 0;
+        bool elementArrayValid = false;
+    };
+
+    static constexpr std::size_t kDynVboInitialCapacity = 8u * 1024u * 1024u;
+    static constexpr std::size_t kDynIboInitialCapacity = 2u * 1024u * 1024u;
+    static constexpr std::size_t kSamplerCount = 5; // WW, WC, CW, CC, linearClamp (lightmap/RT)
+
+    void Log(const char* fmt, ...) const;
+    bool HasGLExtension(const char* name) const;
+    bool InitPipelineObjects();
+    void DestroyPipelineObjects();
+    void DestroyCopyTarget();
+    void DestroyRenderTarget(RenderTargetEntry& rt);
+    void ForgetTextureHandle(GLuint handle);
+    GLuint LookupTextureInfo(std::uint64_t cacheId, bool* outIsCubemap, int* outSamplerIdx) const;
+    void ApplyActiveFramebuffer();
+    void ApplyViewport();
+    void ApplyRenderState();
+    bool BindVertexLayout(const StreamLayout& layout, bool* outHasColor, bool* outHasUV1);
+    void BindTexturesAndUniforms(bool hasColor, bool hasUV1);
+    void BindElementArray(GLuint ibo);
+    static void URGL_APIENTRY DebugCallback(GLenum, GLenum, GLuint, GLenum, GLsizei,
+                                            const GLchar*, const void*);
+
+    GLApi gl_;
+    LogFn log_;
+    bool ready_ = false;
+    bool debugEnabled_ = false;
+    int width_ = 0, height_ = 0;
+    GLuint copyFbo_ = 0, copyRbo_ = 0;
+    bool presented_ = false;
+
+    ShaderProgram shader_;
+    GLuint vao_ = 0;
+    GLuint dynVbo_[2]{};
+    int dynVboIndex_ = 0;
+    std::size_t dynVboCapacity_ = 0;
+    std::size_t dynVboOffset_ = 0;
+    std::int32_t lastDynVboOffset_ = 0;
+    bool dynVboLegacyPending_ = false;
+    GLuint dynIbo_[2]{};
+    int dynIboIndex_ = 0;
+    std::size_t dynIboCapacity_ = 0;
+    std::size_t dynIboOffset_ = 0;
+    std::int32_t lastDynIboOffset_ = 0;
+    bool dynIboLegacyPending_ = false;
+    GLuint quadIbo_ = 0;
+    GLuint whiteTex2D_ = 0;
+    GLuint blackCubemap_ = 0;
+    std::array<GLuint, kSamplerCount> samplers_{};
+    GLuint uboViewFog_ = 0;
+    GLuint uboObjectLight_ = 0;
+    GLuint uboMaterial_ = 0;
+
+    bool viewFogDirty_ = true;
+    bool objectLightDirty_ = true;
+    bool materialDirty_ = true;
+    bool viewFogUploaded_ = false;
+    bool objectLightUploaded_ = false;
+    bool materialUploaded_ = false;
+    ViewFogUBO lastViewFog_{};
+    ObjectLightUBO lastObjectLight_{};
+    MaterialUBO lastMaterial_{};
+    CachedGLState glState_{};
+
+    std::unordered_map<std::uint64_t, BufferEntry> vboCache_;
+    std::unordered_map<std::uint64_t, BufferEntry> iboCache_;
+    std::unordered_map<std::uint64_t, TextureEntry> texCache_;
+    std::unordered_map<std::uint64_t, RenderTargetEntry> rtCache_;
+
+    RenderState state_;
+    std::vector<RenderState> stack_;
+    std::size_t overflow_ = 0;
+    std::vector<std::uint8_t> scratch_;
+    bool scratchLocked_ = false;
+};
+
+} // namespace urgl

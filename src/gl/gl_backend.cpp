@@ -1,0 +1,1913 @@
+#include "gl_backend.h"
+
+#include <algorithm>
+#include <cstdarg>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <limits>
+
+namespace urgl {
+
+namespace {
+
+struct GLTexFormatInfo {
+    bool supported = false;
+    bool compressed = false;
+    GLenum internalFormat = 0;
+    GLenum format = 0;
+    GLenum type = 0;
+    std::size_t blockBytes = 0;
+    bool swizzleGrayscale = false;
+};
+
+GLTexFormatInfo MapTexFormat(TexFormat fmt) {
+    switch (fmt) {
+    case TexFormat::RGBA8:
+        return {true, false, GL_RGBA8, GL_BGRA, GL_UNSIGNED_BYTE, 0, false};
+    case TexFormat::RGB8:
+        return {true, false, GL_RGB8, GL_RGB, GL_UNSIGNED_BYTE, 0, false};
+    case TexFormat::L8:
+        return {true, false, GL_R8, GL_RED, GL_UNSIGNED_BYTE, 0, true};
+    case TexFormat::G16:
+        return {true, false, GL_R16, GL_RED, GL_UNSIGNED_SHORT, 0, true};
+    case TexFormat::DXT1:
+        return {true, true, GL_COMPRESSED_RGBA_S3TC_DXT1_EXT, 0, 0, 8, false};
+    case TexFormat::DXT3:
+        return {true, true, GL_COMPRESSED_RGBA_S3TC_DXT3_EXT, 0, 0, 16, false};
+    case TexFormat::DXT5:
+        return {true, true, GL_COMPRESSED_RGBA_S3TC_DXT5_EXT, 0, 0, 16, false};
+    default:
+        return {};
+    }
+}
+
+std::size_t MinCompressedMipSize(int w, int h, std::size_t blockBytes) {
+    const std::size_t bw = static_cast<std::size_t>(std::max(1, (w + 3) / 4));
+    const std::size_t bh = static_cast<std::size_t>(std::max(1, (h + 3) / 4));
+    return bw * bh * blockBytes;
+}
+
+GLenum MapCompareFunc(std::int32_t fn) {
+    const int clamped = std::clamp(fn, 1, 8);
+    return GL_NEVER + static_cast<GLenum>(clamped - 1);
+}
+
+GLenum MapStencilOp(std::int32_t op) {
+    switch (op) {
+    case 1: return GL_KEEP;
+    case 2: return GL_ZERO;
+    case 3: return GL_REPLACE;
+    case 4: return GL_INCR;
+    case 5: return GL_DECR;
+    case 6: return GL_INVERT;
+    case 7: return GL_INCR_WRAP;
+    case 8: return GL_DECR_WRAP;
+    default: return GL_KEEP;
+    }
+}
+
+bool MapPrimitive(PrimitiveType type, std::int32_t numPrimitives, GLenum* outMode,
+                  GLsizei* outCount) {
+    if (numPrimitives <= 0) return false;
+    switch (type) {
+    case PrimitiveType::TriangleList:
+        *outMode = GL_TRIANGLES;
+        *outCount = static_cast<GLsizei>(numPrimitives * 3);
+        return true;
+    case PrimitiveType::TriangleStrip:
+        *outMode = GL_TRIANGLE_STRIP;
+        *outCount = static_cast<GLsizei>(numPrimitives + 2);
+        return true;
+    case PrimitiveType::TriangleFan:
+        *outMode = GL_TRIANGLE_FAN;
+        *outCount = static_cast<GLsizei>(numPrimitives + 2);
+        return true;
+    case PrimitiveType::PointList:
+        *outMode = GL_POINTS;
+        *outCount = static_cast<GLsizei>(numPrimitives);
+        return true;
+    case PrimitiveType::LineList:
+        *outMode = GL_LINES;
+        *outCount = static_cast<GLsizei>(numPrimitives * 2);
+        return true;
+    default:
+        return false;
+    }
+}
+
+constexpr std::size_t AlignUp16(std::size_t n) {
+    return (n + 15u) & ~static_cast<std::size_t>(15u);
+}
+
+constexpr std::size_t kMaxDynamicUploadBytes = 1u << 30;
+
+Vec3 ComputeCamWorldPos(const Mat4& view) {
+    const float tx = view.m[12];
+    const float ty = view.m[13];
+    const float tz = view.m[14];
+    return {
+        -(tx * view.m[0] + ty * view.m[1] + tz * view.m[2]),
+        -(tx * view.m[4] + ty * view.m[5] + tz * view.m[6]),
+        -(tx * view.m[8] + ty * view.m[9] + tz * view.m[10]),
+    };
+}
+
+} // namespace
+
+void UrGLBackend::Log(const char* fmt, ...) const {
+    char buf[1024];
+    va_list args;
+    va_start(args, fmt);
+    std::vsnprintf(buf, sizeof(buf), fmt, args);
+    va_end(args);
+    if (log_) log_(buf);
+    else std::fprintf(stderr, "%s\n", buf);
+}
+
+void URGL_APIENTRY UrGLBackend::DebugCallback(GLenum, GLenum type, GLuint id, GLenum, GLsizei,
+                                              const GLchar* message, const void* user) {
+    if (type != GL_DEBUG_TYPE_ERROR || !user) return;
+    static_cast<const UrGLBackend*>(user)->Log("UrGLDrv: GL error %u: %s", id, message);
+}
+
+bool UrGLBackend::HasGLExtension(const char* name) const {
+    if (!name) return false;
+    GLint numExt = 0;
+    gl_.GetIntegerv(GL_NUM_EXTENSIONS, &numExt);
+    if (numExt <= 0) return false;
+    for (GLint i = 0; i < numExt; ++i) {
+        const GLubyte* ext = gl_.GetStringi(GL_EXTENSIONS, static_cast<GLuint>(i));
+        if (ext && std::strcmp(reinterpret_cast<const char*>(ext), name) == 0) return true;
+    }
+    return false;
+}
+
+bool UrGLBackend::InitPipelineObjects() {
+    if (!shader_.Init(gl_, log_)) return false;
+
+    gl_.GenVertexArrays(1, &vao_);
+    gl_.BindVertexArray(vao_);
+
+    gl_.GenBuffers(2, dynVbo_);
+    gl_.GenBuffers(2, dynIbo_);
+    gl_.GenBuffers(1, &quadIbo_);
+    gl_.GenBuffers(1, &uboViewFog_);
+    gl_.GenBuffers(1, &uboObjectLight_);
+    gl_.GenBuffers(1, &uboMaterial_);
+
+    // Double-buffered streaming dynamic ring buffers (rotate on wrap so saved slices stay valid).
+    dynVboIndex_ = 0;
+    dynVboCapacity_ = kDynVboInitialCapacity;
+    dynVboOffset_ = 0;
+    for (GLuint vbo : dynVbo_) {
+        gl_.BindBuffer(GL_ARRAY_BUFFER, vbo);
+        gl_.BufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(dynVboCapacity_), nullptr,
+                       GL_DYNAMIC_DRAW);
+    }
+
+    dynIboIndex_ = 0;
+    dynIboCapacity_ = kDynIboInitialCapacity;
+    dynIboOffset_ = 0;
+    for (GLuint ibo : dynIbo_) {
+        gl_.BindBuffer(GL_ARRAY_BUFFER, ibo);
+        gl_.BufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(dynIboCapacity_), nullptr,
+                       GL_DYNAMIC_DRAW);
+    }
+
+    // Prebuild quad index buffer for up to kMaxQuads quads (uint32 indices).
+    std::vector<std::uint32_t> quadIndices;
+    quadIndices.resize(static_cast<std::size_t>(kMaxQuads) * 6);
+    for (std::uint32_t q = 0; q < kMaxQuads; ++q) {
+        const std::uint32_t v = q * 4;
+        const std::size_t i = static_cast<std::size_t>(q) * 6;
+        quadIndices[i + 0] = v + 0;
+        quadIndices[i + 1] = v + 1;
+        quadIndices[i + 2] = v + 2;
+        quadIndices[i + 3] = v + 0;
+        quadIndices[i + 4] = v + 2;
+        quadIndices[i + 5] = v + 3;
+    }
+    gl_.BindBuffer(GL_ARRAY_BUFFER, quadIbo_);
+    gl_.BufferData(GL_ARRAY_BUFFER,
+                   static_cast<GLsizeiptr>(quadIndices.size() * sizeof(std::uint32_t)),
+                   quadIndices.data(), GL_STATIC_DRAW);
+    gl_.BindBuffer(GL_ARRAY_BUFFER, 0);
+    gl_.BindVertexArray(0);
+
+    // Allocate std140 UBO storage and bind fixed binding points 0, 1, 2.
+    gl_.BindBuffer(GL_UNIFORM_BUFFER, uboViewFog_);
+    gl_.BufferData(GL_UNIFORM_BUFFER, static_cast<GLsizeiptr>(sizeof(ViewFogUBO)), nullptr,
+                   GL_DYNAMIC_DRAW);
+    gl_.BindBuffer(GL_UNIFORM_BUFFER, uboObjectLight_);
+    gl_.BufferData(GL_UNIFORM_BUFFER, static_cast<GLsizeiptr>(sizeof(ObjectLightUBO)), nullptr,
+                   GL_DYNAMIC_DRAW);
+    gl_.BindBuffer(GL_UNIFORM_BUFFER, uboMaterial_);
+    gl_.BufferData(GL_UNIFORM_BUFFER, static_cast<GLsizeiptr>(sizeof(MaterialUBO)), nullptr,
+                   GL_DYNAMIC_DRAW);
+    gl_.BindBuffer(GL_UNIFORM_BUFFER, 0);
+    gl_.BindBufferBase(GL_UNIFORM_BUFFER, 0, uboViewFog_);
+    gl_.BindBufferBase(GL_UNIFORM_BUFFER, 1, uboObjectLight_);
+    gl_.BindBufferBase(GL_UNIFORM_BUFFER, 2, uboMaterial_);
+
+    // 1x1 white 2D fallback texture.
+    const std::uint8_t white[4] = {255, 255, 255, 255};
+    gl_.PixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    gl_.GenTextures(1, &whiteTex2D_);
+    gl_.BindTexture(GL_TEXTURE_2D, whiteTex2D_);
+    gl_.TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, white);
+    gl_.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    gl_.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    gl_.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+    gl_.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+    gl_.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, 0);
+    gl_.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
+    gl_.BindTexture(GL_TEXTURE_2D, 0);
+    if (glState_.activeTexUnit < glState_.boundTex2D.size())
+        glState_.boundTex2D[glState_.activeTexUnit] = 0;
+
+    // 1x1 black cubemap fallback texture.
+    const std::uint8_t black[4] = {0, 0, 0, 255};
+    gl_.GenTextures(1, &blackCubemap_);
+    gl_.BindTexture(GL_TEXTURE_CUBE_MAP, blackCubemap_);
+    for (int f = 0; f < static_cast<int>(kMaxCubemapFaces); ++f) {
+        gl_.TexImage2D(GL_TEXTURE_CUBE_MAP_POSITIVE_X + static_cast<GLenum>(f), 0, GL_RGBA8, 1, 1,
+                       0, GL_RGBA, GL_UNSIGNED_BYTE, black);
+    }
+    gl_.TexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    gl_.TexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    gl_.TexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    gl_.TexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    gl_.TexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_WRAP_R, GL_CLAMP_TO_EDGE);
+    gl_.TexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_BASE_LEVEL, 0);
+    gl_.TexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_MAX_LEVEL, 0);
+    gl_.BindTexture(GL_TEXTURE_CUBE_MAP, 0);
+
+    // Samplers: 0=WW, 1=WC, 2=CW, 3=CC (trilinear, -0.5 LOD bias, up to 8x aniso),
+    // 4=Clamp/Clamp linear with 0 bias and 1x aniso (lightmaps/render targets).
+    GLint major = 0, minor = 0;
+    gl_.GetIntegerv(GL_MAJOR_VERSION, &major);
+    gl_.GetIntegerv(GL_MINOR_VERSION, &minor);
+    float maxAniso = 0.0f;
+    if (major > 4 || (major == 4 && minor >= 6) ||
+        HasGLExtension("GL_ARB_texture_filter_anisotropic") ||
+        HasGLExtension("GL_EXT_texture_filter_anisotropic")) {
+        gl_.GetFloatv(GL_MAX_TEXTURE_MAX_ANISOTROPY, &maxAniso);
+    }
+    const bool useAniso = (maxAniso >= 2.0f);
+    const float targetAniso = useAniso ? std::min(8.0f, maxAniso) : 1.0f;
+
+    gl_.GenSamplers(static_cast<GLsizei>(kSamplerCount), samplers_.data());
+    constexpr GLenum kWrapModes[4][2] = {
+        {GL_REPEAT, GL_REPEAT},
+        {GL_REPEAT, GL_CLAMP_TO_EDGE},
+        {GL_CLAMP_TO_EDGE, GL_REPEAT},
+        {GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE},
+    };
+    for (std::size_t i = 0; i < 4; ++i) {
+        const GLuint s = samplers_[i];
+        gl_.SamplerParameteri(s, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+        gl_.SamplerParameteri(s, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        gl_.SamplerParameteri(s, GL_TEXTURE_WRAP_S, static_cast<GLint>(kWrapModes[i][0]));
+        gl_.SamplerParameteri(s, GL_TEXTURE_WRAP_T, static_cast<GLint>(kWrapModes[i][1]));
+        gl_.SamplerParameteri(s, GL_TEXTURE_WRAP_R, static_cast<GLint>(GL_CLAMP_TO_EDGE));
+        gl_.SamplerParameterf(s, GL_TEXTURE_LOD_BIAS, -0.5f);
+        if (useAniso) gl_.SamplerParameterf(s, GL_TEXTURE_MAX_ANISOTROPY, targetAniso);
+    }
+    {
+        const GLuint s = samplers_[4];
+        gl_.SamplerParameteri(s, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        gl_.SamplerParameteri(s, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        gl_.SamplerParameteri(s, GL_TEXTURE_WRAP_S, static_cast<GLint>(GL_CLAMP_TO_EDGE));
+        gl_.SamplerParameteri(s, GL_TEXTURE_WRAP_T, static_cast<GLint>(GL_CLAMP_TO_EDGE));
+        gl_.SamplerParameteri(s, GL_TEXTURE_WRAP_R, static_cast<GLint>(GL_CLAMP_TO_EDGE));
+        gl_.SamplerParameterf(s, GL_TEXTURE_LOD_BIAS, 0.0f);
+        if (useAniso) gl_.SamplerParameterf(s, GL_TEXTURE_MAX_ANISOTROPY, 1.0f);
+    }
+
+    gl_.Enable(GL_TEXTURE_CUBE_MAP_SEAMLESS);
+    return true;
+}
+
+void UrGLBackend::DestroyPipelineObjects() {
+    shader_.Destroy(gl_);
+    bool anySampler = false;
+    for (GLuint s : samplers_) anySampler = anySampler || (s != 0);
+    if (anySampler) {
+        gl_.DeleteSamplers(static_cast<GLsizei>(kSamplerCount), samplers_.data());
+        samplers_.fill(0);
+    }
+    if (whiteTex2D_) {
+        gl_.DeleteTextures(1, &whiteTex2D_);
+        whiteTex2D_ = 0;
+    }
+    if (blackCubemap_) {
+        gl_.DeleteTextures(1, &blackCubemap_);
+        blackCubemap_ = 0;
+    }
+    if (uboViewFog_) {
+        gl_.DeleteBuffers(1, &uboViewFog_);
+        uboViewFog_ = 0;
+    }
+    if (uboObjectLight_) {
+        gl_.DeleteBuffers(1, &uboObjectLight_);
+        uboObjectLight_ = 0;
+    }
+    if (uboMaterial_) {
+        gl_.DeleteBuffers(1, &uboMaterial_);
+        uboMaterial_ = 0;
+    }
+    for (GLuint& vbo : dynVbo_) {
+        if (vbo) {
+            gl_.DeleteBuffers(1, &vbo);
+            vbo = 0;
+        }
+    }
+    for (GLuint& ibo : dynIbo_) {
+        if (ibo) {
+            gl_.DeleteBuffers(1, &ibo);
+            ibo = 0;
+        }
+    }
+    if (quadIbo_) {
+        gl_.DeleteBuffers(1, &quadIbo_);
+        quadIbo_ = 0;
+    }
+    if (vao_) {
+        gl_.DeleteVertexArrays(1, &vao_);
+        vao_ = 0;
+    }
+    dynVboIndex_ = 0;
+    dynVboCapacity_ = 0;
+    dynVboOffset_ = 0;
+    lastDynVboOffset_ = 0;
+    dynVboLegacyPending_ = false;
+    dynIboIndex_ = 0;
+    dynIboCapacity_ = 0;
+    dynIboOffset_ = 0;
+    lastDynIboOffset_ = 0;
+    dynIboLegacyPending_ = false;
+    viewFogDirty_ = objectLightDirty_ = materialDirty_ = true;
+    viewFogUploaded_ = objectLightUploaded_ = materialUploaded_ = false;
+    glState_ = CachedGLState{};
+}
+
+bool UrGLBackend::Init(GetProcFn getProc) {
+    ready_ = false;
+    debugEnabled_ = false;
+    copyFbo_ = copyRbo_ = 0;
+    width_ = height_ = 0;
+    presented_ = false;
+    // Drop stale handles from any lost context without calling glDelete*.
+    vboCache_.clear();
+    iboCache_.clear();
+    texCache_.clear();
+    rtCache_.clear();
+    shader_.Reset();
+    vao_ = 0;
+    dynVbo_[0] = dynVbo_[1] = 0;
+    dynVboIndex_ = 0;
+    dynIbo_[0] = dynIbo_[1] = 0;
+    dynIboIndex_ = 0;
+    quadIbo_ = 0;
+    uboViewFog_ = 0;
+    uboObjectLight_ = 0;
+    uboMaterial_ = 0;
+    whiteTex2D_ = 0;
+    blackCubemap_ = 0;
+    samplers_.fill(0);
+    dynVboCapacity_ = 0;
+    dynVboOffset_ = 0;
+    lastDynVboOffset_ = 0;
+    dynVboLegacyPending_ = false;
+    dynIboCapacity_ = 0;
+    dynIboOffset_ = 0;
+    lastDynIboOffset_ = 0;
+    dynIboLegacyPending_ = false;
+    viewFogDirty_ = objectLightDirty_ = materialDirty_ = true;
+    viewFogUploaded_ = objectLightUploaded_ = materialUploaded_ = false;
+    lastViewFog_ = ViewFogUBO{};
+    lastObjectLight_ = ObjectLightUBO{};
+    lastMaterial_ = MaterialUBO{};
+    glState_ = CachedGLState{};
+
+    if (const char* missing = LoadGL(gl_, getProc)) {
+        Log("UrGLDrv: missing OpenGL function %s", missing);
+        return false;
+    }
+    const auto str = [this](GLenum name) {
+        const GLubyte* s = gl_.GetString(name);
+        return s ? reinterpret_cast<const char*>(s) : "?";
+    };
+    Log("UrGLDrv: GL_VENDOR   %s", str(GL_VENDOR));
+    Log("UrGLDrv: GL_RENDERER %s", str(GL_RENDERER));
+    Log("UrGLDrv: GL_VERSION  %s", str(GL_VERSION));
+    Log("UrGLDrv: GLSL        %s", str(GL_SHADING_LANGUAGE_VERSION));
+
+    GLint major = 0, minor = 0;
+    gl_.GetIntegerv(GL_MAJOR_VERSION, &major);
+    gl_.GetIntegerv(GL_MINOR_VERSION, &minor);
+    if (major < 4 || (major == 4 && minor < 5)) {
+        Log("UrGLDrv: OpenGL 4.5 required, got %d.%d", major, minor);
+        return false;
+    }
+
+    const char* dbgEnv = std::getenv("URGL_GL_DEBUG");
+    debugEnabled_ = (dbgEnv && dbgEnv[0] != '\0' && std::strcmp(dbgEnv, "0") != 0);
+    if (debugEnabled_) {
+        gl_.Enable(GL_DEBUG_OUTPUT);
+        gl_.DebugMessageCallback(&UrGLBackend::DebugCallback, this);
+    }
+    if (!InitPipelineObjects()) {
+        DestroyPipelineObjects();
+        if (debugEnabled_) {
+            gl_.DebugMessageCallback(nullptr, nullptr);
+            debugEnabled_ = false;
+        }
+        return false;
+    }
+    ready_ = true;
+    return true;
+}
+
+void UrGLBackend::DestroyCopyTarget() {
+    if (ready_ && copyFbo_) gl_.DeleteFramebuffers(1, &copyFbo_);
+    if (ready_ && copyRbo_) gl_.DeleteRenderbuffers(1, &copyRbo_);
+    copyFbo_ = copyRbo_ = 0;
+    presented_ = false;
+}
+
+void UrGLBackend::ForgetTextureHandle(GLuint handle) {
+    if (!handle) return;
+    for (GLuint& b : glState_.boundTex2D) {
+        if (b == handle) b = 0;
+    }
+    for (GLuint& b : glState_.boundTexCube) {
+        if (b == handle) b = 0;
+    }
+}
+
+void UrGLBackend::DestroyRenderTarget(RenderTargetEntry& rt) {
+    if (rt.colorTex) ForgetTextureHandle(rt.colorTex);
+    if (ready_) {
+        if (rt.fbo) gl_.DeleteFramebuffers(1, &rt.fbo);
+        if (rt.colorTex) gl_.DeleteTextures(1, &rt.colorTex);
+        if (rt.depthStencilRbo) gl_.DeleteRenderbuffers(1, &rt.depthStencilRbo);
+    }
+    rt = RenderTargetEntry{};
+}
+
+void UrGLBackend::Shutdown() {
+    if (ready_) {
+        FlushAllResources();
+        DestroyPipelineObjects();
+    } else {
+        vboCache_.clear();
+        iboCache_.clear();
+        texCache_.clear();
+        rtCache_.clear();
+    }
+    DestroyCopyTarget();
+    if (ready_ && debugEnabled_) gl_.DebugMessageCallback(nullptr, nullptr);
+    debugEnabled_ = false;
+    ready_ = false;
+    width_ = height_ = 0;
+}
+
+void UrGLBackend::Resize(int w, int h) {
+    w = std::max(w, 0);
+    h = std::max(h, 0);
+    if (w == width_ && h == height_) return;
+    DestroyCopyTarget();
+    width_ = w;
+    height_ = h;
+    if (!ready_ || !w || !h) return;
+
+    gl_.GenRenderbuffers(1, &copyRbo_);
+    gl_.BindRenderbuffer(GL_RENDERBUFFER, copyRbo_);
+    gl_.RenderbufferStorage(GL_RENDERBUFFER, GL_RGBA8, w, h);
+    gl_.GenFramebuffers(1, &copyFbo_);
+    gl_.BindFramebuffer(GL_FRAMEBUFFER, copyFbo_);
+    gl_.FramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, copyRbo_);
+    const bool complete = gl_.CheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+    gl_.BindFramebuffer(GL_FRAMEBUFFER, 0);
+    if (!complete) {
+        Log("UrGLDrv: screenshot copy buffer incomplete (%dx%d)", w, h);
+        DestroyCopyTarget();
+    }
+}
+
+void UrGLBackend::BeginFrame(int w, int h) {
+    Resize(w, h);
+    presented_ = false;
+    stack_.clear();
+    overflow_ = 0;
+    state_ = RenderState{};
+    dynVboLegacyPending_ = false;
+    dynIboLegacyPending_ = false;
+    lastDynVboOffset_ = 0;
+    lastDynIboOffset_ = 0;
+    glState_ = CachedGLState{};
+    viewFogDirty_ = objectLightDirty_ = materialDirty_ = true;
+    viewFogUploaded_ = objectLightUploaded_ = materialUploaded_ = false;
+    if (ready_) {
+        // Rotate and orphan dynamic ring buffers at frame start only if >75% consumed.
+        if (dynVbo_[0] && dynVbo_[1] && dynVboCapacity_ > 0 &&
+            dynVboOffset_ > (dynVboCapacity_ * 3u) / 4u) {
+            dynVboIndex_ ^= 1;
+            gl_.BindBuffer(GL_ARRAY_BUFFER, dynVbo_[dynVboIndex_]);
+            gl_.BufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(dynVboCapacity_), nullptr,
+                           GL_DYNAMIC_DRAW);
+            gl_.BindBuffer(GL_ARRAY_BUFFER, 0);
+            dynVboOffset_ = 0;
+        }
+        if (dynIbo_[0] && dynIbo_[1] && dynIboCapacity_ > 0 &&
+            dynIboOffset_ > (dynIboCapacity_ * 3u) / 4u) {
+            dynIboIndex_ ^= 1;
+            gl_.BindBuffer(GL_ARRAY_BUFFER, dynIbo_[dynIboIndex_]);
+            gl_.BufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(dynIboCapacity_), nullptr,
+                           GL_DYNAMIC_DRAW);
+            gl_.BindBuffer(GL_ARRAY_BUFFER, 0);
+            dynIboOffset_ = 0;
+        }
+
+        gl_.BindFramebuffer(GL_FRAMEBUFFER, 0);
+        gl_.Enable(GL_SCISSOR_TEST);
+        gl_.StencilMask(0xffffffffu);
+
+        if (vao_) {
+            gl_.BindVertexArray(vao_);
+            for (GLuint loc = 0; loc < static_cast<GLuint>(kMaxVertexAttribs); ++loc) {
+                gl_.DisableVertexAttribArray(loc);
+            }
+            gl_.VertexAttrib3f(static_cast<GLuint>(VertexAttribFunc::Normal), 0.0f, 0.0f, 1.0f);
+            gl_.VertexAttrib4f(static_cast<GLuint>(VertexAttribFunc::Diffuse), 1.0f, 1.0f, 1.0f,
+                               1.0f);
+            gl_.VertexAttrib4f(static_cast<GLuint>(VertexAttribFunc::Specular), 0.0f, 0.0f, 0.0f,
+                               0.0f);
+            glState_.vaoBound = true;
+            glState_.enabledAttribsMask = 0;
+        }
+
+        gl_.BindBufferBase(GL_UNIFORM_BUFFER, 0, uboViewFog_);
+        gl_.BindBufferBase(GL_UNIFORM_BUFFER, 1, uboObjectLight_);
+        gl_.BindBufferBase(GL_UNIFORM_BUFFER, 2, uboMaterial_);
+
+        // Bind fallback textures and linear-clamp sampler once; draws only touch active units.
+        for (GLuint u = 0; u < 8; ++u) {
+            gl_.ActiveTexture(GL_TEXTURE0 + u);
+            gl_.BindTexture(GL_TEXTURE_2D, whiteTex2D_);
+            gl_.BindSampler(u, samplers_[4]);
+            glState_.boundTex2D[u] = whiteTex2D_;
+            glState_.boundSampler[u] = samplers_[4];
+        }
+        for (GLuint i = 0; i < 7; ++i) {
+            const GLuint u = 8 + i;
+            gl_.ActiveTexture(GL_TEXTURE0 + u);
+            gl_.BindTexture(GL_TEXTURE_CUBE_MAP, blackCubemap_);
+            gl_.BindSampler(u, samplers_[4]);
+            glState_.boundTexCube[i] = blackCubemap_;
+            glState_.boundSampler[u] = samplers_[4];
+        }
+        glState_.activeTexUnit = 14;
+    }
+    SetViewport(0, 0, width_, height_);
+}
+
+void UrGLBackend::ApplyActiveFramebuffer() {
+    if (!ready_) return;
+    if (state_.offscreenTarget && state_.renderTargetCacheId != 0) {
+        auto it = rtCache_.find(state_.renderTargetCacheId);
+        if (it != rtCache_.end() && it->second.fbo) {
+            gl_.BindFramebuffer(GL_FRAMEBUFFER, it->second.fbo);
+            return;
+        }
+    }
+    gl_.BindFramebuffer(GL_FRAMEBUFFER, 0);
+}
+
+void UrGLBackend::ApplyViewport() {
+    if (!ready_) return;
+    int targetH = height_;
+    if (state_.offscreenTarget) {
+        if (state_.renderTargetCacheId == 0) return;
+        auto it = rtCache_.find(state_.renderTargetCacheId);
+        if (it == rtCache_.end() || !it->second.fbo) return;
+        targetH = it->second.height;
+    }
+    const Rect& r = state_.viewport;
+    const int glY = targetH - r.y - r.h;
+    gl_.Viewport(r.x, glY, r.w, r.h);
+    gl_.Scissor(r.x, glY, r.w, r.h);
+}
+
+void UrGLBackend::SetViewport(int x, int y, int w, int h) {
+    state_.viewport = Rect{x, y, std::max(w, 0), std::max(h, 0)};
+    ApplyViewport();
+}
+
+void UrGLBackend::Clear(bool useColor, float r, float g, float b, float a, bool useDepth,
+                        float depth, bool useStencil, std::uint32_t stencil) {
+    if (!ready_) return;
+    if (state_.offscreenTarget && state_.renderTargetCacheId == 0) return;
+    ApplyActiveFramebuffer();
+    GLbitfield mask = 0;
+    if (useColor) {
+        if (!glState_.valid || !glState_.colorMask) {
+            gl_.ColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+            glState_.colorMask = true;
+        }
+        gl_.ClearColor(r, g, b, a);
+        mask |= GL_COLOR_BUFFER_BIT;
+    }
+    if (useDepth) {
+        if (!glState_.valid || !glState_.depthMask) {
+            gl_.DepthMask(GL_TRUE);
+            glState_.depthMask = true;
+        }
+        gl_.ClearDepthf(depth);
+        mask |= GL_DEPTH_BUFFER_BIT;
+    }
+    if (useStencil) {
+        if (!glState_.valid || glState_.stencil.writeMask != 0xffffffffu) {
+            gl_.StencilMask(0xffffffffu);
+            glState_.stencil.writeMask = 0xffffffffu;
+        }
+        gl_.ClearStencil(static_cast<GLint>(stencil));
+        mask |= GL_STENCIL_BUFFER_BIT;
+    }
+    if (mask) gl_.Clear(mask);
+}
+
+void UrGLBackend::EndFrame() {
+    if (ready_ && copyFbo_) {
+        gl_.Disable(GL_SCISSOR_TEST); // blits are scissored too
+        gl_.BindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+        gl_.BindFramebuffer(GL_DRAW_FRAMEBUFFER, copyFbo_);
+        gl_.BlitFramebuffer(0, 0, width_, height_, 0, 0, width_, height_, GL_COLOR_BUFFER_BIT,
+                            GL_NEAREST);
+        gl_.BindFramebuffer(GL_FRAMEBUFFER, 0);
+        gl_.Enable(GL_SCISSOR_TEST);
+    }
+    presented_ = true;
+}
+
+void UrGLBackend::ReadPixels(int w, int h, std::uint8_t* out_bgra, bool flipped) {
+    if (!out_bgra || w <= 0 || h <= 0) return;
+    const std::size_t stride = static_cast<std::size_t>(w) * 4;
+    std::memset(out_bgra, 0, stride * static_cast<std::size_t>(h));
+    if (!ready_) return;
+
+    gl_.BindFramebuffer(GL_FRAMEBUFFER, 0);
+    // After a swap the back buffer is undefined (often black): use the saved copy.
+    if (presented_ && copyFbo_) gl_.BindFramebuffer(GL_READ_FRAMEBUFFER, copyFbo_);
+    gl_.BindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+    gl_.PixelStorei(GL_PACK_ALIGNMENT, 1);
+    gl_.ReadPixels(0, 0, w, h, GL_BGRA, GL_UNSIGNED_BYTE, out_bgra);
+    gl_.BindFramebuffer(GL_FRAMEBUFFER, 0);
+
+    if (!flipped) { // GL returns the bottom row first
+        for (int y = 0; y < h / 2; ++y) {
+            std::uint8_t* top = out_bgra + stride * static_cast<std::size_t>(y);
+            std::uint8_t* bottom = out_bgra + stride * static_cast<std::size_t>(h - 1 - y);
+            std::swap_ranges(top, top + stride, bottom);
+        }
+    }
+    for (std::size_t i = 3; i < stride * static_cast<std::size_t>(h); i += 4) out_bgra[i] = 0xff;
+}
+
+void UrGLBackend::PushState() {
+    // Count pushes past the limit so later pops stay balanced.
+    if (stack_.size() >= kMaxStateDepth) {
+        ++overflow_;
+        return;
+    }
+    stack_.push_back(state_);
+}
+
+void UrGLBackend::PopState() {
+    if (overflow_) {
+        --overflow_;
+        return;
+    }
+    if (stack_.empty()) return;
+    state_ = stack_.back();
+    stack_.pop_back();
+    viewFogDirty_ = objectLightDirty_ = materialDirty_ = true;
+    ApplyActiveFramebuffer();
+    ApplyViewport();
+}
+
+void UrGLBackend::SetTransform(TransformType type, const Mat4& matrix) {
+    switch (type) {
+    case TransformType::LocalToWorld:
+        state_.model = matrix;
+        objectLightDirty_ = true;
+        break;
+    case TransformType::WorldToCamera:
+        state_.view = matrix;
+        viewFogDirty_ = true;
+        break;
+    case TransformType::CameraToScreen:
+        state_.proj = matrix;
+        viewFogDirty_ = true;
+        break;
+    }
+}
+
+void UrGLBackend::SetGlobalColor(const Color4f& color) {
+    state_.globalColor = color.ToBGRA();
+    objectLightDirty_ = true;
+}
+
+void UrGLBackend::SetAmbientLight(const Color4f& color) {
+    state_.ambientLight = color;
+    objectLightDirty_ = true;
+}
+
+void UrGLBackend::SetLighting(bool useDynamic, bool useStatic, bool modulate2X,
+                              std::uint64_t lightmapCacheId, bool lightingOnly) {
+    state_.useDynamicLighting = useDynamic;
+    state_.useStaticLighting = useStatic;
+    state_.modulateLighting2X = modulate2X;
+    state_.lightmapCacheId = lightmapCacheId;
+    state_.lightingOnly = lightingOnly;
+    objectLightDirty_ = true;
+    materialDirty_ = true;
+}
+
+void UrGLBackend::SetLight(int index, const LightDesc& light) {
+    if (index < 0 || index >= static_cast<int>(kMaxLights)) return;
+    state_.lights[static_cast<std::size_t>(index)] = light;
+    objectLightDirty_ = true;
+}
+
+void UrGLBackend::SetFog(const FogDesc& fog) {
+    state_.fog = fog;
+    viewFogDirty_ = true;
+}
+
+void UrGLBackend::SetStencil(const StencilDesc& stencil) {
+    state_.stencil = stencil;
+}
+
+void UrGLBackend::SetMaterial(const MaterialDesc& material) {
+    if (material.modulateLighting2X != state_.material.modulateLighting2X) {
+        objectLightDirty_ = true;
+    }
+    state_.material = material;
+    materialDirty_ = true;
+}
+
+void UrGLBackend::BindVertexStreams(const StreamLayout& layout) {
+    state_.streams = layout;
+    if (state_.streams.streamCount > kMaxVertexStreams)
+        state_.streams.streamCount = static_cast<std::uint32_t>(kMaxVertexStreams);
+    if (dynVboLegacyPending_) {
+        const GLuint activeDynVbo = dynVbo_[dynVboIndex_];
+        for (std::uint32_t s = 0; s < state_.streams.streamCount; ++s) {
+            StreamBinding& sb = state_.streams.streams[s];
+            if (sb.cacheId == 0 && sb.vbo == activeDynVbo && sb.baseOffset == 0) {
+                sb.baseOffset = lastDynVboOffset_;
+                dynVboLegacyPending_ = false;
+                break;
+            }
+        }
+    }
+}
+
+void UrGLBackend::BindIndexBuffer(std::uint64_t cacheId, GLuint handle, std::int32_t indexSize,
+                                  std::int32_t baseIndex, std::int32_t byteOffset) {
+    state_.indexBufferCacheId = cacheId;
+    state_.indexBufferHandle = handle;
+    state_.indexSize = (indexSize == 4) ? 4 : 2;
+    state_.baseIndex = baseIndex;
+    if (byteOffset == 0 && dynIboLegacyPending_ && cacheId == 0 &&
+        handle == dynIbo_[dynIboIndex_]) {
+        state_.indexBufferByteOffset = lastDynIboOffset_;
+        dynIboLegacyPending_ = false;
+    } else {
+        state_.indexBufferByteOffset = byteOffset;
+    }
+}
+
+GLuint UrGLBackend::UploadVertexBuffer(std::uint64_t cacheId, std::int32_t revision,
+                                       const void* data, std::size_t sizeBytes) {
+    if (!ready_ || !cacheId || !data || !sizeBytes) return 0;
+    auto& entry = vboCache_[cacheId];
+    if (entry.handle && entry.revision == revision && sizeBytes <= entry.size) return entry.handle;
+    if (!entry.handle) gl_.GenBuffers(1, &entry.handle);
+    gl_.BindBuffer(GL_ARRAY_BUFFER, entry.handle);
+    gl_.BufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(sizeBytes), data, GL_STATIC_DRAW);
+    gl_.BindBuffer(GL_ARRAY_BUFFER, 0);
+    entry.revision = revision;
+    entry.size = sizeBytes;
+    return entry.handle;
+}
+
+GLuint UrGLBackend::UploadDynamicVertexBuffer(const void* data, std::size_t sizeBytes,
+                                              std::int32_t* outByteOffset) {
+    if (outByteOffset) *outByteOffset = 0;
+    if (!ready_ || !dynVbo_[0] || !dynVbo_[1] || !data || !sizeBytes ||
+        sizeBytes > kMaxDynamicUploadBytes) {
+        return 0;
+    }
+
+    std::size_t offset = AlignUp16(dynVboOffset_);
+    if (sizeBytes > dynVboCapacity_) {
+        dynVboIndex_ ^= 1;
+        dynVboCapacity_ = AlignUp16(sizeBytes);
+        gl_.BindBuffer(GL_ARRAY_BUFFER, dynVbo_[dynVboIndex_]);
+        gl_.BufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(dynVboCapacity_), nullptr,
+                       GL_DYNAMIC_DRAW);
+        offset = 0;
+    } else if (offset + sizeBytes > dynVboCapacity_) {
+        // Rotate to the alternate ring buffer and orphan it so saved slices stay valid.
+        dynVboIndex_ ^= 1;
+        gl_.BindBuffer(GL_ARRAY_BUFFER, dynVbo_[dynVboIndex_]);
+        gl_.BufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(dynVboCapacity_), nullptr,
+                       GL_DYNAMIC_DRAW);
+        offset = 0;
+    } else {
+        gl_.BindBuffer(GL_ARRAY_BUFFER, dynVbo_[dynVboIndex_]);
+    }
+    gl_.BufferSubData(GL_ARRAY_BUFFER, static_cast<GLintptr>(offset),
+                      static_cast<GLsizeiptr>(sizeBytes), data);
+    gl_.BindBuffer(GL_ARRAY_BUFFER, 0);
+    dynVboOffset_ = offset + sizeBytes;
+
+    const auto offset32 = static_cast<std::int32_t>(offset);
+    if (outByteOffset) {
+        *outByteOffset = offset32;
+        dynVboLegacyPending_ = false;
+        lastDynVboOffset_ = 0;
+    } else {
+        lastDynVboOffset_ = offset32;
+        dynVboLegacyPending_ = true;
+    }
+    return dynVbo_[dynVboIndex_];
+}
+
+GLuint UrGLBackend::UploadIndexBuffer(std::uint64_t cacheId, std::int32_t revision,
+                                      const void* data, std::size_t sizeBytes,
+                                      std::int32_t indexSize) {
+    if (!ready_ || !cacheId || !data || !sizeBytes) return 0;
+    const std::int32_t idxBytes = (indexSize == 4) ? 4 : 2;
+    auto& entry = iboCache_[cacheId];
+    if (entry.handle && entry.revision == revision && sizeBytes <= entry.size &&
+        entry.indexSize == idxBytes) {
+        return entry.handle;
+    }
+    if (!entry.handle) gl_.GenBuffers(1, &entry.handle);
+    gl_.BindBuffer(GL_ARRAY_BUFFER, entry.handle);
+    gl_.BufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(sizeBytes), data, GL_STATIC_DRAW);
+    gl_.BindBuffer(GL_ARRAY_BUFFER, 0);
+    entry.revision = revision;
+    entry.size = sizeBytes;
+    entry.indexSize = idxBytes;
+    return entry.handle;
+}
+
+GLuint UrGLBackend::UploadDynamicIndexBuffer(const void* data, std::size_t sizeBytes,
+                                             std::int32_t /*indexSize*/,
+                                             std::int32_t* outByteOffset) {
+    if (outByteOffset) *outByteOffset = 0;
+    if (!ready_ || !dynIbo_[0] || !dynIbo_[1] || !data || !sizeBytes ||
+        sizeBytes > kMaxDynamicUploadBytes) {
+        return 0;
+    }
+
+    std::size_t offset = AlignUp16(dynIboOffset_);
+    if (sizeBytes > dynIboCapacity_) {
+        dynIboIndex_ ^= 1;
+        dynIboCapacity_ = AlignUp16(sizeBytes);
+        gl_.BindBuffer(GL_ARRAY_BUFFER, dynIbo_[dynIboIndex_]);
+        gl_.BufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(dynIboCapacity_), nullptr,
+                       GL_DYNAMIC_DRAW);
+        offset = 0;
+    } else if (offset + sizeBytes > dynIboCapacity_) {
+        dynIboIndex_ ^= 1;
+        gl_.BindBuffer(GL_ARRAY_BUFFER, dynIbo_[dynIboIndex_]);
+        gl_.BufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(dynIboCapacity_), nullptr,
+                       GL_DYNAMIC_DRAW);
+        offset = 0;
+    } else {
+        gl_.BindBuffer(GL_ARRAY_BUFFER, dynIbo_[dynIboIndex_]);
+    }
+    gl_.BufferSubData(GL_ARRAY_BUFFER, static_cast<GLintptr>(offset),
+                      static_cast<GLsizeiptr>(sizeBytes), data);
+    gl_.BindBuffer(GL_ARRAY_BUFFER, 0);
+    dynIboOffset_ = offset + sizeBytes;
+
+    const auto offset32 = static_cast<std::int32_t>(offset);
+    if (outByteOffset) {
+        *outByteOffset = offset32;
+        dynIboLegacyPending_ = false;
+        lastDynIboOffset_ = 0;
+    } else {
+        lastDynIboOffset_ = offset32;
+        dynIboLegacyPending_ = true;
+    }
+    return dynIbo_[dynIboIndex_];
+}
+
+GLuint UrGLBackend::UploadTexture2D(const TextureUploadDesc& desc) {
+    if (!ready_ || !desc.cacheId || desc.width <= 0 || desc.height <= 0 || desc.numMips <= 0)
+        return 0;
+    auto it = texCache_.find(desc.cacheId);
+    if (it != texCache_.end() && it->second.handle && it->second.revision == desc.revision &&
+        !it->second.isCubemap) {
+        return it->second.handle;
+    }
+
+    const GLTexFormatInfo fmt = MapTexFormat(desc.format);
+    if (!fmt.supported) {
+        Log("UrGLDrv: unsupported 2D texture format %d (cacheId %llu)",
+            static_cast<int>(desc.format), static_cast<unsigned long long>(desc.cacheId));
+        return 0;
+    }
+
+    const int mipCap = std::min(desc.numMips, static_cast<int>(kMaxTexMips));
+    if (!desc.mips[0][0].data || !desc.mips[0][0].size) return 0;
+
+    GLuint tex = 0;
+    if (it != texCache_.end()) {
+        if (it->second.isCubemap) {
+            ForgetTextureHandle(it->second.handle);
+            gl_.DeleteTextures(1, &it->second.handle);
+            texCache_.erase(it);
+        } else {
+            tex = it->second.handle;
+        }
+    }
+    const bool created = (tex == 0);
+    if (created) gl_.GenTextures(1, &tex);
+
+    gl_.PixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    gl_.BindTexture(GL_TEXTURE_2D, tex);
+
+    int uploadedMips = 0;
+    for (int m = 0; m < mipCap; ++m) {
+        const MipData& mip = desc.mips[0][m];
+        if (!mip.data || !mip.size) break;
+        const int mw = mip.width > 0 ? mip.width : std::max(1, desc.width >> m);
+        const int mh = mip.height > 0 ? mip.height : std::max(1, desc.height >> m);
+        if (fmt.compressed) {
+            if (mip.size < MinCompressedMipSize(mw, mh, fmt.blockBytes)) break;
+            gl_.CompressedTexImage2D(GL_TEXTURE_2D, m, fmt.internalFormat, mw, mh, 0,
+                                     static_cast<GLsizei>(mip.size), mip.data);
+        } else {
+            gl_.TexImage2D(GL_TEXTURE_2D, m, static_cast<GLint>(fmt.internalFormat), mw, mh, 0,
+                           fmt.format, fmt.type, mip.data);
+        }
+        ++uploadedMips;
+    }
+
+    if (uploadedMips == 0) {
+        gl_.BindTexture(GL_TEXTURE_2D, 0);
+        if (glState_.activeTexUnit < glState_.boundTex2D.size())
+            glState_.boundTex2D[glState_.activeTexUnit] = 0;
+        if (created) {
+            ForgetTextureHandle(tex);
+            gl_.DeleteTextures(1, &tex);
+        }
+        return 0;
+    }
+
+    gl_.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, 0);
+    gl_.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, uploadedMips - 1);
+    gl_.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER,
+                      uploadedMips > 1 ? GL_LINEAR_MIPMAP_LINEAR : GL_LINEAR);
+    gl_.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    gl_.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S,
+                      desc.uClamp == TexClamp::Clamp ? GL_CLAMP_TO_EDGE : GL_REPEAT);
+    gl_.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T,
+                      desc.vClamp == TexClamp::Clamp ? GL_CLAMP_TO_EDGE : GL_REPEAT);
+    if (fmt.swizzleGrayscale) {
+        const GLint swizzle[4] = {static_cast<GLint>(GL_RED), static_cast<GLint>(GL_RED),
+                                  static_cast<GLint>(GL_RED), static_cast<GLint>(GL_ONE)};
+        gl_.TexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_RGBA, swizzle);
+    } else {
+        const GLint swizzle[4] = {static_cast<GLint>(GL_RED), static_cast<GLint>(GL_GREEN),
+                                  static_cast<GLint>(GL_BLUE), static_cast<GLint>(GL_ALPHA)};
+        gl_.TexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_RGBA, swizzle);
+    }
+    gl_.BindTexture(GL_TEXTURE_2D, 0);
+    if (glState_.activeTexUnit < glState_.boundTex2D.size())
+        glState_.boundTex2D[glState_.activeTexUnit] = 0;
+
+    texCache_[desc.cacheId] = TextureEntry{
+        tex, desc.revision, desc.width, desc.height, false, desc.uClamp, desc.vClamp};
+    objectLightDirty_ = true;
+    materialDirty_ = true;
+    return tex;
+}
+
+GLuint UrGLBackend::UploadCubemap(const TextureUploadDesc& desc) {
+    if (!ready_ || !desc.cacheId || desc.width <= 0 || desc.height <= 0 || desc.numMips <= 0)
+        return 0;
+    auto it = texCache_.find(desc.cacheId);
+    if (it != texCache_.end() && it->second.handle && it->second.revision == desc.revision &&
+        it->second.isCubemap) {
+        return it->second.handle;
+    }
+
+    const GLTexFormatInfo fmt = MapTexFormat(desc.format);
+    if (!fmt.supported) {
+        Log("UrGLDrv: unsupported cubemap format %d (cacheId %llu)",
+            static_cast<int>(desc.format), static_cast<unsigned long long>(desc.cacheId));
+        return 0;
+    }
+
+    for (std::size_t f = 0; f < kMaxCubemapFaces; ++f) {
+        if (!desc.mips[f][0].data || !desc.mips[f][0].size) return 0;
+    }
+
+    const int mipCap = std::min(desc.numMips, static_cast<int>(kMaxTexMips));
+    GLuint tex = 0;
+    if (it != texCache_.end()) {
+        if (!it->second.isCubemap) {
+            ForgetTextureHandle(it->second.handle);
+            gl_.DeleteTextures(1, &it->second.handle);
+            texCache_.erase(it);
+        } else {
+            tex = it->second.handle;
+        }
+    }
+    const bool created = (tex == 0);
+    if (created) gl_.GenTextures(1, &tex);
+
+    gl_.PixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    gl_.BindTexture(GL_TEXTURE_CUBE_MAP, tex);
+
+    int minMipsAcrossFaces = mipCap;
+    for (std::size_t f = 0; f < kMaxCubemapFaces; ++f) {
+        const GLenum target = GL_TEXTURE_CUBE_MAP_POSITIVE_X + static_cast<GLenum>(f);
+        int faceMips = 0;
+        for (int m = 0; m < mipCap; ++m) {
+            const MipData& mip = desc.mips[f][m];
+            if (!mip.data || !mip.size) break;
+            const int mw = mip.width > 0 ? mip.width : std::max(1, desc.width >> m);
+            const int mh = mip.height > 0 ? mip.height : std::max(1, desc.height >> m);
+            if (fmt.compressed) {
+                if (mip.size < MinCompressedMipSize(mw, mh, fmt.blockBytes)) break;
+                gl_.CompressedTexImage2D(target, m, fmt.internalFormat, mw, mh, 0,
+                                         static_cast<GLsizei>(mip.size), mip.data);
+            } else {
+                gl_.TexImage2D(target, m, static_cast<GLint>(fmt.internalFormat), mw, mh, 0,
+                               fmt.format, fmt.type, mip.data);
+            }
+            ++faceMips;
+        }
+        minMipsAcrossFaces = std::min(minMipsAcrossFaces, faceMips);
+    }
+
+    if (minMipsAcrossFaces == 0) {
+        gl_.BindTexture(GL_TEXTURE_CUBE_MAP, 0);
+        if (glState_.activeTexUnit >= 8 && glState_.activeTexUnit < 15)
+            glState_.boundTexCube[glState_.activeTexUnit - 8] = 0;
+        if (created) {
+            ForgetTextureHandle(tex);
+            gl_.DeleteTextures(1, &tex);
+        }
+        return 0;
+    }
+
+    gl_.TexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_BASE_LEVEL, 0);
+    gl_.TexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_MAX_LEVEL, minMipsAcrossFaces - 1);
+    gl_.TexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_MIN_FILTER,
+                      minMipsAcrossFaces > 1 ? GL_LINEAR_MIPMAP_LINEAR : GL_LINEAR);
+    gl_.TexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    gl_.TexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    gl_.TexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    gl_.TexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_WRAP_R, GL_CLAMP_TO_EDGE);
+    if (fmt.swizzleGrayscale) {
+        const GLint swizzle[4] = {static_cast<GLint>(GL_RED), static_cast<GLint>(GL_RED),
+                                  static_cast<GLint>(GL_RED), static_cast<GLint>(GL_ONE)};
+        gl_.TexParameteriv(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_SWIZZLE_RGBA, swizzle);
+    } else {
+        const GLint swizzle[4] = {static_cast<GLint>(GL_RED), static_cast<GLint>(GL_GREEN),
+                                  static_cast<GLint>(GL_BLUE), static_cast<GLint>(GL_ALPHA)};
+        gl_.TexParameteriv(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_SWIZZLE_RGBA, swizzle);
+    }
+    gl_.BindTexture(GL_TEXTURE_CUBE_MAP, 0);
+    if (glState_.activeTexUnit >= 8 && glState_.activeTexUnit < 15)
+        glState_.boundTexCube[glState_.activeTexUnit - 8] = 0;
+
+    texCache_[desc.cacheId] = TextureEntry{
+        tex, desc.revision, desc.width, desc.height, true, TexClamp::Clamp, TexClamp::Clamp};
+    objectLightDirty_ = true;
+    materialDirty_ = true;
+    return tex;
+}
+
+GLuint UrGLBackend::LookupTextureInfo(std::uint64_t cacheId, bool* outIsCubemap,
+                                      int* outSamplerIdx) const {
+    if (outIsCubemap) *outIsCubemap = false;
+    if (outSamplerIdx) *outSamplerIdx = 4;
+    if (!cacheId) return 0;
+    auto tit = texCache_.find(cacheId);
+    if (tit != texCache_.end() && tit->second.handle) {
+        if (outIsCubemap) *outIsCubemap = tit->second.isCubemap;
+        if (outSamplerIdx) {
+            if (tit->second.isCubemap) {
+                *outSamplerIdx = 3; // Clamp/Clamp/Clamp with -0.5 bias & aniso
+            } else {
+                const int uBit = (tit->second.uClamp == TexClamp::Clamp) ? 2 : 0;
+                const int vBit = (tit->second.vClamp == TexClamp::Clamp) ? 1 : 0;
+                *outSamplerIdx = uBit | vBit;
+            }
+        }
+        return tit->second.handle;
+    }
+    auto rit = rtCache_.find(cacheId);
+    if (rit != rtCache_.end() && rit->second.colorTex) {
+        if (outSamplerIdx) *outSamplerIdx = 4; // Render targets use linear clamp, 0 bias, 1x aniso.
+        return rit->second.colorTex;
+    }
+    return 0;
+}
+
+GLuint UrGLBackend::LookupTexture(std::uint64_t cacheId, bool* outIsCubemap) const {
+    return LookupTextureInfo(cacheId, outIsCubemap, nullptr);
+}
+
+bool UrGLBackend::IsTextureCached(std::uint64_t cacheId, std::int32_t revision,
+                                  bool* outIsCubemap) const {
+    if (outIsCubemap) *outIsCubemap = false;
+    if (!cacheId) return false;
+    auto it = texCache_.find(cacheId);
+    if (it == texCache_.end() || !it->second.handle || it->second.revision != revision) {
+        return false;
+    }
+    if (outIsCubemap) *outIsCubemap = it->second.isCubemap;
+    return true;
+}
+
+bool UrGLBackend::IsBufferCached(std::uint64_t cacheId, std::int32_t revision, bool isIndex,
+                                 std::size_t minSize) const {
+    if (!cacheId) return false;
+    const auto& cache = isIndex ? iboCache_ : vboCache_;
+    auto it = cache.find(cacheId);
+    return it != cache.end() && it->second.handle && it->second.revision == revision &&
+           minSize <= it->second.size;
+}
+
+GLuint UrGLBackend::LookupBuffer(std::uint64_t cacheId, bool isIndex,
+                                 std::int32_t* outIndexSize) const {
+    if (outIndexSize) *outIndexSize = 2;
+    if (!cacheId) return 0;
+    const auto& cache = isIndex ? iboCache_ : vboCache_;
+    auto it = cache.find(cacheId);
+    if (it == cache.end() || !it->second.handle) return 0;
+    if (outIndexSize) *outIndexSize = it->second.indexSize;
+    return it->second.handle;
+}
+
+bool UrGLBackend::EnsureRenderTarget(std::uint64_t cacheId, std::int32_t width,
+                                     std::int32_t height) {
+    if (!ready_ || !cacheId || width <= 0 || height <= 0) return false;
+    auto& rt = rtCache_[cacheId];
+    if (rt.fbo && rt.width == width && rt.height == height) return true;
+    DestroyRenderTarget(rt);
+
+    gl_.GenTextures(1, &rt.colorTex);
+    gl_.BindTexture(GL_TEXTURE_2D, rt.colorTex);
+    gl_.TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE,
+                   nullptr);
+    gl_.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    gl_.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    gl_.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    gl_.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    gl_.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, 0);
+    gl_.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
+    gl_.BindTexture(GL_TEXTURE_2D, 0);
+    if (glState_.activeTexUnit < glState_.boundTex2D.size())
+        glState_.boundTex2D[glState_.activeTexUnit] = 0;
+
+    gl_.GenRenderbuffers(1, &rt.depthStencilRbo);
+    gl_.BindRenderbuffer(GL_RENDERBUFFER, rt.depthStencilRbo);
+    gl_.RenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, width, height);
+    gl_.BindRenderbuffer(GL_RENDERBUFFER, 0);
+
+    gl_.GenFramebuffers(1, &rt.fbo);
+    gl_.BindFramebuffer(GL_FRAMEBUFFER, rt.fbo);
+    gl_.FramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, rt.colorTex, 0);
+    gl_.FramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER,
+                                rt.depthStencilRbo);
+    const bool complete = gl_.CheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+    gl_.BindFramebuffer(GL_FRAMEBUFFER, 0);
+
+    if (!complete) {
+        Log("UrGLDrv: render target FBO incomplete (%dx%d, cacheId %llu)", width, height,
+            static_cast<unsigned long long>(cacheId));
+        DestroyRenderTarget(rt);
+        rtCache_.erase(cacheId);
+        return false;
+    }
+    rt.width = width;
+    rt.height = height;
+    return true;
+}
+
+bool UrGLBackend::SetRenderTarget(std::uint64_t cacheId, std::int32_t width, std::int32_t height) {
+    viewFogDirty_ = true;
+    if (!cacheId) {
+        state_.offscreenTarget = false;
+        state_.renderTargetCacheId = 0;
+        state_.viewport = Rect{0, 0, width_, height_};
+        if (ready_) gl_.BindFramebuffer(GL_FRAMEBUFFER, 0);
+        ApplyViewport();
+        return true;
+    }
+    if (!EnsureRenderTarget(cacheId, width, height)) {
+        state_.offscreenTarget = true;
+        state_.renderTargetCacheId = 0;
+        return false;
+    }
+    state_.offscreenTarget = true;
+    state_.renderTargetCacheId = cacheId;
+    state_.viewport = Rect{0, 0, width, height};
+    ApplyActiveFramebuffer();
+    ApplyViewport();
+    return true;
+}
+
+void UrGLBackend::ResolveRenderTarget(std::uint64_t /*cacheId*/) {
+    // Non-MSAA render targets are backed directly by colorTex, already sampleable.
+}
+
+void UrGLBackend::FlushResource(std::uint64_t cacheId) {
+    if (!cacheId) return;
+    if (auto it = vboCache_.find(cacheId); it != vboCache_.end()) {
+        if (ready_ && it->second.handle) gl_.DeleteBuffers(1, &it->second.handle);
+        vboCache_.erase(it);
+    }
+    if (auto it = iboCache_.find(cacheId); it != iboCache_.end()) {
+        if (it->second.handle && glState_.boundElementArray == it->second.handle) {
+            glState_.boundElementArray = 0;
+            glState_.elementArrayValid = false;
+        }
+        if (ready_ && it->second.handle) gl_.DeleteBuffers(1, &it->second.handle);
+        iboCache_.erase(it);
+    }
+    if (auto it = texCache_.find(cacheId); it != texCache_.end()) {
+        const GLuint h = it->second.handle;
+        ForgetTextureHandle(h);
+        if (ready_ && h) gl_.DeleteTextures(1, &it->second.handle);
+        texCache_.erase(it);
+        objectLightDirty_ = true;
+        materialDirty_ = true;
+    }
+    if (auto it = rtCache_.find(cacheId); it != rtCache_.end()) {
+        DestroyRenderTarget(it->second);
+        rtCache_.erase(it);
+        objectLightDirty_ = true;
+        materialDirty_ = true;
+    }
+    const auto clearHandles = [cacheId](RenderState& rs) {
+        if (rs.indexBufferCacheId == cacheId) {
+            rs.indexBufferCacheId = 0;
+            rs.indexBufferHandle = 0;
+            rs.indexBufferByteOffset = 0;
+        }
+        if (rs.renderTargetCacheId == cacheId) {
+            rs.renderTargetCacheId = 0;
+        }
+        for (std::uint32_t s = 0; s < rs.streams.streamCount && s < kMaxVertexStreams; ++s) {
+            if (rs.streams.streams[s].cacheId == cacheId) {
+                rs.streams.streams[s].cacheId = 0;
+                rs.streams.streams[s].vbo = 0;
+            }
+        }
+    };
+    clearHandles(state_);
+    for (RenderState& rs : stack_) clearHandles(rs);
+}
+
+bool UrGLBackend::ResourceCached(std::uint64_t cacheId) const {
+    if (!cacheId) return false;
+    return vboCache_.contains(cacheId) || iboCache_.contains(cacheId) ||
+           texCache_.contains(cacheId) || rtCache_.contains(cacheId);
+}
+
+void UrGLBackend::FlushAllResources() {
+    if (ready_) {
+        for (auto& [id, buf] : vboCache_) {
+            (void)id;
+            if (buf.handle) gl_.DeleteBuffers(1, &buf.handle);
+        }
+        for (auto& [id, buf] : iboCache_) {
+            (void)id;
+            if (buf.handle) gl_.DeleteBuffers(1, &buf.handle);
+        }
+        for (auto& [id, tex] : texCache_) {
+            (void)id;
+            if (tex.handle) gl_.DeleteTextures(1, &tex.handle);
+        }
+        for (auto& [id, rt] : rtCache_) {
+            (void)id;
+            DestroyRenderTarget(rt);
+        }
+    }
+    vboCache_.clear();
+    iboCache_.clear();
+    texCache_.clear();
+    rtCache_.clear();
+    glState_.boundTex2D.fill(0);
+    glState_.boundTexCube.fill(0);
+    glState_.boundElementArray = 0;
+    glState_.elementArrayValid = false;
+    objectLightDirty_ = true;
+    materialDirty_ = true;
+    const auto clearAllHandles = [](RenderState& rs) {
+        rs.indexBufferCacheId = 0;
+        rs.indexBufferHandle = 0;
+        rs.indexBufferByteOffset = 0;
+        rs.renderTargetCacheId = 0;
+        rs.streams = StreamLayout{};
+    };
+    clearAllHandles(state_);
+    for (RenderState& rs : stack_) clearAllHandles(rs);
+}
+
+void UrGLBackend::BindElementArray(GLuint ibo) {
+    if (!glState_.elementArrayValid || glState_.boundElementArray != ibo) {
+        gl_.BindBuffer(GL_ELEMENT_ARRAY_BUFFER, ibo);
+        glState_.boundElementArray = ibo;
+        glState_.elementArrayValid = true;
+    }
+}
+
+void UrGLBackend::ApplyRenderState() {
+    const MaterialDesc& mat = state_.material;
+    const bool valid = glState_.valid;
+
+    // Culling (matches OpenGLDrv.so: default GL_CCW front face; CM_CW culls BACK, CM_CCW culls FRONT).
+    const bool cullEnabled = !(mat.twoSided || state_.cullMode == static_cast<int>(CullMode::None));
+    if (!valid || glState_.cullEnabled != cullEnabled) {
+        if (cullEnabled) {
+            gl_.Enable(GL_CULL_FACE);
+            gl_.FrontFace(GL_CCW);
+        } else {
+            gl_.Disable(GL_CULL_FACE);
+        }
+        glState_.cullEnabled = cullEnabled;
+    }
+    if (cullEnabled) {
+        GLenum cullFace =
+            state_.cullMode == static_cast<int>(CullMode::CCW) ? GL_FRONT : GL_BACK;
+        if (state_.offscreenTarget) {
+            cullFace = (cullFace == GL_FRONT) ? GL_BACK : GL_FRONT;
+        }
+        if (!valid || glState_.cullFace != cullFace) {
+            gl_.CullFace(cullFace);
+            glState_.cullFace = cullFace;
+        }
+    }
+
+    // Wireframe.
+    if (!valid || glState_.wireframe != mat.wireframe) {
+        gl_.PolygonMode(GL_FRONT_AND_BACK, mat.wireframe ? GL_LINE : GL_FILL);
+        glState_.wireframe = mat.wireframe;
+    }
+
+    // Depth: keep GL_DEPTH_TEST enabled with GL_ALWAYS when zTest=false && zWrite=true so depth writes occur.
+    const bool depthTestEnabled = mat.zTest || mat.zWrite;
+    const GLenum depthFunc = mat.zTest ? GL_LEQUAL : GL_ALWAYS;
+    if (!valid || glState_.depthTestEnabled != depthTestEnabled) {
+        if (depthTestEnabled) gl_.Enable(GL_DEPTH_TEST);
+        else gl_.Disable(GL_DEPTH_TEST);
+        glState_.depthTestEnabled = depthTestEnabled;
+    }
+    if (depthTestEnabled && (!valid || glState_.depthFunc != depthFunc)) {
+        gl_.DepthFunc(depthFunc);
+        glState_.depthFunc = depthFunc;
+    }
+    if (!valid || glState_.depthMask != mat.zWrite) {
+        gl_.DepthMask(mat.zWrite ? GL_TRUE : GL_FALSE);
+        glState_.depthMask = mat.zWrite;
+    }
+
+    // ZBias polygon offset.
+    const bool polyOffsetEnabled = (state_.zBias != 0);
+    if (!valid || glState_.polyOffsetEnabled != polyOffsetEnabled) {
+        if (polyOffsetEnabled) gl_.Enable(GL_POLYGON_OFFSET_FILL);
+        else gl_.Disable(GL_POLYGON_OFFSET_FILL);
+        glState_.polyOffsetEnabled = polyOffsetEnabled;
+    }
+    if (polyOffsetEnabled && (!valid || glState_.zBias != state_.zBias)) {
+        gl_.PolygonOffset(0.0f, -static_cast<GLfloat>(state_.zBias));
+        glState_.zBias = state_.zBias;
+    }
+
+    // Blending & color mask.
+    const bool colorMask = (mat.blendMode != BlendMode::Invisible);
+    if (!valid || glState_.colorMask != colorMask) {
+        const GLboolean m = colorMask ? GL_TRUE : GL_FALSE;
+        gl_.ColorMask(m, m, m, m);
+        glState_.colorMask = colorMask;
+    }
+    const bool blendEnabled =
+        (mat.blendMode != BlendMode::Invisible && mat.blendMode != BlendMode::Overwrite);
+    if (!valid || glState_.blendEnabled != blendEnabled) {
+        if (blendEnabled) {
+            gl_.Enable(GL_BLEND);
+            gl_.BlendEquationSeparate(GL_FUNC_ADD, GL_FUNC_ADD);
+        } else {
+            gl_.Disable(GL_BLEND);
+        }
+        glState_.blendEnabled = blendEnabled;
+    }
+    if (blendEnabled && (!valid || glState_.blendMode != mat.blendMode)) {
+        switch (mat.blendMode) {
+        case BlendMode::Modulate:
+            gl_.BlendFuncSeparate(GL_DST_COLOR, GL_SRC_COLOR, GL_DST_ALPHA, GL_SRC_ALPHA);
+            break;
+        case BlendMode::AlphaBlend:
+            gl_.BlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE,
+                                  GL_ONE_MINUS_SRC_ALPHA);
+            break;
+        case BlendMode::AlphaModulate:
+            gl_.BlendFuncSeparate(GL_DST_COLOR, GL_ONE_MINUS_SRC_ALPHA, GL_DST_ALPHA,
+                                  GL_ONE_MINUS_SRC_ALPHA);
+            break;
+        case BlendMode::Translucent:
+            gl_.BlendFuncSeparate(GL_ONE, GL_ONE_MINUS_SRC_COLOR, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+            break;
+        case BlendMode::Darken:
+            gl_.BlendFuncSeparate(GL_ZERO, GL_ONE_MINUS_SRC_COLOR, GL_ZERO, GL_ONE);
+            break;
+        case BlendMode::Brighten:
+            gl_.BlendFuncSeparate(GL_SRC_ALPHA, GL_ONE, GL_ZERO, GL_ONE);
+            break;
+        case BlendMode::Overwrite:
+        case BlendMode::Invisible:
+            break;
+        }
+        glState_.blendMode = mat.blendMode;
+    }
+
+    // Stencil.
+    const StencilDesc& st = state_.stencil;
+    const bool stencilActive =
+        (st.compareFunc != 8) || (st.failOp != 1) || (st.zFailOp != 1) || (st.passOp != 1);
+    if (stencilActive) {
+        const bool needEnable = !valid || !glState_.stencilEnabled;
+        if (needEnable) {
+            gl_.Enable(GL_STENCIL_TEST);
+            glState_.stencilEnabled = true;
+        }
+        if (needEnable || st.compareFunc != glState_.stencil.compareFunc ||
+            st.ref != glState_.stencil.ref || st.mask != glState_.stencil.mask) {
+            gl_.StencilFuncSeparate(GL_FRONT_AND_BACK, MapCompareFunc(st.compareFunc),
+                                    static_cast<GLint>(st.ref), st.mask);
+            glState_.stencil.compareFunc = st.compareFunc;
+            glState_.stencil.ref = st.ref;
+            glState_.stencil.mask = st.mask;
+        }
+        if (needEnable || st.failOp != glState_.stencil.failOp ||
+            st.zFailOp != glState_.stencil.zFailOp || st.passOp != glState_.stencil.passOp) {
+            gl_.StencilOpSeparate(GL_FRONT_AND_BACK, MapStencilOp(st.failOp),
+                                  MapStencilOp(st.zFailOp), MapStencilOp(st.passOp));
+            glState_.stencil.failOp = st.failOp;
+            glState_.stencil.zFailOp = st.zFailOp;
+            glState_.stencil.passOp = st.passOp;
+        }
+        if (needEnable || st.writeMask != glState_.stencil.writeMask) {
+            gl_.StencilMask(st.writeMask);
+            glState_.stencil.writeMask = st.writeMask;
+        }
+    } else if (!valid || glState_.stencilEnabled) {
+        gl_.Disable(GL_STENCIL_TEST);
+        glState_.stencilEnabled = false;
+    }
+
+    glState_.valid = true;
+}
+
+bool UrGLBackend::BindVertexLayout(const StreamLayout& layout, bool* outHasColor,
+                                   bool* outHasUV1) {
+    if (outHasColor) *outHasColor = false;
+    if (outHasUV1) *outHasUV1 = false;
+    if (!vao_ || layout.streamCount == 0) return false;
+
+    if (!glState_.vaoBound) {
+        gl_.BindVertexArray(vao_);
+        glState_.vaoBound = true;
+    }
+
+    bool anyBound = false;
+    std::uint32_t newMask = 0;
+    GLuint lastVbo = 0;
+    const std::uint32_t streamCount =
+        std::min(layout.streamCount, static_cast<std::uint32_t>(kMaxVertexStreams));
+    for (std::uint32_t s = 0; s < streamCount; ++s) {
+        const StreamBinding& sb = layout.streams[s];
+        if (!sb.vbo || sb.stride <= 0 || sb.attribCount == 0) continue;
+        if (sb.vbo != lastVbo) {
+            gl_.BindBuffer(GL_ARRAY_BUFFER, sb.vbo);
+            lastVbo = sb.vbo;
+        }
+        const std::uint32_t attribCount =
+            std::min(sb.attribCount, static_cast<std::uint32_t>(kMaxVertexAttribs));
+        for (std::uint32_t a = 0; a < attribCount; ++a) {
+            const VertexAttribDesc& attr = sb.attribs[a];
+            if (attr.func >= kMaxVertexAttribs) continue;
+            const auto ptr = reinterpret_cast<const void*>(
+                static_cast<std::uintptr_t>(sb.baseOffset) +
+                static_cast<std::uintptr_t>(attr.offset));
+            const auto loc = static_cast<GLuint>(attr.func);
+            switch (static_cast<VertexAttribType>(attr.type)) {
+            case VertexAttribType::Float1:
+                gl_.VertexAttribPointer(loc, 1, GL_FLOAT, GL_FALSE, sb.stride, ptr);
+                break;
+            case VertexAttribType::Float2:
+                gl_.VertexAttribPointer(loc, 2, GL_FLOAT, GL_FALSE, sb.stride, ptr);
+                break;
+            case VertexAttribType::Float3:
+                gl_.VertexAttribPointer(loc, 3, GL_FLOAT, GL_FALSE, sb.stride, ptr);
+                break;
+            case VertexAttribType::Float4:
+                gl_.VertexAttribPointer(loc, 4, GL_FLOAT, GL_FALSE, sb.stride, ptr);
+                break;
+            case VertexAttribType::Color:
+                gl_.VertexAttribPointer(loc, static_cast<GLint>(GL_BGRA), GL_UNSIGNED_BYTE,
+                                        GL_TRUE, sb.stride, ptr);
+                break;
+            default:
+                continue;
+            }
+            const std::uint32_t bit = 1u << loc;
+            if (!(glState_.enabledAttribsMask & bit)) {
+                gl_.EnableVertexAttribArray(loc);
+            }
+            newMask |= bit;
+            anyBound = true;
+            if (attr.func == static_cast<std::uint8_t>(VertexAttribFunc::Diffuse) && outHasColor)
+                *outHasColor = true;
+            if (attr.func == static_cast<std::uint8_t>(VertexAttribFunc::TexCoord1) && outHasUV1)
+                *outHasUV1 = true;
+        }
+    }
+    if (lastVbo != 0) gl_.BindBuffer(GL_ARRAY_BUFFER, 0);
+    if (!anyBound) return false;
+
+    std::uint32_t toDisable = glState_.enabledAttribsMask & ~newMask;
+    for (GLuint loc = 0; toDisable != 0 && loc < static_cast<GLuint>(kMaxVertexAttribs); ++loc) {
+        const std::uint32_t bit = 1u << loc;
+        if (toDisable & bit) {
+            gl_.DisableVertexAttribArray(loc);
+            toDisable &= ~bit;
+        }
+    }
+    glState_.enabledAttribsMask = newMask;
+    return true;
+}
+
+void UrGLBackend::BindTexturesAndUniforms(bool hasColor, bool hasUV1) {
+    const MaterialDesc& mat = state_.material;
+
+    if (!glState_.programBound || glState_.program != shader_.Handle()) {
+        gl_.UseProgram(shader_.Handle());
+        glState_.program = shader_.Handle();
+        glState_.programBound = true;
+    }
+
+    const auto setActiveUnit = [this](std::uint32_t unit) {
+        if (glState_.activeTexUnit != unit) {
+            gl_.ActiveTexture(GL_TEXTURE0 + static_cast<GLenum>(unit));
+            glState_.activeTexUnit = unit;
+        }
+    };
+
+    // Resolve and bind active material stages only; unbound units keep frame-start fallbacks.
+    std::int32_t resolvedValid[kMaxTexStages]{};
+    std::int32_t resolvedIsCube[kMaxTexStages]{};
+    for (std::size_t i = 0; i < kMaxTexStages; ++i) {
+        const TexStageDesc& stage = mat.stages[i];
+        bool foundIsCube = false;
+        int samplerIdx = 4;
+        const GLuint tex = (stage.isValid && stage.texCacheId)
+            ? LookupTextureInfo(stage.texCacheId, &foundIsCube, &samplerIdx)
+            : 0;
+        const bool valid = (tex != 0);
+        const bool isCube = valid ? foundIsCube : stage.isCubemap;
+        resolvedValid[i] = valid ? 1 : 0;
+        resolvedIsCube[i] = isCube ? 1 : 0;
+
+        if (!valid) continue;
+
+        const GLuint sampler = samplers_[static_cast<std::size_t>(std::clamp(samplerIdx, 0, 4))];
+        if (isCube) {
+            const std::uint32_t unit = static_cast<std::uint32_t>(8 + i);
+            if (glState_.boundTexCube[i] != tex) {
+                setActiveUnit(unit);
+                gl_.BindTexture(GL_TEXTURE_CUBE_MAP, tex);
+                glState_.boundTexCube[i] = tex;
+            }
+            if (glState_.boundSampler[unit] != sampler) {
+                gl_.BindSampler(unit, sampler);
+                glState_.boundSampler[unit] = sampler;
+            }
+        } else {
+            const std::uint32_t unit = static_cast<std::uint32_t>(i);
+            if (glState_.boundTex2D[i] != tex) {
+                setActiveUnit(unit);
+                gl_.BindTexture(GL_TEXTURE_2D, tex);
+                glState_.boundTex2D[i] = tex;
+            }
+            if (glState_.boundSampler[unit] != sampler) {
+                gl_.BindSampler(unit, sampler);
+                glState_.boundSampler[unit] = sampler;
+            }
+        }
+    }
+
+    // Lightmap on unit 7 (bind only when active).
+    const GLuint lmTex = (state_.useStaticLighting && state_.lightmapCacheId)
+        ? LookupTextureInfo(state_.lightmapCacheId, nullptr, nullptr)
+        : 0;
+    if (lmTex != 0) {
+        if (glState_.boundTex2D[7] != lmTex) {
+            setActiveUnit(7);
+            gl_.BindTexture(GL_TEXTURE_2D, lmTex);
+            glState_.boundTex2D[7] = lmTex;
+        }
+        if (glState_.boundSampler[7] != samplers_[4]) {
+            gl_.BindSampler(7, samplers_[4]);
+            glState_.boundSampler[7] = samplers_[4];
+        }
+    }
+
+    bool anyUboUploaded = false;
+
+    // UBO 0: ViewFogBlock
+    if (viewFogDirty_ || !viewFogUploaded_) {
+        ViewFogUBO ubo{};
+        ubo.view = state_.view;
+        ubo.proj = state_.proj;
+        const Vec3 eye = ComputeCamWorldPos(state_.view);
+        ubo.camWorldPos[0] = eye.x;
+        ubo.camWorldPos[1] = eye.y;
+        ubo.camWorldPos[2] = eye.z;
+        ubo.camWorldPos[3] = 1.0f;
+        ubo.fogParams[0] = state_.fog.start;
+        ubo.fogParams[1] = state_.fog.end;
+        ubo.fogColor[0] = state_.fog.color.r;
+        ubo.fogColor[1] = state_.fog.color.g;
+        ubo.fogColor[2] = state_.fog.color.b;
+        ubo.fogColor[3] = state_.fog.color.a;
+        ubo.viewFlags[0] = state_.offscreenTarget ? 1 : 0;
+        ubo.viewFlags[1] = state_.fog.enabled ? 1 : 0;
+        if (!viewFogUploaded_ || std::memcmp(&ubo, &lastViewFog_, sizeof(ubo)) != 0) {
+            gl_.BindBuffer(GL_UNIFORM_BUFFER, uboViewFog_);
+            gl_.BufferSubData(GL_UNIFORM_BUFFER, 0, static_cast<GLsizeiptr>(sizeof(ubo)), &ubo);
+            lastViewFog_ = ubo;
+            viewFogUploaded_ = true;
+            anyUboUploaded = true;
+        }
+        viewFogDirty_ = false;
+    }
+
+    // UBO 1: ObjectLightBlock
+    const std::int32_t mod2x = (state_.modulateLighting2X && mat.modulateLighting2X) ? 1 : 0;
+    const std::int32_t hasLm = lmTex ? 1 : 0;
+    const std::int32_t lmUvSlot = hasUV1 ? 1 : 0;
+    if (objectLightDirty_ || !objectLightUploaded_ || lastObjectLight_.lightFlags[2] != mod2x ||
+        lastObjectLight_.lightFlags[3] != hasLm || lastObjectLight_.objectFlags[0] != lmUvSlot) {
+        ObjectLightUBO ubo{};
+        ubo.model = state_.model;
+        ubo.ambientColor[0] = state_.ambientLight.r;
+        ubo.ambientColor[1] = state_.ambientLight.g;
+        ubo.ambientColor[2] = state_.ambientLight.b;
+        ubo.ambientColor[3] = state_.ambientLight.a;
+        const Color4f gc = Color4f::FromBGRA(state_.globalColor);
+        ubo.globalColor[0] = gc.r;
+        ubo.globalColor[1] = gc.g;
+        ubo.globalColor[2] = gc.b;
+        ubo.globalColor[3] = gc.a;
+        ubo.lightFlags[0] = state_.useStaticLighting ? 1 : 0;
+        ubo.lightFlags[1] = state_.useDynamicLighting ? 1 : 0;
+        ubo.lightFlags[2] = mod2x;
+        ubo.lightFlags[3] = hasLm;
+        ubo.objectFlags[0] = lmUvSlot;
+        for (std::size_t i = 0; i < kMaxLights; ++i) {
+            const LightDesc& l = state_.lights[i];
+            ubo.lightPos[i][0] = l.position.x;
+            ubo.lightPos[i][1] = l.position.y;
+            ubo.lightPos[i][2] = l.position.z;
+            ubo.lightPos[i][3] = l.radius;
+            ubo.lightDir[i][0] = l.direction.x;
+            ubo.lightDir[i][1] = l.direction.y;
+            ubo.lightDir[i][2] = l.direction.z;
+            ubo.lightColor[i][0] = l.color.x;
+            ubo.lightColor[i][1] = l.color.y;
+            ubo.lightColor[i][2] = l.color.z;
+            ubo.lightColor[i][3] = 1.0f;
+            ubo.lightEnabled[i >> 2][i & 3] = l.enabled ? 1 : 0;
+            ubo.lightDirectional[i >> 2][i & 3] = l.directional ? 1 : 0;
+        }
+        if (!objectLightUploaded_ || std::memcmp(&ubo, &lastObjectLight_, sizeof(ubo)) != 0) {
+            gl_.BindBuffer(GL_UNIFORM_BUFFER, uboObjectLight_);
+            gl_.BufferSubData(GL_UNIFORM_BUFFER, 0, static_cast<GLsizeiptr>(sizeof(ubo)), &ubo);
+            lastObjectLight_ = ubo;
+            objectLightUploaded_ = true;
+            anyUboUploaded = true;
+        }
+        objectLightDirty_ = false;
+    }
+
+    // UBO 2: MaterialBlock
+    bool stageMetaChanged = false;
+    for (std::size_t i = 0; i < kMaxTexStages; ++i) {
+        if (lastMaterial_.texValid[i >> 2][i & 3] != resolvedValid[i] ||
+            lastMaterial_.texIsCube[i >> 2][i & 3] != resolvedIsCube[i]) {
+            stageMetaChanged = true;
+            break;
+        }
+    }
+    const std::int32_t effMode = state_.lightingOnly
+        ? static_cast<std::int32_t>(MaterialMode::LightingOnly)
+        : static_cast<std::int32_t>(mat.mode);
+    const std::int32_t useVertCol = (mat.useVertexColor && hasColor) ? 1 : 0;
+    if (materialDirty_ || !materialUploaded_ || stageMetaChanged ||
+        lastMaterial_.matFlags0[0] != effMode || lastMaterial_.matFlags0[3] != useVertCol) {
+        MaterialUBO ubo{};
+        for (std::size_t i = 0; i < kMaxTexStages; ++i) {
+            const TexStageDesc& stage = mat.stages[i];
+            ubo.texMatrix[i] = stage.texMatrix;
+            ubo.texConstColor[i][0] = stage.constColor.r;
+            ubo.texConstColor[i][1] = stage.constColor.g;
+            ubo.texConstColor[i][2] = stage.constColor.b;
+            ubo.texConstColor[i][3] = stage.constColor.a;
+            ubo.texCoordSource[i >> 2][i & 3] = stage.coordSource;
+            ubo.texValid[i >> 2][i & 3] = resolvedValid[i];
+            ubo.texIsCube[i >> 2][i & 3] = resolvedIsCube[i];
+            ubo.texProjected[i >> 2][i & 3] = stage.projected ? 1 : 0;
+            ubo.texHasConst[i >> 2][i & 3] = stage.hasConstColor ? 1 : 0;
+        }
+        ubo.constantColor[0] = mat.constantColor.r;
+        ubo.constantColor[1] = mat.constantColor.g;
+        ubo.constantColor[2] = mat.constantColor.b;
+        ubo.constantColor[3] = mat.constantColor.a;
+        ubo.colorModTint[0] = mat.colorModTint.r;
+        ubo.colorModTint[1] = mat.colorModTint.g;
+        ubo.colorModTint[2] = mat.colorModTint.b;
+        ubo.colorModTint[3] = mat.colorModTint.a;
+        ubo.matParams[0] = static_cast<float>(mat.alphaRef) / 255.0f;
+        ubo.matParams[1] = mat.detailScale;
+        ubo.matFlags0[0] = effMode;
+        ubo.matFlags0[1] = static_cast<std::int32_t>(mat.blendMode);
+        ubo.matFlags0[2] = mat.alphaTest ? 1 : 0;
+        ubo.matFlags0[3] = useVertCol;
+        ubo.matFlags1[0] = mat.useConstantColor ? 1 : 0;
+        ubo.matFlags1[1] = static_cast<std::int32_t>(mat.combineOp);
+        ubo.matFlags1[2] = static_cast<std::int32_t>(mat.alphaOp);
+        ubo.matFlags1[3] = mat.invertMask ? 1 : 0;
+        ubo.matFlags2[0] = mat.modulate2X ? 1 : 0;
+        ubo.matFlags2[1] = mat.modulate4X ? 1 : 0;
+        ubo.matFlags2[2] = mat.performLightingOnSpecular ? 1 : 0;
+        ubo.matFlags2[3] = mat.modulateSpecular2X ? 1 : 0;
+        if (!materialUploaded_ || std::memcmp(&ubo, &lastMaterial_, sizeof(ubo)) != 0) {
+            gl_.BindBuffer(GL_UNIFORM_BUFFER, uboMaterial_);
+            gl_.BufferSubData(GL_UNIFORM_BUFFER, 0, static_cast<GLsizeiptr>(sizeof(ubo)), &ubo);
+            lastMaterial_ = ubo;
+            materialUploaded_ = true;
+            anyUboUploaded = true;
+        }
+        materialDirty_ = false;
+    }
+
+    if (anyUboUploaded) gl_.BindBuffer(GL_UNIFORM_BUFFER, 0);
+}
+
+void UrGLBackend::DrawPrimitive(PrimitiveType type, std::int32_t firstIndex,
+                                std::int32_t numPrimitives, std::int32_t /*minIndex*/,
+                                std::int32_t /*maxIndex*/) {
+    if (!ready_ || !shader_.Handle()) return;
+    if (state_.offscreenTarget && state_.renderTargetCacheId == 0) return;
+
+    GLenum glMode = GL_TRIANGLES;
+    GLsizei indexCount = 0;
+    if (!MapPrimitive(type, numPrimitives, &glMode, &indexCount)) return;
+
+    ApplyActiveFramebuffer();
+    ApplyRenderState();
+
+    bool hasColor = false;
+    bool hasUV1 = false;
+    if (!BindVertexLayout(state_.streams, &hasColor, &hasUV1)) return;
+    BindTexturesAndUniforms(hasColor, hasUV1);
+
+    if (state_.indexBufferHandle != 0) {
+        const GLenum idxType = (state_.indexSize == 4) ? GL_UNSIGNED_INT : GL_UNSIGNED_SHORT;
+        const auto byteOff =
+            static_cast<std::uintptr_t>(std::max(0, state_.indexBufferByteOffset)) +
+            static_cast<std::uintptr_t>(std::max(0, firstIndex)) *
+                static_cast<std::uintptr_t>(state_.indexSize == 4 ? 4 : 2);
+        BindElementArray(state_.indexBufferHandle);
+        gl_.DrawElementsBaseVertex(glMode, indexCount, idxType,
+                                   reinterpret_cast<const void*>(byteOff), state_.baseIndex);
+    } else {
+        BindElementArray(0);
+        gl_.DrawArrays(glMode, std::max(0, firstIndex), indexCount);
+    }
+}
+
+void UrGLBackend::DrawDynQuads(std::int32_t numQuads, std::int32_t vertexStride,
+                               std::uint32_t componentFlags) {
+    if (!ready_ || !shader_.Handle() || !quadIbo_ || numQuads <= 0 || vertexStride <= 0 ||
+        componentFlags == 0 || scratch_.empty()) {
+        return;
+    }
+    if (state_.offscreenTarget && state_.renderTargetCacheId == 0) return;
+
+    const std::int32_t clampedQuads =
+        std::min<std::int32_t>(numQuads, static_cast<std::int32_t>(kMaxQuads));
+    const std::size_t bytes =
+        static_cast<std::size_t>(clampedQuads) * 4u * static_cast<std::size_t>(vertexStride);
+    if (bytes > scratch_.size()) return;
+
+    std::int32_t vboByteOffset = 0;
+    const GLuint vbo = UploadDynamicVertexBuffer(scratch_.data(), bytes, &vboByteOffset);
+    if (!vbo) return;
+
+    // Decode LockDynBuffer componentFlags in verified FOpenGLDynVertStream order.
+    StreamLayout layout{};
+    layout.streamCount = 1;
+    StreamBinding& sb = layout.streams[0];
+    sb.vbo = vbo;
+    sb.stride = vertexStride;
+    sb.baseOffset = vboByteOffset;
+
+    std::uint16_t off = 0;
+    const auto addComp = [&](std::uint32_t bit, VertexAttribFunc func, VertexAttribType type,
+                             std::uint16_t size) {
+        if ((componentFlags & bit) && sb.attribCount < kMaxVertexAttribs &&
+            off + size <= vertexStride) {
+            sb.attribs[sb.attribCount++] = {static_cast<std::uint8_t>(func),
+                                            static_cast<std::uint8_t>(type), off};
+            off = static_cast<std::uint16_t>(off + size);
+        }
+    };
+    addComp(0x01u, VertexAttribFunc::Position, VertexAttribType::Float3, 12);
+    addComp(0x02u, VertexAttribFunc::Normal, VertexAttribType::Float3, 12);
+    addComp(0x04u, VertexAttribFunc::Diffuse, VertexAttribType::Color, 4);
+    addComp(0x08u, VertexAttribFunc::Specular, VertexAttribType::Color, 4);
+    addComp(0x10u, VertexAttribFunc::TexCoord0, VertexAttribType::Float2, 8);
+    addComp(0x20u, VertexAttribFunc::TexCoord1, VertexAttribType::Float2, 8);
+    if (sb.attribCount == 0) return;
+
+    ApplyActiveFramebuffer();
+    ApplyRenderState();
+
+    bool hasColor = false;
+    bool hasUV1 = false;
+    if (!BindVertexLayout(layout, &hasColor, &hasUV1)) return;
+    BindTexturesAndUniforms(hasColor, hasUV1);
+
+    BindElementArray(quadIbo_);
+    gl_.DrawElements(GL_TRIANGLES, static_cast<GLsizei>(clampedQuads * 6), GL_UNSIGNED_INT,
+                     nullptr);
+}
+
+void UrGLBackend::DrawQuads(std::int32_t firstVertex, std::int32_t numQuads) {
+    if (!ready_ || !shader_.Handle() || !quadIbo_ || numQuads <= 0) return;
+    if (state_.offscreenTarget && state_.renderTargetCacheId == 0) return;
+
+    const std::int32_t clampedQuads =
+        std::min<std::int32_t>(numQuads, static_cast<std::int32_t>(kMaxQuads));
+
+    ApplyActiveFramebuffer();
+    ApplyRenderState();
+
+    bool hasColor = false;
+    bool hasUV1 = false;
+    if (!BindVertexLayout(state_.streams, &hasColor, &hasUV1)) return;
+    BindTexturesAndUniforms(hasColor, hasUV1);
+
+    BindElementArray(quadIbo_);
+    gl_.DrawElementsBaseVertex(GL_TRIANGLES, static_cast<GLsizei>(clampedQuads * 6),
+                               GL_UNSIGNED_INT, nullptr, firstVertex);
+}
+
+int UrGLBackend::LockScratch(std::uint8_t** outBuf, int numVerts, int componentSize) {
+    if (outBuf) *outBuf = nullptr;
+    if (scratchLocked_ || numVerts <= 0 || componentSize <= 0) return 0;
+    constexpr int kMaxVerts = 1 << 18;
+    const int granted = std::min(numVerts, kMaxVerts);
+    const std::size_t stride = static_cast<std::size_t>(std::max(componentSize, 64));
+    const std::size_t bytes =
+        std::max<std::size_t>(static_cast<std::size_t>(granted) * stride, 1 << 16);
+    if (scratch_.size() < bytes) scratch_.resize(bytes);
+    scratchLocked_ = true;
+    if (outBuf) *outBuf = scratch_.data();
+    return granted;
+}
+
+void UrGLBackend::UnlockScratch() {
+    scratchLocked_ = false;
+}
+
+} // namespace urgl

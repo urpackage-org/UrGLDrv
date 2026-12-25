@@ -1,0 +1,851 @@
+// ABI invariants (static_asserts in the header) and backend logic against a fake GL.
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <unordered_map>
+#include <vector>
+
+#include "../include/ue2_abi_3374_linux.h"
+#include "../src/gl/gl_backend.h"
+
+static int failures = 0;
+#define CHECK(x)                                                          \
+    do {                                                                  \
+        if (!(x)) {                                                       \
+            std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #x);      \
+            ++failures;                                                   \
+        }                                                                 \
+    } while (0)
+
+namespace {
+
+using namespace urgl;
+
+struct FakeGLState {
+    int viewportArgs[4]{};
+    int packAlignment = 0;
+    GLuint nextId = 1;
+    GLenum lastDrawMode = 0;
+    GLsizei lastDrawCount = 0;
+    GLint lastBaseVertex = 0;
+    int drawArraysCalls = 0;
+    int drawElementsCalls = 0;
+    int drawElementsBaseVertexCalls = 0;
+    int bufferDataCalls = 0;
+    int dynVboOrphanCalls = 0;
+    int bufferSubDataCalls = 0;
+    int arrayBufferSubDataCalls = 0;
+    int uboSubDataCalls = 0;
+    int lastUboSubDataSize = 0;
+    int texImage2DCalls = 0;
+    int compressedTexImage2DCalls = 0;
+    int deleteBuffersCalls = 0;
+    int deleteTexturesCalls = 0;
+    int deleteSamplersCalls = 0;
+    int deleteFboCalls = 0;
+    int deleteRboCalls = 0;
+    int deleteProgramCalls = 0;
+    int genSamplersCalls = 0;
+    int elementArrayBindCalls = 0;
+    int bindVertexArrayCalls = 0;
+    int bindTextureCalls = 0;
+    int activeTextureCalls = 0;
+    int useProgramCalls = 0;
+    int disableAttribCalls = 0;
+    int debugCallbackCalls = 0;
+    int depthFuncCalls = 0;
+    int stencilMaskCalls = 0;
+    GLuint lastStencilMask = 0;
+    GLenum activeTexUnit = GL_TEXTURE0;
+    GLuint lastBoundTex2DUnit[8]{};
+    GLuint forcedNextTexId = 0;
+    GLuint boundVao = 0;
+    GLuint boundArrayBuffer = 0;
+    GLuint boundUniformBuffer = 0;
+    GLuint uboBindings[4]{};
+    ViewFogUBO lastViewFog{};
+    ObjectLightUBO lastObjectLight{};
+    MaterialUBO lastMaterial{};
+    GLuint lastArraySubDataBuffer = 0;
+    GLintptr lastArraySubDataOffset = -1;
+    std::unordered_map<GLuint, float> samplerLodBias;
+    GLuint samplerIds[8]{};
+    GLenum lastCullFace = 0;
+    GLenum lastDepthFunc = 0;
+    GLboolean lastDepthMask = GL_TRUE;
+    GLint lastFlipY = -1;
+    GLint lastSwizzle[4]{};
+    GLenum lastSwizzleTarget = 0;
+    GLenum lastBlendSrcRGB = 0;
+    GLenum lastBlendDstRGB = 0;
+    GLuint lastVertexAttribPtrBase = 0;
+    const void* lastVertexAttribPtr = nullptr;
+    GLuint lastBoundSampler[16]{};
+    bool blendEnabled = false;
+    bool cullEnabled = false;
+    bool depthEnabled = false;
+    bool stencilEnabled = false;
+    bool polygonOffsetEnabled = false;
+    GLuint boundFbo = 0;
+    GLint lastUniform1i = -1;
+};
+
+FakeGLState gFake;
+
+void Noop() {}
+const GLubyte* FakeGetString(GLenum) { return reinterpret_cast<const GLubyte*>("fake"); }
+void FakeGetIntegerv(GLenum name, GLint* out) { *out = name == GL_MAJOR_VERSION ? 4 : 6; }
+void FakeGetFloatv(GLenum, GLfloat* out) { *out = 0.0f; }
+GLenum FakeCheckFramebufferStatus(GLenum) { return GL_FRAMEBUFFER_COMPLETE; }
+void FakeViewport(GLint x, GLint y, GLsizei w, GLsizei h) {
+    gFake.viewportArgs[0] = x;
+    gFake.viewportArgs[1] = y;
+    gFake.viewportArgs[2] = w;
+    gFake.viewportArgs[3] = h;
+}
+void FakePixelStorei(GLenum name, GLint value) {
+    if (name == GL_PACK_ALIGNMENT) gFake.packAlignment = value;
+}
+// Writes the GL row number (0 = bottom) into the blue channel.
+void FakeReadPixels(GLint, GLint, GLsizei w, GLsizei h, GLenum, GLenum, void* out) {
+    auto* p = static_cast<std::uint8_t*>(out);
+    for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x) p[(y * w + x) * 4] = static_cast<std::uint8_t>(y);
+}
+void FakeGenIds(GLsizei n, GLuint* out) {
+    for (GLsizei i = 0; i < n; ++i) out[i] = gFake.nextId++;
+}
+void FakeGenTextures(GLsizei n, GLuint* out) {
+    for (GLsizei i = 0; i < n; ++i) {
+        if (gFake.forcedNextTexId != 0) {
+            out[i] = gFake.forcedNextTexId;
+            gFake.forcedNextTexId = 0;
+        } else {
+            out[i] = gFake.nextId++;
+        }
+    }
+}
+void FakeGenSamplers(GLsizei n, GLuint* out) {
+    gFake.genSamplersCalls += n;
+    for (GLsizei i = 0; i < n; ++i) {
+        out[i] = gFake.nextId++;
+        if (i < 8) gFake.samplerIds[i] = out[i];
+    }
+}
+void FakeDeleteSamplers(GLsizei n, const GLuint*) { gFake.deleteSamplersCalls += n; }
+void FakeSamplerParameterf(GLuint sampler, GLenum pname, GLfloat param) {
+    if (pname == GL_TEXTURE_LOD_BIAS) gFake.samplerLodBias[sampler] = param;
+}
+void FakeBindSampler(GLuint unit, GLuint sampler) {
+    if (unit < 16) gFake.lastBoundSampler[unit] = sampler;
+}
+void FakeDeleteBuffers(GLsizei n, const GLuint*) { gFake.deleteBuffersCalls += n; }
+void FakeDeleteTextures(GLsizei n, const GLuint*) { gFake.deleteTexturesCalls += n; }
+void FakeDeleteFramebuffers(GLsizei n, const GLuint*) { gFake.deleteFboCalls += n; }
+void FakeDeleteRenderbuffers(GLsizei n, const GLuint*) { gFake.deleteRboCalls += n; }
+void FakeDeleteProgram(GLuint) { ++gFake.deleteProgramCalls; }
+void FakeBindVertexArray(GLuint vao) {
+    ++gFake.bindVertexArrayCalls;
+    gFake.boundVao = vao;
+}
+void FakeBindBuffer(GLenum target, GLuint buf) {
+    if (target == GL_ELEMENT_ARRAY_BUFFER) ++gFake.elementArrayBindCalls;
+    if (target == GL_ARRAY_BUFFER) gFake.boundArrayBuffer = buf;
+    if (target == GL_UNIFORM_BUFFER) gFake.boundUniformBuffer = buf;
+}
+void FakeBindBufferBase(GLenum target, GLuint index, GLuint buf) {
+    if (target == GL_UNIFORM_BUFFER && index < 4) gFake.uboBindings[index] = buf;
+}
+void FakeActiveTexture(GLenum tex) {
+    ++gFake.activeTextureCalls;
+    gFake.activeTexUnit = tex;
+}
+void FakeBindTexture(GLenum target, GLuint tex) {
+    ++gFake.bindTextureCalls;
+    if (target == GL_TEXTURE_2D && gFake.activeTexUnit >= GL_TEXTURE0 &&
+        gFake.activeTexUnit < GL_TEXTURE0 + 8) {
+        gFake.lastBoundTex2DUnit[gFake.activeTexUnit - GL_TEXTURE0] = tex;
+    }
+}
+void FakeUseProgram(GLuint) { ++gFake.useProgramCalls; }
+void FakeDisableVertexAttribArray(GLuint) { ++gFake.disableAttribCalls; }
+void FakeVertexAttribPointer(GLuint loc, GLint, GLenum, GLboolean, GLsizei, const void* ptr) {
+    if (loc == 0) {
+        gFake.lastVertexAttribPtrBase = gFake.boundArrayBuffer;
+        gFake.lastVertexAttribPtr = ptr;
+    }
+}
+void FakeDebugMessageCallback(GLDEBUGPROC, const void*) { ++gFake.debugCallbackCalls; }
+void FakeCullFace(GLenum mode) { gFake.lastCullFace = mode; }
+void FakeDepthFunc(GLenum fn) {
+    ++gFake.depthFuncCalls;
+    gFake.lastDepthFunc = fn;
+}
+void FakeDepthMask(GLboolean flag) { gFake.lastDepthMask = flag; }
+void FakeStencilMask(GLuint mask) {
+    ++gFake.stencilMaskCalls;
+    gFake.lastStencilMask = mask;
+}
+void FakeTexParameteriv(GLenum target, GLenum pname, const GLint* params) {
+    if (pname == GL_TEXTURE_SWIZZLE_RGBA && params) {
+        gFake.lastSwizzleTarget = target;
+        std::memcpy(gFake.lastSwizzle, params, sizeof(gFake.lastSwizzle));
+    }
+}
+void FakeBindFramebuffer(GLenum, GLuint fbo) { gFake.boundFbo = fbo; }
+GLuint FakeCreateShader(GLenum) { return gFake.nextId++; }
+GLuint FakeCreateProgram() { return gFake.nextId++; }
+void FakeGetShaderiv(GLuint, GLenum pname, GLint* out) {
+    *out = (pname == GL_COMPILE_STATUS) ? 1 : 0;
+}
+void FakeGetProgramiv(GLuint, GLenum pname, GLint* out) {
+    *out = (pname == GL_LINK_STATUS) ? 1 : 0;
+}
+GLint FakeGetUniformLocation(GLuint, const GLchar*) { return 1; }
+void FakeUniform1i(GLint, GLint v) { gFake.lastUniform1i = v; }
+void FakeBufferData(GLenum target, GLsizeiptr, const void* data, GLenum usage) {
+    ++gFake.bufferDataCalls;
+    if (target == GL_ARRAY_BUFFER && data == nullptr && usage == GL_DYNAMIC_DRAW)
+        ++gFake.dynVboOrphanCalls;
+}
+void FakeBufferSubData(GLenum target, GLintptr offset, GLsizeiptr size, const void* data) {
+    ++gFake.bufferSubDataCalls;
+    if (target == GL_ARRAY_BUFFER) {
+        ++gFake.arrayBufferSubDataCalls;
+        gFake.lastArraySubDataBuffer = gFake.boundArrayBuffer;
+        gFake.lastArraySubDataOffset = offset;
+    } else if (target == GL_UNIFORM_BUFFER) {
+        ++gFake.uboSubDataCalls;
+        gFake.lastUboSubDataSize = static_cast<int>(size);
+        if (gFake.boundUniformBuffer == gFake.uboBindings[0] && data &&
+            size == static_cast<GLsizeiptr>(sizeof(ViewFogUBO))) {
+            std::memcpy(&gFake.lastViewFog, data, sizeof(ViewFogUBO));
+            gFake.lastFlipY = gFake.lastViewFog.viewFlags[0];
+        } else if (gFake.boundUniformBuffer == gFake.uboBindings[1] && data &&
+                   size == static_cast<GLsizeiptr>(sizeof(ObjectLightUBO))) {
+            std::memcpy(&gFake.lastObjectLight, data, sizeof(ObjectLightUBO));
+        } else if (gFake.boundUniformBuffer == gFake.uboBindings[2] && data &&
+                   size == static_cast<GLsizeiptr>(sizeof(MaterialUBO))) {
+            std::memcpy(&gFake.lastMaterial, data, sizeof(MaterialUBO));
+        }
+    }
+}
+void FakeTexImage2D(GLenum, GLint, GLint, GLsizei, GLsizei, GLint, GLenum, GLenum, const void*) {
+    ++gFake.texImage2DCalls;
+}
+void FakeCompressedTexImage2D(GLenum, GLint, GLenum, GLsizei, GLsizei, GLint, GLsizei,
+                              const void*) {
+    ++gFake.compressedTexImage2DCalls;
+}
+void FakeDrawArrays(GLenum mode, GLint, GLsizei count) {
+    gFake.lastDrawMode = mode;
+    gFake.lastDrawCount = count;
+    ++gFake.drawArraysCalls;
+}
+void FakeDrawElements(GLenum mode, GLsizei count, GLenum, const void*) {
+    gFake.lastDrawMode = mode;
+    gFake.lastDrawCount = count;
+    ++gFake.drawElementsCalls;
+}
+void FakeDrawElementsBaseVertex(GLenum mode, GLsizei count, GLenum, const void*, GLint base) {
+    gFake.lastDrawMode = mode;
+    gFake.lastDrawCount = count;
+    gFake.lastBaseVertex = base;
+    ++gFake.drawElementsBaseVertexCalls;
+}
+void FakeEnable(GLenum cap) {
+    if (cap == GL_BLEND) gFake.blendEnabled = true;
+    if (cap == GL_CULL_FACE) gFake.cullEnabled = true;
+    if (cap == GL_DEPTH_TEST) gFake.depthEnabled = true;
+    if (cap == GL_STENCIL_TEST) gFake.stencilEnabled = true;
+    if (cap == GL_POLYGON_OFFSET_FILL) gFake.polygonOffsetEnabled = true;
+}
+void FakeDisable(GLenum cap) {
+    if (cap == GL_BLEND) gFake.blendEnabled = false;
+    if (cap == GL_CULL_FACE) gFake.cullEnabled = false;
+    if (cap == GL_DEPTH_TEST) gFake.depthEnabled = false;
+    if (cap == GL_STENCIL_TEST) gFake.stencilEnabled = false;
+    if (cap == GL_POLYGON_OFFSET_FILL) gFake.polygonOffsetEnabled = false;
+}
+void FakeBlendFuncSeparate(GLenum srcRGB, GLenum dstRGB, GLenum, GLenum) {
+    gFake.lastBlendSrcRGB = srcRGB;
+    gFake.lastBlendDstRGB = dstRGB;
+}
+
+void* FakeProc(const char* name) {
+    const auto is = [name](const char* n) { return std::strcmp(name, n) == 0; };
+    if (is("glGetString")) return reinterpret_cast<void*>(&FakeGetString);
+    if (is("glGetIntegerv")) return reinterpret_cast<void*>(&FakeGetIntegerv);
+    if (is("glGetFloatv")) return reinterpret_cast<void*>(&FakeGetFloatv);
+    if (is("glCheckFramebufferStatus"))
+        return reinterpret_cast<void*>(&FakeCheckFramebufferStatus);
+    if (is("glViewport")) return reinterpret_cast<void*>(&FakeViewport);
+    if (is("glPixelStorei")) return reinterpret_cast<void*>(&FakePixelStorei);
+    if (is("glReadPixels")) return reinterpret_cast<void*>(&FakeReadPixels);
+    if (is("glGenSamplers")) return reinterpret_cast<void*>(&FakeGenSamplers);
+    if (is("glDeleteSamplers")) return reinterpret_cast<void*>(&FakeDeleteSamplers);
+    if (is("glSamplerParameterf")) return reinterpret_cast<void*>(&FakeSamplerParameterf);
+    if (is("glBindSampler")) return reinterpret_cast<void*>(&FakeBindSampler);
+    if (is("glGenTextures")) return reinterpret_cast<void*>(&FakeGenTextures);
+    if (is("glGenBuffers") || is("glGenVertexArrays") ||
+        is("glGenFramebuffers") || is("glGenRenderbuffers"))
+        return reinterpret_cast<void*>(&FakeGenIds);
+    if (is("glDeleteBuffers")) return reinterpret_cast<void*>(&FakeDeleteBuffers);
+    if (is("glDeleteTextures")) return reinterpret_cast<void*>(&FakeDeleteTextures);
+    if (is("glDeleteFramebuffers")) return reinterpret_cast<void*>(&FakeDeleteFramebuffers);
+    if (is("glDeleteRenderbuffers")) return reinterpret_cast<void*>(&FakeDeleteRenderbuffers);
+    if (is("glDeleteProgram")) return reinterpret_cast<void*>(&FakeDeleteProgram);
+    if (is("glBindVertexArray")) return reinterpret_cast<void*>(&FakeBindVertexArray);
+    if (is("glBindBuffer")) return reinterpret_cast<void*>(&FakeBindBuffer);
+    if (is("glBindBufferBase")) return reinterpret_cast<void*>(&FakeBindBufferBase);
+    if (is("glActiveTexture")) return reinterpret_cast<void*>(&FakeActiveTexture);
+    if (is("glBindTexture")) return reinterpret_cast<void*>(&FakeBindTexture);
+    if (is("glUseProgram")) return reinterpret_cast<void*>(&FakeUseProgram);
+    if (is("glDisableVertexAttribArray")) return reinterpret_cast<void*>(&FakeDisableVertexAttribArray);
+    if (is("glVertexAttribPointer")) return reinterpret_cast<void*>(&FakeVertexAttribPointer);
+    if (is("glDebugMessageCallback")) return reinterpret_cast<void*>(&FakeDebugMessageCallback);
+    if (is("glCullFace")) return reinterpret_cast<void*>(&FakeCullFace);
+    if (is("glDepthFunc")) return reinterpret_cast<void*>(&FakeDepthFunc);
+    if (is("glDepthMask")) return reinterpret_cast<void*>(&FakeDepthMask);
+    if (is("glStencilMask")) return reinterpret_cast<void*>(&FakeStencilMask);
+    if (is("glTexParameteriv")) return reinterpret_cast<void*>(&FakeTexParameteriv);
+    if (is("glBindFramebuffer")) return reinterpret_cast<void*>(&FakeBindFramebuffer);
+    if (is("glCreateShader")) return reinterpret_cast<void*>(&FakeCreateShader);
+    if (is("glCreateProgram")) return reinterpret_cast<void*>(&FakeCreateProgram);
+    if (is("glGetShaderiv")) return reinterpret_cast<void*>(&FakeGetShaderiv);
+    if (is("glGetProgramiv")) return reinterpret_cast<void*>(&FakeGetProgramiv);
+    if (is("glGetUniformLocation")) return reinterpret_cast<void*>(&FakeGetUniformLocation);
+    if (is("glUniform1i")) return reinterpret_cast<void*>(&FakeUniform1i);
+    if (is("glBufferData")) return reinterpret_cast<void*>(&FakeBufferData);
+    if (is("glBufferSubData")) return reinterpret_cast<void*>(&FakeBufferSubData);
+    if (is("glTexImage2D")) return reinterpret_cast<void*>(&FakeTexImage2D);
+    if (is("glCompressedTexImage2D")) return reinterpret_cast<void*>(&FakeCompressedTexImage2D);
+    if (is("glDrawArrays")) return reinterpret_cast<void*>(&FakeDrawArrays);
+    if (is("glDrawElements")) return reinterpret_cast<void*>(&FakeDrawElements);
+    if (is("glDrawElementsBaseVertex")) return reinterpret_cast<void*>(&FakeDrawElementsBaseVertex);
+    if (is("glEnable")) return reinterpret_cast<void*>(&FakeEnable);
+    if (is("glDisable")) return reinterpret_cast<void*>(&FakeDisable);
+    if (is("glBlendFuncSeparate")) return reinterpret_cast<void*>(&FakeBlendFuncSeparate);
+    return reinterpret_cast<void*>(&Noop);
+}
+
+void* MissingProc(const char*) { return nullptr; }
+void Quiet(const char*) {}
+
+bool Near(float a, float b) { return std::fabs(a - b) < 1e-5f; }
+
+} // namespace
+
+int main() {
+    // M1.1 & M1.2 ABI layout invariants.
+    CHECK(sizeof(UObject) == 0x50);
+    CHECK(sizeof(URenderDevice) == 0xe8);
+    CHECK(sizeof(FRenderCaps) == 16);
+    CHECK(sizeof(FVertexComponent) == 8);
+    CHECK(offsetof(FVertexComponent, Type) == 0);
+    CHECK(offsetof(FVertexComponent, Function) == 4);
+    CHECK(sizeof(FDynamicLight) == 0x48);
+    CHECK(offsetof(FDynamicLight, Actor) == 0x00);
+    CHECK(offsetof(FDynamicLight, ColorR) == 0x0c);
+    CHECK(offsetof(FDynamicLight, Position) == 0x1c);
+    CHECK(offsetof(FDynamicLight, Direction) == 0x28);
+    CHECK(offsetof(FDynamicLight, Radius) == 0x34);
+    CHECK(offsetof(FDynamicLight, Alpha) == 0x44);
+    CHECK(kVtEntries == 47);
+    CHECK(kViewportResizeSlot == 34);
+    CHECK(kViewportGetWindowSlot == 40);
+    CHECK(kUMaterialPreSetMaterialSlot == 29);
+    CHECK(kUMaterialCheckFallbackSlot == 36);
+    CHECK(kUBitmapGetRenderInterfaceSlot == 38);
+    CHECK(kUBitmapGetSlot == 39);
+    CHECK(CT_Float4 == 0 && CT_Float3 == 1 && CT_Float2 == 2 && CT_Float1 == 3 && CT_Color == 4);
+    CHECK(CF_Never == 1 && CF_Always == 8);
+    CHECK(SO_Keep == 1 && SO_Decrement == 8);
+    CHECK(TEXF_DXT1 == 3 && TEXF_RGBA8 == 5 && TEXF_DXT3 == 7 && TEXF_DXT5 == 8);
+
+    // ViewportTimeSeconds helper chain.
+    alignas(8) BYTE fakeLevel[0x580]{};
+    const float expectedTime = 42.5f;
+    std::memcpy(fakeLevel + kLevelTimeSecondsOffset, &expectedTime, sizeof(expectedTime));
+    alignas(8) BYTE fakeActor[0x100]{};
+    void* levelPtr = fakeLevel;
+    std::memcpy(fakeActor + kActorLevelOffset, &levelPtr, sizeof(levelPtr));
+    fakeActor[kActorLightEffectOffset] = LE_Sunlight;
+    alignas(8) BYTE fakeViewport[0x100]{};
+    void* actorPtr = fakeActor;
+    std::memcpy(fakeViewport + kViewportActorOffset, &actorPtr, sizeof(actorPtr));
+    CHECK(Near(ViewportTimeSeconds(reinterpret_cast<const UViewport*>(fakeViewport)), 42.5f));
+    FDynamicLight dl{};
+    dl.Actor = fakeActor;
+    CHECK(LightEffectOf(&dl) == LE_Sunlight);
+
+    // Mat4 row-major multiply: translate(1, 2, 3) * scale(2, 3, 4) -> translation (2, 6, 12).
+    Mat4 tr = Mat4::Identity();
+    tr.m[12] = 1.0f;
+    tr.m[13] = 2.0f;
+    tr.m[14] = 3.0f;
+    Mat4 sc = Mat4::Identity();
+    sc.m[0] = 2.0f;
+    sc.m[5] = 3.0f;
+    sc.m[10] = 4.0f;
+    const Mat4 prod = Mat4::Multiply(tr, sc);
+    CHECK(Near(prod.m[0], 2.0f) && Near(prod.m[5], 3.0f) && Near(prod.m[10], 4.0f));
+    CHECK(Near(prod.m[12], 2.0f) && Near(prod.m[13], 6.0f) && Near(prod.m[14], 12.0f));
+
+    // Color4f BGRA round-trip.
+    const Color4f c = Color4f::FromBGRA(0x80ff4000u); // A=128, R=255, G=64, B=0
+    CHECK(Near(c.r, 1.0f) && Near(c.b, 0.0f) && c.ToBGRA() == 0x80ff4000u);
+
+    UrGLBackend broken(&Quiet);
+    CHECK(!broken.Init(&MissingProc));
+    CHECK(!broken.Ready());
+
+    gFake = FakeGLState{};
+    unsetenv("URGL_GL_DEBUG");
+    UrGLBackend b(&Quiet);
+    CHECK(b.Init(&FakeProc));
+    CHECK(b.ShaderHandle() != 0);
+    CHECK(b.QuadIndexBuffer() != 0);
+    CHECK(gFake.debugCallbackCalls == 0); // P-7: debug output gated on URGL_GL_DEBUG
+    CHECK(gFake.genSamplersCalls == 5);   // V10: WW, WC, CW, CC + lightmap/RT sampler
+    CHECK(Near(gFake.samplerLodBias[gFake.samplerIds[0]], -0.5f));
+    CHECK(Near(gFake.samplerLodBias[gFake.samplerIds[3]], -0.5f));
+    CHECK(Near(gFake.samplerLodBias[gFake.samplerIds[4]], 0.0f));
+    CHECK(gFake.uboBindings[0] != 0 && gFake.uboBindings[1] != 0 && gFake.uboBindings[2] != 0);
+
+    gFake.stencilMaskCalls = 0;
+    gFake.lastStencilMask = 0;
+    b.BeginFrame(4, 10);
+    CHECK(b.State().viewport.w == 4 && b.State().viewport.h == 10);
+    CHECK(gFake.stencilMaskCalls == 1 && gFake.lastStencilMask == 0xffffffffu);
+
+    // Top-left engine rectangle becomes bottom-left GL rectangle.
+    b.SetViewport(1, 2, 3, 4);
+    CHECK(gFake.viewportArgs[0] == 1 && gFake.viewportArgs[1] == 4 && gFake.viewportArgs[2] == 3 &&
+          gFake.viewportArgs[3] == 4);
+
+    // Push/Pop transforms, lights, fog, and materials.
+    b.SetTransform(TransformType::LocalToWorld, tr);
+    LightDesc sun{};
+    sun.enabled = true;
+    sun.directional = true;
+    sun.color = {1.0f, 0.9f, 0.8f};
+    b.SetLight(0, sun);
+    FogDesc fog{true, 100.0f, 500.0f, {0.1f, 0.2f, 0.3f, 1.0f}};
+    b.SetFog(fog);
+    MaterialDesc mat{};
+    mat.mode = MaterialMode::Shader;
+    mat.blendMode = BlendMode::AlphaBlend;
+    mat.detailScale = 4.0f;
+    b.SetMaterial(mat);
+
+    b.PushState();
+    b.SetViewport(0, 0, 2, 2);
+    b.State().zBias = 7;
+    b.SetTransform(TransformType::LocalToWorld, sc);
+    b.SetLight(0, LightDesc{});
+    b.SetFog(FogDesc{});
+    b.SetMaterial(MaterialDesc{});
+    b.PopState();
+    CHECK(b.State().viewport.w == 3 && b.State().zBias == 0);
+    CHECK(gFake.viewportArgs[1] == 4);
+    CHECK(Near(b.State().model.m[12], 1.0f));
+    CHECK(b.State().lights[0].enabled && b.State().lights[0].directional);
+    CHECK(b.State().fog.enabled && Near(b.State().fog.end, 500.0f));
+    CHECK(b.State().material.mode == MaterialMode::Shader &&
+          Near(b.State().material.detailScale, 4.0f));
+
+    b.PopState(); // underflow is ignored
+    CHECK(b.StateDepth() == 0);
+    for (std::size_t i = 0; i < UrGLBackend::kMaxStateDepth + 3; ++i) b.PushState();
+    CHECK(b.StateDepth() == UrGLBackend::kMaxStateDepth + 3);
+    for (std::size_t i = 0; i < UrGLBackend::kMaxStateDepth + 3; ++i) b.PopState();
+    CHECK(b.StateDepth() == 0);
+
+    // ReadPixels orientation & alpha forcing.
+    std::vector<std::uint8_t> px(2 * 3 * 4);
+    b.ReadPixels(2, 3, px.data(), false);
+    CHECK(gFake.packAlignment == 1);
+    CHECK(px[0] == 2 && px[2 * 2 * 4] == 0); // top row first
+    CHECK(px[3] == 0xff);
+    b.ReadPixels(2, 3, px.data(), true);
+    CHECK(px[0] == 0 && px[2 * 2 * 4] == 2);
+
+    // Resource caches: hit, revision update, flush, and FlushAllResources.
+    const float verts[12] = {0};
+    const int bufCallsBefore = gFake.bufferDataCalls;
+    const GLuint vbo1 = b.UploadVertexBuffer(0x101, 1, verts, sizeof(verts));
+    CHECK(vbo1 != 0 && !b.ResourceCached(0x999) && b.ResourceCached(0x101));
+    CHECK(b.UploadVertexBuffer(0x101, 1, verts, sizeof(verts)) == vbo1);
+    CHECK(gFake.bufferDataCalls == bufCallsBefore + 1); // cache hit skips upload
+    CHECK(b.UploadVertexBuffer(0x101, 2, verts, sizeof(verts)) == vbo1);
+    CHECK(gFake.bufferDataCalls == bufCallsBefore + 2); // revision change re-uploads
+
+    const std::uint16_t indices[3] = {0, 1, 2};
+    CHECK(gFake.elementArrayBindCalls == 0); // Init uploads quadIbo via GL_ARRAY_BUFFER
+    const GLuint ibo1 = b.UploadIndexBuffer(0x202, 1, indices, sizeof(indices), 2);
+    CHECK(ibo1 != 0 && b.ResourceCached(0x202));
+    CHECK(b.UploadDynamicIndexBuffer(indices, sizeof(indices), 2) != 0);
+    CHECK(gFake.elementArrayBindCalls == 0); // IBO uploads never touch GL_ELEMENT_ARRAY_BUFFER
+
+    // Compressed DXT1 2D texture + cubemap cache.
+    const std::uint8_t dxtBlock[8]{};
+    TextureUploadDesc tdesc{};
+    tdesc.cacheId = 0x303;
+    tdesc.revision = 1;
+    tdesc.width = 4;
+    tdesc.height = 4;
+    tdesc.numMips = 1;
+    tdesc.format = TexFormat::DXT1;
+    tdesc.mips[0][0] = {dxtBlock, sizeof(dxtBlock), 4, 4};
+    const int compBefore = gFake.compressedTexImage2DCalls;
+    const GLuint tex1 = b.UploadTexture2D(tdesc);
+    CHECK(tex1 != 0 && b.LookupTexture(0x303) == tex1);
+    CHECK(gFake.compressedTexImage2DCalls == compBefore + 1);
+    CHECK(b.UploadTexture2D(tdesc) == tex1);
+    CHECK(gFake.compressedTexImage2DCalls == compBefore + 1); // cache hit
+
+    const std::uint8_t pixel4[4] = {255, 0, 0, 255};
+    TextureUploadDesc cdesc{};
+    cdesc.cacheId = 0x404;
+    cdesc.revision = 1;
+    cdesc.width = 1;
+    cdesc.height = 1;
+    cdesc.numMips = 1;
+    cdesc.format = TexFormat::RGBA8;
+    cdesc.isCubemap = true;
+    for (std::size_t f = 0; f < kMaxCubemapFaces; ++f) {
+        cdesc.mips[f][0] = {pixel4, sizeof(pixel4), 1, 1};
+    }
+    const int tex2dBefore = gFake.texImage2DCalls;
+    const GLuint cube1 = b.UploadCubemap(cdesc);
+    bool isCube = false;
+    CHECK(cube1 != 0 && b.LookupTexture(0x404, &isCube) == cube1 && isCube);
+    CHECK(gFake.texImage2DCalls == tex2dBefore + 6);
+
+    // Render target FBO cache + bind/restore.
+    CHECK(b.SetRenderTarget(0x505, 64, 32));
+    CHECK(b.ResourceCached(0x505) && b.State().offscreenTarget && gFake.boundFbo != 0);
+    CHECK(b.State().viewport.w == 64 && b.State().viewport.h == 32);
+    CHECK(b.LookupTexture(0x505) != 0);
+    b.ResolveRenderTarget(0x505);
+    CHECK(b.SetRenderTarget(0, 0, 0));
+    CHECK(!b.State().offscreenTarget && gFake.boundFbo == 0);
+    CHECK(b.State().viewport.x == 0 && b.State().viewport.y == 0 &&
+          b.State().viewport.w == 4 && b.State().viewport.h == 10);
+    CHECK(gFake.viewportArgs[0] == 0 && gFake.viewportArgs[1] == 0 &&
+          gFake.viewportArgs[2] == 4 && gFake.viewportArgs[3] == 10);
+
+    // Draw calls: indexed DrawPrimitive, non-indexed DrawPrimitive, DrawQuads, DrawDynQuads.
+    StreamLayout layout{};
+    layout.streamCount = 1;
+    layout.streams[0].cacheId = 0x101;
+    layout.streams[0].vbo = vbo1;
+    layout.streams[0].stride = 24;
+    layout.streams[0].attribCount = 3;
+    layout.streams[0].attribs[0] = {static_cast<std::uint8_t>(VertexAttribFunc::Position),
+                                    static_cast<std::uint8_t>(VertexAttribType::Float3), 0};
+    layout.streams[0].attribs[1] = {static_cast<std::uint8_t>(VertexAttribFunc::Diffuse),
+                                    static_cast<std::uint8_t>(VertexAttribType::Color), 12};
+    layout.streams[0].attribs[2] = {static_cast<std::uint8_t>(VertexAttribFunc::TexCoord0),
+                                    static_cast<std::uint8_t>(VertexAttribType::Float2), 16};
+    b.BindVertexStreams(layout);
+    b.BindIndexBuffer(0x202, ibo1, 2, 5);
+    b.State().zBias = 2;
+    b.State().stencil.compareFunc = CF_Equal;
+    b.DrawPrimitive(PrimitiveType::TriangleList, 0, 1, 0, 2);
+    CHECK(gFake.drawElementsBaseVertexCalls == 1 && gFake.lastDrawCount == 3 &&
+          gFake.lastBaseVertex == 5 && gFake.blendEnabled &&
+          gFake.lastBlendSrcRGB == GL_SRC_ALPHA && gFake.polygonOffsetEnabled &&
+          gFake.stencilEnabled);
+
+    b.BindIndexBuffer(0, 0, 2, 0);
+    b.DrawPrimitive(PrimitiveType::TriangleStrip, 2, 3, 0, 4);
+    CHECK(gFake.drawArraysCalls == 1 && gFake.lastDrawMode == GL_TRIANGLE_STRIP &&
+          gFake.lastDrawCount == 5);
+
+    b.DrawQuads(10, 4);
+    CHECK(gFake.drawElementsBaseVertexCalls == 2 && gFake.lastDrawCount == 24 &&
+          gFake.lastBaseVertex == 10);
+
+    std::uint8_t* dynBuf = nullptr;
+    CHECK(b.LockScratch(&dynBuf, 100, 32) == 100 && dynBuf != nullptr);
+    CHECK(b.ScratchSize() >= 100 * 64);
+    CHECK(b.LockScratch(&dynBuf, 10, 32) == 0); // double lock rejected cleanly
+    b.UnlockScratch();
+    CHECK(b.LockScratch(&dynBuf, -5, -5) == 0 && dynBuf == nullptr);
+    const int subDataBefore = gFake.arrayBufferSubDataCalls;
+    b.DrawDynQuads(2, 24, DBC_Position | DBC_Diffuse | DBC_TexCoord0);
+    CHECK(gFake.drawElementsCalls == 1 && gFake.lastDrawCount == 12 &&
+          gFake.arrayBufferSubDataCalls == subDataBefore + 1);
+    const GLintptr firstDynOff = gFake.lastArraySubDataOffset;
+    const int orphansBefore = gFake.dynVboOrphanCalls;
+    b.DrawDynQuads(2, 24, DBC_Position | DBC_Diffuse | DBC_TexCoord0);
+    CHECK(gFake.dynVboOrphanCalls == orphansBefore); // P-2: ring buffer does not orphan per draw
+    const GLintptr secondDynOff = gFake.lastArraySubDataOffset;
+    CHECK(secondDynOff > firstDynOff && (secondDynOff % 16) == 0); // 16-byte aligned append
+
+    // P-2 legacy compatibility: UploadDynamicVertexBuffer without outByteOffset + BindVertexStreams(baseOffset=0).
+    std::int32_t explicitOff = -1;
+    const GLuint dynV = b.UploadDynamicVertexBuffer(verts, sizeof(verts), &explicitOff);
+    CHECK(dynV != 0 && explicitOff > secondDynOff && (explicitOff % 16) == 0);
+    const GLuint dynLegacy = b.UploadDynamicVertexBuffer(verts, sizeof(verts));
+    CHECK(dynLegacy == dynV);
+    StreamLayout legLayout{};
+    legLayout.streamCount = 1;
+    legLayout.streams[0].vbo = dynLegacy;
+    legLayout.streams[0].stride = 12;
+    legLayout.streams[0].baseOffset = 0;
+    legLayout.streams[0].attribCount = 1;
+    legLayout.streams[0].attribs[0] = {static_cast<std::uint8_t>(VertexAttribFunc::Position),
+                                       static_cast<std::uint8_t>(VertexAttribType::Float3), 0};
+    b.BindVertexStreams(legLayout);
+    CHECK(b.State().streams.streams[0].baseOffset > explicitOff);
+
+    // P-1/P-3/P-4: identical repeat draw skips UBO uploads, VAO rebind, program rebind, texture binds.
+    b.DrawPrimitive(PrimitiveType::TriangleList, 0, 1, 0, 2);
+    const int uboBefore = gFake.uboSubDataCalls;
+    const int vaoBefore = gFake.bindVertexArrayCalls;
+    const int progBefore = gFake.useProgramCalls;
+    const int texBefore = gFake.bindTextureCalls;
+    const int activeBefore = gFake.activeTextureCalls;
+    b.DrawPrimitive(PrimitiveType::TriangleList, 0, 1, 0, 2);
+    CHECK(gFake.uboSubDataCalls == uboBefore);
+    CHECK(gFake.bindVertexArrayCalls == vaoBefore);
+    CHECK(gFake.useProgramCalls == progBefore);
+    CHECK(gFake.bindTextureCalls == texBefore);
+    CHECK(gFake.activeTextureCalls == activeBefore);
+
+    // P-1 + V7: changing only MaterialDesc specular flags uploads only MaterialBlock.
+    MaterialDesc specMat = b.State().material;
+    specMat.mode = MaterialMode::Shader;
+    specMat.performLightingOnSpecular = true;
+    specMat.modulateSpecular2X = true;
+    b.SetMaterial(specMat);
+    b.DrawPrimitive(PrimitiveType::TriangleList, 0, 1, 0, 2);
+    CHECK(gFake.uboSubDataCalls == uboBefore + 1);
+    CHECK(gFake.lastUboSubDataSize == static_cast<int>(sizeof(MaterialUBO)));
+    CHECK(gFake.lastMaterial.matFlags0[0] == static_cast<std::int32_t>(MaterialMode::Shader));
+    CHECK(gFake.lastMaterial.matFlags2[2] == 1 && gFake.lastMaterial.matFlags2[3] == 1);
+
+    // P2: zTest=false && zWrite=true keeps GL_DEPTH_TEST enabled with GL_ALWAYS.
+    MaterialDesc zwMat = specMat;
+    zwMat.zTest = false;
+    zwMat.zWrite = true;
+    b.SetMaterial(zwMat);
+    b.DrawPrimitive(PrimitiveType::TriangleList, 0, 1, 0, 2);
+    CHECK(gFake.depthEnabled && gFake.lastDepthFunc == GL_ALWAYS && gFake.lastDepthMask == GL_TRUE);
+    zwMat.zWrite = false;
+    b.SetMaterial(zwMat);
+    b.DrawPrimitive(PrimitiveType::TriangleList, 0, 1, 0, 2);
+    CHECK(!gFake.depthEnabled && gFake.lastDepthMask == GL_FALSE);
+
+    // P-3: dropping attributes calls DisableVertexAttribArray only for dropped bits.
+    b.BindVertexStreams(layout); // 3 attribs (0, 2, 4)
+    b.DrawPrimitive(PrimitiveType::TriangleList, 0, 1, 0, 2);
+    const int disBefore = gFake.disableAttribCalls;
+    b.BindVertexStreams(legLayout); // 1 attrib (0) -> drops 2 and 4
+    b.DrawPrimitive(PrimitiveType::TriangleList, 0, 1, 0, 2);
+    CHECK(gFake.disableAttribCalls == disBefore + 2);
+
+    // Texture swizzle reset when reusing a texture handle across grayscale and RGBA8.
+    const std::uint8_t l8px[1] = {128};
+    TextureUploadDesc sdesc{};
+    sdesc.cacheId = 0x606;
+    sdesc.revision = 1;
+    sdesc.width = 1;
+    sdesc.height = 1;
+    sdesc.numMips = 1;
+    sdesc.format = TexFormat::L8;
+    sdesc.mips[0][0] = {l8px, sizeof(l8px), 1, 1};
+    const GLuint l8Tex = b.UploadTexture2D(sdesc);
+    CHECK(l8Tex != 0 && gFake.lastSwizzleTarget == GL_TEXTURE_2D &&
+          gFake.lastSwizzle[0] == static_cast<GLint>(GL_RED) &&
+          gFake.lastSwizzle[1] == static_cast<GLint>(GL_RED) &&
+          gFake.lastSwizzle[2] == static_cast<GLint>(GL_RED) &&
+          gFake.lastSwizzle[3] == static_cast<GLint>(GL_ONE));
+    sdesc.revision = 2;
+    sdesc.format = TexFormat::RGBA8;
+    sdesc.mips[0][0] = {pixel4, sizeof(pixel4), 1, 1};
+    CHECK(b.UploadTexture2D(sdesc) == l8Tex &&
+          gFake.lastSwizzle[0] == static_cast<GLint>(GL_RED) &&
+          gFake.lastSwizzle[1] == static_cast<GLint>(GL_GREEN) &&
+          gFake.lastSwizzle[2] == static_cast<GLint>(GL_BLUE) &&
+          gFake.lastSwizzle[3] == static_cast<GLint>(GL_ALPHA));
+    const std::uint16_t g16px[1] = {32768};
+    sdesc.revision = 3;
+    sdesc.format = TexFormat::G16;
+    sdesc.mips[0][0] = {g16px, sizeof(g16px), 1, 1};
+    CHECK(b.UploadTexture2D(sdesc) == l8Tex &&
+          gFake.lastSwizzle[1] == static_cast<GLint>(GL_RED) &&
+          gFake.lastSwizzle[3] == static_cast<GLint>(GL_ONE));
+
+    TextureUploadDesc scube{};
+    scube.cacheId = 0x707;
+    scube.revision = 1;
+    scube.width = 1;
+    scube.height = 1;
+    scube.numMips = 1;
+    scube.format = TexFormat::L8;
+    scube.isCubemap = true;
+    for (std::size_t f = 0; f < kMaxCubemapFaces; ++f) scube.mips[f][0] = {l8px, 1, 1, 1};
+    const GLuint l8Cube = b.UploadCubemap(scube);
+    CHECK(l8Cube != 0 && gFake.lastSwizzleTarget == GL_TEXTURE_CUBE_MAP &&
+          gFake.lastSwizzle[1] == static_cast<GLint>(GL_RED) &&
+          gFake.lastSwizzle[3] == static_cast<GLint>(GL_ONE));
+    scube.revision = 2;
+    scube.format = TexFormat::RGBA8;
+    for (std::size_t f = 0; f < kMaxCubemapFaces; ++f) scube.mips[f][0] = {pixel4, 4, 1, 1};
+    CHECK(b.UploadCubemap(scube) == l8Cube &&
+          gFake.lastSwizzle[1] == static_cast<GLint>(GL_GREEN) &&
+          gFake.lastSwizzle[3] == static_cast<GLint>(GL_ALPHA));
+
+    // Offscreen Y-flip uniform and cull-face inversion.
+    b.State().material.twoSided = false;
+    b.State().cullMode = static_cast<int>(CullMode::CW);
+    b.DrawPrimitive(PrimitiveType::TriangleList, 0, 1, 0, 2);
+    CHECK(gFake.lastFlipY == 0 && gFake.lastCullFace == GL_BACK);
+    CHECK(b.SetRenderTarget(0x505, 64, 32));
+    b.DrawPrimitive(PrimitiveType::TriangleList, 0, 1, 0, 2);
+    CHECK(gFake.lastFlipY == 1 && gFake.lastCullFace == GL_FRONT);
+    b.State().cullMode = static_cast<int>(CullMode::CCW);
+    b.DrawPrimitive(PrimitiveType::TriangleList, 0, 1, 0, 2);
+    CHECK(gFake.lastFlipY == 1 && gFake.lastCullFace == GL_BACK);
+    CHECK(b.SetRenderTarget(0, 0, 0));
+
+    // Flush single resource & FlushAllResources also clear handles saved in PushState stack.
+    b.BindVertexStreams(layout);
+    b.BindIndexBuffer(0x202, ibo1, 2, 5);
+    b.PushState();
+    const int delBufBefore = gFake.deleteBuffersCalls;
+    const int delTexBefore = gFake.deleteTexturesCalls;
+    const int delFboBefore = gFake.deleteFboCalls;
+    b.FlushResource(0x101);
+    CHECK(!b.ResourceCached(0x101) && gFake.deleteBuffersCalls == delBufBefore + 1);
+    b.PopState();
+    CHECK(b.State().streams.streams[0].cacheId == 0 && b.State().streams.streams[0].vbo == 0);
+    CHECK(b.State().indexBufferCacheId == 0x202 && b.State().indexBufferHandle == ibo1);
+
+    b.PushState();
+    b.FlushAllResources();
+    b.PopState();
+    CHECK(b.State().indexBufferCacheId == 0 && b.State().indexBufferHandle == 0);
+    CHECK(b.State().streams.streamCount == 0);
+    CHECK(!b.ResourceCached(0x202) && !b.ResourceCached(0x303) && !b.ResourceCached(0x404) &&
+          !b.ResourceCached(0x505) && !b.ResourceCached(0x606) && !b.ResourceCached(0x707));
+    CHECK(gFake.deleteBuffersCalls == delBufBefore + 2);
+    CHECK(gFake.deleteTexturesCalls == delTexBefore + 5); // dxt + cube + rt + l8tex + l8cube
+    CHECK(gFake.deleteFboCalls == delFboBefore + 1);
+
+    // Final M1.2 sign-off regressions: (1) modulateLighting2X, (3) StencilMask on BeginFrame,
+    // (4) RT resize clears cached texture binding, (5) double-buffered dynamic VBO rotation.
+    const GLuint regVbo = b.UploadVertexBuffer(0x750, 1, verts, sizeof(verts));
+    StreamLayout regLayout = layout;
+    regLayout.streams[0].cacheId = 0x750;
+    regLayout.streams[0].vbo = regVbo;
+    b.BindVertexStreams(regLayout);
+    StencilDesc stMask{};
+    stMask.compareFunc = CF_Equal;
+    stMask.writeMask = 0x0fu;
+    b.SetStencil(stMask);
+    b.DrawPrimitive(PrimitiveType::TriangleList, 0, 1, 0, 2);
+    CHECK(gFake.lastStencilMask == 0x0fu);
+
+    gFake.stencilMaskCalls = 0;
+    gFake.lastStencilMask = 0;
+    b.BeginFrame(4, 10);
+    CHECK(gFake.stencilMaskCalls == 1 && gFake.lastStencilMask == 0xffffffffu);
+
+    // (1) MaterialDesc::modulateLighting2X updates ObjectLightUBO::lightFlags[2] without SetLighting.
+    b.BindVertexStreams(regLayout);
+    b.SetLighting(false, true, true, 0, false);
+    MaterialDesc modMat{};
+    modMat.modulateLighting2X = true;
+    b.SetMaterial(modMat);
+    b.DrawPrimitive(PrimitiveType::TriangleList, 0, 1, 0, 2);
+    CHECK(gFake.lastObjectLight.lightFlags[2] == 1);
+    modMat.modulateLighting2X = false;
+    b.SetMaterial(modMat);
+    b.DrawPrimitive(PrimitiveType::TriangleList, 0, 1, 0, 2);
+    CHECK(gFake.lastObjectLight.lightFlags[2] == 0);
+    b.State().material.modulateLighting2X = true;
+    b.DrawPrimitive(PrimitiveType::TriangleList, 0, 1, 0, 2);
+    CHECK(gFake.lastObjectLight.lightFlags[2] == 1);
+
+    // (4) Resizing a render target forgets its old texture handle so a reused ID is rebound.
+    CHECK(b.SetRenderTarget(0x555, 32, 32));
+    const GLuint rtTex1 = b.LookupTexture(0x555);
+    CHECK(rtTex1 != 0);
+    TextureUploadDesc auxDesc{};
+    auxDesc.cacheId = 0x556;
+    auxDesc.revision = 1;
+    auxDesc.width = 1;
+    auxDesc.height = 1;
+    auxDesc.numMips = 1;
+    auxDesc.format = TexFormat::RGBA8;
+    auxDesc.mips[0][0] = {pixel4, sizeof(pixel4), 1, 1};
+    const GLuint auxTex = b.UploadTexture2D(auxDesc);
+    CHECK(auxTex != 0);
+    CHECK(b.SetRenderTarget(0, 0, 0));
+    MaterialDesc rtMat{};
+    rtMat.stages[0].isValid = true;
+    rtMat.stages[0].texCacheId = 0x555;
+    rtMat.stages[1].isValid = true;
+    rtMat.stages[1].texCacheId = 0x556;
+    b.SetMaterial(rtMat);
+    b.DrawPrimitive(PrimitiveType::TriangleList, 0, 1, 0, 2);
+    CHECK(gFake.lastBoundTex2DUnit[0] == rtTex1 && gFake.activeTexUnit == GL_TEXTURE0 + 1);
+    gFake.forcedNextTexId = rtTex1;
+    CHECK(b.SetRenderTarget(0x555, 64, 64));
+    CHECK(b.LookupTexture(0x555) == rtTex1);
+    CHECK(b.SetRenderTarget(0, 0, 0));
+    const int rtRebindBefore = gFake.bindTextureCalls;
+    gFake.lastBoundTex2DUnit[0] = 0;
+    gFake.lastBoundTex2DUnit[1] = 0;
+    b.DrawPrimitive(PrimitiveType::TriangleList, 0, 1, 0, 2);
+    // Unit 0 was cleared by ForgetTextureHandle on resize; unit 1 was active during RT recreation.
+    CHECK(gFake.bindTextureCalls == rtRebindBefore + 2 && gFake.lastBoundTex2DUnit[0] == rtTex1 &&
+          gFake.lastBoundTex2DUnit[1] == auxTex);
+
+    // (5) Wrapping the dynamic VBO rotates to the second VBO handle instead of overwriting the first.
+    const std::vector<std::uint8_t> halfRing(4608u * 1024u, 0x5au); // 4.5 MiB
+    std::int32_t dynOff1 = -1;
+    std::int32_t dynOff2 = -1;
+    std::int32_t dynOff3 = -1;
+    const GLuint dynH1 = b.UploadDynamicVertexBuffer(halfRing.data(), halfRing.size(), &dynOff1);
+    CHECK(dynH1 != 0 && dynOff1 >= 0);
+    const int wrapOrphansBefore = gFake.dynVboOrphanCalls;
+    const GLuint dynH2 = b.UploadDynamicVertexBuffer(halfRing.data(), halfRing.size(), &dynOff2);
+    CHECK(dynH2 != 0 && dynH2 != dynH1 && dynOff2 == 0 &&
+          gFake.lastArraySubDataBuffer == dynH2 &&
+          gFake.dynVboOrphanCalls == wrapOrphansBefore + 1);
+    const GLuint dynH3 = b.UploadDynamicVertexBuffer(halfRing.data(), halfRing.size(), &dynOff3);
+    CHECK(dynH3 == dynH1 && dynOff3 == 0 && gFake.lastArraySubDataBuffer == dynH1 &&
+          gFake.dynVboOrphanCalls == wrapOrphansBefore + 2);
+
+    // Context re-init clears caches and resets handles without calling glDelete*.
+    CHECK(b.UploadVertexBuffer(0x808, 1, verts, sizeof(verts)) != 0);
+    CHECK(b.UploadIndexBuffer(0x909, 1, indices, sizeof(indices), 2) != 0);
+    CHECK(b.SetRenderTarget(0xa0a, 16, 16));
+    const int reDelBuf = gFake.deleteBuffersCalls;
+    const int reDelTex = gFake.deleteTexturesCalls;
+    const int reDelFbo = gFake.deleteFboCalls;
+    const int reDelRbo = gFake.deleteRboCalls;
+    const int reDelProg = gFake.deleteProgramCalls;
+    const int reDelSamp = gFake.deleteSamplersCalls;
+    CHECK(b.Init(&FakeProc));
+    CHECK(!b.ResourceCached(0x808) && !b.ResourceCached(0x909) && !b.ResourceCached(0xa0a));
+    CHECK(gFake.deleteBuffersCalls == reDelBuf && gFake.deleteTexturesCalls == reDelTex &&
+          gFake.deleteFboCalls == reDelFbo && gFake.deleteRboCalls == reDelRbo &&
+          gFake.deleteProgramCalls == reDelProg && gFake.deleteSamplersCalls == reDelSamp);
+
+    const int shDelSamp = gFake.deleteSamplersCalls;
+    b.Shutdown();
+    CHECK(!b.Ready());
+    CHECK(gFake.deleteSamplersCalls == shDelSamp + 5);
+
+    if (failures) return 1;
+    std::printf("all checks passed\n");
+    return 0;
+}

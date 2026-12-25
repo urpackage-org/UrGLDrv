@@ -1,0 +1,527 @@
+#include "gl_shaders.h"
+
+#include <cstdio>
+#include <vector>
+
+namespace urgl {
+
+namespace {
+
+// Texture unit layout (fits within GL 4.5 Core guaranteed 16 units per stage):
+//   0..6  : uTex2D[0..6]
+//   7     : uLightmap
+//   8..14 : uTexCube[0..6]
+// Uniform block bindings:
+//   0     : ViewFogBlock
+//   1     : ObjectLightBlock
+//   2     : MaterialBlock
+const char* kVertexShaderSrc = R"GLSL(
+#version 450 core
+
+layout(location = 0) in vec3 aPos;
+layout(location = 1) in vec3 aNormal;
+layout(location = 2) in vec4 aColor;
+layout(location = 3) in vec4 aSpecular;
+layout(location = 4) in vec2 aTexCoord0;
+layout(location = 5) in vec2 aTexCoord1;
+layout(location = 6) in vec2 aTexCoord2;
+layout(location = 7) in vec2 aTexCoord3;
+layout(location = 8) in vec2 aTexCoord4;
+layout(location = 9) in vec2 aTexCoord5;
+layout(location = 10) in vec2 aTexCoord6;
+layout(location = 11) in vec2 aTexCoord7;
+
+layout(std140, binding = 0) uniform ViewFogBlock {
+    mat4 uView;
+    mat4 uProj;
+    vec4 uCamWorldPos;
+    vec4 uFogParams;
+    vec4 uFogColor;
+    ivec4 uViewFlags;
+};
+
+layout(std140, binding = 1) uniform ObjectLightBlock {
+    mat4 uModel;
+    vec4 uAmbientColor;
+    vec4 uGlobalColor;
+    ivec4 uLightFlags;
+    ivec4 uObjectFlags;
+    vec4 uLightPos[8];
+    vec4 uLightDir[8];
+    vec4 uLightColor[8];
+    ivec4 uLightEnabled[2];
+    ivec4 uLightDirectional[2];
+};
+
+layout(std140, binding = 2) uniform MaterialBlock {
+    mat4 uTexMatrix[7];
+    vec4 uTexConstColor[7];
+    vec4 uConstantColor;
+    vec4 uColorModTint;
+    vec4 uMatParams;
+    ivec4 uTexCoordSource[2];
+    ivec4 uTexValid[2];
+    ivec4 uTexIsCube[2];
+    ivec4 uTexProjected[2];
+    ivec4 uTexHasConst[2];
+    ivec4 uMatFlags0;
+    ivec4 uMatFlags1;
+    ivec4 uMatFlags2;
+};
+
+out vec3 vWorldPos;
+out vec3 vWorldNormal;
+out vec4 vColor;
+out vec2 vLightUV;
+out vec2 vBaseUV;
+out float vFogDepth;
+out vec4 vStageUV[7];
+
+int getPackedInt(ivec4 v0, ivec4 v1, int idx) {
+    if (idx == 0) return v0.x;
+    if (idx == 1) return v0.y;
+    if (idx == 2) return v0.z;
+    if (idx == 3) return v0.w;
+    if (idx == 4) return v1.x;
+    if (idx == 5) return v1.y;
+    if (idx == 6) return v1.z;
+    return v1.w;
+}
+
+vec3 safeNormalize(vec3 v, vec3 fallback) {
+    float lenSq = dot(v, v);
+    return (lenSq > 1e-8) ? (v * inversesqrt(lenSq)) : fallback;
+}
+
+vec2 getUV(int idx) {
+    if (idx == 0) return aTexCoord0;
+    if (idx == 1) return aTexCoord1;
+    if (idx == 2) return aTexCoord2;
+    if (idx == 3) return aTexCoord3;
+    if (idx == 4) return aTexCoord4;
+    if (idx == 5) return aTexCoord5;
+    if (idx == 6) return aTexCoord6;
+    if (idx == 7) return aTexCoord7;
+    return aTexCoord0;
+}
+
+void main() {
+    vec4 worldPos = uModel * vec4(aPos, 1.0);
+    vec4 camPos = uView * worldPos;
+    gl_Position = uProj * camPos;
+    if (uViewFlags.x != 0) gl_Position.y = -gl_Position.y;
+
+    vec3 worldNormal = safeNormalize(mat3(uModel) * aNormal, vec3(0.0, 0.0, 1.0));
+    vec3 camNormal = safeNormalize(mat3(uView) * worldNormal, vec3(0.0, 0.0, 1.0));
+    vec3 camViewDir = safeNormalize(camPos.xyz, vec3(0.0, 0.0, 1.0));
+    vec3 camRefl = reflect(camViewDir, camNormal);
+    vec3 worldViewDir = safeNormalize(worldPos.xyz - uCamWorldPos.xyz, vec3(0.0, 0.0, 1.0));
+    vec3 worldRefl = reflect(worldViewDir, worldNormal);
+
+    for (int i = 0; i < 7; ++i) {
+        int src = getPackedInt(uTexCoordSource[0], uTexCoordSource[1], i);
+        int isCube = getPackedInt(uTexIsCube[0], uTexIsCube[1], i);
+        vec4 coord;
+        if (src >= 0 && src <= 7) {
+            // UE2 2D TexModifiers put translations in row 2 (M[2][0..1]), so place homogeneous 1 in z.
+            coord = vec4(getUV(src), 1.0, 0.0);
+        } else if (src == 8) {
+            // TCS_WorldCoords
+            coord = vec4(worldPos.xyz, 1.0);
+        } else if (src == 9) {
+            // TCS_CameraCoords
+            coord = vec4(camPos.xyz, 1.0);
+        } else if (src == 10) {
+            // TCS_WorldEnvMapCoords
+            coord = (isCube != 0)
+                ? vec4(worldRefl, 1.0)
+                : vec4(worldRefl.x * 0.5 + 0.5, worldRefl.y * 0.5 + 0.5, 1.0, 0.0);
+        } else if (src == 11) {
+            // TCS_CameraEnvMapCoords
+            coord = (isCube != 0)
+                ? vec4(camRefl, 1.0)
+                : vec4(camRefl.x * 0.5 + 0.5, camRefl.y * 0.5 + 0.5, 1.0, 0.0);
+        } else if (src == 12) {
+            // TCS_ProjectorCoords (transformed by projector matrix in uTexMatrix[i])
+            coord = vec4(worldPos.xyz, 1.0);
+        } else {
+            // TCS_NoChange (13) / default
+            coord = vec4(aTexCoord0, 1.0, 0.0);
+        }
+        vStageUV[i] = uTexMatrix[i] * coord;
+    }
+
+    vWorldPos = worldPos.xyz;
+    vWorldNormal = worldNormal;
+    vColor = aColor;
+    vLightUV = (uObjectFlags.x != 0) ? aTexCoord1 : aTexCoord0;
+    vBaseUV = aTexCoord0;
+    vFogDepth = abs(camPos.z);
+}
+)GLSL";
+
+const char* kFragmentShaderSrc = R"GLSL(
+#version 450 core
+
+in vec3 vWorldPos;
+in vec3 vWorldNormal;
+in vec4 vColor;
+in vec2 vLightUV;
+in vec2 vBaseUV;
+in float vFogDepth;
+in vec4 vStageUV[7];
+
+uniform sampler2D uTex2D[7];
+uniform samplerCube uTexCube[7];
+uniform sampler2D uLightmap;
+
+layout(std140, binding = 0) uniform ViewFogBlock {
+    mat4 uView;
+    mat4 uProj;
+    vec4 uCamWorldPos;
+    vec4 uFogParams;
+    vec4 uFogColor;
+    ivec4 uViewFlags;
+};
+
+layout(std140, binding = 1) uniform ObjectLightBlock {
+    mat4 uModel;
+    vec4 uAmbientColor;
+    vec4 uGlobalColor;
+    ivec4 uLightFlags;
+    ivec4 uObjectFlags;
+    vec4 uLightPos[8];
+    vec4 uLightDir[8];
+    vec4 uLightColor[8];
+    ivec4 uLightEnabled[2];
+    ivec4 uLightDirectional[2];
+};
+
+layout(std140, binding = 2) uniform MaterialBlock {
+    mat4 uTexMatrix[7];
+    vec4 uTexConstColor[7];
+    vec4 uConstantColor;
+    vec4 uColorModTint;
+    vec4 uMatParams;
+    ivec4 uTexCoordSource[2];
+    ivec4 uTexValid[2];
+    ivec4 uTexIsCube[2];
+    ivec4 uTexProjected[2];
+    ivec4 uTexHasConst[2];
+    ivec4 uMatFlags0;
+    ivec4 uMatFlags1;
+    ivec4 uMatFlags2;
+};
+
+out vec4 fragColor;
+
+int getPackedInt(ivec4 v0, ivec4 v1, int idx) {
+    if (idx == 0) return v0.x;
+    if (idx == 1) return v0.y;
+    if (idx == 2) return v0.z;
+    if (idx == 3) return v0.w;
+    if (idx == 4) return v1.x;
+    if (idx == 5) return v1.y;
+    if (idx == 6) return v1.z;
+    return v1.w;
+}
+
+#define STAGE_VALID(idx) getPackedInt(uTexValid[0], uTexValid[1], (idx))
+#define STAGE_HAS_CONST(idx) getPackedInt(uTexHasConst[0], uTexHasConst[1], (idx))
+#define STAGE_IS_CUBE(idx) getPackedInt(uTexIsCube[0], uTexIsCube[1], (idx))
+#define STAGE_PROJECTED(idx) getPackedInt(uTexProjected[0], uTexProjected[1], (idx))
+
+vec4 sampleStageLiteral(sampler2D s2d, samplerCube scube, int valid, int hasConst, vec4 constCol,
+                        int isCube, int projected, vec4 coord, float uvScale) {
+    if (valid == 0) return (hasConst != 0) ? constCol : vec4(1.0);
+    if (isCube != 0) {
+        vec3 dir = coord.xyz;
+        return (dot(dir, dir) > 1e-8) ? texture(scube, dir) : vec4(0.0, 0.0, 0.0, 1.0);
+    }
+    vec2 uv = coord.xy;
+    if (projected != 0) {
+        if (abs(coord.w) > 1e-6) uv = coord.xy / coord.w;
+        else if (abs(coord.z) > 1e-6) uv = coord.xy / coord.z;
+    }
+    return texture(s2d, uv * uvScale);
+}
+
+#define SAMPLE_STAGE(idx, scale) \
+    sampleStageLiteral(uTex2D[idx], uTexCube[idx], STAGE_VALID(idx), STAGE_HAS_CONST(idx), \
+                       uTexConstColor[idx], STAGE_IS_CUBE(idx), STAGE_PROJECTED(idx), \
+                       vStageUV[idx], (scale))
+
+vec3 computeLighting() {
+    int mode = uMatFlags0.x;
+    int useVertexColor = uMatFlags0.w;
+    int useStaticLighting = uLightFlags.x;
+    int useDynamicLighting = uLightFlags.y;
+    int modulateLighting2X = uLightFlags.z;
+    int hasLightmap = uLightFlags.w;
+
+    bool useLights = (useStaticLighting != 0 || useDynamicLighting != 0 || mode == 3);
+    if (!useLights) {
+        return (useVertexColor != 0) ? vColor.rgb : vec3(1.0);
+    }
+
+    vec3 lighting = uAmbientColor.rgb;
+    if (useStaticLighting != 0) {
+        if (hasLightmap != 0) {
+            lighting = texture(uLightmap, vLightUV).rgb;
+        } else if (useVertexColor != 0) {
+            // UE2 static meshes store baked static lighting in vertex color (GL_EMISSION).
+            lighting += vColor.rgb;
+        }
+    }
+
+    if (useDynamicLighting != 0) {
+        vec3 n = (dot(vWorldNormal, vWorldNormal) > 1e-8)
+            ? normalize(vWorldNormal)
+            : vec3(0.0, 0.0, 1.0);
+        for (int i = 0; i < 8; ++i) {
+            if (getPackedInt(uLightEnabled[0], uLightEnabled[1], i) == 0) continue;
+            if (getPackedInt(uLightDirectional[0], uLightDirectional[1], i) != 0) {
+                vec3 d = uLightDir[i].xyz;
+                vec3 ldir = (dot(d, d) > 1e-8) ? normalize(-d) : vec3(0.0, 0.0, 1.0);
+                float ndl = max(dot(n, ldir), 0.0);
+                lighting += uLightColor[i].rgb * ndl;
+            } else {
+                vec3 toLight = uLightPos[i].xyz - vWorldPos;
+                float dist = length(toLight);
+                float radius = uLightPos[i].w;
+                if (radius > 0.0 && dist < radius) {
+                    vec3 ldir = (dist > 1e-5) ? (toLight / dist) : vec3(0.0, 0.0, 1.0);
+                    float ndl = max(dot(n, ldir), 0.0);
+                    float t = 1.0 - (dist / radius);
+                    lighting += uLightColor[i].rgb * (ndl * t * t);
+                }
+            }
+        }
+    }
+
+    lighting = min(lighting, vec3(1.0));
+    if (modulateLighting2X != 0) {
+        lighting *= 2.0;
+    }
+    return lighting;
+}
+
+void main() {
+    int mode = uMatFlags0.x;
+    int blendMode = uMatFlags0.y;
+    int alphaTest = uMatFlags0.z;
+    int useVertexColor = uMatFlags0.w;
+    int useConstantColor = uMatFlags1.x;
+    int combineOp = uMatFlags1.y;
+    int alphaOp = uMatFlags1.z;
+    int invertMask = uMatFlags1.w;
+    int modulate2X = uMatFlags2.x;
+    int modulate4X = uMatFlags2.y;
+    int performLightingOnSpecular = uMatFlags2.z;
+    int modulateSpecular2X = uMatFlags2.w;
+    float alphaRef = uMatParams.x;
+    float detailScale = uMatParams.y;
+    int fogEnabled = uViewFlags.y;
+    float fogStart = uFogParams.x;
+    float fogEnd = uFogParams.y;
+
+    vec3 lighting = computeLighting();
+    float vertAlpha = (useVertexColor != 0) ? vColor.a : 1.0;
+    vec4 outColor = vec4(1.0);
+
+    if (mode == 0) {
+        vec4 base = (useConstantColor != 0) ? uConstantColor : SAMPLE_STAGE(0, 1.0);
+        float alpha = (STAGE_VALID(1) != 0 || STAGE_HAS_CONST(1) != 0) ? SAMPLE_STAGE(1, 1.0).a : base.a;
+        outColor = vec4(base.rgb * lighting, alpha * vertAlpha);
+    } else if (mode == 1) {
+        vec4 diff = (useConstantColor != 0) ? uConstantColor : SAMPLE_STAGE(0, 1.0);
+        float opac = (STAGE_VALID(1) != 0 || STAGE_HAS_CONST(1) != 0) ? SAMPLE_STAGE(1, 1.0).a : diff.a;
+        vec3 spec = (STAGE_VALID(2) != 0 || STAGE_HAS_CONST(2) != 0) ? SAMPLE_STAGE(2, 1.0).rgb : vec3(0.0);
+        float specMask = (STAGE_VALID(3) != 0 || STAGE_HAS_CONST(3) != 0) ? SAMPLE_STAGE(3, 1.0).a : 1.0;
+        vec3 selfIllum = (STAGE_VALID(4) != 0 || STAGE_HAS_CONST(4) != 0) ? SAMPLE_STAGE(4, 1.0).rgb : vec3(0.0);
+        float selfIllumMask = (STAGE_VALID(4) != 0 || STAGE_HAS_CONST(4) != 0)
+            ? ((STAGE_VALID(5) != 0 || STAGE_HAS_CONST(5) != 0) ? SAMPLE_STAGE(5, 1.0).a : 1.0)
+            : 0.0;
+        vec3 base = diff.rgb;
+        if (STAGE_VALID(6) != 0) {
+            vec3 detail = SAMPLE_STAGE(6, detailScale).rgb;
+            base *= clamp(detail * 2.0, 0.0, 2.0);
+        }
+        vec3 specTerm = spec * specMask
+            * ((modulateSpecular2X != 0) ? 2.0 : 1.0)
+            * ((performLightingOnSpecular != 0) ? lighting : vec3(1.0));
+        vec3 lit = base * lighting + specTerm;
+        outColor = vec4(mix(lit, selfIllum, clamp(selfIllumMask, 0.0, 1.0)), opac * vertAlpha);
+    } else if (mode == 2) {
+        vec4 m1 = SAMPLE_STAGE(0, 1.0);
+        vec4 m2 = SAMPLE_STAGE(1, 1.0);
+        vec4 msk = SAMPLE_STAGE(2, 1.0);
+        float maskVal = (invertMask != 0) ? (1.0 - msk.a) : msk.a;
+
+        vec3 rgb;
+        if (combineOp == 0) rgb = m1.rgb;
+        else if (combineOp == 1) rgb = m2.rgb;
+        else if (combineOp == 2) rgb = m1.rgb * m2.rgb;
+        else if (combineOp == 3) rgb = m1.rgb + m2.rgb;
+        else if (combineOp == 4) rgb = m1.rgb - m2.rgb;
+        else if (combineOp == 5) rgb = mix(m1.rgb, m2.rgb, maskVal);
+        else if (combineOp == 6) rgb = m1.rgb + m2.rgb * maskVal;
+        else rgb = msk.rgb;
+
+        if (modulate4X != 0) rgb *= 4.0;
+        else if (modulate2X != 0) rgb *= 2.0;
+
+        float a;
+        if (alphaOp == 0) a = maskVal;
+        else if (alphaOp == 1) a = m1.a * m2.a;
+        else if (alphaOp == 2) a = m1.a + m2.a;
+        else if (alphaOp == 3) a = m1.a;
+        else a = m2.a;
+
+        outColor = vec4(rgb * lighting, a * vertAlpha);
+    } else if (mode == 3) {
+        outColor = vec4(lighting, 1.0);
+    } else if (mode == 4) {
+        // Terrain: stage[0] diffuse with vStageUV[0], stage[1] alpha weight with aTexCoord0.
+        vec4 diff = SAMPLE_STAGE(0, 1.0);
+        float alpha = (STAGE_VALID(1) != 0) ? texture(uTex2D[1], vBaseUV).a : diff.a;
+        outColor = vec4(diff.rgb * lighting, alpha);
+    } else {
+        outColor = vec4(lighting, 1.0);
+    }
+
+    outColor *= uColorModTint * uGlobalColor;
+
+    if (alphaTest != 0 && outColor.a < alphaRef) {
+        discard;
+    }
+
+    outColor.rgb = clamp(outColor.rgb, 0.0, 1.0);
+
+    if (fogEnabled != 0) {
+        float denom = max(fogEnd - fogStart, 1e-4);
+        float fogFactor = clamp((vFogDepth - fogStart) / denom, 0.0, 1.0);
+        vec3 fogRgb = uFogColor.rgb;
+        if (blendMode == 4 || blendMode == 5 || blendMode == 6) fogRgb = vec3(0.0);
+        else if (blendMode == 1) fogRgb = vec3(0.5);
+        outColor.rgb = mix(outColor.rgb, fogRgb, fogFactor);
+    }
+
+    fragColor = outColor;
+}
+)GLSL";
+
+void LogMsg(ShaderProgram::LogFn log, const char* msg) {
+    if (log) log(msg);
+    else std::fprintf(stderr, "%s\n", msg);
+}
+
+} // namespace
+
+GLuint ShaderProgram::CompileStage(const GLApi& gl, GLenum stage, const char* source, LogFn log) {
+    const GLuint shader = gl.CreateShader(stage);
+    if (!shader) {
+        LogMsg(log, "UrGLDrv: glCreateShader failed");
+        return 0;
+    }
+    gl.ShaderSource(shader, 1, &source, nullptr);
+    gl.CompileShader(shader);
+
+    GLint ok = 0;
+    gl.GetShaderiv(shader, GL_COMPILE_STATUS, &ok);
+    if (!ok) {
+        GLint len = 0;
+        gl.GetShaderiv(shader, GL_INFO_LOG_LENGTH, &len);
+        std::vector<char> buf(len > 1 ? static_cast<std::size_t>(len) : 1024, '\0');
+        GLsizei written = 0;
+        gl.GetShaderInfoLog(shader, static_cast<GLsizei>(buf.size() - 1), &written, buf.data());
+        char msg[1024];
+        std::snprintf(msg, sizeof(msg), "UrGLDrv: shader compile failed: %.960s", buf.data());
+        LogMsg(log, msg);
+        gl.DeleteShader(shader);
+        return 0;
+    }
+    return shader;
+}
+
+void ShaderProgram::CacheUniforms(const GLApi& gl) {
+    const auto loc = [this, &gl](const char* name) { return gl.GetUniformLocation(program_, name); };
+    char name[64];
+
+    for (std::size_t i = 0; i < kMaxTexStages; ++i) {
+        std::snprintf(name, sizeof(name), "uTex2D[%zu]", i);
+        uniforms_.tex2D[i] = loc(name);
+        std::snprintf(name, sizeof(name), "uTexCube[%zu]", i);
+        uniforms_.texCube[i] = loc(name);
+    }
+    uniforms_.lightmap = loc("uLightmap");
+}
+
+bool ShaderProgram::Init(const GLApi& gl, LogFn log) {
+    Destroy(gl);
+
+    const GLuint vs = CompileStage(gl, GL_VERTEX_SHADER, kVertexShaderSrc, log);
+    if (!vs) return false;
+    const GLuint fs = CompileStage(gl, GL_FRAGMENT_SHADER, kFragmentShaderSrc, log);
+    if (!fs) {
+        gl.DeleteShader(vs);
+        return false;
+    }
+
+    const GLuint prog = gl.CreateProgram();
+    if (!prog) {
+        gl.DeleteShader(vs);
+        gl.DeleteShader(fs);
+        LogMsg(log, "UrGLDrv: glCreateProgram failed");
+        return false;
+    }
+    gl.AttachShader(prog, vs);
+    gl.AttachShader(prog, fs);
+    gl.LinkProgram(prog);
+    gl.DeleteShader(vs);
+    gl.DeleteShader(fs);
+
+    GLint ok = 0;
+    gl.GetProgramiv(prog, GL_LINK_STATUS, &ok);
+    if (!ok) {
+        GLint len = 0;
+        gl.GetProgramiv(prog, GL_INFO_LOG_LENGTH, &len);
+        std::vector<char> buf(len > 1 ? static_cast<std::size_t>(len) : 1024, '\0');
+        GLsizei written = 0;
+        gl.GetProgramInfoLog(prog, static_cast<GLsizei>(buf.size() - 1), &written, buf.data());
+        char msg[1024];
+        std::snprintf(msg, sizeof(msg), "UrGLDrv: shader link failed: %.960s", buf.data());
+        LogMsg(log, msg);
+        gl.DeleteProgram(prog);
+        return false;
+    }
+
+    program_ = prog;
+    CacheUniforms(gl);
+
+    // Bind fixed sampler units once.
+    gl.UseProgram(program_);
+    for (std::size_t i = 0; i < kMaxTexStages; ++i) {
+        if (uniforms_.tex2D[i] >= 0) gl.Uniform1i(uniforms_.tex2D[i], static_cast<GLint>(i));
+        if (uniforms_.texCube[i] >= 0)
+            gl.Uniform1i(uniforms_.texCube[i], static_cast<GLint>(8 + i));
+    }
+    if (uniforms_.lightmap >= 0) gl.Uniform1i(uniforms_.lightmap, 7);
+    gl.UseProgram(0);
+    return true;
+}
+
+void ShaderProgram::Destroy(const GLApi& gl) {
+    if (program_) {
+        gl.DeleteProgram(program_);
+        program_ = 0;
+    }
+    uniforms_ = UberUniforms{};
+}
+
+void ShaderProgram::Reset() {
+    program_ = 0;
+    uniforms_ = UberUniforms{};
+}
+
+} // namespace urgl

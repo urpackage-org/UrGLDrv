@@ -1,0 +1,284 @@
+// Platform-independent draw/material/light types for the UrGLDrv OpenGL 4.5 backend.
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+
+#include "gl_loader.h"
+
+namespace urgl {
+
+struct Vec3 {
+    float x = 0.0f, y = 0.0f, z = 0.0f;
+};
+
+struct Vec4 {
+    float x = 0.0f, y = 0.0f, z = 0.0f, w = 0.0f;
+};
+
+struct Color4f {
+    float r = 1.0f, g = 1.0f, b = 1.0f, a = 1.0f;
+
+    static constexpr Color4f FromBGRA(std::uint32_t bgra) {
+        return {
+            static_cast<float>((bgra >> 16) & 0xffu) / 255.0f,
+            static_cast<float>((bgra >> 8) & 0xffu) / 255.0f,
+            static_cast<float>(bgra & 0xffu) / 255.0f,
+            static_cast<float>((bgra >> 24) & 0xffu) / 255.0f,
+        };
+    }
+
+    constexpr std::uint32_t ToBGRA() const {
+        const auto ch = [](float v) -> std::uint32_t {
+            if (v <= 0.0f) return 0u;
+            if (v >= 1.0f) return 255u;
+            return static_cast<std::uint32_t>(v * 255.0f + 0.5f);
+        };
+        return ch(b) | (ch(g) << 8) | (ch(r) << 16) | (ch(a) << 24);
+    }
+};
+
+// Stored row-major to match UE2 FMatrix::Planes[4] (row-vector v * M convention).
+// Uploading with GL_FALSE transposes into GLSL column-major form so M_gl * v == (v * M_ue).
+struct Mat4 {
+    float m[16]{};
+
+    static constexpr Mat4 Identity() {
+        Mat4 out{};
+        out.m[0] = 1.0f;
+        out.m[5] = 1.0f;
+        out.m[10] = 1.0f;
+        out.m[15] = 1.0f;
+        return out;
+    }
+
+    static constexpr Mat4 Multiply(const Mat4& a, const Mat4& b) {
+        Mat4 out{};
+        for (int r = 0; r < 4; ++r) {
+            for (int c = 0; c < 4; ++c) {
+                float sum = 0.0f;
+                for (int k = 0; k < 4; ++k) sum += a.m[r * 4 + k] * b.m[k * 4 + c];
+                out.m[r * 4 + c] = sum;
+            }
+        }
+        return out;
+    }
+};
+
+enum class CullMode : std::int32_t {
+    CW = 0,
+    CCW = 1,
+    None = 2,
+};
+
+enum class TransformType : std::int32_t {
+    LocalToWorld = 0,
+    WorldToCamera = 1,
+    CameraToScreen = 2,
+};
+
+enum class PrimitiveType : std::int32_t {
+    TriangleList = 0,
+    TriangleStrip = 1,
+    TriangleFan = 2,
+    PointList = 3,
+    LineList = 4,
+};
+
+// Verified against OpenGLDrv.so CommitStreams .rodata table [16, 12, 8, 4, 4].
+enum class VertexAttribType : std::uint8_t {
+    Float4 = 0,
+    Float3 = 1,
+    Float2 = 2,
+    Float1 = 3,
+    Color = 4,
+};
+
+enum class VertexAttribFunc : std::uint8_t {
+    Position = 0,
+    Normal = 1,
+    Diffuse = 2,
+    Specular = 3,
+    TexCoord0 = 4,
+    TexCoord1 = 5,
+    TexCoord2 = 6,
+    TexCoord3 = 7,
+    TexCoord4 = 8,
+    TexCoord5 = 9,
+    TexCoord6 = 10,
+    TexCoord7 = 11,
+};
+
+constexpr std::size_t kMaxVertexStreams = 4;
+constexpr std::size_t kMaxVertexAttribs = 12;
+
+struct VertexAttribDesc {
+    std::uint8_t func = 0;
+    std::uint8_t type = 0;
+    std::uint16_t offset = 0;
+};
+
+struct StreamBinding {
+    std::uint64_t cacheId = 0;
+    GLuint vbo = 0;
+    std::int32_t stride = 0;
+    std::int32_t baseOffset = 0;
+    std::uint32_t attribCount = 0;
+    VertexAttribDesc attribs[kMaxVertexAttribs]{};
+};
+
+struct StreamLayout {
+    std::uint32_t streamCount = 0;
+    StreamBinding streams[kMaxVertexStreams]{};
+};
+
+enum class TexFormat : std::int32_t {
+    P8 = 0,
+    RGBA7 = 1,
+    RGB16 = 2,
+    DXT1 = 3,
+    RGB8 = 4,
+    RGBA8 = 5,
+    NODATA = 6,
+    DXT3 = 7,
+    DXT5 = 8,
+    L8 = 9,
+    G16 = 10,
+    RRRGGGBBB = 11,
+};
+
+enum class TexClamp : std::int32_t {
+    Wrap = 0,
+    Clamp = 1,
+};
+
+constexpr std::size_t kMaxCubemapFaces = 6;
+constexpr std::size_t kMaxTexMips = 16;
+
+struct MipData {
+    const void* data = nullptr;
+    std::size_t size = 0;
+    std::int32_t width = 0;
+    std::int32_t height = 0;
+};
+
+struct TextureUploadDesc {
+    std::uint64_t cacheId = 0;
+    std::int32_t revision = 0;
+    std::int32_t width = 0;
+    std::int32_t height = 0;
+    std::int32_t numMips = 0;
+    TexFormat format = TexFormat::RGBA8;
+    bool isCubemap = false;
+    TexClamp uClamp = TexClamp::Wrap;
+    TexClamp vClamp = TexClamp::Wrap;
+    MipData mips[kMaxCubemapFaces][kMaxTexMips]{};
+};
+
+constexpr std::size_t kMaxLights = 8;
+
+struct LightDesc {
+    bool enabled = false;
+    bool directional = false;
+    Vec3 position{};
+    Vec3 direction{0.0f, 0.0f, -1.0f};
+    Vec3 color{};
+    float radius = 0.0f;
+};
+
+constexpr std::size_t kMaxTexStages = 7;
+
+struct TexStageDesc {
+    std::uint64_t texCacheId = 0;
+    bool isCubemap = false;
+    bool isValid = false;
+    bool hasConstColor = false;
+    Color4f constColor{1.0f, 1.0f, 1.0f, 1.0f};
+    std::int32_t coordSource = 0; // 0..7 UV0..7, 8..15 generated cam/world coords
+    bool projected = false;
+    Mat4 texMatrix = Mat4::Identity();
+};
+
+enum class MaterialMode : std::uint8_t {
+    Simple = 0,
+    Shader = 1,
+    Combiner = 2,
+    LightingOnly = 3,
+    Terrain = 4,
+};
+
+enum class BlendMode : std::uint8_t {
+    Overwrite = 0,
+    Modulate = 1,
+    AlphaBlend = 2,
+    AlphaModulate = 3,
+    Translucent = 4,
+    Darken = 5,
+    Brighten = 6,
+    Invisible = 7,
+};
+
+enum class CombineOp : std::uint8_t {
+    UseMat1 = 0,
+    UseMat2 = 1,
+    Multiply = 2,
+    Add = 3,
+    Subtract = 4,
+    AlphaBlendWithMask = 5,
+    AddWithMaskMod = 6,
+    UseMask = 7,
+};
+
+enum class AlphaOp : std::uint8_t {
+    UseMask = 0,
+    Multiply = 1,
+    Add = 2,
+    UseAlphaMat1 = 3,
+    UseAlphaMat2 = 4,
+};
+
+struct MaterialDesc {
+    MaterialMode mode = MaterialMode::Simple;
+    BlendMode blendMode = BlendMode::Overwrite;
+    bool zWrite = true;
+    bool zTest = true;
+    bool alphaTest = false;
+    std::uint8_t alphaRef = 0;
+    bool twoSided = false;
+    bool wireframe = false;
+    bool modulateLighting2X = true;
+    bool useVertexColor = true;
+    bool useConstantColor = false;
+    Color4f constantColor{1.0f, 1.0f, 1.0f, 1.0f};
+    Color4f colorModTint{1.0f, 1.0f, 1.0f, 1.0f};
+    CombineOp combineOp = CombineOp::UseMat1;
+    AlphaOp alphaOp = AlphaOp::UseAlphaMat1;
+    bool invertMask = false;
+    bool modulate2X = false;
+    bool modulate4X = false;
+    bool performLightingOnSpecular = false;
+    bool modulateSpecular2X = false;
+    float detailScale = 8.0f;
+    // [0] Diffuse/Mat1, [1] Opacity/Mat2, [2] Specular/Mask, [3] SpecMask,
+    // [4] SelfIllum, [5] SelfIllumMask, [6] Detail
+    TexStageDesc stages[kMaxTexStages]{};
+};
+
+struct FogDesc {
+    bool enabled = false;
+    float start = 0.0f;
+    float end = 1.0f;
+    Color4f color{0.0f, 0.0f, 0.0f, 1.0f};
+};
+
+struct StencilDesc {
+    std::int32_t compareFunc = 8; // CF_Always
+    std::uint32_t ref = 0;
+    std::uint32_t mask = 0xffffffffu;
+    std::int32_t failOp = 1;  // SO_Keep
+    std::int32_t zFailOp = 1; // SO_Keep
+    std::int32_t passOp = 1;  // SO_Keep
+    std::uint32_t writeMask = 0xffffffffu;
+};
+
+} // namespace urgl

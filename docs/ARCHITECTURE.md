@@ -96,6 +96,15 @@ src/
 - `[33] +0x108`: `UBOOL IsLightmapping() const`
 - `[34] +0x110`: `void ResolveRenderTarget(FRenderTarget* RenderTarget)`
 
+### M1.1 implementation notes
+- The `URenderDevice` vtable is cloned from `Engine.so` (`_ZTV13URenderDevice`) at runtime and slots 29..43 plus the `FExec` thunk are replaced. Size, slot numbering and `FExec` offset are checked first; a mismatch aborts with a message.
+- **Not yet verified against the binaries or a live game:**
+  - `GetRenderCaps()` contents (placeholder `{1,0,0,0}`; compare with `AntiDrv.so`).
+  - `UAntiRenderDevice::Init()` base fields at `+0x78..0x88` (currently left untouched).
+  - `ReadPixels` meaning of `Flipped`.
+  - `LockDynBuffer` return value and `componentSize` meaning.
+  - `FColor` by-value passing; `GPackageUrGLDrv` as array rather than pointer.
+
 ### `UViewport` Window Handle
 - `UViewport` vtable slot at `+0x140` returns `void*` (`SDL_Window*` on Linux SDL3).
 - `Present(Viewport)` calls `SDL_GL_SwapWindow((SDL_Window*)Viewport->GetWindow())`.

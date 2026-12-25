@@ -1,0 +1,673 @@
+// UrGLDrv.UrGLRenderDevice for OldUnreal UT2004 v3374, Linux x86_64.
+//
+// UObject's virtual functions are not re-declared. Instead the vtable exported by
+// Engine.so for URenderDevice is cloned and slots 29..43 plus the FExec thunk are
+// replaced. Under the Itanium x86_64 ABI a free function taking `this` as its
+// first argument is call-compatible with a member function.
+
+#include <dlfcn.h>
+#include <elf.h>
+#include <link.h>
+
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <cwchar>
+#include <new>
+#include <vector>
+
+#include "../../../include/ue2_abi_3374_linux.h"
+#include "../../gl/gl_backend.h"
+#include "material_translate.h"
+
+// --- SDL3 (the copy shipped with the game) ----------------------------------
+extern "C" {
+struct SDL_Window;
+struct SDL_GLContextState;
+bool SDL_GL_LoadLibrary(const char* path);
+void SDL_GL_ResetAttributes(void);
+bool SDL_GL_SetAttribute(int attr, int value);
+SDL_GLContextState* SDL_GL_CreateContext(SDL_Window* window);
+bool SDL_GL_DestroyContext(SDL_GLContextState* context);
+bool SDL_GL_MakeCurrent(SDL_Window* window, SDL_GLContextState* context);
+bool SDL_GL_SetSwapInterval(int interval);
+bool SDL_GL_SwapWindow(SDL_Window* window);
+void (*SDL_GL_GetProcAddress(const char* proc))(void);
+const char* SDL_GetError(void);
+
+// Engine.so / Core.so symbols with no C++ spelling.
+extern void* URenderDeviceVTable[] __asm__("_ZTV13URenderDevice");
+void UObjectBaseConstructor(void*) __asm__("_ZN7UObjectC2Ev");
+}
+
+namespace {
+
+// SDL_GLAttr values from SDL3/SDL_video.h.
+enum {
+    kSdlRedSize = 0, kSdlGreenSize = 1, kSdlBlueSize = 2, kSdlAlphaSize = 3,
+    kSdlDoubleBuffer = 5, kSdlDepthSize = 6, kSdlStencilSize = 7,
+    kSdlMajorVersion = 17, kSdlMinorVersion = 18, kSdlProfileMask = 20,
+};
+constexpr int kSdlProfileCore = 1;
+
+void Log(const char* message) {
+    if (!GLog) {
+        std::fprintf(stderr, "%s\n", message);
+        return;
+    }
+    TCHAR wide[1024];
+    std::size_t i = 0;
+    for (; message[i] && i < 1023; ++i) wide[i] = static_cast<unsigned char>(message[i]);
+    wide[i] = 0;
+    GLog->Logf(L"%s", wide);
+}
+
+void* GetProc(const char* name) {
+    return reinterpret_cast<void*>(SDL_GL_GetProcAddress(name));
+}
+
+// --- render interface -------------------------------------------------------
+urgl::Color4f ToColor4f(FColor c) {
+    return {c.R / 255.0f, c.G / 255.0f, c.B / 255.0f, c.A / 255.0f};
+}
+
+std::uint16_t ComponentByteSize(INT type) {
+    switch (type) {
+    case CT_Float4: return 16;
+    case CT_Float3: return 12;
+    case CT_Float2: return 8;
+    case CT_Float1: return 4;
+    case CT_Color: return 4;
+    default: return 0;
+    }
+}
+
+void FillStreamBinding(urgl::StreamBinding& sb, FVertexStream* stream, std::uint64_t cacheId,
+                       urgl::GLuint vbo) {
+    sb = urgl::StreamBinding{};
+    sb.cacheId = cacheId;
+    sb.vbo = vbo;
+    sb.stride = stream->GetStride();
+    sb.baseOffset = 0;
+
+    FVertexComponent comps[16]{};
+    const INT count = std::min<INT>(stream->GetComponents(comps), 16);
+    std::uint16_t offset = 0;
+    for (INT i = 0; i < count; ++i) {
+        const std::uint16_t sz = ComponentByteSize(comps[i].Type);
+        if (sz == 0) continue;
+        if (comps[i].Function >= 0 &&
+            comps[i].Function < static_cast<INT>(urgl::kMaxVertexAttribs) &&
+            sb.attribCount < urgl::kMaxVertexAttribs) {
+            sb.attribs[sb.attribCount++] = {
+                static_cast<std::uint8_t>(comps[i].Function),
+                static_cast<std::uint8_t>(comps[i].Type),
+                offset,
+            };
+        }
+        offset = static_cast<std::uint16_t>(offset + sz);
+    }
+}
+
+class FUrGLRenderInterface final : public FRenderInterface {
+public:
+    explicit FUrGLRenderInterface(urgl::UrGLBackend& backend) : B(backend) {}
+
+    void SetCurrentViewport(UViewport* viewport) { currentViewport = viewport; }
+
+    void PushState() override { B.PushState(); }
+    void PopState() override { B.PopState(); }
+    UBOOL SetRenderTarget(FRenderTarget* Target) override {
+        if (!Target) return B.SetRenderTarget(0, 0, 0) ? 1 : 0;
+        return B.SetRenderTarget(static_cast<std::uint64_t>(Target->GetCacheId()),
+                                 Target->GetWidth(), Target->GetHeight())
+                   ? 1
+                   : 0;
+    }
+    void SetViewport(INT X, INT Y, INT Width, INT Height) override {
+        B.SetViewport(X, Y, Width, Height);
+    }
+    void Clear(UBOOL UseColor, FColor C, UBOOL UseDepth, FLOAT Depth, UBOOL UseStencil,
+               DWORD Stencil) override {
+        B.Clear(UseColor != 0, C.R / 255.f, C.G / 255.f, C.B / 255.f, C.A / 255.f,
+                UseDepth != 0, Depth, UseStencil != 0, Stencil);
+    }
+    void PushHit(const BYTE*, INT) override {}
+    void PopHit(INT, UBOOL) override {}
+    void SetCullMode(ECullMode Mode) override { B.State().cullMode = Mode; }
+    void SetAmbientLight(FColor C) override { B.SetAmbientLight(ToColor4f(C)); }
+    void EnableLighting(UBOOL UseDynamic, UBOOL UseStatic, UBOOL Modulate2X,
+                        FBaseTexture* LightmapTexture, UBOOL LightingOnly, FSphere) override {
+        std::uint64_t lmCacheId = 0;
+        if (UseStatic && LightmapTexture) {
+            const urgl_linux::CachedTexRef ref =
+                urgl_linux::CacheBaseTexture(B, LightmapTexture);
+            if (ref.valid && !ref.isCubemap) lmCacheId = ref.cacheId;
+        }
+        B.SetLighting(UseDynamic != 0, UseStatic != 0, Modulate2X != 0, lmCacheId,
+                      LightingOnly != 0);
+    }
+    void SetLight(INT LightIndex, FDynamicLight* Light, FLOAT Scale) override {
+        urgl::LightDesc desc{};
+        if (Light && Scale != 0.0f) {
+            const float k = Light->Alpha * Scale;
+            desc.enabled = true;
+            desc.color = {Light->ColorR * k, Light->ColorG * k, Light->ColorB * k};
+            if (LightEffectOf(Light) == LE_Sunlight) {
+                desc.directional = true;
+                // gl_shaders.cpp negates uLightDir[i] to form the surface-to-light vector.
+                desc.direction = {Light->Direction.X, Light->Direction.Y, Light->Direction.Z};
+            } else {
+                desc.directional = false;
+                desc.position = {Light->Position.X, Light->Position.Y, Light->Position.Z};
+                desc.radius = Light->Radius;
+            }
+        }
+        B.SetLight(LightIndex, desc);
+    }
+    void SetNPatchTesselation(FLOAT) override {}
+    void SetDistanceFog(UBOOL Enable, FLOAT FogStart, FLOAT FogEnd, FColor C) override {
+        B.SetFog({Enable != 0, FogStart, FogEnd, ToColor4f(C)});
+    }
+    void SetGlobalColor(FColor C) override { B.SetGlobalColor(ToColor4f(C)); }
+    void SetTransform(ETransformType Type, const FMatrix& Matrix) override {
+        static_assert(sizeof(FMatrix) == sizeof(urgl::Mat4::m));
+        urgl::Mat4 m{};
+        std::memcpy(m.m, &Matrix, sizeof(m.m));
+        B.SetTransform(static_cast<urgl::TransformType>(Type), m);
+    }
+    void SetMaterial(UMaterial* Material, FString*, UMaterial**, INT* NumPasses) override {
+        const float timeSeconds = ViewportTimeSeconds(currentViewport);
+        const urgl::MaterialDesc desc = urgl_linux::TranslateMaterial(
+            B, Material, currentViewport, timeSeconds, B.State().lightingOnly);
+        B.SetMaterial(desc);
+        if (NumPasses) *NumPasses = 1;
+    }
+    void SetStencilOp(ECompareFunction Test, DWORD Ref, DWORD Mask, EStencilOp FailOp,
+                      EStencilOp ZFailOp, EStencilOp PassOp, DWORD WriteMask) override {
+        B.SetStencil({static_cast<std::int32_t>(Test), Ref, Mask,
+                      static_cast<std::int32_t>(FailOp), static_cast<std::int32_t>(ZFailOp),
+                      static_cast<std::int32_t>(PassOp), WriteMask});
+    }
+    void SetPrecacheMode(EPrecacheMode) override {}
+    void SetZBias(INT ZBias) override { B.State().zBias = ZBias; }
+    INT SetVertexStreams(EVertexShader, FVertexStream** Streams, INT NumStreams) override {
+        urgl::StreamLayout layout{};
+        if (Streams && NumStreams > 0) {
+            const INT count = std::min<INT>(NumStreams, static_cast<INT>(urgl::kMaxVertexStreams));
+            for (INT i = 0; i < count; ++i) {
+                FVertexStream* stream = Streams[i];
+                if (!stream) continue;
+                const std::uint64_t cacheId = static_cast<std::uint64_t>(stream->GetCacheId());
+                const std::int32_t revision = stream->GetRevision();
+                const INT sizeBytes = stream->GetSize();
+                if (!cacheId || sizeBytes <= 0) continue;
+
+                urgl::GLuint vbo = 0;
+                if (B.IsBufferCached(cacheId, revision, false,
+                                     static_cast<std::size_t>(sizeBytes))) {
+                    vbo = B.LookupBuffer(cacheId, false);
+                } else {
+                    void* raw = nullptr;
+                    stream->GetRawStreamData(&raw, 0);
+                    if (!raw) {
+                        streamScratch_.resize(static_cast<std::size_t>(sizeBytes));
+                        stream->GetStreamData(streamScratch_.data());
+                        raw = streamScratch_.data();
+                    }
+                    vbo = B.UploadVertexBuffer(cacheId, revision, raw,
+                                               static_cast<std::size_t>(sizeBytes));
+                }
+                if (vbo) {
+                    FillStreamBinding(layout.streams[layout.streamCount++], stream, cacheId, vbo);
+                }
+            }
+        }
+        B.BindVertexStreams(layout);
+        return 0;
+    }
+    INT SetDynamicStream(EVertexShader, FVertexStream* Stream) override {
+        urgl::StreamLayout layout{};
+        if (Stream) {
+            const INT sizeBytes = Stream->GetSize();
+            if (sizeBytes > 0) {
+                void* raw = nullptr;
+                Stream->GetRawStreamData(&raw, 0);
+                if (!raw) {
+                    streamScratch_.resize(static_cast<std::size_t>(sizeBytes));
+                    Stream->GetStreamData(streamScratch_.data());
+                    raw = streamScratch_.data();
+                }
+                std::int32_t byteOffset = 0;
+                const urgl::GLuint vbo = B.UploadDynamicVertexBuffer(
+                    raw, static_cast<std::size_t>(sizeBytes), &byteOffset);
+                if (vbo) {
+                    FillStreamBinding(layout.streams[0], Stream, 0, vbo);
+                    layout.streams[0].baseOffset = byteOffset;
+                    layout.streamCount = 1;
+                }
+            }
+        }
+        B.BindVertexStreams(layout);
+        return 0;
+    }
+    INT SetIndexBuffer(FIndexBuffer* IndexBuffer, INT BaseIndex) override {
+        if (!IndexBuffer) {
+            B.BindIndexBuffer(0, 0, 2, BaseIndex);
+            return 0;
+        }
+        const std::uint64_t cacheId = static_cast<std::uint64_t>(IndexBuffer->GetCacheId());
+        const std::int32_t revision = IndexBuffer->GetRevision();
+        const INT sizeBytes = IndexBuffer->GetSize();
+        const INT indexSize = (IndexBuffer->GetIndexSize() == 4) ? 4 : 2;
+        if (!cacheId || sizeBytes <= 0) {
+            B.BindIndexBuffer(0, 0, indexSize, BaseIndex);
+            return 0;
+        }
+
+        urgl::GLuint ibo = 0;
+        std::int32_t cachedIndexSize = 2;
+        if (B.IsBufferCached(cacheId, revision, true, static_cast<std::size_t>(sizeBytes))) {
+            const urgl::GLuint candidate = B.LookupBuffer(cacheId, true, &cachedIndexSize);
+            if (candidate && cachedIndexSize == indexSize) ibo = candidate;
+        }
+        if (!ibo) {
+            indexScratch_.resize(static_cast<std::size_t>(sizeBytes));
+            IndexBuffer->GetContents(indexScratch_.data());
+            ibo = B.UploadIndexBuffer(cacheId, revision, indexScratch_.data(),
+                                      static_cast<std::size_t>(sizeBytes), indexSize);
+        }
+        B.BindIndexBuffer(ibo ? cacheId : 0, ibo, indexSize, BaseIndex);
+        return 0;
+    }
+    INT SetDynamicIndexBuffer(FIndexBuffer* IndexBuffer, INT BaseIndex) override {
+        if (!IndexBuffer) {
+            B.BindIndexBuffer(0, 0, 2, BaseIndex);
+            return 0;
+        }
+        const INT sizeBytes = IndexBuffer->GetSize();
+        const INT indexSize = (IndexBuffer->GetIndexSize() == 4) ? 4 : 2;
+        if (sizeBytes <= 0) {
+            B.BindIndexBuffer(0, 0, indexSize, BaseIndex);
+            return 0;
+        }
+        indexScratch_.resize(static_cast<std::size_t>(sizeBytes));
+        IndexBuffer->GetContents(indexScratch_.data());
+        std::int32_t byteOffset = 0;
+        const urgl::GLuint ibo = B.UploadDynamicIndexBuffer(
+            indexScratch_.data(), static_cast<std::size_t>(sizeBytes), indexSize, &byteOffset);
+        B.BindIndexBuffer(0, ibo, indexSize, BaseIndex, byteOffset);
+        return 0;
+    }
+    void DrawPrimitive(EPrimitiveType PrimitiveType, INT FirstIndex, INT NumPrimitives,
+                       INT MinIndex, INT MaxIndex) override {
+        B.DrawPrimitive(static_cast<urgl::PrimitiveType>(PrimitiveType), FirstIndex, NumPrimitives,
+                        MinIndex, MaxIndex);
+    }
+    void PixoSetHint(DWORD) override {}
+    void PixoResetHint(DWORD) override {}
+    FRenderTarget* PixoCreateTexture(FRenderTarget*, UBOOL) override { return nullptr; }
+    INT LockDynBuffer(BYTE** Out, INT NumVerts, INT ComponentSize, DWORD ComponentFlags) override {
+        dynStride = ComponentSize;
+        dynFlags = ComponentFlags;
+        return B.LockScratch(Out, NumVerts, ComponentSize);
+    }
+    INT UnlockDynBuffer() override {
+        B.UnlockScratch();
+        return 1;
+    }
+    void DrawDynQuads(INT NumPrimitives) override {
+        B.DrawDynQuads(NumPrimitives, dynStride, dynFlags);
+    }
+    void DrawQuads(INT FirstVertex, INT NumPrimitives) override {
+        B.DrawQuads(FirstVertex, NumPrimitives);
+    }
+    UBOOL IsLightmapping() const override { return 0; }
+    void ResolveRenderTarget(FRenderTarget* Target) override {
+        if (Target) B.ResolveRenderTarget(static_cast<std::uint64_t>(Target->GetCacheId()));
+    }
+
+private:
+    urgl::UrGLBackend& B;
+    UViewport* currentViewport = nullptr;
+    INT dynStride = 0;
+    DWORD dynFlags = 0;
+    std::vector<std::uint8_t> streamScratch_;
+    std::vector<std::uint8_t> indexScratch_;
+};
+
+struct DeviceState {
+    urgl::UrGLBackend backend{&Log};
+    FUrGLRenderInterface renderInterface{backend};
+    SDL_GLContextState* context = nullptr;
+    SDL_Window* window = nullptr;
+    bool glLibLoaded = false;
+    FRenderCaps caps{1, 14, 1, 1}; // one terrain layer per pass (matches MaterialMode::Terrain and OpenGLDrv.so)
+};
+
+} // namespace
+
+class UUrGLRenderDevice : public URenderDevice {
+public:
+    DeviceState* Device;
+
+    static UClass PrivateStaticClass;
+    static void InternalConstructor(void* X);
+    void StaticConstructor();
+};
+static_assert(sizeof(UUrGLRenderDevice) == 0xf0);
+
+namespace {
+
+DeviceState& StateOf(UUrGLRenderDevice* self) {
+    if (!self->Device) self->Device = new DeviceState();
+    return *self->Device;
+}
+
+int ViewportInt(UViewport* viewport, std::size_t offset) {
+    int value = 0;
+    std::memcpy(&value, reinterpret_cast<const BYTE*>(viewport) + offset, sizeof(value));
+    return value;
+}
+
+void* ViewportSlot(UViewport* viewport, std::size_t slot) {
+    return (*reinterpret_cast<void***>(viewport))[slot];
+}
+
+SDL_Window* ViewportWindow(UViewport* viewport) {
+    using Fn = void* (*)(UViewport*);
+    return static_cast<SDL_Window*>(
+        reinterpret_cast<Fn>(ViewportSlot(viewport, kViewportGetWindowSlot))(viewport));
+}
+
+void DestroyContext(DeviceState& s) {
+    if (!s.context) return;
+    if (s.window && SDL_GL_MakeCurrent(s.window, s.context)) {
+        s.backend.Shutdown();
+    }
+    SDL_GL_DestroyContext(s.context);
+    s.context = nullptr;
+    s.window = nullptr;
+}
+
+void CleanupDevice(UUrGLRenderDevice* self) {
+    if (!self || !self->Device) return;
+    self->Device->renderInterface.SetCurrentViewport(nullptr);
+    DestroyContext(*self->Device);
+    delete self->Device;
+    self->Device = nullptr;
+}
+
+// --- URenderDevice slots ----------------------------------------------------
+UBOOL DeviceInit(UUrGLRenderDevice* self) {
+    StateOf(self);
+    Log("UrGLDrv: Init (M1.2: OpenGL 4.5 Core draw pipeline)");
+    return 1;
+}
+
+UBOOL DeviceSetRes(UUrGLRenderDevice* self, UViewport* viewport, INT newX, INT newY,
+                   UBOOL fullscreen, INT /*colorBytes*/, UBOOL saveSize) {
+    if (!viewport) return 0;
+    DeviceState& s = StateOf(self);
+
+    if (!s.glLibLoaded) {
+        if (!SDL_GL_LoadLibrary(nullptr)) {
+            Log(SDL_GetError());
+            return 0;
+        }
+        s.glLibLoaded = true;
+    }
+    SDL_GL_ResetAttributes();
+    SDL_GL_SetAttribute(kSdlMajorVersion, 4);
+    SDL_GL_SetAttribute(kSdlMinorVersion, 5);
+    SDL_GL_SetAttribute(kSdlProfileMask, kSdlProfileCore);
+    SDL_GL_SetAttribute(kSdlRedSize, 8);
+    SDL_GL_SetAttribute(kSdlGreenSize, 8);
+    SDL_GL_SetAttribute(kSdlBlueSize, 8);
+    SDL_GL_SetAttribute(kSdlAlphaSize, 8);
+    SDL_GL_SetAttribute(kSdlDepthSize, 24);
+    SDL_GL_SetAttribute(kSdlStencilSize, 8);
+    SDL_GL_SetAttribute(kSdlDoubleBuffer, 1);
+
+    using ResizeFn = INT (*)(UViewport*, DWORD, INT, INT, INT);
+    reinterpret_cast<ResizeFn>(ViewportSlot(viewport, kViewportResizeSlot))(
+        viewport, fullscreen ? 0x181u : 0x180u, newX, newY, saveSize);
+
+    SDL_Window* window = ViewportWindow(viewport);
+    if (!window) {
+        Log("UrGLDrv: viewport has no window");
+        return 0;
+    }
+    // Keep the context across resizes unless SDL can no longer bind it.
+    if (s.context) {
+        s.window = window;
+        if (!SDL_GL_MakeCurrent(window, s.context)) DestroyContext(s);
+    }
+    if (!s.context) {
+        s.context = SDL_GL_CreateContext(window);
+        if (!s.context) {
+            Log(SDL_GetError());
+            return 0;
+        }
+        s.window = window;
+        if (!SDL_GL_MakeCurrent(window, s.context) || !s.backend.Init(&GetProc)) {
+            DestroyContext(s);
+            return 0;
+        }
+        SDL_GL_SetSwapInterval(0);
+    }
+    s.backend.Resize(ViewportInt(viewport, kViewportSizeXOffset),
+                     ViewportInt(viewport, kViewportSizeYOffset));
+    GIsOpenGL = 1;
+    GIsPixomatic = 0;
+    return 1;
+}
+
+void DeviceExit(UUrGLRenderDevice* self, UViewport*) {
+    CleanupDevice(self);
+}
+
+using DestroyFn = void (*)(UUrGLRenderDevice*);
+DestroyFn gBaseDestroy = nullptr;
+
+void DeviceDestroy(UUrGLRenderDevice* self) {
+    CleanupDevice(self);
+    if (gBaseDestroy) gBaseDestroy(self);
+}
+
+void DeviceFlush(UUrGLRenderDevice* self, UViewport*) {
+    if (!self || !self->Device) return;
+    DeviceState& s = *self->Device;
+    if (s.window && s.context) SDL_GL_MakeCurrent(s.window, s.context);
+    s.backend.FlushAllResources();
+}
+void DeviceFlushResource(UUrGLRenderDevice* self, QWORD cacheId) {
+    if (!self || !self->Device) return;
+    DeviceState& s = *self->Device;
+    if (s.window && s.context) SDL_GL_MakeCurrent(s.window, s.context);
+    s.backend.FlushResource(static_cast<std::uint64_t>(cacheId));
+}
+UBOOL DeviceResourceCached(UUrGLRenderDevice* self, QWORD cacheId) {
+    if (!self || !self->Device) return 0;
+    return self->Device->backend.ResourceCached(static_cast<std::uint64_t>(cacheId)) ? 1 : 0;
+}
+void DeviceUpdateGamma(UUrGLRenderDevice*, UViewport*) {}
+void DeviceRestoreGamma(UUrGLRenderDevice*) {}
+UBOOL DeviceExec(UUrGLRenderDevice*, const TCHAR*, FOutputDevice*) { return 0; }
+
+FRenderInterface* DeviceLock(UUrGLRenderDevice* self, UViewport* viewport, BYTE*, INT* hitSize) {
+    if (hitSize) *hitSize = 0;
+    DeviceState& s = StateOf(self);
+    s.renderInterface.SetCurrentViewport(viewport);
+    if (viewport && s.context) {
+        s.window = ViewportWindow(viewport);
+        if (s.window && SDL_GL_MakeCurrent(s.window, s.context)) {
+            s.backend.BeginFrame(ViewportInt(viewport, kViewportSizeXOffset),
+                                 ViewportInt(viewport, kViewportSizeYOffset));
+        }
+    }
+    return &s.renderInterface;
+}
+
+void DeviceUnlock(UUrGLRenderDevice* self, FRenderInterface*) {
+    if (self && self->Device) self->Device->renderInterface.SetCurrentViewport(nullptr);
+}
+
+void MaybeDumpFrame(DeviceState& s, UViewport* viewport) {
+    static int frameNum = 0;
+    static const char* dumpPath = std::getenv("URGL_DUMP_PATH");
+    static const int targetFrame = [] {
+        const char* env = std::getenv("URGL_DUMP_FRAME");
+        return env ? std::atoi(env) : 90;
+    }();
+    if (!dumpPath || !*dumpPath) return;
+    if (++frameNum != targetFrame) return;
+    const int w = ViewportInt(viewport, kViewportSizeXOffset);
+    const int h = ViewportInt(viewport, kViewportSizeYOffset);
+    if (w <= 0 || h <= 0) return;
+    std::vector<std::uint8_t> bgra(static_cast<std::size_t>(w) * static_cast<std::size_t>(h) * 4);
+    s.backend.ReadPixels(w, h, bgra.data(), false);
+    if (FILE* f = std::fopen(dumpPath, "wb")) {
+        bool ok = std::fprintf(f, "P6\n%d %d\n255\n", w, h) > 0;
+        std::vector<std::uint8_t> rgb(static_cast<std::size_t>(w) * 3);
+        for (int y = 0; y < h && ok; ++y) {
+            const std::uint8_t* row = bgra.data() + static_cast<std::size_t>(y) * w * 4;
+            for (int x = 0; x < w; ++x) {
+                rgb[x * 3 + 0] = row[x * 4 + 2];
+                rgb[x * 3 + 1] = row[x * 4 + 1];
+                rgb[x * 3 + 2] = row[x * 4 + 0];
+            }
+            if (std::fwrite(rgb.data(), 1, rgb.size(), f) != rgb.size()) ok = false;
+        }
+        if (std::fclose(f) != 0) ok = false;
+        if (ok) Log("UrGLDrv: dumped frame screenshot");
+        else Log("UrGLDrv: failed to write frame screenshot");
+    }
+}
+
+void DevicePresent(UUrGLRenderDevice* self, UViewport* viewport) {
+    DeviceState& s = StateOf(self);
+    if (!viewport || !s.context) return;
+    SDL_Window* window = ViewportWindow(viewport);
+    if (!window || !SDL_GL_MakeCurrent(window, s.context)) return;
+    s.window = window;
+    s.backend.EndFrame();
+    MaybeDumpFrame(s, viewport);
+    SDL_GL_SwapWindow(window);
+}
+
+void DeviceReadPixels(UUrGLRenderDevice* self, UViewport* viewport, FColor* pixels,
+                      UBOOL flipped) {
+    DeviceState& s = StateOf(self);
+    if (!viewport || !pixels || !s.context) return;
+    SDL_Window* window = ViewportWindow(viewport);
+    if (!window || !SDL_GL_MakeCurrent(window, s.context)) return;
+    s.window = window;
+    s.backend.ReadPixels(ViewportInt(viewport, kViewportSizeXOffset),
+                         ViewportInt(viewport, kViewportSizeYOffset),
+                         reinterpret_cast<std::uint8_t*>(pixels), flipped != 0);
+}
+
+void DeviceSetEmulationMode(UUrGLRenderDevice*, EHardwareEmulationMode) {}
+FRenderCaps* DeviceGetRenderCaps(UUrGLRenderDevice* self) { return &StateOf(self).caps; }
+
+UBOOL DeviceExecThunk(void* execThis, const TCHAR* cmd, FOutputDevice* ar) {
+    auto* self = reinterpret_cast<UUrGLRenderDevice*>(static_cast<BYTE*>(execThis) - kUObjectSize);
+    return DeviceExec(self, cmd, ar);
+}
+
+// --- vtable and class registration ------------------------------------------
+[[noreturn]] void AbiFailure(const char* what) {
+    std::fprintf(stderr, "UrGLDrv: ABI check failed: %s\n", what);
+    std::abort();
+}
+
+std::size_t SymbolSize(const void* address) {
+    Dl_info info{};
+    const ElfW(Sym)* symbol = nullptr;
+    if (!dladdr1(address, &info, reinterpret_cast<void**>(const_cast<ElfW(Sym)**>(&symbol)),
+                 RTLD_DL_SYMENT) || !symbol || info.dli_saddr != address)
+        return 0;
+    return symbol->st_size;
+}
+
+void** DeviceVTable() {
+    static void* table[kVtEntries];
+    static const bool built = [] {
+        if (SymbolSize(URenderDeviceVTable) != sizeof(table))
+            AbiFailure("URenderDevice vtable size");
+        std::memcpy(table, URenderDeviceVTable, sizeof(table));
+        Dl_info slot{};
+        if (!dladdr(table[SLOT_ResourceCached], &slot) || !slot.dli_sname ||
+            std::strcmp(slot.dli_sname, "_ZN13URenderDevice14ResourceCachedEm") != 0)
+            AbiFailure("URenderDevice vtable slot numbering");
+        if (reinterpret_cast<std::intptr_t>(table[kVtExecOffsetToTop]) !=
+            -static_cast<std::intptr_t>(kUObjectSize))
+            AbiFailure("FExec offset");
+
+        const auto set = [](int slot, auto* fn) {
+            table[slot] = reinterpret_cast<void*>(fn);
+        };
+        gBaseDestroy = reinterpret_cast<DestroyFn>(table[10]); // UObject::Destroy slot
+        set(10, &DeviceDestroy);
+        set(SLOT_Init, &DeviceInit);
+        set(SLOT_SetRes, &DeviceSetRes);
+        set(SLOT_Exit, &DeviceExit);
+        set(SLOT_Flush, &DeviceFlush);
+        set(SLOT_FlushResource, &DeviceFlushResource);
+        set(SLOT_ResourceCached, &DeviceResourceCached);
+        set(SLOT_UpdateGamma, &DeviceUpdateGamma);
+        set(SLOT_RestoreGamma, &DeviceRestoreGamma);
+        set(SLOT_Exec, &DeviceExec);
+        set(SLOT_Lock, &DeviceLock);
+        set(SLOT_Unlock, &DeviceUnlock);
+        set(SLOT_Present, &DevicePresent);
+        set(SLOT_ReadPixels, &DeviceReadPixels);
+        set(SLOT_SetEmulationMode, &DeviceSetEmulationMode);
+        set(SLOT_GetRenderCaps, &DeviceGetRenderCaps);
+        table[kVtExecAddressPoint] = reinterpret_cast<void*>(&DeviceExecThunk);
+        return true;
+    }();
+    (void)built;
+    return table;
+}
+
+// Evaluated before the UClass constructor writes into our static storage.
+DWORD CheckedInstanceSize() {
+    const std::size_t realClassSize = SymbolSize(&URenderDevice::PrivateStaticClass);
+    if (!realClassSize || realClassSize > sizeof(UClass)) AbiFailure("sizeof(UClass)");
+    return sizeof(UUrGLRenderDevice);
+}
+
+} // namespace
+
+void UUrGLRenderDevice::InternalConstructor(void* X) {
+    if (!X) return;
+    UObjectBaseConstructor(X);
+    auto* self = static_cast<UUrGLRenderDevice*>(X);
+    void** table = DeviceVTable();
+    void** primary = table + kVtPrimary;
+    std::memcpy(X, &primary, sizeof(primary));
+    self->ExecBase.VTable = table + kVtExecAddressPoint;
+    self->Device = nullptr;
+}
+
+void UUrGLRenderDevice::StaticConstructor() {}
+
+extern "C" {
+const TCHAR* GPackageUrGLDrv = L"UrGLDrv";
+BYTE GLoadedUrGLDrv = 0;
+}
+
+UClass UUrGLRenderDevice::PrivateStaticClass(
+    EC_NativeConstructor, CheckedInstanceSize(), 0x4u /* CLASS_Config */,
+    &URenderDevice::PrivateStaticClass, &UObject::PrivateStaticClass, FGuid{0, 0, 0, 0},
+    L"UrGLRenderDevice", GPackageUrGLDrv, L"UrGLDrv",
+    0x04084004u /* Public | Standalone | Transient | Native | Marked */,
+    &UUrGLRenderDevice::InternalConstructor,
+    static_cast<void (UObject::*)()>(&UUrGLRenderDevice::StaticConstructor));
+
+extern "C" {
+UClass* autoclassUUrGLRenderDevice = &UUrGLRenderDevice::PrivateStaticClass;
+}
