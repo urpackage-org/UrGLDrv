@@ -246,6 +246,28 @@ enum class AlphaOp : std::uint8_t {
     UseAlphaMat2 = 4,
 };
 
+// Combiner expression trees, flattened into a short node list evaluated per fragment.
+constexpr std::size_t kMaxCombineNodes = 8;
+constexpr std::size_t kMaxExtraConstColors = 4;
+
+// Operand references used by CombineNode args and the *ExprRef fields.
+constexpr std::int32_t kExprUnused = -1;     // reads as (1,1,1,1)
+constexpr std::int32_t kExprStageBase = 0;   // 0..5: sampled stages[]
+constexpr std::int32_t kExprConstBase = 8;   // 8..11: extraConstColors[]
+constexpr std::int32_t kExprVertexColor = 12;
+constexpr std::int32_t kExprNodeBase = 16;   // 16..23: output of an earlier node
+
+struct CombineNode {
+    CombineOp op = CombineOp::UseMat1;
+    AlphaOp alphaOp = AlphaOp::UseAlphaMat1;
+    bool invertMask = false;
+    bool modulate2X = false;
+    bool modulate4X = false;
+    std::int32_t arg1 = kExprUnused;
+    std::int32_t arg2 = kExprUnused;
+    std::int32_t mask = kExprUnused;
+};
+
 struct MaterialDesc {
     MaterialMode mode = MaterialMode::Simple;
     BlendMode blendMode = BlendMode::Overwrite;
@@ -289,6 +311,18 @@ struct MaterialDesc {
     // [0] Diffuse/Mat1, [1] Opacity/Mat2, [2] Specular/Mask, [3] SpecMask,
     // [4] SelfIllum, [5] SelfIllumMask
     TexStageDesc stages[kMaxTexStages]{};
+
+    // Nested combiners. A ref >= 0 replaces the fixed stage for that input. Expression
+    // leaves then share free stages[], so legacySlotMask says which stages still keep
+    // their fixed Shader meaning above.
+    CombineNode combineNodes[kMaxCombineNodes]{};
+    Color4f extraConstColors[kMaxExtraConstColors]{};
+    std::int32_t numCombineNodes = 0;
+    std::int32_t diffuseExprRef = kExprUnused;
+    std::int32_t specularExprRef = kExprUnused;
+    std::int32_t selfIllumExprRef = kExprUnused;
+    std::int32_t combinerExprRef = kExprUnused;
+    std::uint32_t legacySlotMask = (1u << kMaxTexStages) - 1u;
 };
 
 struct FogDesc {

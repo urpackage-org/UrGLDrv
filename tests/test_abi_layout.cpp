@@ -388,7 +388,21 @@ static_assert(offsetof(MaterialUBO, matFlags1) == 704);
 static_assert(offsetof(MaterialUBO, matFlags2) == 720);
 static_assert(offsetof(MaterialUBO, matFlags3) == 736);
 static_assert(offsetof(MaterialUBO, pbrParams) == 752);
-static_assert(sizeof(MaterialUBO) == 768);
+static_assert(offsetof(MaterialUBO, combineOps) == 768);
+static_assert(offsetof(MaterialUBO, combineArgs) == 896);
+static_assert(offsetof(MaterialUBO, extraConstColors) == 1024);
+static_assert(offsetof(MaterialUBO, exprRefs) == 1088);
+static_assert(offsetof(MaterialUBO, combineInfo) == 1104);
+static_assert(sizeof(MaterialUBO) == 1120);
+static_assert(kMaxCombineNodes == 8 && kMaxExtraConstColors == 4);
+// Operand ranges must not overlap.
+static_assert(kExprStageBase + static_cast<int>(kMaxTexStages) <= kExprConstBase);
+static_assert(kExprConstBase + static_cast<int>(kMaxExtraConstColors) <= kExprVertexColor);
+static_assert(kExprVertexColor < kExprNodeBase);
+
+// FName lookup offsets (Core.so _ZNK7UObject11GetFullNameEPw).
+static_assert(kUObjectNameOffset == 0x44);
+static_assert(kFNameEntryNameOffset == 0x10);
 
 // Sampler units must not collide and must stay within GL's guaranteed 16.
 static_assert(kDetailTexUnit == kMaxTexStages);
@@ -474,6 +488,28 @@ void TestDetailAndNormalMap() {
     draw(MaterialDesc{});
     CHECK(gFake.lastMaterial.matFlags3[1] == 0 && gFake.lastMaterial.matFlags3[2] == 0);
     CHECK(Near(gFake.lastMaterial.matParams[2], 0.0f));
+
+    // Combine nodes reach MaterialBlock; the stock default has none.
+    CHECK(gFake.lastMaterial.combineInfo[0] == 0 && gFake.lastMaterial.combineInfo[1] == 0x3f);
+    for (int i = 0; i < 4; ++i) CHECK(gFake.lastMaterial.exprRefs[i] == kExprUnused);
+    mat = MaterialDesc{};
+    mat.mode = MaterialMode::Shader;
+    mat.numCombineNodes = 1;
+    mat.combineNodes[0].op = CombineOp::Add;
+    mat.combineNodes[0].invertMask = true;
+    mat.combineNodes[0].modulate4X = true;
+    mat.combineNodes[0].arg1 = kExprConstBase;
+    mat.combineNodes[0].arg2 = kExprVertexColor;
+    mat.extraConstColors[0] = {0.25f, 0.5f, 0.75f, 1.0f};
+    mat.diffuseExprRef = kExprNodeBase;
+    mat.legacySlotMask = 0x0a;
+    draw(mat);
+    CHECK(gFake.lastMaterial.combineInfo[0] == 1 && gFake.lastMaterial.combineInfo[1] == 0x0a);
+    CHECK(gFake.lastMaterial.combineOps[0][0] == 3 && gFake.lastMaterial.combineOps[0][2] == 5);
+    CHECK(gFake.lastMaterial.combineArgs[0][0] == 8 && gFake.lastMaterial.combineArgs[0][1] == 12 &&
+          gFake.lastMaterial.combineArgs[0][2] == -1);
+    CHECK(Near(gFake.lastMaterial.extraConstColors[0][2], 0.75f));
+    CHECK(gFake.lastMaterial.exprRefs[0] == 16 && gFake.lastMaterial.exprRefs[1] == -1);
 
     // A texture that is not cached leaves the feature off.
     mat = MaterialDesc{};

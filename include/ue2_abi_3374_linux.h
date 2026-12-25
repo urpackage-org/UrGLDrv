@@ -327,6 +327,9 @@ constexpr std::size_t kLevelTimeSecondsOffset = 0x564;
 
 // UViewport is WITHIN(UClient), so its UObject::Outer is the UClient holding the video settings.
 constexpr std::size_t kUObjectOuterOffset = 0x38;
+// Verified by objdump of Core.so _ZNK7UObject11GetFullNameEPw.
+constexpr std::size_t kUObjectNameOffset = 0x44;    // INT index into FName::Names
+constexpr std::size_t kFNameEntryNameOffset = 0x10; // TCHAR[] inside FNameEntry
 constexpr std::size_t kUClientBrightnessOffset = 0xc4; // FLOAT
 constexpr std::size_t kUClientContrastOffset = 0xc8;   // FLOAT
 constexpr std::size_t kUClientGammaOffset = 0xcc;      // FLOAT

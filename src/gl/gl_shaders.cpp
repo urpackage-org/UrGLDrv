@@ -73,6 +73,11 @@ layout(std140, binding = 2) uniform MaterialBlock {
     ivec4 uMatFlags2;
     ivec4 uMatFlags3;
     vec4 uPbrParams;
+    ivec4 uCombineOps[8];
+    ivec4 uCombineArgs[8];
+    vec4 uExtraConstColors[4];
+    ivec4 uExprRefs;
+    ivec4 uCombineInfo;
 };
 
 out vec3 vWorldPos;
@@ -225,7 +230,19 @@ layout(std140, binding = 2) uniform MaterialBlock {
     ivec4 uMatFlags2;
     ivec4 uMatFlags3; // x = hasDetail, y = hasNormalMap, z = PBR bits, w = bareSkinMatte
     vec4 uPbrParams;  // roughness, metallic, normalStrength, specularScale
+    ivec4 uCombineOps[8];  // op, alphaOp, flags
+    ivec4 uCombineArgs[8]; // arg1, arg2, mask
+    vec4 uExtraConstColors[4];
+    ivec4 uExprRefs;    // diffuse, specular, selfIllum, combiner
+    ivec4 uCombineInfo; // numCombineNodes, legacySlotMask
 };
+
+#define uNumCombineNodes uCombineInfo.x
+#define uLegacySlotMask uCombineInfo.y
+#define uDiffuseExprRef uExprRefs.x
+#define uSpecularExprRef uExprRefs.y
+#define uSelfIllumExprRef uExprRefs.z
+#define uCombinerExprRef uExprRefs.w
 
 out vec4 fragColor;
 
@@ -292,6 +309,73 @@ vec4 stageCoord(int idx, vec4 interpolated) {
     sampleStageLiteral(uTex2D[idx], uTexCube[idx], STAGE_VALID(idx), STAGE_HAS_CONST(idx), \
                        uTexConstColor[idx], STAGE_IS_CUBE(idx), STAGE_PROJECTED(idx), \
                        stageCoord((idx), vStageUV[idx]), (scale))
+
+// UT2004 UCombiner math, shared by Combiner mode and the node list.
+vec4 combineMaterials(int op, int aop, int flags, vec4 m1, vec4 m2, vec4 msk) {
+    float maskVal = ((flags & 1) != 0) ? (1.0 - msk.a) : msk.a;
+
+    vec3 rgb;
+    if (op == 0) rgb = m1.rgb;
+    else if (op == 1) rgb = m2.rgb;
+    else if (op == 2) rgb = m1.rgb * m2.rgb;
+    else if (op == 3) rgb = m1.rgb + m2.rgb;
+    else if (op == 4) rgb = m1.rgb - m2.rgb;
+    else if (op == 5) rgb = mix(m1.rgb, m2.rgb, maskVal);
+    else if (op == 6) rgb = m1.rgb + m2.rgb * maskVal;
+    else rgb = msk.rgb;
+
+    if ((flags & 4) != 0) rgb *= 4.0;
+    else if ((flags & 2) != 0) rgb *= 2.0;
+
+    float a;
+    if (aop == 0) a = maskVal;
+    else if (aop == 1) a = m1.a * m2.a;
+    else if (aop == 2) a = m1.a + m2.a;
+    else if (aop == 3) a = m1.a;
+    else a = m2.a;
+
+    return vec4(rgb, a);
+}
+
+vec4 gReg[8];
+
+// Constant sampler indices on purpose: one branch per stage.
+vec4 EvalOperand(int ref) {
+    if (ref >= 16 && ref < 24) return gReg[ref - 16];
+    if (ref == 0) return SAMPLE_STAGE(0, 1.0);
+    if (ref == 1) return SAMPLE_STAGE(1, 1.0);
+    if (ref == 2) return SAMPLE_STAGE(2, 1.0);
+    if (ref == 3) return SAMPLE_STAGE(3, 1.0);
+    if (ref == 4) return SAMPLE_STAGE(4, 1.0);
+    if (ref == 5) return SAMPLE_STAGE(5, 1.0);
+    if (ref >= 8 && ref < 12) return uExtraConstColors[ref - 8];
+    if (ref == 12) return vColor;
+    return vec4(1.0);
+}
+
+// Call after any normal perturbation, so environment maps see it.
+void runCombineNodes() {
+    int count = min(uNumCombineNodes, 8);
+    for (int i = 0; i < count; ++i) {
+        ivec4 op = uCombineOps[i];
+        ivec4 args = uCombineArgs[i];
+        vec4 result = combineMaterials(op.x, op.y, op.z, EvalOperand(args.x),
+                                       EvalOperand(args.y), EvalOperand(args.z));
+        gReg[i] = clamp(result, 0.0, 1.0); // fixed-function stages saturate
+    }
+}
+
+// True when a fixed Shader slot is in use (and not just borrowed by a combiner leaf).
+bool hasSlot(int idx) {
+    return (uLegacySlotMask & (1 << idx)) != 0
+        && (STAGE_VALID(idx) != 0 || STAGE_HAS_CONST(idx) != 0);
+}
+
+vec4 shaderDiffuse() {
+    if (uDiffuseExprRef >= 0) return EvalOperand(uDiffuseExprRef);
+    if ((uLegacySlotMask & 1) == 0) return vec4(1.0);
+    return SAMPLE_STAGE(0, 1.0);
+}
 
 // Stock Modulate2X detail texture, fading out by 380 units of view depth.
 vec3 applyDetail(vec3 rgb) {
@@ -489,6 +573,7 @@ void main() {
     vec3 pbrSpec = vec3(0.0);
     float reflDamp = 1.0;
     if (!pbr) {
+        runCombineNodes();
         lighting = computeLighting();
     } else {
         vec3 n = safeNormalize(vWorldNormal, vec3(0.0, 0.0, 1.0));
@@ -497,6 +582,7 @@ void main() {
             gNormal = n;
             gPerturbReflect = true;
         }
+        runCombineNodes();
         float ao = 1.0;
         float roughness = uPbrParams.x;
         float metallic = uPbrParams.y;
@@ -514,8 +600,11 @@ void main() {
             specScale *= 0.25;
             reflDamp = 0.25;
         }
-        vec3 albedo = (useConstantColor != 0 && mode != 2) ? uConstantColor.rgb
-                                                           : SAMPLE_STAGE(0, 1.0).rgb;
+        vec3 albedo;
+        if (useConstantColor != 0 && mode != 2) albedo = uConstantColor.rgb;
+        else if (mode == 1) albedo = shaderDiffuse().rgb;
+        else if (mode == 2 && uCombinerExprRef >= 0) albedo = EvalOperand(uCombinerExprRef).rgb;
+        else albedo = SAMPLE_STAGE(0, 1.0).rgb;
         lighting = computePbrLighting(n, albedo, roughness, metallic, pbrSpec) * ao;
         pbrSpec *= specScale * ao;
     }
@@ -529,14 +618,17 @@ void main() {
         cutAlpha = alpha;
         outColor = vec4(applyDetail(base.rgb) * lighting, alpha * vertAlpha);
     } else if (mode == 1) {
-        vec4 diff = (useConstantColor != 0) ? uConstantColor : SAMPLE_STAGE(0, 1.0);
-        float opac = (STAGE_VALID(1) != 0 || STAGE_HAS_CONST(1) != 0) ? SAMPLE_STAGE(1, 1.0).a : diff.a;
-        vec3 spec = (STAGE_VALID(2) != 0 || STAGE_HAS_CONST(2) != 0) ? SAMPLE_STAGE(2, 1.0).rgb : vec3(0.0);
-        float specMask = (STAGE_VALID(3) != 0 || STAGE_HAS_CONST(3) != 0) ? SAMPLE_STAGE(3, 1.0).a : 1.0;
-        vec3 selfIllum = (STAGE_VALID(4) != 0 || STAGE_HAS_CONST(4) != 0) ? SAMPLE_STAGE(4, 1.0).rgb : vec3(0.0);
-        float selfIllumMask = (STAGE_VALID(4) != 0 || STAGE_HAS_CONST(4) != 0)
-            ? ((STAGE_VALID(5) != 0 || STAGE_HAS_CONST(5) != 0) ? SAMPLE_STAGE(5, 1.0).a : 1.0)
-            : 0.0;
+        vec4 diff = (useConstantColor != 0) ? uConstantColor : shaderDiffuse();
+        float opac = hasSlot(1) ? SAMPLE_STAGE(1, 1.0).a : diff.a;
+        vec3 spec = vec3(0.0);
+        if (uSpecularExprRef >= 0) spec = EvalOperand(uSpecularExprRef).rgb;
+        else if (hasSlot(2)) spec = SAMPLE_STAGE(2, 1.0).rgb;
+        float specMask = hasSlot(3) ? SAMPLE_STAGE(3, 1.0).a : 1.0;
+        bool lit4 = uSelfIllumExprRef >= 0 || hasSlot(4);
+        vec3 selfIllum = vec3(0.0);
+        if (uSelfIllumExprRef >= 0) selfIllum = EvalOperand(uSelfIllumExprRef).rgb;
+        else if (hasSlot(4)) selfIllum = SAMPLE_STAGE(4, 1.0).rgb;
+        float selfIllumMask = lit4 ? (hasSlot(5) ? SAMPLE_STAGE(5, 1.0).a : 1.0) : 0.0;
         vec3 base = applyDetail(diff.rgb);
         vec3 specTerm = spec * specMask
             * ((modulateSpecular2X != 0) ? 2.0 : 1.0)
@@ -546,33 +638,18 @@ void main() {
         cutAlpha = opac;
         outColor = vec4(mix(lit, selfIllum, clamp(selfIllumMask, 0.0, 1.0)), opac * vertAlpha);
     } else if (mode == 2) {
-        vec4 m1 = SAMPLE_STAGE(0, 1.0);
-        vec4 m2 = SAMPLE_STAGE(1, 1.0);
-        vec4 msk = SAMPLE_STAGE(2, 1.0);
-        float maskVal = (invertMask != 0) ? (1.0 - msk.a) : msk.a;
+        vec4 c;
+        if (uCombinerExprRef >= 0) {
+            c = EvalOperand(uCombinerExprRef);
+        } else {
+            int flags = (invertMask != 0 ? 1 : 0) | (modulate2X != 0 ? 2 : 0)
+                      | (modulate4X != 0 ? 4 : 0);
+            c = combineMaterials(combineOp, alphaOp, flags, SAMPLE_STAGE(0, 1.0),
+                                 SAMPLE_STAGE(1, 1.0), SAMPLE_STAGE(2, 1.0));
+        }
 
-        vec3 rgb;
-        if (combineOp == 0) rgb = m1.rgb;
-        else if (combineOp == 1) rgb = m2.rgb;
-        else if (combineOp == 2) rgb = m1.rgb * m2.rgb;
-        else if (combineOp == 3) rgb = m1.rgb + m2.rgb;
-        else if (combineOp == 4) rgb = m1.rgb - m2.rgb;
-        else if (combineOp == 5) rgb = mix(m1.rgb, m2.rgb, maskVal);
-        else if (combineOp == 6) rgb = m1.rgb + m2.rgb * maskVal;
-        else rgb = msk.rgb;
-
-        if (modulate4X != 0) rgb *= 4.0;
-        else if (modulate2X != 0) rgb *= 2.0;
-
-        float a;
-        if (alphaOp == 0) a = maskVal;
-        else if (alphaOp == 1) a = m1.a * m2.a;
-        else if (alphaOp == 2) a = m1.a + m2.a;
-        else if (alphaOp == 3) a = m1.a;
-        else a = m2.a;
-
-        cutAlpha = a;
-        outColor = vec4(rgb * lighting, a * vertAlpha);
+        cutAlpha = c.a;
+        outColor = vec4(c.rgb * lighting, c.a * vertAlpha);
     } else if (mode == 3) {
         outColor = vec4(lighting, 1.0);
     } else if (mode == 4) {

@@ -2078,6 +2078,30 @@ void UrGLBackend::BindTexturesAndUniforms(bool hasColor, bool hasUV1) {
         ubo.pbrParams[1] = mat.metallic;
         ubo.pbrParams[2] = mat.normalStrength;
         ubo.pbrParams[3] = mat.specularScale;
+        const std::int32_t numNodes = std::clamp<std::int32_t>(
+            mat.numCombineNodes, 0, static_cast<std::int32_t>(kMaxCombineNodes));
+        for (std::int32_t i = 0; i < numNodes; ++i) {
+            const CombineNode& node = mat.combineNodes[i];
+            ubo.combineOps[i][0] = static_cast<std::int32_t>(node.op);
+            ubo.combineOps[i][1] = static_cast<std::int32_t>(node.alphaOp);
+            ubo.combineOps[i][2] = (node.invertMask ? 1 : 0) | (node.modulate2X ? 2 : 0) |
+                                   (node.modulate4X ? 4 : 0);
+            ubo.combineArgs[i][0] = node.arg1;
+            ubo.combineArgs[i][1] = node.arg2;
+            ubo.combineArgs[i][2] = node.mask;
+        }
+        for (std::size_t i = 0; i < kMaxExtraConstColors; ++i) {
+            ubo.extraConstColors[i][0] = mat.extraConstColors[i].r;
+            ubo.extraConstColors[i][1] = mat.extraConstColors[i].g;
+            ubo.extraConstColors[i][2] = mat.extraConstColors[i].b;
+            ubo.extraConstColors[i][3] = mat.extraConstColors[i].a;
+        }
+        ubo.exprRefs[0] = mat.diffuseExprRef;
+        ubo.exprRefs[1] = mat.specularExprRef;
+        ubo.exprRefs[2] = mat.selfIllumExprRef;
+        ubo.exprRefs[3] = mat.combinerExprRef;
+        ubo.combineInfo[0] = numNodes;
+        ubo.combineInfo[1] = static_cast<std::int32_t>(mat.legacySlotMask);
         if (!materialUploaded_ || std::memcmp(&ubo, &lastMaterial_, sizeof(ubo)) != 0) {
             gl_.BindBuffer(GL_UNIFORM_BUFFER, uboMaterial_);
             gl_.BufferSubData(GL_UNIFORM_BUFFER, 0, static_cast<GLsizeiptr>(sizeof(ubo)), &ubo);

@@ -47,8 +47,14 @@ struct alignas(16) MaterialUBO {
     // x = hasDetail, y = hasNormalMap, z = PBR (8 = on, 1/2/4 = ORM channels), w = bareSkinMatte
     std::int32_t matFlags3[4]{};
     float pbrParams[4]{}; // x = roughness, y = metallic, z = normalStrength, w = specularScale
+    // x = op, y = alphaOp, z = flags (1 invertMask, 2 mod2x, 4 mod4x)
+    std::int32_t combineOps[kMaxCombineNodes][4]{};
+    std::int32_t combineArgs[kMaxCombineNodes][4]{}; // x = arg1, y = arg2, z = mask
+    float extraConstColors[kMaxExtraConstColors][4]{};
+    std::int32_t exprRefs[4]{};    // x = diffuse, y = specular, z = selfIllum, w = combiner
+    std::int32_t combineInfo[4]{}; // x = numCombineNodes, y = legacySlotMask
 };
-static_assert(sizeof(MaterialUBO) == 768);
+static_assert(sizeof(MaterialUBO) == 1120);
 
 struct UberUniforms {
     GLint tex2D[kMaxTexStages]{};
