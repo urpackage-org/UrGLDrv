@@ -44,13 +44,16 @@ struct alignas(16) MaterialUBO {
     std::int32_t matFlags0[4]{}; // x = mode, y = blendMode, z = alphaTest, w = useVertexColor
     std::int32_t matFlags1[4]{}; // x = useConstantColor, y = combineOp, z = alphaOp, w = invertMask
     std::int32_t matFlags2[4]{}; // x = mod2X, y = mod4X, z = performLightingOnSpecular, w = modulateSpecular2X
+    std::int32_t matFlags3[4]{}; // x = hasDetail, y = hasNormalMap
 };
-static_assert(sizeof(MaterialUBO) == 816);
+static_assert(sizeof(MaterialUBO) == 752);
 
 struct UberUniforms {
     GLint tex2D[kMaxTexStages]{};
     GLint texCube[kMaxTexStages]{};
     GLint lightmap = -1;
+    GLint detail = -1;
+    GLint normalMap = -1; // inactive (-1) until the shader samples it
 };
 
 class ShaderProgram {

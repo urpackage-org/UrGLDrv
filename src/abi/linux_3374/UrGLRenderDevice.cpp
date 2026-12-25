@@ -10,6 +10,7 @@
 #include <link.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -492,14 +493,37 @@ UBOOL DeviceResourceCached(UUrGLRenderDevice* self, QWORD cacheId) {
     if (!self || !self->Device) return 0;
     return self->Device->backend.ResourceCached(static_cast<std::uint64_t>(cacheId)) ? 1 : 0;
 }
-void DeviceUpdateGamma(UUrGLRenderDevice*, UViewport*) {}
-void DeviceRestoreGamma(UUrGLRenderDevice*) {}
+// Copies the user's Brightness/Contrast/Gamma from UClient; implausible values are ignored.
+void SyncViewportGamma(UViewport* viewport, urgl::UrGLBackend& backend) {
+    const void* client = ReadOffset<void*>(viewport, kUObjectOuterOffset);
+    if (!client) return;
+    const FLOAT brightness = ReadOffset<FLOAT>(client, kUClientBrightnessOffset);
+    const FLOAT contrast = ReadOffset<FLOAT>(client, kUClientContrastOffset);
+    const FLOAT gamma = ReadOffset<FLOAT>(client, kUClientGammaOffset);
+    const auto inRange = [](FLOAT v, FLOAT lo, FLOAT hi) {
+        return std::isfinite(v) && v >= lo && v <= hi;
+    };
+    if (!inRange(brightness, -2.0f, 4.0f) || !inRange(contrast, 0.0f, 4.0f) ||
+        !inRange(gamma, 0.05f, 10.0f)) {
+        return;
+    }
+    backend.SetColorCorrection(brightness, contrast, gamma);
+}
+
+void DeviceUpdateGamma(UUrGLRenderDevice* self, UViewport* viewport) {
+    if (self && viewport) SyncViewportGamma(viewport, StateOf(self).backend);
+}
+void DeviceRestoreGamma(UUrGLRenderDevice* self) {
+    if (self && self->Device) self->Device->backend.SetColorCorrection(0.5f, 0.5f, 1.0f);
+}
 UBOOL DeviceExec(UUrGLRenderDevice*, const TCHAR*, FOutputDevice*) { return 0; }
 
 FRenderInterface* DeviceLock(UUrGLRenderDevice* self, UViewport* viewport, BYTE*, INT* hitSize) {
     if (hitSize) *hitSize = 0;
     DeviceState& s = StateOf(self);
     s.renderInterface.SetCurrentViewport(viewport);
+    // Before BeginFrame(), which decides whether the post-processing pass is needed.
+    if (viewport) SyncViewportGamma(viewport, s.backend);
     if (viewport && s.context) {
         s.window = ViewportWindow(viewport);
         if (s.window && SDL_GL_MakeCurrent(s.window, s.context)) {

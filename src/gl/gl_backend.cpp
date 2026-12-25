@@ -811,22 +811,19 @@ void UrGLBackend::BeginFrame(int w, int h) {
         gl_.BindBufferBase(GL_UNIFORM_BUFFER, 2, uboMaterial_);
 
         // Bind fallback textures and linear-clamp sampler once; draws only touch active units.
-        for (GLuint u = 0; u < 8; ++u) {
+        for (GLuint u = 0; u < kTexUnitCount; ++u) {
             gl_.ActiveTexture(GL_TEXTURE0 + u);
-            gl_.BindTexture(GL_TEXTURE_2D, whiteTex2D_);
+            if (u >= kCubeTexUnitBase && u < kCubeTexUnitBase + kMaxTexStages) {
+                gl_.BindTexture(GL_TEXTURE_CUBE_MAP, blackCubemap_);
+                glState_.boundTexCube[u - kCubeTexUnitBase] = blackCubemap_;
+            } else {
+                gl_.BindTexture(GL_TEXTURE_2D, whiteTex2D_);
+                glState_.boundTex2D[u] = whiteTex2D_;
+            }
             gl_.BindSampler(u, samplers_[4]);
-            glState_.boundTex2D[u] = whiteTex2D_;
             glState_.boundSampler[u] = samplers_[4];
         }
-        for (GLuint i = 0; i < 7; ++i) {
-            const GLuint u = 8 + i;
-            gl_.ActiveTexture(GL_TEXTURE0 + u);
-            gl_.BindTexture(GL_TEXTURE_CUBE_MAP, blackCubemap_);
-            gl_.BindSampler(u, samplers_[4]);
-            glState_.boundTexCube[i] = blackCubemap_;
-            glState_.boundSampler[u] = samplers_[4];
-        }
-        glState_.activeTexUnit = 14;
+        glState_.activeTexUnit = kTexUnitCount - 1;
     }
     SetViewport(0, 0, width_, height_);
 }
@@ -1330,8 +1327,9 @@ GLuint UrGLBackend::UploadCubemap(const TextureUploadDesc& desc) {
 
     if (minMipsAcrossFaces == 0) {
         gl_.BindTexture(GL_TEXTURE_CUBE_MAP, 0);
-        if (glState_.activeTexUnit >= 8 && glState_.activeTexUnit < 15)
-            glState_.boundTexCube[glState_.activeTexUnit - 8] = 0;
+        if (glState_.activeTexUnit >= kCubeTexUnitBase &&
+            glState_.activeTexUnit < kCubeTexUnitBase + kMaxTexStages)
+            glState_.boundTexCube[glState_.activeTexUnit - kCubeTexUnitBase] = 0;
         if (created) {
             ForgetTextureHandle(tex);
             gl_.DeleteTextures(1, &tex);
@@ -1357,8 +1355,9 @@ GLuint UrGLBackend::UploadCubemap(const TextureUploadDesc& desc) {
         gl_.TexParameteriv(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_SWIZZLE_RGBA, swizzle);
     }
     gl_.BindTexture(GL_TEXTURE_CUBE_MAP, 0);
-    if (glState_.activeTexUnit >= 8 && glState_.activeTexUnit < 15)
-        glState_.boundTexCube[glState_.activeTexUnit - 8] = 0;
+    if (glState_.activeTexUnit >= kCubeTexUnitBase &&
+        glState_.activeTexUnit < kCubeTexUnitBase + kMaxTexStages)
+        glState_.boundTexCube[glState_.activeTexUnit - kCubeTexUnitBase] = 0;
 
     texCache_[desc.cacheId] = TextureEntry{
         tex, desc.revision, desc.width, desc.height, true, TexClamp::Clamp, TexClamp::Clamp};
@@ -1866,7 +1865,7 @@ void UrGLBackend::BindTexturesAndUniforms(bool hasColor, bool hasUV1) {
 
         const GLuint sampler = samplers_[static_cast<std::size_t>(std::clamp(samplerIdx, 0, 4))];
         if (isCube) {
-            const std::uint32_t unit = static_cast<std::uint32_t>(8 + i);
+            const std::uint32_t unit = kCubeTexUnitBase + static_cast<std::uint32_t>(i);
             if (glState_.boundTexCube[i] != tex) {
                 setActiveUnit(unit);
                 gl_.BindTexture(GL_TEXTURE_CUBE_MAP, tex);
@@ -1890,19 +1889,43 @@ void UrGLBackend::BindTexturesAndUniforms(bool hasColor, bool hasUV1) {
         }
     }
 
+    // Detail and normal map (2D only); a missing texture leaves the feature switched off.
+    const auto bindExtra = [this, &setActiveUnit](bool wanted, std::uint64_t cacheId,
+                                                  std::uint32_t unit) -> std::int32_t {
+        if (!wanted || !cacheId) return 0;
+        bool isCube = false;
+        int samplerIdx = 4;
+        const GLuint tex = LookupTextureInfo(cacheId, &isCube, &samplerIdx);
+        if (!tex || isCube) return 0;
+        if (glState_.boundTex2D[unit] != tex) {
+            setActiveUnit(unit);
+            gl_.BindTexture(GL_TEXTURE_2D, tex);
+            glState_.boundTex2D[unit] = tex;
+        }
+        const GLuint sampler = samplers_[static_cast<std::size_t>(std::clamp(samplerIdx, 0, 4))];
+        if (glState_.boundSampler[unit] != sampler) {
+            gl_.BindSampler(unit, sampler);
+            glState_.boundSampler[unit] = sampler;
+        }
+        return 1;
+    };
+    const std::int32_t hasDetail = bindExtra(mat.hasDetail, mat.detailCacheId, kDetailTexUnit);
+    const std::int32_t hasNormalMap =
+        bindExtra(mat.hasNormalMap, mat.normalMapCacheId, kNormalMapTexUnit);
+
     // Lightmap on unit 7 (bind only when active).
     const GLuint lmTex = (state_.useStaticLighting && state_.lightmapCacheId)
         ? LookupTextureInfo(state_.lightmapCacheId, nullptr, nullptr)
         : 0;
     if (lmTex != 0) {
-        if (glState_.boundTex2D[7] != lmTex) {
-            setActiveUnit(7);
+        if (glState_.boundTex2D[kLightmapTexUnit] != lmTex) {
+            setActiveUnit(kLightmapTexUnit);
             gl_.BindTexture(GL_TEXTURE_2D, lmTex);
-            glState_.boundTex2D[7] = lmTex;
+            glState_.boundTex2D[kLightmapTexUnit] = lmTex;
         }
-        if (glState_.boundSampler[7] != samplers_[4]) {
-            gl_.BindSampler(7, samplers_[4]);
-            glState_.boundSampler[7] = samplers_[4];
+        if (glState_.boundSampler[kLightmapTexUnit] != samplers_[4]) {
+            gl_.BindSampler(kLightmapTexUnit, samplers_[4]);
+            glState_.boundSampler[kLightmapTexUnit] = samplers_[4];
         }
     }
 
@@ -1985,7 +2008,8 @@ void UrGLBackend::BindTexturesAndUniforms(bool hasColor, bool hasUV1) {
     }
 
     // UBO 2: MaterialBlock
-    bool stageMetaChanged = false;
+    bool stageMetaChanged = lastMaterial_.matFlags3[0] != hasDetail ||
+                            lastMaterial_.matFlags3[1] != hasNormalMap;
     for (std::size_t i = 0; i < kMaxTexStages; ++i) {
         if (lastMaterial_.texValid[i >> 2][i & 3] != resolvedValid[i] ||
             lastMaterial_.texIsCube[i >> 2][i & 3] != resolvedIsCube[i]) {
@@ -2035,6 +2059,8 @@ void UrGLBackend::BindTexturesAndUniforms(bool hasColor, bool hasUV1) {
         ubo.matFlags2[1] = mat.modulate4X ? 1 : 0;
         ubo.matFlags2[2] = mat.performLightingOnSpecular ? 1 : 0;
         ubo.matFlags2[3] = mat.modulateSpecular2X ? 1 : 0;
+        ubo.matFlags3[0] = hasDetail;
+        ubo.matFlags3[1] = hasNormalMap;
         if (!materialUploaded_ || std::memcmp(&ubo, &lastMaterial_, sizeof(ubo)) != 0) {
             gl_.BindBuffer(GL_UNIFORM_BUFFER, uboMaterial_);
             gl_.BufferSubData(GL_UNIFORM_BUFFER, 0, static_cast<GLsizeiptr>(sizeof(ubo)), &ubo);

@@ -325,6 +325,15 @@ constexpr std::size_t kActorLightEffectOffset = 0x51;
 constexpr std::size_t kActorLevelOffset = 0xe8;
 constexpr std::size_t kLevelTimeSecondsOffset = 0x564;
 
+// UViewport is WITHIN(UClient), so its UObject::Outer is the UClient holding the video settings.
+constexpr std::size_t kUObjectOuterOffset = 0x38;
+constexpr std::size_t kUClientBrightnessOffset = 0xc4; // FLOAT
+constexpr std::size_t kUClientContrastOffset = 0xc8;   // FLOAT
+constexpr std::size_t kUClientGammaOffset = 0xcc;      // FLOAT
+
+constexpr std::size_t kUTextureDetailOffset = 0x90;      // UMaterial*
+constexpr std::size_t kUTextureDetailScaleOffset = 0x98; // FLOAT
+
 // UObject / UClass / UMaterial verified v3374 Linux x86_64 RTTI & field offsets.
 constexpr std::size_t kUObjectClassOffset = 0x48;
 constexpr std::size_t kUClassSuperClassOffset = 0x50;

@@ -186,7 +186,15 @@ struct LightDesc {
     float radius = 0.0f;
 };
 
-constexpr std::size_t kMaxTexStages = 7;
+constexpr std::size_t kMaxTexStages = 6;
+
+// Fragment texture units; all fit in the 16 that GL 4.5 guarantees.
+// 2D stages use 0..5 and cubemap stages use kCubeTexUnitBase..13.
+constexpr std::uint32_t kDetailTexUnit = 6;
+constexpr std::uint32_t kLightmapTexUnit = 7;
+constexpr std::uint32_t kCubeTexUnitBase = 8;
+constexpr std::uint32_t kNormalMapTexUnit = 14;
+constexpr std::uint32_t kTexUnitCount = 15;
 
 struct TexStageDesc {
     std::uint64_t texCacheId = 0;
@@ -258,9 +266,15 @@ struct MaterialDesc {
     bool modulate4X = false;
     bool performLightingOnSpecular = false;
     bool modulateSpecular2X = false;
+    // Stock distance-faded Modulate2X detail texture, tiled detailScale times over stage 0 UVs.
     float detailScale = 8.0f;
+    bool hasDetail = false;
+    std::uint64_t detailCacheId = 0;
+    // DetailScale == 1.0 convention: the detail slot holds a normal map (lit from Phase B).
+    bool hasNormalMap = false;
+    std::uint64_t normalMapCacheId = 0;
     // [0] Diffuse/Mat1, [1] Opacity/Mat2, [2] Specular/Mask, [3] SpecMask,
-    // [4] SelfIllum, [5] SelfIllumMask, [6] Detail
+    // [4] SelfIllum, [5] SelfIllumMask
     TexStageDesc stages[kMaxTexStages]{};
 };
 

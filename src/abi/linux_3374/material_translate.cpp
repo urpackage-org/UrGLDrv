@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstring>
 #include <deque>
 #include <utility>
@@ -308,7 +309,8 @@ void ApplyModifierTexState(const ModifierAccum& mod, urgl::TexStageDesc& stage) 
 void ResolveStage(urgl::UrGLBackend& backend, UMaterial* mat, UViewport* viewport,
                   float timeSeconds, const ModifierAccum* outerMod, urgl::TexStageDesc& stage,
                   urgl::Color4f* outConstColor, bool* outHasConstColor, bool* outVertexColor,
-                  urgl::Color4f* outStageTint, int depth = 0) {
+                  urgl::Color4f* outStageTint, int depth = 0,
+                  UMaterial** outTexture = nullptr) {
     if (outHasConstColor) *outHasConstColor = false;
     if (outVertexColor) *outVertexColor = false;
     if (!mat || depth >= kMaxStageDepth) return;
@@ -340,6 +342,7 @@ void ResolveStage(urgl::UrGLBackend& backend, UMaterial* mat, UViewport* viewpor
                                                 &UCubemapClass)))
                                 ? frame
                                 : base;
+        if (outTexture) *outTexture = base; // animation head carries the Detail properties
         if (FBaseTexture* baseTex = BitmapGetRenderInterface(texMat)) {
             const CachedTexRef ref = CacheBaseTexture(backend, baseTex);
             if (ref.valid) {
@@ -367,13 +370,44 @@ void ResolveStage(urgl::UrGLBackend& backend, UMaterial* mat, UViewport* viewpor
     if (IsMat(base, MT_Shader, &UShaderClass)) {
         UMaterial* innerDiff = ReadOffset<UMaterial*>(base, kUShaderDiffuseOffset);
         ResolveStage(backend, innerDiff, viewport, timeSeconds, &stageMod, stage, outConstColor,
-                     outHasConstColor, outVertexColor, outStageTint, depth + 1);
+                     outHasConstColor, outVertexColor, outStageTint, depth + 1, outTexture);
         return;
     }
     if (IsMat(base, MT_Combiner, &UCombinerClass)) {
         UMaterial* innerM1 = ReadOffset<UMaterial*>(base, kUCombinerMaterial1Offset);
         ResolveStage(backend, innerM1, viewport, timeSeconds, &stageMod, stage, outConstColor,
-                     outHasConstColor, outVertexColor, outStageTint, depth + 1);
+                     outHasConstColor, outVertexColor, outStageTint, depth + 1, outTexture);
+    }
+}
+
+// UShader::Detail wins over the diffuse UTexture::Detail. DetailScale == 1.0 marks a normal map.
+void ResolveDetail(urgl::UrGLBackend& backend, UMaterial* shader, UMaterial* diffuseTex,
+                   UViewport* viewport, float timeSeconds, urgl::MaterialDesc& desc) {
+    UMaterial* detailMat = nullptr;
+    FLOAT scale = 0.0f;
+    if (shader) {
+        detailMat = ReadOffset<UMaterial*>(shader, kUShaderDetailOffset);
+        scale = ReadOffset<FLOAT>(shader, kUShaderDetailScaleOffset);
+    }
+    if (!detailMat && (MaterialTypeOf(diffuseTex) & MT_Texture)) {
+        detailMat = ReadOffset<UMaterial*>(diffuseTex, kUTextureDetailOffset);
+        scale = ReadOffset<FLOAT>(diffuseTex, kUTextureDetailScaleOffset);
+    }
+    if (!detailMat || !std::isfinite(scale)) return;
+    const bool isNormalMap = std::fabs(scale - 1.0f) < 0.001f;
+    if (!isNormalMap && scale <= 0.0f) return;
+
+    urgl::TexStageDesc stage{};
+    ResolveStage(backend, detailMat, viewport, timeSeconds, nullptr, stage, nullptr, nullptr,
+                 nullptr, nullptr);
+    if (!stage.isValid || stage.isCubemap) return;
+    if (isNormalMap) {
+        desc.hasNormalMap = true;
+        desc.normalMapCacheId = stage.texCacheId;
+    } else {
+        desc.hasDetail = true;
+        desc.detailCacheId = stage.texCacheId;
+        desc.detailScale = scale;
     }
 }
 
@@ -611,12 +645,12 @@ urgl::MaterialDesc TranslateMaterial(urgl::UrGLBackend& backend, UMaterial* mate
         UMaterial* selfIllumMat = ReadOffset<UMaterial*>(base, kUShaderSelfIlluminationOffset);
         UMaterial* selfIllumMaskMat =
             ReadOffset<UMaterial*>(base, kUShaderSelfIlluminationMaskOffset);
-        UMaterial* detailMat = ReadOffset<UMaterial*>(base, kUShaderDetailOffset);
 
         bool hasConstDiff = false;
         urgl::Color4f constDiff{};
+        UMaterial* diffuseTex = nullptr;
         ResolveStage(backend, diffuseMat, viewport, timeSeconds, &rootMod, desc.stages[0],
-                     &constDiff, &hasConstDiff, nullptr, &desc.colorModTint);
+                     &constDiff, &hasConstDiff, nullptr, &desc.colorModTint, 0, &diffuseTex);
         if (hasConstDiff) {
             desc.useConstantColor = true;
             desc.constantColor = constDiff;
@@ -633,10 +667,8 @@ urgl::MaterialDesc TranslateMaterial(urgl::UrGLBackend& backend, UMaterial* mate
                      nullptr, nullptr, nullptr, nullptr);
         ResolveStage(backend, selfIllumMaskMat, viewport, timeSeconds, &rootMod, desc.stages[5],
                      nullptr, nullptr, nullptr, nullptr);
-        ResolveStage(backend, detailMat, viewport, timeSeconds, nullptr, desc.stages[6], nullptr,
-                     nullptr, nullptr, nullptr);
+        ResolveDetail(backend, base, diffuseTex, viewport, timeSeconds, desc);
 
-        desc.detailScale = ReadOffset<FLOAT>(base, kUShaderDetailScaleOffset);
         const DWORD flags = ReadOffset<DWORD>(base, kUShaderFlagsOffset);
         desc.twoSided = desc.twoSided || ((flags & 0x01u) != 0) || ((flags & 0x20u) != 0);
         desc.wireframe = (flags & 0x02u) != 0;
@@ -694,8 +726,10 @@ urgl::MaterialDesc TranslateMaterial(urgl::UrGLBackend& backend, UMaterial* mate
                ClassIsA(reinterpret_cast<const UObject*>(base), &UTextureClass) ||
                ClassIsA(reinterpret_cast<const UObject*>(base), &UCubemapClass)) {
         desc.mode = urgl::MaterialMode::Simple;
+        UMaterial* diffuseTex = nullptr;
         ResolveStage(backend, base, viewport, timeSeconds, &rootMod, desc.stages[0], nullptr,
-                     nullptr, nullptr, nullptr);
+                     nullptr, nullptr, nullptr, 0, &diffuseTex);
+        ResolveDetail(backend, nullptr, diffuseTex, viewport, timeSeconds, desc);
         if (IsMat(base, MT_Texture, &UTextureClass)) {
             // Verified against Engine.so UTexture::IsTransparent/RequiresSorting and OpenGLDrv.so 0x2e383:
             // offset +0xc8 bit 0 = bMasked, bit 1 = bAlphaTexture, bit 2 = bTwoSided.

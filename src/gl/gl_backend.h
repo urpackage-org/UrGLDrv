@@ -189,9 +189,9 @@ private:
         bool stencilEnabled = false;
         StencilDesc stencil{};
         std::uint32_t activeTexUnit = 0;
-        std::array<GLuint, 8> boundTex2D{};
-        std::array<GLuint, 7> boundTexCube{};
-        std::array<GLuint, 15> boundSampler{};
+        std::array<GLuint, kTexUnitCount> boundTex2D{}; // indexed by unit
+        std::array<GLuint, kMaxTexStages> boundTexCube{}; // indexed by stage
+        std::array<GLuint, kTexUnitCount> boundSampler{};
         bool vaoBound = false;
         std::uint32_t enabledAttribsMask = 0;
         GLuint boundElementArray = 0;

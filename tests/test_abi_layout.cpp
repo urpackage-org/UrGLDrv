@@ -58,7 +58,7 @@ struct FakeGLState {
     int stencilMaskCalls = 0;
     GLuint lastStencilMask = 0;
     GLenum activeTexUnit = GL_TEXTURE0;
-    GLuint lastBoundTex2DUnit[8]{};
+    GLuint lastBoundTex2DUnit[16]{};
     GLuint forcedNextTexId = 0;
     GLuint boundVao = 0;
     GLuint boundArrayBuffer = 0;
@@ -184,7 +184,7 @@ void FakeActiveTexture(GLenum tex) {
 void FakeBindTexture(GLenum target, GLuint tex) {
     ++gFake.bindTextureCalls;
     if (target == GL_TEXTURE_2D && gFake.activeTexUnit >= GL_TEXTURE0 &&
-        gFake.activeTexUnit < GL_TEXTURE0 + 8) {
+        gFake.activeTexUnit < GL_TEXTURE0 + 16) {
         gFake.lastBoundTex2DUnit[gFake.activeTexUnit - GL_TEXTURE0] = tex;
     }
 }
@@ -361,6 +361,98 @@ void* MissingProc(const char*) { return nullptr; }
 void Quiet(const char*) {}
 
 bool Near(float a, float b) { return std::fabs(a - b) < 1e-5f; }
+
+// M1.3 A2 ABI offsets (v3374 Linux x86_64).
+static_assert(kUObjectOuterOffset == 0x38);
+static_assert(kUClientBrightnessOffset == 0xc4);
+static_assert(kUClientContrastOffset == 0xc8);
+static_assert(kUClientGammaOffset == 0xcc);
+static_assert(kUTextureDetailOffset == 0x90);
+static_assert(kUTextureDetailScaleOffset == 0x98);
+
+// MaterialBlock std140 layout: mat4 = 64 bytes, vec4/ivec4 = 16 bytes.
+static_assert(kMaxTexStages == 6);
+static_assert(alignof(MaterialUBO) == 16);
+static_assert(offsetof(MaterialUBO, texMatrix) == 0);
+static_assert(offsetof(MaterialUBO, texConstColor) == 384);
+static_assert(offsetof(MaterialUBO, constantColor) == 480);
+static_assert(offsetof(MaterialUBO, colorModTint) == 496);
+static_assert(offsetof(MaterialUBO, matParams) == 512);
+static_assert(offsetof(MaterialUBO, texCoordSource) == 528);
+static_assert(offsetof(MaterialUBO, texValid) == 560);
+static_assert(offsetof(MaterialUBO, texIsCube) == 592);
+static_assert(offsetof(MaterialUBO, texProjected) == 624);
+static_assert(offsetof(MaterialUBO, texHasConst) == 656);
+static_assert(offsetof(MaterialUBO, matFlags0) == 688);
+static_assert(offsetof(MaterialUBO, matFlags1) == 704);
+static_assert(offsetof(MaterialUBO, matFlags2) == 720);
+static_assert(offsetof(MaterialUBO, matFlags3) == 736);
+static_assert(sizeof(MaterialUBO) == 752);
+
+// Sampler units must not collide and must stay within GL's guaranteed 16.
+static_assert(kDetailTexUnit == kMaxTexStages);
+static_assert(kLightmapTexUnit == kDetailTexUnit + 1);
+static_assert(kCubeTexUnitBase == kLightmapTexUnit + 1);
+static_assert(kNormalMapTexUnit == kCubeTexUnitBase + kMaxTexStages);
+static_assert(kTexUnitCount == kNormalMapTexUnit + 1 && kTexUnitCount <= 16);
+
+// M1.3 A2: detail and normal-map binding and MaterialBlock flags.
+void TestDetailAndNormalMap() {
+    gFake = FakeGLState{};
+    UrGLBackend b(&Quiet);
+    CHECK(b.Init(&FakeProc));
+    b.BeginFrame(8, 8);
+
+    const std::uint8_t pixel[4] = {128, 128, 128, 255};
+    TextureUploadDesc desc{};
+    desc.revision = 1;
+    desc.width = desc.height = desc.numMips = 1;
+    desc.format = TexFormat::RGBA8;
+    desc.mips[0][0] = {pixel, sizeof(pixel), 1, 1};
+    desc.cacheId = 0x11;
+    const GLuint detail = b.UploadTexture2D(desc);
+    desc.cacheId = 0x22;
+    const GLuint normal = b.UploadTexture2D(desc);
+    CHECK(detail != 0 && normal != 0);
+
+    const float verts[9] = {0};
+    StreamLayout layout{};
+    layout.streamCount = 1;
+    layout.streams[0].vbo = b.UploadVertexBuffer(0x33, 1, verts, sizeof(verts));
+    layout.streams[0].stride = 12;
+    layout.streams[0].attribCount = 1;
+    layout.streams[0].attribs[0] = {static_cast<std::uint8_t>(VertexAttribFunc::Position),
+                                    static_cast<std::uint8_t>(VertexAttribType::Float3), 0};
+    b.BindVertexStreams(layout);
+    const auto draw = [&b](const MaterialDesc& m) {
+        b.SetMaterial(m);
+        b.DrawPrimitive(PrimitiveType::TriangleList, 0, 1, 0, 2);
+    };
+
+    MaterialDesc mat{};
+    mat.hasDetail = true;
+    mat.detailCacheId = 0x11;
+    mat.detailScale = 4.0f;
+    draw(mat);
+    CHECK(gFake.lastMaterial.matFlags3[0] == 1 && gFake.lastMaterial.matFlags3[1] == 0);
+    CHECK(Near(gFake.lastMaterial.matParams[1], 4.0f));
+    CHECK(gFake.lastBoundTex2DUnit[kDetailTexUnit] == detail);
+
+    mat = MaterialDesc{};
+    mat.hasNormalMap = true;
+    mat.normalMapCacheId = 0x22;
+    draw(mat);
+    CHECK(gFake.lastMaterial.matFlags3[0] == 0 && gFake.lastMaterial.matFlags3[1] == 1);
+    CHECK(gFake.lastBoundTex2DUnit[kNormalMapTexUnit] == normal);
+
+    // A texture that is not cached leaves the feature off.
+    mat = MaterialDesc{};
+    mat.hasDetail = true;
+    mat.detailCacheId = 0x99;
+    draw(mat);
+    CHECK(gFake.lastMaterial.matFlags3[0] == 0 && gFake.lastMaterial.matFlags3[1] == 0);
+    b.Shutdown();
+}
 
 // M1.3 A1: scene FBO, MSAA, color correction and bloom.
 void TestPostProcess() {
@@ -995,6 +1087,7 @@ int main() {
     CHECK(gFake.deleteSamplersCalls == shDelSamp + 5);
 
     TestPostProcess();
+    TestDetailAndNormalMap();
 
     if (failures) return 1;
     std::printf("all checks passed\n");

@@ -9,9 +9,11 @@ namespace urgl {
 namespace {
 
 // Texture unit layout (fits within GL 4.5 Core guaranteed 16 units per stage):
-//   0..6  : uTex2D[0..6]
+//   0..5  : uTex2D[0..5]
+//   6     : uDetailTex
 //   7     : uLightmap
-//   8..14 : uTexCube[0..6]
+//   8..13 : uTexCube[0..5]
+//   14    : uNormalMapTex
 // Uniform block bindings:
 //   0     : ViewFogBlock
 //   1     : ObjectLightBlock
@@ -55,8 +57,8 @@ layout(std140, binding = 1) uniform ObjectLightBlock {
 };
 
 layout(std140, binding = 2) uniform MaterialBlock {
-    mat4 uTexMatrix[7];
-    vec4 uTexConstColor[7];
+    mat4 uTexMatrix[6];
+    vec4 uTexConstColor[6];
     vec4 uConstantColor;
     vec4 uColorModTint;
     vec4 uMatParams;
@@ -68,6 +70,7 @@ layout(std140, binding = 2) uniform MaterialBlock {
     ivec4 uMatFlags0;
     ivec4 uMatFlags1;
     ivec4 uMatFlags2;
+    ivec4 uMatFlags3;
 };
 
 out vec3 vWorldPos;
@@ -76,7 +79,7 @@ out vec4 vColor;
 out vec2 vLightUV;
 out vec2 vBaseUV;
 out float vFogDepth;
-out vec4 vStageUV[7];
+out vec4 vStageUV[6];
 
 int getPackedInt(ivec4 v0, ivec4 v1, int idx) {
     if (idx == 0) return v0.x;
@@ -119,7 +122,7 @@ void main() {
     vec3 worldViewDir = safeNormalize(worldPos.xyz - uCamWorldPos.xyz, vec3(0.0, 0.0, 1.0));
     vec3 worldRefl = reflect(worldViewDir, worldNormal);
 
-    for (int i = 0; i < 7; ++i) {
+    for (int i = 0; i < 6; ++i) {
         int src = getPackedInt(uTexCoordSource[0], uTexCoordSource[1], i);
         int isCube = getPackedInt(uTexIsCube[0], uTexIsCube[1], i);
         vec4 coord;
@@ -170,11 +173,13 @@ in vec4 vColor;
 in vec2 vLightUV;
 in vec2 vBaseUV;
 in float vFogDepth;
-in vec4 vStageUV[7];
+in vec4 vStageUV[6];
 
-uniform sampler2D uTex2D[7];
-uniform samplerCube uTexCube[7];
+uniform sampler2D uTex2D[6];
+uniform samplerCube uTexCube[6];
 uniform sampler2D uLightmap;
+uniform sampler2D uDetailTex;
+uniform sampler2D uNormalMapTex; // bound now, sampled from Phase B
 
 layout(std140, binding = 0) uniform ViewFogBlock {
     mat4 uView;
@@ -199,8 +204,8 @@ layout(std140, binding = 1) uniform ObjectLightBlock {
 };
 
 layout(std140, binding = 2) uniform MaterialBlock {
-    mat4 uTexMatrix[7];
-    vec4 uTexConstColor[7];
+    mat4 uTexMatrix[6];
+    vec4 uTexConstColor[6];
     vec4 uConstantColor;
     vec4 uColorModTint;
     vec4 uMatParams;
@@ -212,6 +217,7 @@ layout(std140, binding = 2) uniform MaterialBlock {
     ivec4 uMatFlags0;
     ivec4 uMatFlags1;
     ivec4 uMatFlags2;
+    ivec4 uMatFlags3; // x = hasDetail, y = hasNormalMap
 };
 
 out vec4 fragColor;
@@ -251,6 +257,20 @@ vec4 sampleStageLiteral(sampler2D s2d, samplerCube scube, int valid, int hasCons
     sampleStageLiteral(uTex2D[idx], uTexCube[idx], STAGE_VALID(idx), STAGE_HAS_CONST(idx), \
                        uTexConstColor[idx], STAGE_IS_CUBE(idx), STAGE_PROJECTED(idx), \
                        vStageUV[idx], (scale))
+
+// Stock Modulate2X detail texture, fading out by 380 units of view depth.
+vec3 applyDetail(vec3 rgb) {
+    if (uMatFlags3.x == 0) return rgb;
+    vec4 coord = vStageUV[0];
+    vec2 uv = coord.xy;
+    if (STAGE_PROJECTED(0) != 0) {
+        if (abs(coord.w) > 1e-6) uv = coord.xy / coord.w;
+        else if (abs(coord.z) > 1e-6) uv = coord.xy / coord.z;
+    }
+    vec3 detail = texture(uDetailTex, uv * uMatParams.y).rgb;
+    float fade = clamp(1.0 - vFogDepth / 380.0, 0.0, 1.0);
+    return rgb * mix(vec3(1.0), detail * 2.0, fade);
+}
 
 vec3 computeLighting() {
     int mode = uMatFlags0.x;
@@ -321,7 +341,6 @@ void main() {
     int performLightingOnSpecular = uMatFlags2.z;
     int modulateSpecular2X = uMatFlags2.w;
     float alphaRef = uMatParams.x;
-    float detailScale = uMatParams.y;
     int fogEnabled = uViewFlags.y;
     float fogStart = uFogParams.x;
     float fogEnd = uFogParams.y;
@@ -333,7 +352,7 @@ void main() {
     if (mode == 0) {
         vec4 base = (useConstantColor != 0) ? uConstantColor : SAMPLE_STAGE(0, 1.0);
         float alpha = (STAGE_VALID(1) != 0 || STAGE_HAS_CONST(1) != 0) ? SAMPLE_STAGE(1, 1.0).a : base.a;
-        outColor = vec4(base.rgb * lighting, alpha * vertAlpha);
+        outColor = vec4(applyDetail(base.rgb) * lighting, alpha * vertAlpha);
     } else if (mode == 1) {
         vec4 diff = (useConstantColor != 0) ? uConstantColor : SAMPLE_STAGE(0, 1.0);
         float opac = (STAGE_VALID(1) != 0 || STAGE_HAS_CONST(1) != 0) ? SAMPLE_STAGE(1, 1.0).a : diff.a;
@@ -343,11 +362,7 @@ void main() {
         float selfIllumMask = (STAGE_VALID(4) != 0 || STAGE_HAS_CONST(4) != 0)
             ? ((STAGE_VALID(5) != 0 || STAGE_HAS_CONST(5) != 0) ? SAMPLE_STAGE(5, 1.0).a : 1.0)
             : 0.0;
-        vec3 base = diff.rgb;
-        if (STAGE_VALID(6) != 0) {
-            vec3 detail = SAMPLE_STAGE(6, detailScale).rgb;
-            base *= clamp(detail * 2.0, 0.0, 2.0);
-        }
+        vec3 base = applyDetail(diff.rgb);
         vec3 specTerm = spec * specMask
             * ((modulateSpecular2X != 0) ? 2.0 : 1.0)
             * ((performLightingOnSpecular != 0) ? lighting : vec3(1.0));
@@ -529,6 +544,8 @@ void ShaderProgram::CacheUniforms(const GLApi& gl) {
         uniforms_.texCube[i] = loc(name);
     }
     uniforms_.lightmap = loc("uLightmap");
+    uniforms_.detail = loc("uDetailTex");
+    uniforms_.normalMap = loc("uNormalMapTex");
 }
 
 GLuint ShaderProgram::BuildProgram(const GLApi& gl, const char* vsSource, const char* fsSource,
@@ -601,9 +618,14 @@ bool ShaderProgram::Init(const GLApi& gl, LogFn log) {
     for (std::size_t i = 0; i < kMaxTexStages; ++i) {
         if (uniforms_.tex2D[i] >= 0) gl.Uniform1i(uniforms_.tex2D[i], static_cast<GLint>(i));
         if (uniforms_.texCube[i] >= 0)
-            gl.Uniform1i(uniforms_.texCube[i], static_cast<GLint>(8 + i));
+            gl.Uniform1i(uniforms_.texCube[i], static_cast<GLint>(kCubeTexUnitBase + i));
     }
-    if (uniforms_.lightmap >= 0) gl.Uniform1i(uniforms_.lightmap, 7);
+    if (uniforms_.lightmap >= 0)
+        gl.Uniform1i(uniforms_.lightmap, static_cast<GLint>(kLightmapTexUnit));
+    if (uniforms_.detail >= 0)
+        gl.Uniform1i(uniforms_.detail, static_cast<GLint>(kDetailTexUnit));
+    if (uniforms_.normalMap >= 0)
+        gl.Uniform1i(uniforms_.normalMap, static_cast<GLint>(kNormalMapTexUnit));
     gl.UseProgram(0);
     return true;
 }
