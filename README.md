@@ -212,3 +212,5 @@ UrGLDrv splits its OpenGL 4.5 Core backend (`src/gl/`) from thin platform/versio
 UrGLDrv is licensed under the **Mozilla Public License 2.0 (MPL-2.0)** — see [LICENSE](LICENSE) for full terms. You can freely bundle compiled UrGLDrv binaries with UT2004 or mod packs, while modifications to UrGLDrv's source files remain open-source.
 
 Part of the [urPackage](https://urpackage.net) project.
+
+<!-- temporary CI smoke test -->
