@@ -22,7 +22,12 @@ struct Image {
     std::vector<std::uint8_t> bgra;
 };
 
+#if defined(_WIN32) && !defined(_WIN64)
+// Keep 32-bit process address space safe from 8K RGBA+mip allocations (~341 MB each).
+constexpr int kMaxSidecarDimension = 4096;
+#else
 constexpr int kMaxSidecarDimension = 8192;
+#endif
 
 // Uncompressed or RLE TGA: 24-bit, 32-bit or 8-bit grayscale.
 bool DecodeTGA(const std::uint8_t* data, std::size_t size, Image& out);

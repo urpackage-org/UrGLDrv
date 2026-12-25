@@ -446,6 +446,7 @@ vec3 computeLighting() {
     return lighting;
 }
 
+)GLSL" R"GLSL(
 // --- Modern path: only reached with a normal map or PBR data --------------------------
 
 vec2 diffuseUV() {
@@ -549,6 +550,7 @@ vec3 computePbrLighting(vec3 n, vec3 albedo, float roughness, float metallic,
     return lighting;
 }
 
+)GLSL" R"GLSL(
 void main() {
     int mode = uMatFlags0.x;
     int blendMode = uMatFlags0.y;

@@ -105,6 +105,17 @@ src/
   - `LockDynBuffer` return value and `componentSize` meaning.
   - `FColor` by-value passing; `GPackageUrGLDrv` as array rather than pointer.
 
-### `UViewport` Window Handle
+## Windows x86 Retail v3369 (`win32_3369`)
+
+Layouts and slot numbers are in `include/ue2_abi_3369_win32.h`. Not yet compiled or run.
+
+- `Core.dll` / `Engine.dll` exports are resolved with `GetProcAddress`; no `.lib` files. The class is registered from `DllMain`.
+- `FExec::Exec` receives `this = device + 0x2c`.
+- `FRenderInterface` has 31 slots; `FTexture` has 18 (no `IsValidMip`).
+- `ResizeViewport` flags are `(Fullscreen ? 0x01 : 0) | 0x80`, read from `OpenGLDrv.dll` bytes.
+- `EnableLighting` takes `FSphere` by value (assumed from `ret 0x24` in `OpenGLDrv.dll`; confirm in a disassembler).
+- The driver switches the display mode itself for fullscreen.
+
+### `UViewport` Window Handle (Linux)
 - `UViewport` vtable slot at `+0x140` returns `void*` (`SDL_Window*` on Linux SDL3).
 - `Present(Viewport)` calls `SDL_GL_SwapWindow((SDL_Window*)Viewport->GetWindow())`.

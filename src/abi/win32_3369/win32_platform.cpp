@@ -1,0 +1,252 @@
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+
+#include <cstdint>
+
+#include "win32_platform.h"
+
+namespace urgl_win32 {
+
+namespace {
+
+// WGL_ARB_pixel_format / WGL_ARB_create_context tokens.
+constexpr int kDrawToWindow = 0x2001, kAcceleration = 0x2003, kSupportOpenGL = 0x2010,
+              kDoubleBuffer = 0x2011, kPixelType = 0x2013, kColorBits = 0x2014,
+              kAlphaBits = 0x201B, kDepthBits = 0x2022, kStencilBits = 0x2023,
+              kFullAcceleration = 0x2027, kTypeRgba = 0x202B;
+constexpr int kMajorVersion = 0x2091, kMinorVersion = 0x2092, kProfileMask = 0x9126,
+              kCoreProfileBit = 0x1;
+
+using ChoosePixelFormatFn = BOOL(WINAPI*)(HDC, const int*, const FLOAT*, UINT, int*, UINT*);
+using CreateContextFn = HGLRC(WINAPI*)(HDC, HGLRC, const int*);
+using SwapIntervalFn = BOOL(WINAPI*)(int);
+
+struct WglExtensions {
+    ChoosePixelFormatFn choosePixelFormat = nullptr;
+    CreateContextFn createContext = nullptr;
+    SwapIntervalFn swapInterval = nullptr;
+};
+
+WglExtensions gWgl;
+bool gModeChanged = false;
+
+bool ValidProc(PROC proc) {
+    const auto value = reinterpret_cast<std::intptr_t>(proc);
+    return value < -1 || value > 3; // failures are 0, 1, 2, 3 or -1
+}
+
+template <typename T>
+T WglProc(const char* name) {
+    const PROC proc = wglGetProcAddress(name);
+    return ValidProc(proc) ? reinterpret_cast<T>(proc) : nullptr;
+}
+
+PIXELFORMATDESCRIPTOR LegacyFormat() {
+    PIXELFORMATDESCRIPTOR pfd{};
+    pfd.nSize = sizeof(pfd);
+    pfd.nVersion = 1;
+    pfd.dwFlags = PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER;
+    pfd.iPixelType = PFD_TYPE_RGBA;
+    pfd.cColorBits = 32;
+    pfd.cAlphaBits = 8;
+    pfd.cDepthBits = 24;
+    pfd.cStencilBits = 8;
+    return pfd;
+}
+
+// The ARB entry points only resolve with a context current, so use a throwaway window.
+bool LoadWglExtensions() {
+    if (gWgl.createContext) return true;
+    const HINSTANCE instance = GetModuleHandleW(nullptr);
+    WNDCLASSW wc{};
+    wc.style = CS_OWNDC;
+    wc.lpfnWndProc = DefWindowProcW;
+    wc.hInstance = instance;
+    wc.lpszClassName = L"UrGLDrvBootstrap";
+    if (!RegisterClassW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return false;
+
+    const HWND window = CreateWindowExW(0, wc.lpszClassName, L"", WS_OVERLAPPEDWINDOW, 0, 0, 1, 1,
+                                        nullptr, nullptr, instance, nullptr);
+    if (window) {
+        if (const HDC dc = GetDC(window)) {
+            const PIXELFORMATDESCRIPTOR pfd = LegacyFormat();
+            const int format = ChoosePixelFormat(dc, &pfd);
+            if (format && SetPixelFormat(dc, format, &pfd)) {
+                if (const HGLRC context = wglCreateContext(dc)) {
+                    if (wglMakeCurrent(dc, context)) {
+                        gWgl.choosePixelFormat =
+                            WglProc<ChoosePixelFormatFn>("wglChoosePixelFormatARB");
+                        gWgl.createContext =
+                            WglProc<CreateContextFn>("wglCreateContextAttribsARB");
+                        gWgl.swapInterval = WglProc<SwapIntervalFn>("wglSwapIntervalEXT");
+                        wglMakeCurrent(nullptr, nullptr);
+                    }
+                    wglDeleteContext(context);
+                }
+            }
+            ReleaseDC(window, dc);
+        }
+        DestroyWindow(window);
+    }
+    UnregisterClassW(wc.lpszClassName, instance);
+    return gWgl.createContext != nullptr;
+}
+
+// A window's pixel format can only ever be set once.
+bool EnsurePixelFormat(HDC dc) {
+    if (GetPixelFormat(dc) != 0) return true;
+    int format = 0;
+    if (gWgl.choosePixelFormat) {
+        const int attribs[] = {
+            kDrawToWindow, 1,  kSupportOpenGL, 1,         kDoubleBuffer, 1,
+            kAcceleration, kFullAcceleration,  kPixelType, kTypeRgba,
+            kColorBits,    24, kAlphaBits,     8,         kDepthBits,    24,
+            kStencilBits,  8,  0,
+        };
+        UINT count = 0;
+        if (!gWgl.choosePixelFormat(dc, attribs, nullptr, 1, &format, &count) || !count) {
+            format = 0;
+        }
+    }
+    PIXELFORMATDESCRIPTOR pfd = LegacyFormat();
+    if (!format) format = ChoosePixelFormat(dc, &pfd);
+    if (!format) return false;
+    DescribePixelFormat(dc, format, sizeof(pfd), &pfd);
+    return SetPixelFormat(dc, format, &pfd) != FALSE;
+}
+
+} // namespace
+
+void* FindExport(const wchar_t* module, const char* name) {
+    const HMODULE handle = GetModuleHandleW(module);
+    return handle ? reinterpret_cast<void*>(GetProcAddress(handle, name)) : nullptr;
+}
+
+void DebugOut(const char* message) {
+    OutputDebugStringA(message);
+    OutputDebugStringA("\n");
+}
+
+void* GetGLProc(const char* name) {
+    const PROC proc = wglGetProcAddress(name);
+    if (ValidProc(proc)) return reinterpret_cast<void*>(proc);
+    return FindExport(L"opengl32.dll", name);
+}
+
+bool SetFullscreenMode(int width, int height) {
+    if (width <= 0 || height <= 0) return false;
+    DEVMODEW mode{};
+    mode.dmSize = sizeof(mode);
+    mode.dmPelsWidth = static_cast<DWORD>(width);
+    mode.dmPelsHeight = static_cast<DWORD>(height);
+    mode.dmBitsPerPel = 32;
+    mode.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL;
+    if (ChangeDisplaySettingsW(&mode, CDS_FULLSCREEN) != DISP_CHANGE_SUCCESSFUL) return false;
+    gModeChanged = true;
+    return true;
+}
+
+void RestoreDisplayMode() {
+    if (!gModeChanged) return;
+    ChangeDisplaySettingsW(nullptr, 0);
+    gModeChanged = false;
+}
+
+void DesktopSize(int* width, int* height) {
+    *width = GetSystemMetrics(SM_CXSCREEN);
+    *height = GetSystemMetrics(SM_CYSCREEN);
+}
+
+bool WglContext::Create(void* hwnd, LogFn log) {
+    Destroy();
+    if (!LoadWglExtensions()) {
+        log("UrGLDrv: wglCreateContextAttribsARB is not available");
+        return false;
+    }
+    const HWND window = static_cast<HWND>(hwnd);
+    const HDC dc = GetDC(window);
+    if (!dc) {
+        log("UrGLDrv: GetDC failed");
+        return false;
+    }
+    window_ = window;
+    dc_ = dc;
+    if (!EnsurePixelFormat(dc)) {
+        log("UrGLDrv: no usable pixel format");
+        Destroy();
+        return false;
+    }
+    const int attribs[] = {
+        kMajorVersion, 4, kMinorVersion, 5, kProfileMask, kCoreProfileBit, 0,
+    };
+    context_ = gWgl.createContext(dc, nullptr, attribs);
+    if (!context_ || !wglMakeCurrent(dc, static_cast<HGLRC>(context_))) {
+        log("UrGLDrv: cannot create an OpenGL 4.5 Core context");
+        Destroy();
+        return false;
+    }
+    return true;
+}
+
+bool WglContext::MakeCurrent(void* hwnd) {
+    if (!context_ || hwnd != window_ || !IsWindow(static_cast<HWND>(hwnd))) return false;
+    const HDC dc = static_cast<HDC>(dc_);
+    // A recycled HWND value belongs to a new window without a pixel format.
+    if (GetPixelFormat(dc) == 0) return false;
+    if (wglGetCurrentContext() == context_ && wglGetCurrentDC() == dc) return true;
+    return wglMakeCurrent(dc, static_cast<HGLRC>(context_)) != FALSE;
+}
+
+bool WglContext::Rebind(void* hwnd) {
+    if (!context_) return false;
+    const HWND window = static_cast<HWND>(hwnd);
+    const HDC dc = GetDC(window);
+    if (!dc) return false;
+    if (!EnsurePixelFormat(dc) || !wglMakeCurrent(dc, static_cast<HGLRC>(context_))) {
+        ReleaseDC(window, dc);
+        return false;
+    }
+    ReleaseWindow();
+    window_ = window;
+    dc_ = dc;
+    return true;
+}
+
+void WglContext::ReleaseWindow() {
+    if (window_ && dc_) ReleaseDC(static_cast<HWND>(window_), static_cast<HDC>(dc_));
+    window_ = nullptr;
+    dc_ = nullptr;
+}
+
+void WglContext::Destroy() {
+    if (context_) {
+        if (wglGetCurrentContext() == context_) wglMakeCurrent(nullptr, nullptr);
+        wglDeleteContext(static_cast<HGLRC>(context_));
+        context_ = nullptr;
+    }
+    ReleaseWindow();
+}
+
+void WglContext::SetSwapInterval(int interval) {
+    if (gWgl.swapInterval) gWgl.swapInterval(interval);
+}
+
+void WglContext::Swap() {
+    if (dc_) SwapBuffers(static_cast<HDC>(dc_));
+}
+
+} // namespace urgl_win32
+
+BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID) {
+    if (reason == DLL_PROCESS_ATTACH) {
+        DisableThreadLibraryCalls(instance);
+        // Core and Engine are already loaded; the class must exist before LoadLibrary returns.
+        UrGLDrvProcessAttach();
+    }
+    return TRUE;
+}

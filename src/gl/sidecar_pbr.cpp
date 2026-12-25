@@ -11,6 +11,16 @@
 #include <system_error>
 #include <utility>
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 namespace urgl {
 
 namespace fs = std::filesystem;
@@ -427,8 +437,15 @@ void SidecarStore::Configure(fs::path root, std::vector<fs::path> iniFiles) {
 
 void SidecarStore::ConfigureFromEnvironment() {
     std::error_code ec;
+#ifdef _WIN32
+    fs::path exeDir;
+    wchar_t exePath[MAX_PATH];
+    const DWORD length = GetModuleFileNameW(nullptr, exePath, MAX_PATH);
+    if (length > 0 && length < MAX_PATH) exeDir = fs::path(exePath).parent_path();
+#else
     fs::path exeDir = fs::read_symlink("/proc/self/exe", ec).parent_path();
     if (ec) exeDir.clear();
+#endif
 
     fs::path root;
     if (const char* env = std::getenv("URGL_SIDECAR_DIR"); env && *env) {
@@ -451,20 +468,34 @@ void SidecarStore::Load() {
     if (!configured_) ConfigureFromEnvironment();
     loaded_ = true;
 
-    const auto isMap = [](const fs::path& p) {
-        const std::string ext = Lower(p.extension().string());
+    const auto safeStr = [](const fs::path& p, std::string& out) -> bool {
+        try {
+            out = p.string();
+            return true;
+        } catch (...) {
+            return false;
+        }
+    };
+    const auto isMap = [&](const fs::path& p) {
+        std::string raw;
+        if (!safeStr(p.extension(), raw)) return false;
+        const std::string ext = Lower(raw);
         return ext == ".dds" || ext == ".tga";
     };
     std::error_code ec;
     for (fs::directory_iterator it(root_, ec), end; !ec && it != end; it.increment(ec)) {
         std::error_code entryEc;
-        const std::string name = Lower(it->path().filename().string());
+        std::string rawName;
+        if (!safeStr(it->path().filename(), rawName)) continue;
+        const std::string name = Lower(rawName);
         if (it->is_directory(entryEc)) {
             std::error_code subEc;
             for (fs::directory_iterator sub(it->path(), subEc); !subEc && sub != end;
                  sub.increment(subEc)) {
                 if (!isMap(sub->path())) continue;
-                files_.emplace(name + "/" + Lower(sub->path().filename().string()), sub->path());
+                std::string rawSub;
+                if (!safeStr(sub->path().filename(), rawSub)) continue;
+                files_.emplace(name + "/" + Lower(rawSub), sub->path());
             }
         } else if (isMap(it->path())) {
             files_.emplace(name, it->path());

@@ -336,6 +336,8 @@ constexpr std::size_t kUClientGammaOffset = 0xcc;      // FLOAT
 
 constexpr std::size_t kUTextureDetailOffset = 0x90;      // UMaterial*
 constexpr std::size_t kUTextureDetailScaleOffset = 0x98; // FLOAT
+// Verified against Engine.so UTexture::IsTransparent/RequiresSorting and OpenGLDrv.so 0x2e383.
+constexpr std::size_t kUTextureFlagsOffset = 0xc8; // bit 0 bMasked, 1 bAlphaTexture, 2 bTwoSided
 
 // UObject / UClass / UMaterial verified v3374 Linux x86_64 RTTI & field offsets.
 constexpr std::size_t kUObjectClassOffset = 0x48;
@@ -456,6 +458,8 @@ inline FLOAT ViewportTimeSeconds(const UViewport* vp) {
     if (!level) return 0.0f;
     return ReadOffset<FLOAT>(level, kLevelTimeSecondsOffset);
 }
+
+inline bool TextureMipValid(FTexture* tex, INT mip) { return tex->IsValidMip(mip) != 0; }
 
 inline void MaterialPreSet(UMaterial* mat, FLOAT timeSeconds) {
     if (!mat) return;

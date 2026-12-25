@@ -11,6 +11,7 @@
 #include <utility>
 #include <vector>
 
+#if !defined(_WIN32) // on Win32 these names come from the ABI header
 extern "C" {
 extern UClass UModifierClass __asm__("_ZN9UModifier18PrivateStaticClassE");
 extern UClass UTexModifierClass __asm__("_ZN12UTexModifier18PrivateStaticClassE");
@@ -30,6 +31,7 @@ extern UClass UProjectorMaterialClass __asm__("_ZN18UProjectorMaterial18PrivateS
 // Core.so: static TArray<FNameEntry*> FName::Names
 extern FArray FNameNames __asm__("_ZN5FName5NamesE");
 }
+#endif
 
 namespace urgl_linux {
 
@@ -135,7 +137,7 @@ int CollectFaceMips(FTexture* tex, std::size_t faceIdx, bool useRaw, ETextureFor
 
     int outMip = 0;
     for (INT m = firstMip; m < numMips && outMip < static_cast<int>(urgl::kMaxTexMips); ++m) {
-        if (!tex->IsValidMip(m)) {
+        if (!TextureMipValid(tex, m)) {
             if (outMip == 0) continue;
             break;
         }
@@ -165,11 +167,16 @@ int CollectFaceMips(FTexture* tex, std::size_t faceIdx, bool useRaw, ETextureFor
             toUnload.push_back({tex, m});
             desc.mips[faceIdx][outMip] = {raw, sz, mw, mh};
         } else {
+            // Pad tiny mips to at least 4x4 in case the engine decodes whole DXT blocks.
+            const int allocW = mw < 4 ? 4 : mw;
+            const int allocH = mh < 4 ? 4 : mh;
             const std::size_t sz =
-                static_cast<std::size_t>(mw) * static_cast<std::size_t>(mh) * 4u;
+                static_cast<std::size_t>(allocW) * static_cast<std::size_t>(allocH) * 4u;
             std::vector<std::uint8_t>& buf = tempBufs.emplace_back(sz);
             tex->GetTextureData(m, buf.data(), mw * 4, TEXF_RGBA8, 0);
-            desc.mips[faceIdx][outMip] = {buf.data(), buf.size(), mw, mh};
+            desc.mips[faceIdx][outMip] = {buf.data(),
+                                          static_cast<std::size_t>(mw) * static_cast<std::size_t>(mh) * 4u,
+                                          mw, mh};
         }
         ++outMip;
     }
@@ -410,7 +417,7 @@ bool SampleLooksLikeNormalMap(FTexture* tex) {
     // First valid mip of at most 16x16, otherwise the smallest valid one.
     INT pick = -1;
     for (INT m = std::max(0, tex->GetFirstMip()); m < numMips && m < 31; ++m) {
-        if (!tex->IsValidMip(m)) continue;
+        if (!TextureMipValid(tex, m)) continue;
         pick = m;
         if ((width >> m) <= 16 && (height >> m) <= 16) break;
     }
@@ -1244,9 +1251,8 @@ urgl::MaterialDesc TranslateMaterial(urgl::UrGLBackend& backend, urgl::SidecarSt
                      nullptr, nullptr, nullptr, 0, &diffuse);
         ResolveDetail(backend, nullptr, diffuse.head, viewport, timeSeconds, desc);
         if (IsMat(base, MT_Texture, &UTextureClass)) {
-            // Verified against Engine.so UTexture::IsTransparent/RequiresSorting and OpenGLDrv.so 0x2e383:
-            // offset +0xc8 bit 0 = bMasked, bit 1 = bAlphaTexture, bit 2 = bTwoSided.
-            const DWORD texFlags = ReadOffset<DWORD>(base, 0xc8);
+            // bit 0 = bMasked, bit 1 = bAlphaTexture, bit 2 = bTwoSided.
+            const DWORD texFlags = ReadOffset<DWORD>(base, kUTextureFlagsOffset);
             if (texFlags & 0x01u) {
                 desc.alphaTest = true;
                 desc.alphaRef = 127;
