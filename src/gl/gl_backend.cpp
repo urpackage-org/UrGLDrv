@@ -570,6 +570,7 @@ bool UrGLBackend::CreateSceneTargets(int samples, bool hdr) {
         GLuint fbo = 0;
         gl_.GenFramebuffers(1, &fbo);
         gl_.BindFramebuffer(GL_FRAMEBUFFER, fbo);
+        glState_.fboValid = false;
         gl_.FramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
         return fbo;
     };
@@ -584,6 +585,7 @@ bool UrGLBackend::CreateSceneTargets(int samples, bool hdr) {
         scene_.colorRbo = makeRbo(colorFormat);
         gl_.GenFramebuffers(1, &scene_.fbo);
         gl_.BindFramebuffer(GL_FRAMEBUFFER, scene_.fbo);
+        glState_.fboValid = false;
         gl_.FramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER,
                                     scene_.colorRbo);
     } else {
@@ -618,6 +620,7 @@ bool UrGLBackend::CreateSceneTargets(int samples, bool hdr) {
         }
     }
     gl_.BindFramebuffer(GL_FRAMEBUFFER, 0);
+    glState_.fboValid = false;
 
     if (!ok) {
         Log("UrGLDrv: scene buffer incomplete (%dx%d, %d samples, hdr %d)", width_, height_,
@@ -660,7 +663,10 @@ void UrGLBackend::PrepareSceneTargets() {
 void UrGLBackend::DestroySceneTargets() {
     // Handles are only ever non-zero while a context is live (Init() drops stale ones).
     const auto delFbo = [this](GLuint& h) {
-        if (h) gl_.DeleteFramebuffers(1, &h);
+        if (h) {
+            gl_.DeleteFramebuffers(1, &h);
+            glState_.fboValid = false;
+        }
         h = 0;
     };
     const auto delRbo = [this](GLuint& h) {
@@ -750,11 +756,15 @@ void UrGLBackend::CompositeScene(GLuint dstFbo) {
     glState_.vaoBound = true; // vao_ keeps its own attribute and element bindings
     glState_.programBound = false;
     glState_.valid = false;
+    glState_.fboValid = false; // the blit and passes above bound framebuffers directly
     gl_.Enable(GL_SCISSOR_TEST);
 }
 
 void UrGLBackend::DestroyCopyTarget() {
-    if (ready_ && copyFbo_) gl_.DeleteFramebuffers(1, &copyFbo_);
+    if (ready_ && copyFbo_) {
+        gl_.DeleteFramebuffers(1, &copyFbo_);
+        glState_.fboValid = false;
+    }
     if (ready_ && copyRbo_) gl_.DeleteRenderbuffers(1, &copyRbo_);
     copyFbo_ = copyRbo_ = 0;
     presented_ = false;
@@ -773,7 +783,10 @@ void UrGLBackend::ForgetTextureHandle(GLuint handle) {
 void UrGLBackend::DestroyRenderTarget(RenderTargetEntry& rt) {
     if (rt.colorTex) ForgetTextureHandle(rt.colorTex);
     if (ready_) {
-        if (rt.fbo) gl_.DeleteFramebuffers(1, &rt.fbo);
+        if (rt.fbo) {
+            gl_.DeleteFramebuffers(1, &rt.fbo);
+            glState_.fboValid = false;
+        }
         if (rt.colorTex) gl_.DeleteTextures(1, &rt.colorTex);
         if (rt.depthStencilRbo) gl_.DeleteRenderbuffers(1, &rt.depthStencilRbo);
     }
@@ -822,6 +835,7 @@ void UrGLBackend::Resize(int w, int h) {
     gl_.FramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, copyRbo_);
     const bool complete = gl_.CheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
     gl_.BindFramebuffer(GL_FRAMEBUFFER, 0);
+    glState_.fboValid = false;
     if (!complete) {
         Log("UrGLDrv: screenshot copy buffer incomplete (%dx%d)", w, h);
         DestroyCopyTarget();
@@ -864,6 +878,7 @@ void UrGLBackend::BeginFrame(int w, int h) {
 
         PrepareSceneTargets();
         gl_.BindFramebuffer(GL_FRAMEBUFFER, DefaultFramebuffer());
+        glState_.fboValid = false;
         gl_.Enable(GL_SCISSOR_TEST);
         gl_.StencilMask(0xffffffffu);
 
@@ -905,14 +920,16 @@ void UrGLBackend::BeginFrame(int w, int h) {
 
 void UrGLBackend::ApplyActiveFramebuffer() {
     if (!ready_) return;
+    GLuint fbo = DefaultFramebuffer();
     if (state_.offscreenTarget && state_.renderTargetCacheId != 0) {
         auto it = rtCache_.find(state_.renderTargetCacheId);
-        if (it != rtCache_.end() && it->second.fbo) {
-            gl_.BindFramebuffer(GL_FRAMEBUFFER, it->second.fbo);
-            return;
-        }
+        if (it != rtCache_.end() && it->second.fbo) fbo = it->second.fbo;
     }
-    gl_.BindFramebuffer(GL_FRAMEBUFFER, DefaultFramebuffer());
+    if (!glState_.fboValid || glState_.boundFbo != fbo) {
+        gl_.BindFramebuffer(GL_FRAMEBUFFER, fbo);
+        glState_.boundFbo = fbo;
+        glState_.fboValid = true;
+    }
 }
 
 void UrGLBackend::ApplyViewport() {
@@ -925,7 +942,8 @@ void UrGLBackend::ApplyViewport() {
         targetH = it->second.height;
     }
     const Rect& r = state_.viewport;
-    const int glY = targetH - r.y - r.h;
+    // Offscreen targets are already flipped in the vertex shader.
+    const int glY = state_.offscreenTarget ? r.y : targetH - r.y - r.h;
     gl_.Viewport(r.x, glY, r.w, r.h);
     gl_.Scissor(r.x, glY, r.w, r.h);
 }
@@ -980,6 +998,7 @@ void UrGLBackend::EndFrame() {
         gl_.BlitFramebuffer(0, 0, width_, height_, 0, 0, width_, height_, GL_COLOR_BUFFER_BIT,
                             GL_NEAREST);
         gl_.BindFramebuffer(GL_FRAMEBUFFER, 0);
+        glState_.fboValid = false;
         gl_.Enable(GL_SCISSOR_TEST);
     }
     presented_ = true;
@@ -1000,6 +1019,7 @@ void UrGLBackend::ReadPixels(int w, int h, std::uint8_t* out_bgra, bool flipped)
     // After a swap the back buffer is undefined (often black): use the saved copy.
     if ((presented_ || composite) && copyFbo_)
         gl_.BindFramebuffer(GL_READ_FRAMEBUFFER, copyFbo_);
+    glState_.fboValid = false;
     gl_.BindBuffer(GL_PIXEL_PACK_BUFFER, 0);
     gl_.PixelStorei(GL_PACK_ALIGNMENT, 1);
     gl_.ReadPixels(0, 0, w, h, GL_BGRA, GL_UNSIGNED_BYTE, out_bgra);
@@ -1117,7 +1137,9 @@ void UrGLBackend::BindVertexStreams(const StreamLayout& layout) {
 }
 
 void UrGLBackend::BindIndexBuffer(std::uint64_t cacheId, GLuint handle, std::int32_t indexSize,
-                                  std::int32_t baseIndex, std::int32_t byteOffset) {
+                                  std::int32_t baseIndex, std::int32_t byteOffset, bool invalid) {
+    if (invalid) handle = 0;
+    state_.indexBufferInvalid = invalid;
     state_.indexBufferCacheId = cacheId;
     state_.indexBufferHandle = handle;
     state_.indexSize = (indexSize == 4) ? 4 : 2;
@@ -1534,21 +1556,40 @@ bool UrGLBackend::EnsureRenderTarget(std::uint64_t cacheId, std::int32_t width,
 
     gl_.GenFramebuffers(1, &rt.fbo);
     gl_.BindFramebuffer(GL_FRAMEBUFFER, rt.fbo);
+    glState_.fboValid = false;
     gl_.FramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, rt.colorTex, 0);
     gl_.FramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER,
                                 rt.depthStencilRbo);
     const bool complete = gl_.CheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
-    gl_.BindFramebuffer(GL_FRAMEBUFFER, 0);
 
     if (!complete) {
         Log("UrGLDrv: render target FBO incomplete (%dx%d, cacheId %llu)", width, height,
             static_cast<unsigned long long>(cacheId));
         DestroyRenderTarget(rt);
         rtCache_.erase(cacheId);
+        if (state_.renderTargetCacheId == cacheId) state_.renderTargetCacheId = 0;
+        for (RenderState& rs : stack_) {
+            if (rs.renderTargetCacheId == cacheId) rs.renderTargetCacheId = 0;
+        }
+        ApplyActiveFramebuffer();
         return false;
     }
     rt.width = width;
     rt.height = height;
+
+    // New storage is undefined: clear it once.
+    gl_.Disable(GL_SCISSOR_TEST);
+    gl_.ColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    gl_.DepthMask(GL_TRUE);
+    gl_.StencilMask(~0u);
+    gl_.ClearDepthf(1.0f);
+    gl_.ClearStencil(0);
+    gl_.ClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+    gl_.Clear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+    gl_.Enable(GL_SCISSOR_TEST);
+    glState_.valid = false;
+    glState_.stencil.writeMask = ~0u;
+    ApplyActiveFramebuffer(); // back to the previously active target
     return true;
 }
 
@@ -1558,7 +1599,7 @@ bool UrGLBackend::SetRenderTarget(std::uint64_t cacheId, std::int32_t width, std
         state_.offscreenTarget = false;
         state_.renderTargetCacheId = 0;
         state_.viewport = Rect{0, 0, width_, height_};
-        if (ready_) gl_.BindFramebuffer(GL_FRAMEBUFFER, DefaultFramebuffer());
+        ApplyActiveFramebuffer();
         ApplyViewport();
         return true;
     }
@@ -1609,6 +1650,7 @@ void UrGLBackend::FlushResource(std::uint64_t cacheId) {
     }
     const auto clearHandles = [cacheId](RenderState& rs) {
         if (rs.indexBufferCacheId == cacheId) {
+            if (rs.indexBufferHandle != 0) rs.indexBufferInvalid = true;
             rs.indexBufferCacheId = 0;
             rs.indexBufferHandle = 0;
             rs.indexBufferByteOffset = 0;
@@ -1663,6 +1705,7 @@ void UrGLBackend::FlushAllResources() {
     objectLightDirty_ = true;
     materialDirty_ = true;
     const auto clearAllHandles = [](RenderState& rs) {
+        if (rs.indexBufferHandle != 0) rs.indexBufferInvalid = true;
         rs.indexBufferCacheId = 0;
         rs.indexBufferHandle = 0;
         rs.indexBufferByteOffset = 0;
@@ -1734,8 +1777,13 @@ void UrGLBackend::ApplyRenderState() {
     // ZBias polygon offset.
     const bool polyOffsetEnabled = (state_.zBias != 0);
     if (!valid || glState_.polyOffsetEnabled != polyOffsetEnabled) {
-        if (polyOffsetEnabled) gl_.Enable(GL_POLYGON_OFFSET_FILL);
-        else gl_.Disable(GL_POLYGON_OFFSET_FILL);
+        if (polyOffsetEnabled) {
+            gl_.Enable(GL_POLYGON_OFFSET_FILL);
+            gl_.Enable(GL_POLYGON_OFFSET_LINE); // wireframe
+        } else {
+            gl_.Disable(GL_POLYGON_OFFSET_FILL);
+            gl_.Disable(GL_POLYGON_OFFSET_LINE);
+        }
         glState_.polyOffsetEnabled = polyOffsetEnabled;
     }
     if (polyOffsetEnabled && (!valid || glState_.zBias != state_.zBias)) {
@@ -2176,6 +2224,8 @@ void UrGLBackend::BindTexturesAndUniforms(bool hasColor, bool hasUV1) {
         ubo.exprRefs[3] = mat.combinerExprRef;
         ubo.combineInfo[0] = numNodes;
         ubo.combineInfo[1] = static_cast<std::int32_t>(mat.legacySlotMask);
+        ubo.combineInfo[2] = (mat.exprUsesVertexColorRgb ? 1 : 0) |
+                             (mat.exprUsesVertexColorAlpha ? 2 : 0);
         if (!materialUploaded_ || std::memcmp(&ubo, &lastMaterial_, sizeof(ubo)) != 0) {
             gl_.BindBuffer(GL_UNIFORM_BUFFER, uboMaterial_);
             gl_.BufferSubData(GL_UNIFORM_BUFFER, 0, static_cast<GLsizeiptr>(sizeof(ubo)), &ubo);
@@ -2194,6 +2244,7 @@ void UrGLBackend::DrawPrimitive(PrimitiveType type, std::int32_t firstIndex,
                                 std::int32_t /*maxIndex*/) {
     if (!ready_ || !shader_.Handle()) return;
     if (state_.offscreenTarget && state_.renderTargetCacheId == 0) return;
+    if (state_.indexBufferInvalid) return;
 
     GLenum glMode = GL_TRIANGLES;
     GLsizei indexCount = 0;
@@ -2300,16 +2351,18 @@ void UrGLBackend::DrawQuads(std::int32_t firstVertex, std::int32_t numQuads) {
 }
 
 int UrGLBackend::LockScratch(std::uint8_t** outBuf, int numVerts, int componentSize) {
-    if (outBuf) *outBuf = nullptr;
+    if (!outBuf) return 0;
+    *outBuf = nullptr;
     if (scratchLocked_ || numVerts <= 0 || componentSize <= 0) return 0;
     constexpr int kMaxVerts = 1 << 18;
     const int granted = std::min(numVerts, kMaxVerts);
     const std::size_t stride = static_cast<std::size_t>(std::max(componentSize, 64));
+    if (stride > scratch_.max_size() / static_cast<std::size_t>(granted)) return 0;
     const std::size_t bytes =
         std::max<std::size_t>(static_cast<std::size_t>(granted) * stride, 1 << 16);
     if (scratch_.size() < bytes) scratch_.resize(bytes);
     scratchLocked_ = true;
-    if (outBuf) *outBuf = scratch_.data();
+    *outBuf = scratch_.data();
     return granted;
 }
 

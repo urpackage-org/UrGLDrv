@@ -19,10 +19,10 @@ struct Config {
 // Same contract as std::getenv; replaceable so tests need not touch the process environment.
 using EnvFn = const char* (*)(const char*);
 
-// True when the variable is set, not empty and not "0".
+// Reads a process switch using EnvValueEnables.
 bool EnvFlagSet(const char* name);
 
-// How URGL_* switches are read: anything but "0", "false", "off" or "no" turns them on.
+// How URGL_* switches are read: trim whitespace, then reject empty values, "0", "false", "off" or "no".
 bool EnvValueEnables(std::string_view value);
 
 // Applies the keys of the [UrGLDrv.UrGLRenderDevice] section; invalid values are ignored.
@@ -35,7 +35,8 @@ void ApplyConfigEnv(Config& config, EnvFn env = nullptr);
 // Reads the INI files in order (missing or over 1 MB: skipped), then the environment.
 Config LoadConfig(const std::vector<std::filesystem::path>& iniFiles, EnvFn env = nullptr);
 
-// Searches next to this library, then the working directory and its System/ folder.
+// Searches next to this library, then the working directory and its System/ folder,
+// then ~/.ut2004/System/ on Linux.
 Config LoadConfig();
 
 } // namespace urgl

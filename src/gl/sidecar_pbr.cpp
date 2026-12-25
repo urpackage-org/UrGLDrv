@@ -153,7 +153,7 @@ bool ParseFloat(std::string_view s, float& out) {
     float v = 0.0f;
     // from_chars ignores the process locale, which the game may have changed.
     const auto res = std::from_chars(s.data(), s.data() + s.size(), v);
-    if (res.ec != std::errc{} || !std::isfinite(v)) return false;
+    if (res.ec != std::errc{} || res.ptr != s.data() + s.size() || !std::isfinite(v)) return false;
     out = v;
     return true;
 }
@@ -194,7 +194,8 @@ bool DecodeTGA(const std::uint8_t* data, std::size_t size, Image& out) {
     const std::size_t srcBytes = bpp / 8;
     const std::size_t count = static_cast<std::size_t>(w) * h;
     const std::size_t minBytes = rle ? (count + 127) / 128 * (1 + srcBytes) : count * srcBytes;
-    if (minBytes > size - pos || !Allocate(out, w, h)) return false;
+    Image decoded;
+    if (minBytes > size - pos || !Allocate(decoded, w, h)) return false;
 
     const bool topDown = (descriptor & 0x20u) != 0;
     const bool rightToLeft = (descriptor & 0x10u) != 0;
@@ -204,7 +205,7 @@ bool DecodeTGA(const std::uint8_t* data, std::size_t size, Image& out) {
         std::size_t y = index / w;
         if (rightToLeft) x = w - 1 - x;
         if (!topDown) y = h - 1 - y;
-        std::uint8_t* dst = out.bgra.data() + (y * w + x) * 4;
+        std::uint8_t* dst = decoded.bgra.data() + (y * w + x) * 4;
         dst[0] = src[0];
         dst[1] = gray ? src[0] : src[1];
         dst[2] = gray ? src[0] : src[2];
@@ -229,6 +230,7 @@ bool DecodeTGA(const std::uint8_t* data, std::size_t size, Image& out) {
         }
         pos += need;
     }
+    out = std::move(decoded);
     return true;
 }
 
@@ -237,6 +239,7 @@ bool DecodeDDS(const std::uint8_t* data, std::size_t size, Image& out) {
     if (Le32(data + 4) != 124 || Le32(data + 76) != 32) return false;
     const std::uint32_t h = Le32(data + 12);
     const std::uint32_t w = Le32(data + 16);
+    if (Le32(data + 112) & (0x200u | 0x200000u)) return false; // cubemap or volume
     const std::uint32_t pfFlags = Le32(data + 80);
     const std::uint8_t* pixels = data + 128;
     const std::size_t available = size - 128;
@@ -270,6 +273,7 @@ bool DecodeDDS(const std::uint8_t* data, std::size_t size, Image& out) {
         return true;
     }
 
+    if (!(pfFlags & (0x40u | 0x20000u))) return false; // RGB or luminance
     const std::uint32_t bits = Le32(data + 88);
     if (bits != 8 && bits != 24 && bits != 32) return false;
     const std::uint32_t rMask = Le32(data + 92);
@@ -278,18 +282,27 @@ bool DecodeDDS(const std::uint8_t* data, std::size_t size, Image& out) {
     const std::uint32_t aMask = (pfFlags & 0x1u) ? Le32(data + 104) : 0u; // DDPF_ALPHAPIXELS
     if (rMask == 0 || !ValidDimensions(w, h)) return false;
     const std::size_t srcBytes = bits / 8;
-    const std::size_t count = static_cast<std::size_t>(w) * h;
-    if (count * srcBytes > available || !Allocate(out, w, h)) return false;
-    for (std::size_t i = 0; i < count; ++i) {
-        std::uint32_t pixel = 0;
-        for (std::size_t c = 0; c < srcBytes; ++c) {
-            pixel |= static_cast<std::uint32_t>(pixels[i * srcBytes + c]) << (8 * c);
+    const std::size_t rowBytes = w * srcBytes;
+    const auto flags = Le32(data + 8);
+    const auto pitch = Le32(data + 20);
+    const std::size_t stride = (flags & 0x8u) && pitch ? pitch : rowBytes;
+    // Check the last row without overflowing size_t or requiring final padding.
+    if (stride < rowBytes || available < rowBytes || h - 1 > (available - rowBytes) / stride)
+        return false;
+    if (!Allocate(out, w, h)) return false;
+    for (std::size_t y = 0; y < h; ++y) {
+        const auto* row = pixels + y * stride;
+        for (std::size_t x = 0; x < w; ++x) {
+            std::uint32_t pixel = 0;
+            for (std::size_t c = 0; c < srcBytes; ++c) {
+                pixel |= static_cast<std::uint32_t>(row[x * srcBytes + c]) << (8 * c);
+            }
+            std::uint8_t* dst = out.bgra.data() + (y * w + x) * 4;
+            dst[2] = Masked(pixel, rMask, 0);
+            dst[1] = (bits == 8) ? dst[2] : Masked(pixel, gMask, 0);
+            dst[0] = (bits == 8) ? dst[2] : Masked(pixel, bMask, 0);
+            dst[3] = Masked(pixel, aMask, 255);
         }
-        std::uint8_t* dst = out.bgra.data() + i * 4;
-        dst[2] = Masked(pixel, rMask, 0);
-        dst[1] = (bits == 8) ? dst[2] : Masked(pixel, gMask, 0);
-        dst[0] = (bits == 8) ? dst[2] : Masked(pixel, bMask, 0);
-        dst[3] = Masked(pixel, aMask, 255);
     }
     return true;
 }
@@ -388,7 +401,13 @@ void MaterialOverrides::Merge(const MaterialOverrides& o) {
 }
 
 void MaterialsIni::Parse(std::string_view text) {
-    if (text.substr(0, 3) == "\xEF\xBB\xBF") text.remove_prefix(3);
+    std::string narrowed;
+    if (text.substr(0, 2) == "\xFF\xFE") {
+        narrowed.reserve(text.size() / 2);
+        for (std::size_t i = 2; i + 1 < text.size(); i += 2)
+            narrowed.push_back(text[i + 1] == '\0' ? text[i] : '?');
+        text = narrowed;
+    } else if (text.substr(0, 3) == "\xEF\xBB\xBF") text.remove_prefix(3);
     std::string section;
     while (!text.empty()) {
         const std::size_t eol = text.find('\n');
@@ -470,18 +489,19 @@ void SidecarStore::ConfigureFromEnvironment() {
     Configure(std::move(root), std::move(inis));
 }
 
+static bool safeStr(const fs::path& p, std::string& out) {
+    try {
+        out = p.string();
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
 void SidecarStore::Load() {
     if (!configured_) ConfigureFromEnvironment();
     loaded_ = true;
 
-    const auto safeStr = [](const fs::path& p, std::string& out) -> bool {
-        try {
-            out = p.string();
-            return true;
-        } catch (...) {
-            return false;
-        }
-    };
     const auto isMap = [&](const fs::path& p) {
         std::string raw;
         if (!safeStr(p.extension(), raw)) return false;
@@ -540,6 +560,24 @@ bool SidecarStore::Active() {
     return !files_.empty() || !ini_.Empty();
 }
 
+void SidecarStore::Forget(std::uint64_t engineCacheId, bool lostUpload) {
+    const auto it = byCacheId_.find(engineCacheId);
+    if (it == byCacheId_.end()) return;
+    // Normal engine evictions can reuse named uploads. A lost GL upload cannot.
+    if (lostUpload) {
+        const auto& lost = it->second;
+        for (auto named = byName_.begin(); named != byName_.end(); ++named) {
+            const auto& entry = named->second;
+            if (entry.normalId == lost.normalId && entry.ormId == lost.ormId &&
+                entry.emissiveId == lost.emissiveId) {
+                byName_.erase(named);
+                break;
+            }
+        }
+    }
+    byCacheId_.erase(it);
+}
+
 void SidecarStore::Clear() {
     files_.clear();
     ini_.Clear();
@@ -565,7 +603,7 @@ bool SidecarStore::HasMap(const std::string& pkg, const std::string& tex, char s
 
 bool SidecarStore::LoadMap(const std::string& pkg, const std::string& tex, char suffix,
                            Image& out) const {
-    const std::string base = Lower(tex) + "_" + suffix;
+    const std::string base = Lower(tex) + "_" + Lower(std::string_view(&suffix, 1));
     for (const std::string& prefix : {Lower(pkg) + "/", std::string()}) {
         for (const char* ext : {".dds", ".tga"}) {
             const auto it = files_.find(prefix + base + ext);
@@ -578,8 +616,10 @@ bool SidecarStore::LoadMap(const std::string& pkg, const std::string& tex, char 
             }
             if (log_) {
                 char msg[512];
+                std::string name;
+                if (!safeStr(it->second.filename(), name)) name = "(unknown)";
                 std::snprintf(msg, sizeof(msg), "UrGLDrv: cannot load sidecar %.400s",
-                              it->second.filename().string().c_str());
+                              name.c_str());
                 log_(msg);
             }
         }

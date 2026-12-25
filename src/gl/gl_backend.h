@@ -47,6 +47,7 @@ struct RenderState {
     StreamLayout streams{};
     std::uint64_t indexBufferCacheId = 0;
     GLuint indexBufferHandle = 0;
+    bool indexBufferInvalid = false; // a requested index buffer failed: skip indexed draws
     std::int32_t indexSize = 2;
     std::int32_t baseIndex = 0;
     std::int32_t indexBufferByteOffset = 0;
@@ -109,7 +110,8 @@ public:
     void SetMaterial(const MaterialDesc& material);
     void BindVertexStreams(const StreamLayout& layout);
     void BindIndexBuffer(std::uint64_t cacheId, GLuint handle, std::int32_t indexSize,
-                         std::int32_t baseIndex, std::int32_t byteOffset = 0);
+                         std::int32_t baseIndex, std::int32_t byteOffset = 0,
+                         bool invalid = false);
 
     // Resource caches keyed by engine CacheId.
     GLuint UploadVertexBuffer(std::uint64_t cacheId, std::int32_t revision, const void* data,
@@ -207,6 +209,8 @@ private:
         std::uint32_t enabledAttribsMask = 0;
         GLuint boundElementArray = 0;
         bool elementArrayValid = false;
+        bool fboValid = false; // cleared by every direct framebuffer bind or delete
+        GLuint boundFbo = 0;
     };
 
     // Offscreen scene buffer used instead of FBO 0 when post-processing is needed.

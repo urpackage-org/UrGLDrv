@@ -111,10 +111,38 @@ void TestTga() {
     t = Tga(10, 1, 1, 24, 0, {0x85, 1, 2, 3});
     CHECK(!DecodeTGA(t.data(), t.size(), img));
     CHECK(!DecodeTGA(t.data(), 10, img));
+
+    Image empty;
+    t = Tga(10, 2, 1, 24, 0, {0x80, 1, 2, 3, 0x80, 4});
+    CHECK(!DecodeTGA(t.data(), t.size(), empty));
+    CHECK(empty.width == 0 && empty.height == 0 && empty.bgra.empty());
 }
 
 void TestDds() {
     Image img;
+    for (int bits : {24, 8}) {
+        Bytes padded = DdsHeader(1, 2);
+        Put32(padded, 8, 8); // DDSD_PITCH
+        Put32(padded, 20, 4);
+        Put32(padded, 80, bits == 8 ? 0x20000 : 0x40);
+        Put32(padded, 88, bits);
+        Put32(padded, 92, 255);
+        if (bits == 24) {
+            Put32(padded, 96, 0xff00);
+            Put32(padded, 100, 0xff0000);
+        }
+        padded.insert(padded.end(), {1, 2, 3, 99, 4, 5, 6});
+        padded.resize(128 + 4 + bits / 8);
+        CHECK(DecodeDDS(padded.data(), padded.size(), img));
+        CHECK(Pixel(img, 0, 1, bits == 8 ? 4 : 6, bits == 8 ? 4 : 5, 4, 255));
+        CHECK(!DecodeDDS(padded.data(), padded.size() - 1, img));
+        Put32(padded, 20, 0xffffffffu);
+        CHECK(!DecodeDDS(padded.data(), padded.size(), img));
+        if (bits == 24) {
+            Put32(padded, 20, 2);
+            CHECK(!DecodeDDS(padded.data(), padded.size(), img));
+        }
+    }
     Bytes d = DdsHeader(1, 1);
     Put32(d, 80, 0x41); // RGB | ALPHAPIXELS
     Put32(d, 88, 32);
@@ -125,6 +153,13 @@ void TestDds() {
     d.insert(d.end(), {10, 20, 30, 40}); // R, G, B, A in file order
     CHECK(DecodeDDS(d.data(), d.size(), img) && Pixel(img, 0, 0, 30, 20, 10, 40));
     CHECK(!DecodeDDS(d.data(), d.size() - 1, img));
+    for (auto caps : {0x200, 0x200000}) {
+        Put32(d, 112, caps);
+        CHECK(!DecodeDDS(d.data(), d.size(), img));
+    }
+    Put32(d, 112, 0);
+    Put32(d, 80, 1);
+    CHECK(!DecodeDDS(d.data(), d.size(), img));
 
     Bytes x = DdsHeader(4, 4);
     Put32(x, 80, 0x4);
@@ -192,6 +227,15 @@ void TestOrm() {
 
 void TestIni() {
     MaterialsIni ini;
+    std::string wide = "\xFF\xFE";
+    for (char ch : std::string("[Wide]\r\nRoughness=0.5abc\r\nMetallic=1x\r\nAlphaCutout=0.5")) {
+        wide.push_back(ch);
+        wide.push_back('\0');
+    }
+    ini.Parse(wide);
+    const auto parsed = ini.Find("Pkg", "Wide");
+    CHECK(parsed.alphaCutout && Near(*parsed.alphaCutout, 0.5f));
+    CHECK(!parsed.roughness && !parsed.metallic);
     ini.Parse("\xEF\xBB\xBF; comment\r\n[Skin]\r\nRoughness=0.7 ; note\r\nMetallic = 0.2\r\n"
               "BareSkinMatte=1\r\n[pkg.SKIN]\r\nroughness=0.9\r\nAlphaCutout=0.25\r\n"
               "FlipNormalY=true\r\nNormalStrength=2\r\nSpecularScale=oops\r\n");
@@ -235,6 +279,11 @@ void TestStore(const fs::path& dir) {
     CHECK(!firstUpload.empty() && Pixel(firstUpload[0], 0, 0, 1, 1, 1, 255)); // package wins
     store.Resolve(2, "Pkg", "Skin", upload); // another cache id, same texture: no reload
     CHECK(uploads == 3 && store.Find(2) != nullptr);
+
+    const auto oldId = hit.normalId;
+    store.Forget(1, true);
+    CHECK(!store.Find(1) && store.Find(2));
+    CHECK(store.Resolve(1, "Pkg", "Skin", upload).normalId != oldId && uploads == 6);
 
     // Misses are remembered, and the folder is not listed again until Clear().
     const SidecarLookupResult& miss = store.Resolve(3, "Pkg", "Plain", upload);

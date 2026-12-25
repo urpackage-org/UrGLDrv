@@ -4,7 +4,7 @@ An open-source **OpenGL 4.5 Core** render device (`UrGLDrv.UrGLRenderDevice`) fo
 
 UrGLDrv is a drop-in replacement for UT2004's stock `OpenGLDrv`. It targets full visual parity with stock maps and mods while adding optional modern rendering features—tangent-space normal mapping, Cook-Torrance PBR specular, sidecar `TexturesPBR/` loading, MSAA, shader-based Brightness/Contrast/Gamma, and optional bloom—without modifying `.utx` or `.u` packages so online checksums stay intact.
 
-> **Status:** Milestone 1 (Linux x86_64 OldUnreal v3374) is complete and verified live with 0 GL errors. Windows x64 (v3374) and Windows x86 (Retail v3369) adapters are next.
+> **Status:** v0.1.1 is live across Linux x86_64 (OldUnreal v3374), Windows x86_64 (OldUnreal v3374), and Windows x86 (Retail v3369), all verified with 0 GL errors.
 
 ---
 
@@ -51,7 +51,7 @@ Measured head-to-head with an identical `SDL_GL_SwapWindow` frame counter over a
 
 Both fast-path and post-process modes stay pegged at UT2004's ~1000 FPS engine tick ceiling at 1280×720.
 
-### Windows x86_64 — AMD Radeon Integrated Graphics (Legion, 1280×720, `UseVSync=False`)
+### Windows x86_64 — AMD Radeon Integrated Graphics (1280×720, `UseVSync=False`)
 
 Measured live via `URGL_FPS_LOG=1` on OldUnreal UT2004 v3374 (0 GL errors even with a real OpenGL debug context):
 
@@ -129,7 +129,7 @@ Anisotropy=8
 SidecarPBR=True
 ```
 
-*(Note: A `UT2004.ini` kept in a per-user folder such as `~/.ut2004/System` is not read by `UrGLDrv`'s config loader — put `UrGLDrv.ini` next to `UrGLDrv.so` instead.)*
+*(Note: On Linux, `UrGLDrv` reads the install `System/UT2004.ini`, then `~/.ut2004/System/UT2004.ini`, and finally `UrGLDrv.ini` next to `UrGLDrv.so` — later files override earlier ones.)*
 
 ### Runtime Environment Variables
 

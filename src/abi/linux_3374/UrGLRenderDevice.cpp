@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -27,6 +28,7 @@ extern "C" {
 struct SDL_Window;
 struct SDL_GLContextState;
 bool SDL_GL_LoadLibrary(const char* path);
+void SDL_GL_UnloadLibrary(void);
 void SDL_GL_ResetAttributes(void);
 bool SDL_GL_SetAttribute(int attr, int value);
 SDL_GLContextState* SDL_GL_CreateContext(SDL_Window* window);
@@ -53,15 +55,44 @@ enum {
 constexpr int kSdlProfileCore = 1;
 constexpr int kSdlContextDebugFlag = 0x0001;
 
+// Decodes UTF-8 to UTF-32, replacing malformed sequences with U+FFFD. Always terminates out.
+void Utf8ToWide(const char* in, TCHAR* out, std::size_t capacity) {
+    const auto* p = reinterpret_cast<const unsigned char*>(in);
+    std::size_t n = 0;
+    while (*p && n + 1 < capacity) {
+        const unsigned char lead = *p++;
+        std::uint32_t cp = 0xFFFD;
+        std::uint32_t minimum = 0;
+        int extra = 0;
+        if (lead < 0x80) {
+            cp = lead;
+        } else if ((lead & 0xE0) == 0xC0) {
+            cp = lead & 0x1Fu;
+            extra = 1;
+            minimum = 0x80;
+        } else if ((lead & 0xF0) == 0xE0) {
+            cp = lead & 0x0Fu;
+            extra = 2;
+            minimum = 0x800;
+        } else if ((lead & 0xF8) == 0xF0) {
+            cp = lead & 0x07u;
+            extra = 3;
+            minimum = 0x10000;
+        }
+        for (; extra > 0 && (*p & 0xC0) == 0x80; --extra) cp = (cp << 6) | (*p++ & 0x3Fu);
+        if (extra || cp < minimum || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) cp = 0xFFFD;
+        out[n++] = static_cast<TCHAR>(cp);
+    }
+    out[n] = 0;
+}
+
 void Log(const char* message) {
     if (!GLog) {
         std::fprintf(stderr, "%s\n", message);
         return;
     }
     TCHAR wide[1024];
-    std::size_t i = 0;
-    for (; message[i] && i < 1023; ++i) wide[i] = static_cast<unsigned char>(message[i]);
-    wide[i] = 0;
+    Utf8ToWide(message, wide, 1024);
     GLog->Logf(L"%s", wide);
 }
 
@@ -257,7 +288,7 @@ public:
     }
     INT SetIndexBuffer(FIndexBuffer* IndexBuffer, INT BaseIndex) override {
         if (!IndexBuffer) {
-            B.BindIndexBuffer(0, 0, 2, BaseIndex);
+            B.BindIndexBuffer(0, 0, 2, BaseIndex, 0, false); // intentionally non-indexed
             return 0;
         }
         const std::uint64_t cacheId = static_cast<std::uint64_t>(IndexBuffer->GetCacheId());
@@ -265,7 +296,7 @@ public:
         const INT sizeBytes = IndexBuffer->GetSize();
         const INT indexSize = (IndexBuffer->GetIndexSize() == 4) ? 4 : 2;
         if (!cacheId || sizeBytes <= 0) {
-            B.BindIndexBuffer(0, 0, indexSize, BaseIndex);
+            B.BindIndexBuffer(0, 0, 2, BaseIndex, 0, true); // suppresses the broken draw
             return 0;
         }
 
@@ -281,18 +312,18 @@ public:
             ibo = B.UploadIndexBuffer(cacheId, revision, indexScratch_.data(),
                                       static_cast<std::size_t>(sizeBytes), indexSize);
         }
-        B.BindIndexBuffer(ibo ? cacheId : 0, ibo, indexSize, BaseIndex);
+        B.BindIndexBuffer(ibo ? cacheId : 0, ibo, ibo ? indexSize : 2, BaseIndex, 0, ibo == 0);
         return 0;
     }
     INT SetDynamicIndexBuffer(FIndexBuffer* IndexBuffer, INT BaseIndex) override {
         if (!IndexBuffer) {
-            B.BindIndexBuffer(0, 0, 2, BaseIndex);
+            B.BindIndexBuffer(0, 0, 2, BaseIndex, 0, false); // intentionally non-indexed
             return 0;
         }
         const INT sizeBytes = IndexBuffer->GetSize();
         const INT indexSize = (IndexBuffer->GetIndexSize() == 4) ? 4 : 2;
         if (sizeBytes <= 0) {
-            B.BindIndexBuffer(0, 0, indexSize, BaseIndex);
+            B.BindIndexBuffer(0, 0, 2, BaseIndex, 0, true); // suppresses the broken draw
             return 0;
         }
         indexScratch_.resize(static_cast<std::size_t>(sizeBytes));
@@ -300,7 +331,7 @@ public:
         std::int32_t byteOffset = 0;
         const urgl::GLuint ibo = B.UploadDynamicIndexBuffer(
             indexScratch_.data(), static_cast<std::size_t>(sizeBytes), indexSize, &byteOffset);
-        B.BindIndexBuffer(0, ibo, indexSize, BaseIndex, byteOffset);
+        B.BindIndexBuffer(0, ibo, ibo ? indexSize : 2, BaseIndex, byteOffset, ibo == 0);
         return 0;
     }
     void DrawPrimitive(EPrimitiveType PrimitiveType, INT FirstIndex, INT NumPrimitives,
@@ -312,9 +343,12 @@ public:
     void PixoResetHint(DWORD) override {}
     FRenderTarget* PixoCreateTexture(FRenderTarget*, UBOOL) override { return nullptr; }
     INT LockDynBuffer(BYTE** Out, INT NumVerts, INT ComponentSize, DWORD ComponentFlags) override {
-        dynStride = ComponentSize;
-        dynFlags = ComponentFlags;
-        return B.LockScratch(Out, NumVerts, ComponentSize);
+        const INT granted = B.LockScratch(Out, NumVerts, ComponentSize);
+        if (granted > 0) { // a rejected lock must not change the active format
+            dynStride = ComponentSize;
+            dynFlags = ComponentFlags;
+        }
+        return granted;
     }
     INT UnlockDynBuffer() override {
         B.UnlockScratch();
@@ -350,9 +384,44 @@ struct DeviceState {
     FUrGLRenderInterface renderInterface{backend, sidecars};
     SDL_GLContextState* context = nullptr;
     SDL_Window* window = nullptr;
-    bool glLibLoaded = false;
+    bool glLibraryLoaded = false;
+    // Invalidations that arrived while the context could not be bound.
+    bool pendingFlushAll = false;
+    std::vector<std::uint64_t> pendingFlushIds;
     FRenderCaps caps{1, 14, 1, 1}; // one terrain layer per pass (matches MaterialMode::Terrain and OpenGLDrv.so)
 };
+
+constexpr std::size_t kMaxPendingFlushIds = 256;
+
+void ClearPendingFlushes(DeviceState& s) {
+    s.pendingFlushAll = false;
+    s.pendingFlushIds.clear();
+}
+
+void DeferFlushAll(DeviceState& s) {
+    if (!s.backend.Ready()) return;
+    s.pendingFlushAll = true;
+    s.pendingFlushIds.clear();
+}
+
+void DeferFlushResource(DeviceState& s, std::uint64_t cacheId) {
+    if (!s.backend.Ready() || s.pendingFlushAll) return;
+    if (s.pendingFlushIds.size() >= kMaxPendingFlushIds) {
+        DeferFlushAll(s);
+        return;
+    }
+    s.pendingFlushIds.push_back(cacheId);
+}
+
+// The context must be current.
+void ReplayPendingFlushes(DeviceState& s) {
+    if (s.pendingFlushAll) {
+        s.backend.FlushAllResources();
+    } else {
+        for (const std::uint64_t cacheId : s.pendingFlushIds) s.backend.FlushResource(cacheId);
+    }
+    ClearPendingFlushes(s);
+}
 
 } // namespace
 
@@ -393,8 +462,13 @@ void DestroyContext(DeviceState& s) {
     if (!s.context) return;
     if (s.window && SDL_GL_MakeCurrent(s.window, s.context)) {
         s.backend.Shutdown();
+    } else {
+        s.backend.FlushDiagnostics();
+        s.backend.Init(nullptr); // forgets every handle without calling GL
     }
     s.sidecars.Clear(); // its texture ids die with the context
+    urgl_linux::ClearTextureAnalysis();
+    ClearPendingFlushes(s);
     SDL_GL_DestroyContext(s.context);
     s.context = nullptr;
     s.window = nullptr;
@@ -404,6 +478,10 @@ void CleanupDevice(UUrGLRenderDevice* self) {
     if (!self || !self->Device) return;
     self->Device->renderInterface.SetCurrentViewport(nullptr);
     DestroyContext(*self->Device);
+    if (self->Device->glLibraryLoaded) {
+        SDL_GL_UnloadLibrary();
+        self->Device->glLibraryLoaded = false;
+    }
     delete self->Device;
     self->Device = nullptr;
 }
@@ -420,12 +498,12 @@ UBOOL DeviceSetRes(UUrGLRenderDevice* self, UViewport* viewport, INT newX, INT n
     if (!viewport) return 0;
     DeviceState& s = StateOf(self);
 
-    if (!s.glLibLoaded) {
+    if (!s.glLibraryLoaded) {
         if (!SDL_GL_LoadLibrary(nullptr)) {
             Log(SDL_GetError());
             return 0;
         }
-        s.glLibLoaded = true;
+        s.glLibraryLoaded = true;
     }
     SDL_GL_ResetAttributes();
     SDL_GL_SetAttribute(kSdlMajorVersion, 4);
@@ -443,8 +521,11 @@ UBOOL DeviceSetRes(UUrGLRenderDevice* self, UViewport* viewport, INT newX, INT n
     SDL_GL_SetAttribute(kSdlDoubleBuffer, 1);
 
     using ResizeFn = INT (*)(UViewport*, DWORD, INT, INT, INT);
-    reinterpret_cast<ResizeFn>(ViewportSlot(viewport, kViewportResizeSlot))(
-        viewport, fullscreen ? 0x181u : 0x180u, newX, newY, saveSize);
+    if (!reinterpret_cast<ResizeFn>(ViewportSlot(viewport, kViewportResizeSlot))(
+            viewport, fullscreen ? 0x181u : 0x180u, newX, newY, saveSize)) {
+        Log("UrGLDrv: ResizeViewport returned 0");
+        return 0;
+    }
 
     SDL_Window* window = ViewportWindow(viewport);
     if (!window) {
@@ -491,22 +572,36 @@ void DeviceDestroy(UUrGLRenderDevice* self) {
 void DeviceFlush(UUrGLRenderDevice* self, UViewport*) {
     if (!self || !self->Device) return;
     DeviceState& s = *self->Device;
-    if (s.window && s.context) SDL_GL_MakeCurrent(s.window, s.context);
-    s.backend.FlushAllResources();
+    if (s.window && s.context && SDL_GL_MakeCurrent(s.window, s.context)) {
+        s.backend.FlushAllResources();
+        ClearPendingFlushes(s); // covered by the full flush
+    } else {
+        DeferFlushAll(s);
+    }
     s.sidecars.Clear(); // also rescans TexturesPBR/ on next use
     urgl_linux::ClearTextureAnalysis();
 }
 void DeviceFlushResource(UUrGLRenderDevice* self, QWORD cacheId) {
     if (!self || !self->Device) return;
     DeviceState& s = *self->Device;
-    if (s.window && s.context) SDL_GL_MakeCurrent(s.window, s.context);
-    s.backend.FlushResource(static_cast<std::uint64_t>(cacheId));
+    if (s.window && s.context && SDL_GL_MakeCurrent(s.window, s.context)) {
+        ReplayPendingFlushes(s);
+        s.backend.FlushResource(static_cast<std::uint64_t>(cacheId));
+    } else {
+        DeferFlushResource(s, static_cast<std::uint64_t>(cacheId));
+    }
     s.sidecars.Forget(static_cast<std::uint64_t>(cacheId));
     urgl_linux::ForgetTextureAnalysis(static_cast<std::uint64_t>(cacheId));
 }
 UBOOL DeviceResourceCached(UUrGLRenderDevice* self, QWORD cacheId) {
     if (!self || !self->Device) return 0;
-    return self->Device->backend.ResourceCached(static_cast<std::uint64_t>(cacheId)) ? 1 : 0;
+    const DeviceState& s = *self->Device;
+    const auto id = static_cast<std::uint64_t>(cacheId);
+    if (s.pendingFlushAll) return 0;
+    for (std::uint64_t pending : s.pendingFlushIds) {
+        if (pending == id) return 0;
+    }
+    return s.backend.ResourceCached(id) ? 1 : 0;
 }
 // Copies the user's Brightness/Contrast/Gamma from UClient; implausible values are ignored.
 void SyncViewportGamma(UViewport* viewport, urgl::UrGLBackend& backend) {
@@ -536,16 +631,17 @@ UBOOL DeviceExec(UUrGLRenderDevice*, const TCHAR*, FOutputDevice*) { return 0; }
 FRenderInterface* DeviceLock(UUrGLRenderDevice* self, UViewport* viewport, BYTE*, INT* hitSize) {
     if (hitSize) *hitSize = 0;
     DeviceState& s = StateOf(self);
-    s.renderInterface.SetCurrentViewport(viewport);
+    s.renderInterface.SetCurrentViewport(nullptr);
+    if (!viewport || !s.context) return nullptr;
     // Before BeginFrame(), which decides whether the post-processing pass is needed.
-    if (viewport) SyncViewportGamma(viewport, s.backend);
-    if (viewport && s.context) {
-        s.window = ViewportWindow(viewport);
-        if (s.window && SDL_GL_MakeCurrent(s.window, s.context)) {
-            s.backend.BeginFrame(ViewportInt(viewport, kViewportSizeXOffset),
-                                 ViewportInt(viewport, kViewportSizeYOffset));
-        }
-    }
+    SyncViewportGamma(viewport, s.backend);
+    SDL_Window* window = ViewportWindow(viewport);
+    if (!window || !SDL_GL_MakeCurrent(window, s.context) || !s.backend.Ready()) return nullptr;
+    s.window = window;
+    ReplayPendingFlushes(s);
+    s.backend.BeginFrame(ViewportInt(viewport, kViewportSizeXOffset),
+                         ViewportInt(viewport, kViewportSizeYOffset));
+    s.renderInterface.SetCurrentViewport(viewport);
     return &s.renderInterface;
 }
 

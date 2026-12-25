@@ -1052,6 +1052,10 @@ int main() {
     regLayout.streams[0].cacheId = 0x750;
     regLayout.streams[0].vbo = regVbo;
     b.BindVertexStreams(regLayout);
+    // Flushed index buffer must suppress draws until explicitly rebound (including nullptr).
+    CHECK(b.State().indexBufferInvalid);
+    b.BindIndexBuffer(0, 0, 2, 0);
+    CHECK(!b.State().indexBufferInvalid);
     StencilDesc stMask{};
     stMask.compareFunc = CF_Equal;
     stMask.writeMask = 0x0fu;

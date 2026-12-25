@@ -109,7 +109,7 @@ public:
     // Loads (once per package.texture) and remembers the result, including "nothing found".
     const SidecarLookupResult& Resolve(std::uint64_t engineCacheId, const std::string& pkg,
                                        const std::string& tex, const UploadFn& upload);
-    void Forget(std::uint64_t engineCacheId) { byCacheId_.erase(engineCacheId); }
+    void Forget(std::uint64_t engineCacheId, bool lostUpload = false);
     void Clear();
 
 private:

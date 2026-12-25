@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -33,9 +34,7 @@ void Log(const char* message) {
         return;
     }
     TCHAR wide[1024];
-    std::size_t i = 0;
-    for (; message[i] && i < 1023; ++i) wide[i] = static_cast<unsigned char>(message[i]);
-    wide[i] = 0;
+    urgl_win32::Utf8ToWide(message, wide, 1024);
     gImports.logf(out, L"%s", wide);
 }
 
@@ -227,7 +226,7 @@ public:
     }
     INT SetIndexBuffer(FIndexBuffer* IndexBuffer, INT BaseIndex) override {
         if (!IndexBuffer) {
-            B.BindIndexBuffer(0, 0, 2, BaseIndex);
+            B.BindIndexBuffer(0, 0, 2, BaseIndex, 0, false); // intentionally non-indexed
             return 0;
         }
         const std::uint64_t cacheId = static_cast<std::uint64_t>(IndexBuffer->GetCacheId());
@@ -235,7 +234,7 @@ public:
         const INT sizeBytes = IndexBuffer->GetSize();
         const INT indexSize = (IndexBuffer->GetIndexSize() == 4) ? 4 : 2;
         if (!cacheId || sizeBytes <= 0) {
-            B.BindIndexBuffer(0, 0, indexSize, BaseIndex);
+            B.BindIndexBuffer(0, 0, 2, BaseIndex, 0, true); // suppresses the broken draw
             return 0;
         }
 
@@ -251,18 +250,18 @@ public:
             ibo = B.UploadIndexBuffer(cacheId, revision, indexScratch_.data(),
                                       static_cast<std::size_t>(sizeBytes), indexSize);
         }
-        B.BindIndexBuffer(ibo ? cacheId : 0, ibo, indexSize, BaseIndex);
+        B.BindIndexBuffer(ibo ? cacheId : 0, ibo, ibo ? indexSize : 2, BaseIndex, 0, ibo == 0);
         return 0;
     }
     INT SetDynamicIndexBuffer(FIndexBuffer* IndexBuffer, INT BaseIndex) override {
         if (!IndexBuffer) {
-            B.BindIndexBuffer(0, 0, 2, BaseIndex);
+            B.BindIndexBuffer(0, 0, 2, BaseIndex, 0, false); // intentionally non-indexed
             return 0;
         }
         const INT sizeBytes = IndexBuffer->GetSize();
         const INT indexSize = (IndexBuffer->GetIndexSize() == 4) ? 4 : 2;
         if (sizeBytes <= 0) {
-            B.BindIndexBuffer(0, 0, indexSize, BaseIndex);
+            B.BindIndexBuffer(0, 0, 2, BaseIndex, 0, true); // suppresses the broken draw
             return 0;
         }
         indexScratch_.resize(static_cast<std::size_t>(sizeBytes));
@@ -270,7 +269,7 @@ public:
         std::int32_t byteOffset = 0;
         const urgl::GLuint ibo = B.UploadDynamicIndexBuffer(
             indexScratch_.data(), static_cast<std::size_t>(sizeBytes), indexSize, &byteOffset);
-        B.BindIndexBuffer(0, ibo, indexSize, BaseIndex, byteOffset);
+        B.BindIndexBuffer(0, ibo, ibo ? indexSize : 2, BaseIndex, byteOffset, ibo == 0);
         return 0;
     }
     void DrawPrimitive(EPrimitiveType PrimitiveType, INT FirstIndex, INT NumPrimitives,
@@ -282,9 +281,12 @@ public:
     void PixoResetHint(DWORD) override {}
     FRenderTarget* PixoCreateTexture(FRenderTarget*, UBOOL) override { return nullptr; }
     INT LockDynBuffer(BYTE** Out, INT NumVerts, INT ComponentSize, DWORD ComponentFlags) override {
-        dynStride = ComponentSize;
-        dynFlags = ComponentFlags;
-        return B.LockScratch(Out, NumVerts, ComponentSize);
+        const INT granted = B.LockScratch(Out, NumVerts, ComponentSize);
+        if (granted > 0) { // a rejected lock must not change the active format
+            dynStride = ComponentSize;
+            dynFlags = ComponentFlags;
+        }
+        return granted;
     }
     INT UnlockDynBuffer() override {
         B.UnlockScratch();
@@ -316,8 +318,43 @@ struct DeviceState {
     urgl::SidecarStore sidecars{&Log};
     FUrGLRenderInterface renderInterface{backend, sidecars};
     urgl_win32::WglContext gl;
+    // Invalidations that arrived while the context could not be bound.
+    bool pendingFlushAll = false;
+    std::vector<std::uint64_t> pendingFlushIds;
     FRenderCaps caps{1, 14, 1, 1}; // one terrain layer per pass (matches MaterialMode::Terrain)
 };
+
+constexpr std::size_t kMaxPendingFlushIds = 256;
+
+void ClearPendingFlushes(DeviceState& s) {
+    s.pendingFlushAll = false;
+    s.pendingFlushIds.clear();
+}
+
+void DeferFlushAll(DeviceState& s) {
+    if (!s.backend.Ready()) return;
+    s.pendingFlushAll = true;
+    s.pendingFlushIds.clear();
+}
+
+void DeferFlushResource(DeviceState& s, std::uint64_t cacheId) {
+    if (!s.backend.Ready() || s.pendingFlushAll) return;
+    if (s.pendingFlushIds.size() >= kMaxPendingFlushIds) {
+        DeferFlushAll(s);
+        return;
+    }
+    s.pendingFlushIds.push_back(cacheId);
+}
+
+// The context must be current.
+void ReplayPendingFlushes(DeviceState& s) {
+    if (s.pendingFlushAll) {
+        s.backend.FlushAllResources();
+    } else {
+        for (const std::uint64_t cacheId : s.pendingFlushIds) s.backend.FlushResource(cacheId);
+    }
+    ClearPendingFlushes(s);
+}
 
 struct UUrGLRenderDevice : URenderDevice {
     DeviceState* Device;
@@ -351,6 +388,7 @@ bool EnsureContext(DeviceState& s, void* window) {
         s.backend.Init(nullptr); // forgets every handle without calling GL
         s.sidecars.Clear();
         urgl_linux::ClearTextureAnalysis();
+        ClearPendingFlushes(s);
         s.gl.Destroy();
     }
     if (!s.gl.Create(window, &Log)) return false;
@@ -386,7 +424,7 @@ void CleanupDevice(UUrGLRenderDevice* self) {
     s->sidecars.Clear();
     urgl_linux::ClearTextureAnalysis();
     s->gl.Destroy();
-    urgl_win32::RestoreDisplayMode();
+    urgl_win32::RestoreFullscreenMode(s);
     delete s;
     self->Device = nullptr;
 }
@@ -404,26 +442,29 @@ UBOOL __fastcall DeviceSetRes(UUrGLRenderDevice* self, void*, UViewport* viewpor
     DeviceState& s = StateOf(self);
 
     // As the stock driver does, the display mode is ours to change, not WinDrv's.
+    const urgl_win32::FullscreenSnapshot prevFullscreen = urgl_win32::SaveFullscreenState();
     if (fullscreen) {
-        if (!urgl_win32::SetFullscreenMode(newX, newY)) {
+        if (!urgl_win32::ApplyFullscreenMode(&s, newX, newY, 32)) {
             Log("UrGLDrv: display mode not available, using the desktop resolution");
-            urgl_win32::RestoreDisplayMode();
+            urgl_win32::RestoreFullscreenMode(&s);
             urgl_win32::DesktopSize(&newX, &newY);
         }
     } else {
-        urgl_win32::RestoreDisplayMode();
+        urgl_win32::RestoreFullscreenMode(&s);
     }
 
     using ResizeFn = INT(__thiscall*)(UViewport*, DWORD, INT, INT, INT);
     if (!reinterpret_cast<ResizeFn>(VTableSlot(viewport, kViewportResizeSlot))(
             viewport, kBlitOpenGL | (fullscreen ? kBlitFullscreen : 0u), newX, newY, saveSize)) {
         Log("UrGLDrv: ResizeViewport returned 0");
+        urgl_win32::RollbackFullscreenState(&s, prevFullscreen);
+        return 0;
     }
 
     void* window = ViewportWindow(viewport);
     if (!window || !EnsureContext(s, window)) {
         Log(window ? "UrGLDrv: SetRes failed" : "UrGLDrv: viewport has no window");
-        urgl_win32::RestoreDisplayMode();
+        urgl_win32::RollbackFullscreenState(&s, prevFullscreen);
         return 0;
     }
     s.backend.Resize(ViewportInt(viewport, kViewportSizeXOffset),
@@ -446,7 +487,12 @@ void __fastcall DeviceDestroy(UUrGLRenderDevice* self, void*) {
 void __fastcall DeviceFlush(UUrGLRenderDevice* self, void*, UViewport*) {
     if (!self || !self->Device) return;
     DeviceState& s = *self->Device;
-    if (s.gl.MakeCurrent()) s.backend.FlushAllResources();
+    if (s.gl.MakeCurrent()) {
+        s.backend.FlushAllResources();
+        ClearPendingFlushes(s); // covered by the full flush
+    } else {
+        DeferFlushAll(s);
+    }
     s.sidecars.Clear(); // also rescans TexturesPBR/ on next use
     urgl_linux::ClearTextureAnalysis();
 }
@@ -454,14 +500,24 @@ void __fastcall DeviceFlush(UUrGLRenderDevice* self, void*, UViewport*) {
 void __fastcall DeviceFlushResource(UUrGLRenderDevice* self, void*, QWORD cacheId) {
     if (!self || !self->Device) return;
     DeviceState& s = *self->Device;
-    if (s.gl.MakeCurrent()) s.backend.FlushResource(cacheId);
+    if (s.gl.MakeCurrent()) {
+        ReplayPendingFlushes(s);
+        s.backend.FlushResource(cacheId);
+    } else {
+        DeferFlushResource(s, cacheId);
+    }
     s.sidecars.Forget(cacheId);
     urgl_linux::ForgetTextureAnalysis(cacheId);
 }
 
 UBOOL __fastcall DeviceResourceCached(UUrGLRenderDevice* self, void*, QWORD cacheId) {
     if (!self || !self->Device) return 0;
-    return self->Device->backend.ResourceCached(cacheId) ? 1 : 0;
+    const DeviceState& s = *self->Device;
+    if (s.pendingFlushAll) return 0;
+    for (std::uint64_t pending : s.pendingFlushIds) {
+        if (pending == cacheId) return 0;
+    }
+    return s.backend.ResourceCached(cacheId) ? 1 : 0;
 }
 
 // Copies the user's Brightness/Contrast/Gamma from UClient; implausible values are ignored.
@@ -493,16 +549,16 @@ FRenderInterface* __fastcall DeviceLock(UUrGLRenderDevice* self, void*, UViewpor
                                         BYTE*, INT* hitSize) {
     if (hitSize) *hitSize = 0;
     DeviceState& s = StateOf(self);
-    s.renderInterface.SetCurrentViewport(viewport);
+    s.renderInterface.SetCurrentViewport(nullptr);
+    if (!viewport || !s.gl.HasContext()) return nullptr;
     // Before BeginFrame(), which decides whether the post-processing pass is needed.
-    if (viewport) SyncViewportGamma(viewport, s.backend);
-    if (viewport && s.gl.HasContext()) {
-        void* window = ViewportWindow(viewport);
-        if (window && EnsureContext(s, window)) {
-            s.backend.BeginFrame(ViewportInt(viewport, kViewportSizeXOffset),
-                                 ViewportInt(viewport, kViewportSizeYOffset));
-        }
-    }
+    SyncViewportGamma(viewport, s.backend);
+    void* window = ViewportWindow(viewport);
+    if (!window || !EnsureContext(s, window) || !s.backend.Ready()) return nullptr;
+    ReplayPendingFlushes(s);
+    s.backend.BeginFrame(ViewportInt(viewport, kViewportSizeXOffset),
+                         ViewportInt(viewport, kViewportSizeYOffset));
+    s.renderInterface.SetCurrentViewport(viewport);
     return &s.renderInterface;
 }
 

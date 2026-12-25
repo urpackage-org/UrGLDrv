@@ -123,7 +123,12 @@ void main() {
     gl_Position = uProj * camPos;
     if (uViewFlags.x != 0) gl_Position.y = -gl_Position.y;
 
-    vec3 worldNormal = safeNormalize(mat3(uModel) * aNormal, vec3(0.0, 0.0, 1.0));
+    // Cofactor matrix (inverse-transpose times det), so non-uniform scale keeps normals right.
+    mat3 m = mat3(uModel);
+    mat3 nm = mat3(cross(m[1], m[2]), cross(m[2], m[0]), cross(m[0], m[1]));
+    float det = dot(m[0], nm[0]);
+    if (abs(det) > 1e-20) nm /= det;
+    vec3 worldNormal = safeNormalize(nm * aNormal, vec3(0.0, 0.0, 1.0));
     vec3 camNormal = safeNormalize(mat3(uView) * worldNormal, vec3(0.0, 0.0, 1.0));
     vec3 camViewDir = safeNormalize(camPos.xyz, vec3(0.0, 0.0, 1.0));
     vec3 camRefl = reflect(camViewDir, camNormal);
@@ -401,7 +406,7 @@ vec3 computeLighting() {
 
     bool useLights = (useStaticLighting != 0 || useDynamicLighting != 0 || mode == 3);
     if (!useLights) {
-        return (useVertexColor != 0) ? vColor.rgb : vec3(1.0);
+        return (useVertexColor != 0 && (uCombineInfo.z & 1) == 0) ? vColor.rgb : vec3(1.0);
     }
 
     vec3 lighting = uAmbientColor.rgb;
@@ -493,7 +498,7 @@ vec3 computePbrLighting(vec3 n, vec3 albedo, float roughness, float metallic,
 
     bool useLights = (useStaticLighting != 0 || useDynamicLighting != 0 || mode == 3);
     if (!useLights) {
-        return (useVertexColor != 0) ? vColor.rgb : vec3(1.0);
+        return (useVertexColor != 0 && (uCombineInfo.z & 1) == 0) ? vColor.rgb : vec3(1.0);
     }
 
     vec3 lighting = uAmbientColor.rgb;
@@ -579,6 +584,11 @@ void main() {
         lighting = computeLighting();
     } else {
         vec3 n = safeNormalize(vWorldNormal, vec3(0.0, 0.0, 1.0));
+        // Face the viewer (two-sided surfaces). Uses the geometric normal, not gl_FrontFacing,
+        // which flips with mirroring and offscreen targets. A degenerate ng never flips.
+        vec3 ng = cross(dFdx(vRelWorldPos), dFdy(vRelWorldPos));
+        if (dot(ng, vRelWorldPos) > 0.0) ng = -ng;
+        if (dot(n, ng) < 0.0) n = -n;
         if (uMatFlags3.y != 0) {
             n = perturbNormal(n);
             gNormal = n;
@@ -610,7 +620,7 @@ void main() {
         lighting = computePbrLighting(n, albedo, roughness, metallic, pbrSpec) * ao;
         pbrSpec *= specScale * ao;
     }
-    float vertAlpha = (useVertexColor != 0) ? vColor.a : 1.0;
+    float vertAlpha = (useVertexColor != 0 && (uCombineInfo.z & 2) == 0) ? vColor.a : 1.0;
     vec4 outColor = vec4(1.0);
     float cutAlpha = 1.0; // texture/opacity alpha only, so fading or tinting never cuts hair away
 
@@ -646,8 +656,9 @@ void main() {
         } else {
             int flags = (invertMask != 0 ? 1 : 0) | (modulate2X != 0 ? 2 : 0)
                       | (modulate4X != 0 ? 4 : 0);
-            c = combineMaterials(combineOp, alphaOp, flags, SAMPLE_STAGE(0, 1.0),
-                                 SAMPLE_STAGE(1, 1.0), SAMPLE_STAGE(2, 1.0));
+            c = clamp(combineMaterials(combineOp, alphaOp, flags, SAMPLE_STAGE(0, 1.0),
+                                       SAMPLE_STAGE(1, 1.0), SAMPLE_STAGE(2, 1.0)),
+                      0.0, 1.0);
         }
 
         cutAlpha = c.a;
@@ -671,7 +682,7 @@ void main() {
     outColor.rgb += pbrSpec; // zero on the stock path
     outColor *= uColorModTint * uGlobalColor;
 
-    if (alphaTest != 0 && outColor.a < alphaRef) {
+    if (alphaTest != 0 && outColor.a <= alphaRef) { // stock: glAlphaFunc(GL_GREATER)
         discard;
     }
     float alphaCutout = uMatParams.z;
@@ -687,6 +698,7 @@ void main() {
         vec3 fogRgb = uFogColor.rgb;
         if (blendMode == 4 || blendMode == 5 || blendMode == 6) fogRgb = vec3(0.0);
         else if (blendMode == 1) fogRgb = vec3(0.5);
+        else if (blendMode == 3) fogRgb = vec3(outColor.a); // clear texels stay invisible
         outColor.rgb = mix(outColor.rgb, fogRgb, fogFactor);
     }
 

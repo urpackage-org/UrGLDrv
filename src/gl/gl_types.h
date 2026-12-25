@@ -279,6 +279,8 @@ struct MaterialDesc {
     bool wireframe = false;
     bool modulateLighting2X = true;
     bool useVertexColor = true;
+    bool exprUsesVertexColorRgb = false;
+    bool exprUsesVertexColorAlpha = false;
     bool useConstantColor = false;
     Color4f constantColor{1.0f, 1.0f, 1.0f, 1.0f};
     Color4f colorModTint{1.0f, 1.0f, 1.0f, 1.0f};

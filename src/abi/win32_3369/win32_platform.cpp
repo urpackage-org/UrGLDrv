@@ -6,7 +6,9 @@
 #endif
 #include <windows.h>
 
+#include <cstddef>
 #include <cstdint>
+#include <cstring>
 
 #include "../../gl/urgl_config.h"
 #include "win32_platform.h"
@@ -35,7 +37,10 @@ struct WglExtensions {
 };
 
 WglExtensions gWgl;
-bool gModeChanged = false;
+const void* gModeOwner = nullptr; // device whose display mode is active
+int gModeWidth = 0;
+int gModeHeight = 0;
+int gModeBpp = 0;
 
 bool ValidProc(PROC proc) {
     const auto value = reinterpret_cast<std::intptr_t>(proc);
@@ -99,9 +104,21 @@ bool LoadWglExtensions() {
     return gWgl.createContext != nullptr;
 }
 
+bool UsablePixelFormat(HDC dc, int format) {
+    PIXELFORMATDESCRIPTOR pfd{};
+    if (!DescribePixelFormat(dc, format, sizeof(pfd), &pfd)) return false;
+    constexpr DWORD kRequired = PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER;
+    return (pfd.dwFlags & kRequired) == kRequired && pfd.iPixelType == PFD_TYPE_RGBA &&
+           pfd.cColorBits >= 24 && pfd.cDepthBits >= 16 && pfd.cStencilBits >= 8;
+}
+
 // A window's pixel format can only ever be set once.
-bool EnsurePixelFormat(HDC dc) {
-    if (GetPixelFormat(dc) != 0) return true;
+bool EnsurePixelFormat(HDC dc, LogFn log) {
+    if (const int existing = GetPixelFormat(dc); existing != 0) {
+        if (UsablePixelFormat(dc, existing)) return true;
+        if (log) log("UrGLDrv: the window's existing pixel format is incompatible");
+        return false;
+    }
     int format = 0;
     if (gWgl.choosePixelFormat) {
         const int attribs[] = {
@@ -116,8 +133,12 @@ bool EnsurePixelFormat(HDC dc) {
         }
     }
     PIXELFORMATDESCRIPTOR pfd = LegacyFormat();
+    if (format && !UsablePixelFormat(dc, format)) format = 0;
     if (!format) format = ChoosePixelFormat(dc, &pfd);
-    if (!format) return false;
+    if (!format || !UsablePixelFormat(dc, format)) {
+        if (log) log("UrGLDrv: no pixel format with RGBA, double buffer, depth and stencil");
+        return false;
+    }
     DescribePixelFormat(dc, format, sizeof(pfd), &pfd);
     return SetPixelFormat(dc, format, &pfd) != FALSE;
 }
@@ -140,23 +161,57 @@ void* GetGLProc(const char* name) {
     return FindExport(L"opengl32.dll", name);
 }
 
-bool SetFullscreenMode(int width, int height) {
-    if (width <= 0 || height <= 0) return false;
+void Utf8ToWide(const char* text, wchar_t* out, int capacity) {
+    if (capacity <= 0) return;
+    // UTF-16 never needs more units than UTF-8 has bytes, so clamping the input is enough.
+    std::size_t bytes = std::strlen(text);
+    const auto limit = static_cast<std::size_t>(capacity - 1);
+    if (bytes > limit) {
+        bytes = limit;
+        while (bytes && (static_cast<unsigned char>(text[bytes]) & 0xC0) == 0x80) --bytes;
+    }
+    const int written = bytes ? MultiByteToWideChar(CP_UTF8, 0, text, static_cast<int>(bytes), out,
+                                                    capacity - 1)
+                              : 0;
+    out[written] = 0;
+}
+
+FullscreenSnapshot SaveFullscreenState() {
+    return FullscreenSnapshot{gModeOwner, gModeWidth, gModeHeight, gModeBpp};
+}
+
+bool ApplyFullscreenMode(const void* owner, int width, int height, int bpp) {
+    if (width <= 0 || height <= 0 || bpp <= 0) return false;
     DEVMODEW mode{};
     mode.dmSize = sizeof(mode);
     mode.dmPelsWidth = static_cast<DWORD>(width);
     mode.dmPelsHeight = static_cast<DWORD>(height);
-    mode.dmBitsPerPel = 32;
+    mode.dmBitsPerPel = static_cast<DWORD>(bpp);
     mode.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL;
     if (ChangeDisplaySettingsW(&mode, CDS_FULLSCREEN) != DISP_CHANGE_SUCCESSFUL) return false;
-    gModeChanged = true;
+    gModeOwner = owner;
+    gModeWidth = width;
+    gModeHeight = height;
+    gModeBpp = bpp;
     return true;
 }
 
-void RestoreDisplayMode() {
-    if (!gModeChanged) return;
-    ChangeDisplaySettingsW(nullptr, 0);
-    gModeChanged = false;
+void RestoreFullscreenMode(const void* owner) {
+    if (!owner || gModeOwner != owner) return;
+    if (ChangeDisplaySettingsW(nullptr, 0) == DISP_CHANGE_SUCCESSFUL) {
+        gModeOwner = nullptr;
+        gModeWidth = 0;
+        gModeHeight = 0;
+        gModeBpp = 0;
+    }
+}
+
+void RollbackFullscreenState(const void* caller, const FullscreenSnapshot& prev) {
+    if (prev.owner == caller && prev.width > 0 && prev.height > 0 && prev.bpp > 0) {
+        ApplyFullscreenMode(prev.owner, prev.width, prev.height, prev.bpp);
+    } else {
+        RestoreFullscreenMode(caller);
+    }
 }
 
 void DesktopSize(int* width, int* height) {
@@ -166,6 +221,7 @@ void DesktopSize(int* width, int* height) {
 
 bool WglContext::Create(void* hwnd, LogFn log) {
     Destroy();
+    log_ = log;
     if (!LoadWglExtensions()) {
         log("UrGLDrv: wglCreateContextAttribsARB is not available");
         return false;
@@ -178,7 +234,7 @@ bool WglContext::Create(void* hwnd, LogFn log) {
     }
     window_ = window;
     dc_ = dc;
-    if (!EnsurePixelFormat(dc)) {
+    if (!EnsurePixelFormat(dc, log_)) {
         log("UrGLDrv: no usable pixel format");
         Destroy();
         return false;
@@ -210,7 +266,7 @@ bool WglContext::Rebind(void* hwnd) {
     const HWND window = static_cast<HWND>(hwnd);
     const HDC dc = GetDC(window);
     if (!dc) return false;
-    if (!EnsurePixelFormat(dc) || !wglMakeCurrent(dc, static_cast<HGLRC>(context_))) {
+    if (!EnsurePixelFormat(dc, log_) ||!wglMakeCurrent(dc, static_cast<HGLRC>(context_))) {
         ReleaseDC(window, dc);
         return false;
     }

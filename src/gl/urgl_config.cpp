@@ -38,7 +38,7 @@ std::string Lower(std::string_view s) {
 }
 
 std::string_view Trim(std::string_view s) {
-    const auto space = [](char c) { return c == ' ' || c == '\t' || c == '\r'; };
+    const auto space = [](char c) { return c == ' ' || (c >= '\t' && c <= '\r'); };
     while (!s.empty() && space(s.front())) s.remove_prefix(1);
     while (!s.empty() && space(s.back())) s.remove_suffix(1);
     return s;
@@ -103,19 +103,26 @@ fs::path FindIni(const fs::path& moduleDir, const char* name) {
     std::error_code ec;
     if (!moduleDir.empty() && fs::is_regular_file(moduleDir / name, ec)) return moduleDir / name;
     if (fs::is_regular_file(name, ec)) return name;
-    return fs::path("System") / name;
+    const auto local = fs::path("System") / name;
+#ifndef _WIN32
+    if (!fs::is_regular_file(local, ec)) {
+        if (const char* home = std::getenv("HOME"); home && *home)
+            return fs::path(home) / ".ut2004" / "System" / name;
+    }
+#endif
+    return local;
 }
 
 } // namespace
 
 bool EnvValueEnables(std::string_view value) {
-    const std::string v = Lower(value);
-    return v != "0" && v != "false" && v != "off" && v != "no";
+    const std::string v = Lower(Trim(value));
+    return !v.empty() && v != "0" && v != "false" && v != "off" && v != "no";
 }
 
 bool EnvFlagSet(const char* name) {
     const char* value = std::getenv(name);
-    return value && *value && std::string_view(value) != "0";
+    return value && EnvValueEnables(value);
 }
 
 void ParseConfigIni(std::string_view text, Config& config) {
@@ -134,7 +141,8 @@ void ParseConfigIni(std::string_view text, Config& config) {
         line = Trim(line.substr(0, line.find(';')));
         if (line.empty()) continue;
         if (line.front() == '[') {
-            inSection = Lower(line) == "[urgldrv.urglrenderdevice]";
+            inSection = line.back() == ']' &&
+                        Lower(Trim(line.substr(1, line.size() - 2))) == "urgldrv.urglrenderdevice";
             continue;
         }
         const std::size_t eq = line.find('=');
@@ -157,21 +165,21 @@ void ParseConfigIni(std::string_view text, Config& config) {
 }
 
 void ApplyConfigEnv(Config& config, EnvFn env) {
-    const auto get = [env](const char* name) -> const char* {
+    const auto get = [env](const char* name) -> std::string_view {
         const char* value = env ? env(name) : std::getenv(name);
-        return value && *value ? value : nullptr;
+        return value ? Trim(value) : std::string_view{};
     };
-    if (const char* v = get("URGL_MSAA")) {
+    if (const auto v = get("URGL_MSAA"); !v.empty()) {
         int n = 0;
         if (ParseInt(v, n) && (n == 0 || n == 2 || n == 4 || n == 8)) config.msaa = n;
     }
-    if (const char* v = get("URGL_BLOOM")) config.bloom = EnvValueEnables(v);
-    if (const char* v = get("URGL_VSYNC")) config.vsync = EnvValueEnables(v);
-    if (const char* v = get("URGL_ANISOTROPY")) {
+    if (const auto v = get("URGL_BLOOM"); !v.empty()) config.bloom = EnvValueEnables(v);
+    if (const auto v = get("URGL_VSYNC"); !v.empty()) config.vsync = EnvValueEnables(v);
+    if (const auto v = get("URGL_ANISOTROPY"); !v.empty()) {
         int n = 0;
         if (ParseInt(v, n)) config.anisotropy = std::clamp(n, 1, 16);
     }
-    if (const char* v = get("URGL_SIDECAR_PBR")) config.sidecarPbr = EnvValueEnables(v);
+    if (const auto v = get("URGL_SIDECAR_PBR"); !v.empty()) config.sidecarPbr = EnvValueEnables(v);
 }
 
 Config LoadConfig(const std::vector<fs::path>& iniFiles, EnvFn env) {
@@ -192,7 +200,17 @@ Config LoadConfig() {
     std::vector<fs::path> inis;
     try {
         const fs::path dir = ModuleDir();
-        inis = {FindIni(dir, "UT2004.ini"), FindIni(dir, "UrGLDrv.ini")};
+        const fs::path localUt = FindIni(dir, "UT2004.ini");
+        if (!localUt.empty()) inis.push_back(localUt);
+#ifndef _WIN32
+        if (const char* home = std::getenv("HOME"); home && *home) {
+            const fs::path homeUt = fs::path(home) / ".ut2004" / "System" / "UT2004.ini";
+            std::error_code ec;
+            if (fs::is_regular_file(homeUt, ec) && homeUt != localUt) inis.push_back(homeUt);
+        }
+#endif
+        const fs::path urgl = FindIni(dir, "UrGLDrv.ini");
+        if (!urgl.empty()) inis.push_back(urgl);
     } catch (...) {
     }
     return LoadConfig(inis);

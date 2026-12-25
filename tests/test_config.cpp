@@ -33,7 +33,7 @@ void TestParse() {
     Config c;
     CHECK(c.msaa == 0 && !c.bloom && !c.vsync && c.anisotropy == 8 && c.sidecarPbr);
 
-    ParseConfigIni("\xEF\xBB\xBF[Engine.Engine]\r\nMSAA=8\r\n[urgldrv.URGLRENDERDEVICE]\r\n"
+    ParseConfigIni("\xEF\xBB\xBF[Engine.Engine]\r\nMSAA=8\r\n[ urgldrv.URGLRENDERDEVICE ]\r\n"
                    "; comment\r\nMSAA = 4\r\nBloom=True\r\nUseVSync=1\r\nAnisotropy=16\r\n"
                    "SidecarPBR=false\r\n[Other]\r\nMSAA=2\r\n",
                    c);
@@ -65,6 +65,17 @@ void TestEnv() {
     ApplyConfigEnv(c, &FakeEnv);
     CHECK(c.msaa == 0 && !c.bloom && !c.vsync && c.anisotropy == 16 && c.sidecarPbr);
 
+    c.bloom = c.vsync = true;
+    gEnv = {{"URGL_MSAA", " 4 "}, {"URGL_BLOOM", "0 "}, {"URGL_VSYNC", "false "}};
+    ApplyConfigEnv(c, &FakeEnv);
+    CHECK(c.msaa == 4 && !c.bloom && !c.vsync);
+    for (const char* value : {"false", "off", "no", "  ", " 0 ", "", " OFF "}) {
+        CHECK(setenv("URGL_TEST_FLAG", value, 1) == 0);
+        CHECK(!EnvFlagSet("URGL_TEST_FLAG"));
+    }
+    CHECK(setenv("URGL_TEST_FLAG", " yes ", 1) == 0 && EnvFlagSet("URGL_TEST_FLAG"));
+    unsetenv("URGL_TEST_FLAG");
+
     // Empty counts as unset.
     gEnv = {{"URGL_BLOOM", ""}, {"URGL_ANISOTROPY", "junk"}};
     ApplyConfigEnv(c, &FakeEnv);
@@ -88,6 +99,25 @@ void TestLoad(const fs::path& dir) {
     CHECK(c.msaa == 4 && c.bloom);
 }
 
+void TestHomeFallback(const fs::path& dir) {
+    const auto original = fs::current_path();
+    const auto home = fs::absolute(dir);
+    const auto system = home / ".ut2004" / "System";
+    fs::create_directories(system);
+    fs::create_directories(home / "game" / "System");
+    fs::current_path(home / "game");
+    CHECK(setenv("HOME", home.c_str(), 1) == 0);
+    unsetenv("URGL_MSAA");
+    unsetenv("URGL_BLOOM");
+    std::ofstream(system / "UT2004.ini") << "[UrGLDrv.UrGLRenderDevice]\nBloom=True\n";
+    std::ofstream(system / "UrGLDrv.ini") << "[UrGLDrv.UrGLRenderDevice]\nMSAA=8\n";
+    const auto config = LoadConfig();
+    CHECK(config.bloom && config.msaa == 8);
+    std::ofstream("System/UrGLDrv.ini") << "[UrGLDrv.UrGLRenderDevice]\nMSAA=2\n";
+    CHECK(LoadConfig().msaa == 2);
+    fs::current_path(original);
+}
+
 } // namespace
 
 int main() {
@@ -100,6 +130,7 @@ int main() {
         return 1;
     }
     TestLoad(pattern);
+    TestHomeFallback(pattern);
     std::error_code ec;
     fs::remove_all(pattern, ec);
 

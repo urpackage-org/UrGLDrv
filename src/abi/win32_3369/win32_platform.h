@@ -13,9 +13,23 @@ void DebugOut(const char* message);
 // wglGetProcAddress with the opengl32.dll fallback for GL 1.x names.
 void* GetGLProc(const char* name);
 
-// CDS_FULLSCREEN mode switch. Restore is a no-op when nothing was changed.
-bool SetFullscreenMode(int width, int height);
-void RestoreDisplayMode();
+// Converts UTF-8 to UTF-16, truncating on a character boundary. Always terminates out.
+void Utf8ToWide(const char* text, wchar_t* out, int capacity);
+
+// Snapshot of the current fullscreen mode owner and dimensions for SetRes() rollback.
+struct FullscreenSnapshot {
+    const void* owner = nullptr;
+    int width = 0;
+    int height = 0;
+    int bpp = 0;
+};
+
+// CDS_FULLSCREEN mode switch, owned by the device that made it. Restore is a no-op for
+// anyone but the current owner.
+FullscreenSnapshot SaveFullscreenState();
+bool ApplyFullscreenMode(const void* owner, int width, int height, int bpp);
+void RestoreFullscreenMode(const void* owner);
+void RollbackFullscreenState(const void* caller, const FullscreenSnapshot& prev);
 void DesktopSize(int* width, int* height);
 
 // One OpenGL 4.5 Core context bound to one window.
@@ -43,6 +57,7 @@ private:
     void* window_ = nullptr;  // HWND
     void* dc_ = nullptr;      // HDC
     void* context_ = nullptr; // HGLRC
+    LogFn log_ = nullptr;     // from Create(), so Rebind() can report failures
 };
 
 } // namespace urgl_win32
