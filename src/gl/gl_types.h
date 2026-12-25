@@ -225,6 +225,7 @@ enum class BlendMode : std::uint8_t {
     Darken = 5,
     Brighten = 6,
     Invisible = 7,
+    Premultiplied = 8,
 };
 
 enum class CombineOp : std::uint8_t {
@@ -277,6 +278,12 @@ struct MaterialDesc {
     std::uint8_t alphaRef = 0;
     bool twoSided = false;
     bool wireframe = false;
+    bool noSmooth = false; // GL_NEAREST sampling on stages 0..5 (UE1 PF_NoSmooth)
+    bool hasMacro = false; // UE1 MacroTexture in stages[2] (multiplied 2x over diffuse)
+    bool hasFogMap = false; // UE1 FogMap in stages[3]
+    bool useVertexFog = false; // UE1 per-vertex fog in aSpecular
+    bool detailUsesTexCoord = false; // sample uDetailTex from vStageUV[4].xy instead of diffuseUV*detailScale
+    bool ue1BakedPbr = false; // UE1 CPU-lit surface/mesh with sidecar normal/ORM PBR
     bool modulateLighting2X = true;
     bool useVertexColor = true;
     bool exprUsesVertexColorRgb = false;

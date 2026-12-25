@@ -12,9 +12,10 @@ struct alignas(16) ViewFogUBO {
     float camWorldPos[4]{};
     float fogParams[4]{}; // x = fogStart, y = fogEnd
     float fogColor[4]{};
-    std::int32_t viewFlags[4]{}; // x = flipY, y = fogEnabled
+    std::int32_t viewFlags[4]{}; // x = flipY, y = fogEnabled, z = clipPlaneEnabled
+    float clipPlane[4]{};        // camera-space clip plane: dot(camPos.xyz, xyz) - w >= 0
 };
-static_assert(sizeof(ViewFogUBO) == 192);
+static_assert(sizeof(ViewFogUBO) == 208);
 
 struct alignas(16) ObjectLightUBO {
     Mat4 model{};
@@ -52,7 +53,7 @@ struct alignas(16) MaterialUBO {
     std::int32_t combineArgs[kMaxCombineNodes][4]{}; // x = arg1, y = arg2, z = mask
     float extraConstColors[kMaxExtraConstColors][4]{};
     std::int32_t exprRefs[4]{};    // x = diffuse, y = specular, z = selfIllum, w = combiner
-    std::int32_t combineInfo[4]{}; // x = numCombineNodes, y = legacySlotMask
+    std::int32_t combineInfo[4]{}; // x = numCombineNodes, y = legacySlotMask, z = vcFlags, w = ue1Flags
 };
 static_assert(sizeof(MaterialUBO) == 1120);
 

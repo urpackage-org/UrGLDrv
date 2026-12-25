@@ -715,7 +715,7 @@ int main() {
     CHECK(b.ShaderHandle() != 0);
     CHECK(b.QuadIndexBuffer() != 0);
     CHECK(gFake.debugCallbackCalls == 0); // P-7: debug output gated on URGL_GL_DEBUG
-    CHECK(gFake.genSamplersCalls == 5);   // V10: WW, WC, CW, CC + lightmap/RT sampler
+    CHECK(gFake.genSamplersCalls == 9);   // V10: 4 trilinear + lightmap/RT + 4 nearest (noSmooth)
     CHECK(Near(gFake.samplerLodBias[gFake.samplerIds[0]], -0.5f));
     CHECK(Near(gFake.samplerLodBias[gFake.samplerIds[3]], -0.5f));
     CHECK(Near(gFake.samplerLodBias[gFake.samplerIds[4]], 0.0f));
@@ -1154,7 +1154,7 @@ int main() {
     const int shDelSamp = gFake.deleteSamplersCalls;
     b.Shutdown();
     CHECK(!b.Ready());
-    CHECK(gFake.deleteSamplersCalls == shDelSamp + 5);
+    CHECK(gFake.deleteSamplersCalls == shDelSamp + 9);
 
     TestPostProcess();
     TestDetailAndNormalMap();

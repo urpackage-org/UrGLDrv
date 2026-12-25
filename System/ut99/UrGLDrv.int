@@ -1,0 +1,7 @@
+[Public]
+Object=(Name=UrGLDrv.UrGLRenderDevice,Class=Class,MetaClass=Engine.RenderDevice,Autodetect=libGL.so.1)
+
+[UrGLRenderDevice]
+ClassCaption="UrGLDrv (OpenGL 4.5 Core)"
+AskInstalled="Do you want to use UrGLDrv (OpenGL 4.5 Core)?"
+AskUse="Do you want Unreal Tournament to use UrGLDrv (OpenGL 4.5 Core)?"

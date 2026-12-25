@@ -42,6 +42,7 @@ layout(std140, binding = 0) uniform ViewFogBlock {
     vec4 uFogParams;
     vec4 uFogColor;
     ivec4 uViewFlags;
+    vec4 uClipPlane;
 };
 
 layout(std140, binding = 1) uniform ObjectLightBlock {
@@ -84,6 +85,7 @@ out vec3 vWorldPos;
 out vec3 vRelWorldPos; // camera-relative, so screen derivatives stay precise far from the origin
 out vec3 vWorldNormal;
 out vec4 vColor;
+out vec4 vSpecular;
 out vec2 vLightUV;
 out vec2 vBaseUV;
 out float vFogDepth;
@@ -122,6 +124,9 @@ void main() {
     vec4 camPos = uView * worldPos;
     gl_Position = uProj * camPos;
     if (uViewFlags.x != 0) gl_Position.y = -gl_Position.y;
+    gl_ClipDistance[0] = (uViewFlags.z != 0)
+        ? (dot(camPos.xyz, uClipPlane.xyz) - uClipPlane.w)
+        : 1.0;
 
     // Cofactor matrix (inverse-transpose times det), so non-uniform scale keeps normals right.
     mat3 m = mat3(uModel);
@@ -172,6 +177,7 @@ void main() {
     vRelWorldPos = worldPos.xyz - uCamWorldPos.xyz;
     vWorldNormal = worldNormal;
     vColor = aColor;
+    vSpecular = aSpecular;
     vLightUV = (uObjectFlags.x != 0) ? aTexCoord1 : aTexCoord0;
     vBaseUV = aTexCoord0;
     vFogDepth = abs(camPos.z);
@@ -185,6 +191,7 @@ in vec3 vWorldPos;
 in vec3 vRelWorldPos;
 in vec3 vWorldNormal;
 in vec4 vColor;
+in vec4 vSpecular;
 in vec2 vLightUV;
 in vec2 vBaseUV;
 in float vFogDepth;
@@ -204,6 +211,7 @@ layout(std140, binding = 0) uniform ViewFogBlock {
     vec4 uFogParams;
     vec4 uFogColor;
     ivec4 uViewFlags;
+    vec4 uClipPlane;
 };
 
 layout(std140, binding = 1) uniform ObjectLightBlock {
@@ -385,13 +393,19 @@ vec4 shaderDiffuse() {
 // Stock Modulate2X detail texture, fading out by 380 units of view depth.
 vec3 applyDetail(vec3 rgb) {
     if (uMatFlags3.x == 0) return rgb;
-    vec4 coord = vStageUV[0];
-    vec2 uv = coord.xy;
-    if (STAGE_PROJECTED(0) != 0) {
-        if (abs(coord.w) > 1e-6) uv = coord.xy / coord.w;
-        else if (abs(coord.z) > 1e-6) uv = coord.xy / coord.z;
+    vec2 detailUv;
+    if ((uCombineInfo.w & 8) != 0) {
+        detailUv = vStageUV[4].xy;
+    } else {
+        vec4 coord = vStageUV[0];
+        vec2 uv = coord.xy;
+        if (STAGE_PROJECTED(0) != 0) {
+            if (abs(coord.w) > 1e-6) uv = coord.xy / coord.w;
+            else if (abs(coord.z) > 1e-6) uv = coord.xy / coord.z;
+        }
+        detailUv = uv * uMatParams.y;
     }
-    vec3 detail = texture(uDetailTex, uv * uMatParams.y).rgb;
+    vec3 detail = texture(uDetailTex, detailUv).rgb;
     float fade = clamp(1.0 - vFogDepth / 380.0, 0.0, 1.0);
     return rgb * mix(vec3(1.0), detail * 2.0, fade);
 }
@@ -486,7 +500,7 @@ vec3 perturbNormal(vec3 n) {
 }
 
 // Same light model as computeLighting(), plus GGX specular and energy-conserving diffuse.
-vec3 computePbrLighting(vec3 n, vec3 albedo, float roughness, float metallic,
+vec3 computePbrLighting(vec3 n, vec3 nGeo, vec3 albedo, float roughness, float metallic,
                         out vec3 specular) {
     specular = vec3(0.0);
     int mode = uMatFlags0.x;
@@ -497,17 +511,51 @@ vec3 computePbrLighting(vec3 n, vec3 albedo, float roughness, float metallic,
     int hasLightmap = uLightFlags.w;
 
     bool useLights = (useStaticLighting != 0 || useDynamicLighting != 0 || mode == 3);
-    if (!useLights) {
-        return (useVertexColor != 0 && (uCombineInfo.z & 1) == 0) ? vColor.rgb : vec3(1.0);
-    }
-
     vec3 lighting = uAmbientColor.rgb;
     if (useStaticLighting != 0) {
         if (hasLightmap != 0) {
             lighting = texture(uLightmap, vLightUV).rgb;
         } else if (useVertexColor != 0) {
+            // UE2 static meshes store baked static lighting in vertex color (GL_EMISSION).
             lighting += vColor.rgb;
         }
+    }
+
+    // UE1 CPU-lit surfaces/meshes with TexturesPBR/ sidecars: derive normal relief and
+    // Cook-Torrance GGX specular from baked lightmap/Gouraud irradiance.
+    if (useDynamicLighting == 0 && (uCombineInfo.w & 16) != 0) {
+        vec3 baseLight;
+        if (!useLights) {
+            baseLight = (useVertexColor != 0 && (uCombineInfo.z & 1) == 0) ? vColor.rgb : vec3(1.0);
+        } else {
+            baseLight = min(lighting, vec3(1.0));
+            if (modulateLighting2X != 0) baseLight *= 2.0;
+        }
+        vec3 v = safeNormalize(uCamWorldPos.xyz - vWorldPos, n);
+        // UE1 camera space has +Y down and +Z forward; overhead key sits slightly above and right.
+        vec3 ldir = safeNormalize(v + vec3(0.2, -0.35, 0.0), n);
+        float nv = max(dot(n, v), 1e-4);
+        float nl = max(dot(n, ldir), 0.0);
+        float nlGeo = max(dot(nGeo, ldir), 0.2);
+        float relief = clamp(0.6 + 0.4 * (nl / nlGeo), 0.5, 1.35);
+        float rough = clamp(roughness, 0.045, 1.0);
+        float a2 = rough * rough * rough * rough;
+        vec3 f0 = mix(vec3(0.04), albedo, metallic);
+        vec3 h = safeNormalize(ldir + v, n);
+        float nh = clamp(dot(n, h), 0.0, 1.0);
+        float vh = max(dot(v, h), 0.0);
+        vec3 f = f0 + (vec3(1.0) - f0) * pow(clamp(1.0 - vh, 0.0, 1.0), 5.0);
+        float d = nh * nh * (a2 - 1.0) + 1.0;
+        float dTimesPi = a2 / max(d * d, 1e-12);
+        float vis = 0.5 / max(nl * sqrt(nv * nv * (1.0 - a2) + a2)
+                              + nv * sqrt(nl * nl * (1.0 - a2) + a2), 1e-5);
+        float diffuseScale = mix(1.0, 0.55, metallic);
+        specular = baseLight * (0.45 * nl) * f * (dTimesPi * vis);
+        return baseLight * relief * diffuseScale;
+    }
+
+    if (!useLights) {
+        return (useVertexColor != 0 && (uCombineInfo.z & 1) == 0) ? vColor.rgb : vec3(1.0);
     }
 
     if (useDynamicLighting != 0) {
@@ -589,6 +637,7 @@ void main() {
         vec3 ng = cross(dFdx(vRelWorldPos), dFdy(vRelWorldPos));
         if (dot(ng, vRelWorldPos) > 0.0) ng = -ng;
         if (dot(n, ng) < 0.0) n = -n;
+        vec3 nGeo = n;
         if (uMatFlags3.y != 0) {
             n = perturbNormal(n);
             gNormal = n;
@@ -617,7 +666,7 @@ void main() {
         else if (mode == 1) albedo = shaderDiffuse().rgb;
         else if (mode == 2 && uCombinerExprRef >= 0) albedo = EvalOperand(uCombinerExprRef).rgb;
         else albedo = SAMPLE_STAGE(0, 1.0).rgb;
-        lighting = computePbrLighting(n, albedo, roughness, metallic, pbrSpec) * ao;
+        lighting = computePbrLighting(n, nGeo, albedo, roughness, metallic, pbrSpec) * ao;
         pbrSpec *= specScale * ao;
     }
     float vertAlpha = (useVertexColor != 0 && (uCombineInfo.z & 2) == 0) ? vColor.a : 1.0;
@@ -626,6 +675,9 @@ void main() {
 
     if (mode == 0) {
         vec4 base = (useConstantColor != 0) ? uConstantColor : SAMPLE_STAGE(0, 1.0);
+        if ((uCombineInfo.w & 1) != 0) {
+            base.rgb *= SAMPLE_STAGE(2, 1.0).rgb * 2.0;
+        }
         float alpha = (STAGE_VALID(1) != 0 || STAGE_HAS_CONST(1) != 0) ? SAMPLE_STAGE(1, 1.0).a : base.a;
         cutAlpha = alpha;
         outColor = vec4(applyDetail(base.rgb) * lighting, alpha * vertAlpha);
@@ -691,6 +743,17 @@ void main() {
     }
 
     outColor.rgb = clamp(outColor.rgb, 0.0, 1.0);
+
+    // UE1 per-surface FogMap (stage 3) and per-vertex Gouraud/Tile fog (vSpecular).
+    if ((uCombineInfo.w & 2) != 0) {
+        vec4 fm = SAMPLE_STAGE(3, 1.0);
+        if (blendMode == 4) outColor.rgb = clamp(outColor.rgb + fm.rgb, 0.0, 1.0);
+        else outColor.rgb = clamp(outColor.rgb * (1.0 - fm.a) + fm.rgb, 0.0, 1.0);
+    }
+    if ((uCombineInfo.w & 4) != 0) {
+        if (blendMode == 4) outColor.rgb = clamp(outColor.rgb + vSpecular.rgb, 0.0, 1.0);
+        else outColor.rgb = clamp(outColor.rgb * (1.0 - vSpecular.a) + vSpecular.rgb, 0.0, 1.0);
+    }
 
     if (fogEnabled != 0) {
         float denom = max(fogEnd - fogStart, 1e-4);

@@ -354,6 +354,16 @@ bool UrGLBackend::InitPipelineObjects() {
         gl_.SamplerParameterf(s, GL_TEXTURE_LOD_BIAS, 0.0f);
         if (useAniso) gl_.SamplerParameterf(s, GL_TEXTURE_MAX_ANISOTROPY, 1.0f);
     }
+    for (std::size_t i = 0; i < 4; ++i) {
+        const GLuint s = samplers_[5 + i];
+        gl_.SamplerParameteri(s, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        gl_.SamplerParameteri(s, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        gl_.SamplerParameteri(s, GL_TEXTURE_WRAP_S, static_cast<GLint>(kWrapModes[i][0]));
+        gl_.SamplerParameteri(s, GL_TEXTURE_WRAP_T, static_cast<GLint>(kWrapModes[i][1]));
+        gl_.SamplerParameteri(s, GL_TEXTURE_WRAP_R, static_cast<GLint>(GL_CLAMP_TO_EDGE));
+        gl_.SamplerParameterf(s, GL_TEXTURE_LOD_BIAS, 0.0f);
+        if (useAniso) gl_.SamplerParameterf(s, GL_TEXTURE_MAX_ANISOTROPY, 1.0f);
+    }
 
     gl_.Enable(GL_TEXTURE_CUBE_MAP_SEAMLESS);
     return true;
@@ -699,6 +709,7 @@ void UrGLBackend::CompositeScene(GLuint dstFbo) {
     gl_.Disable(GL_STENCIL_TEST);
     gl_.Disable(GL_BLEND);
     gl_.Disable(GL_CULL_FACE);
+    gl_.Disable(GL_CLIP_DISTANCE0);
     gl_.PolygonMode(GL_FRONT_AND_BACK, GL_FILL);
     gl_.ColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
 
@@ -1107,6 +1118,15 @@ void UrGLBackend::SetFog(const FogDesc& fog) {
     viewFogDirty_ = true;
 }
 
+void UrGLBackend::SetClipPlane(bool enabled, float x, float y, float z, float w) {
+    state_.clipPlaneEnabled = enabled;
+    state_.clipPlane[0] = x;
+    state_.clipPlane[1] = y;
+    state_.clipPlane[2] = z;
+    state_.clipPlane[3] = w;
+    viewFogDirty_ = true;
+}
+
 void UrGLBackend::SetStencil(const StencilDesc& stencil) {
     state_.stencil = stencil;
 }
@@ -1363,6 +1383,22 @@ GLuint UrGLBackend::UploadTexture2D(const TextureUploadDesc& desc) {
     objectLightDirty_ = true;
     materialDirty_ = true;
     return tex;
+}
+
+bool UrGLBackend::UpdateTextureRect(std::uint64_t cacheId, std::int32_t x, std::int32_t y,
+                                    std::int32_t w, std::int32_t h, const void* bgraData) {
+    if (!ready_ || !cacheId || !bgraData || x < 0 || y < 0 || w <= 0 || h <= 0) return false;
+    auto it = texCache_.find(cacheId);
+    if (it == texCache_.end() || !it->second.handle || it->second.isCubemap) return false;
+    if (x + w > it->second.width || y + h > it->second.height) return false;
+
+    gl_.PixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    gl_.BindTexture(GL_TEXTURE_2D, it->second.handle);
+    gl_.TexSubImage2D(GL_TEXTURE_2D, 0, x, y, w, h, GL_BGRA, GL_UNSIGNED_BYTE, bgraData);
+    gl_.BindTexture(GL_TEXTURE_2D, 0);
+    if (glState_.activeTexUnit < glState_.boundTex2D.size())
+        glState_.boundTex2D[glState_.activeTexUnit] = 0;
+    return true;
 }
 
 GLuint UrGLBackend::UploadCubemap(const TextureUploadDesc& desc) {
@@ -1831,6 +1867,9 @@ void UrGLBackend::ApplyRenderState() {
         case BlendMode::Brighten:
             gl_.BlendFuncSeparate(GL_SRC_ALPHA, GL_ONE, GL_ZERO, GL_ONE);
             break;
+        case BlendMode::Premultiplied:
+            gl_.BlendFuncSeparate(GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+            break;
         case BlendMode::Overwrite:
         case BlendMode::Invisible:
             break;
@@ -1871,6 +1910,16 @@ void UrGLBackend::ApplyRenderState() {
     } else if (!valid || glState_.stencilEnabled) {
         gl_.Disable(GL_STENCIL_TEST);
         glState_.stencilEnabled = false;
+    }
+
+    if (state_.clipPlaneEnabled) {
+        if (!valid || !glState_.clipPlaneEnabled) {
+            gl_.Enable(GL_CLIP_DISTANCE0);
+            glState_.clipPlaneEnabled = true;
+        }
+    } else if (!valid || glState_.clipPlaneEnabled) {
+        gl_.Disable(GL_CLIP_DISTANCE0);
+        glState_.clipPlaneEnabled = false;
     }
 
     glState_.valid = true;
@@ -1988,7 +2037,12 @@ void UrGLBackend::BindTexturesAndUniforms(bool hasColor, bool hasUV1) {
 
         if (!valid) continue;
 
-        const GLuint sampler = samplers_[static_cast<std::size_t>(std::clamp(samplerIdx, 0, 4))];
+        const int clampedIdx = std::clamp(samplerIdx, 0, 4);
+        const bool nearest = mat.noSmooth && (i == 0);
+        const std::size_t finalSamplerIdx =
+            nearest ? static_cast<std::size_t>(clampedIdx < 4 ? 5 + clampedIdx : 8)
+                    : static_cast<std::size_t>(clampedIdx);
+        const GLuint sampler = samplers_[finalSamplerIdx];
         if (isCube) {
             const std::uint32_t unit = kCubeTexUnitBase + static_cast<std::uint32_t>(i);
             if (glState_.boundTexCube[i] != tex) {
@@ -2079,6 +2133,11 @@ void UrGLBackend::BindTexturesAndUniforms(bool hasColor, bool hasUV1) {
         ubo.fogColor[3] = state_.fog.color.a;
         ubo.viewFlags[0] = state_.offscreenTarget ? 1 : 0;
         ubo.viewFlags[1] = state_.fog.enabled ? 1 : 0;
+        ubo.viewFlags[2] = state_.clipPlaneEnabled ? 1 : 0;
+        ubo.clipPlane[0] = state_.clipPlane[0];
+        ubo.clipPlane[1] = state_.clipPlane[1];
+        ubo.clipPlane[2] = state_.clipPlane[2];
+        ubo.clipPlane[3] = state_.clipPlane[3];
         if (!viewFogUploaded_ || std::memcmp(&ubo, &lastViewFog_, sizeof(ubo)) != 0) {
             gl_.BindBuffer(GL_UNIFORM_BUFFER, uboViewFog_);
             gl_.BufferSubData(GL_UNIFORM_BUFFER, 0, static_cast<GLsizeiptr>(sizeof(ubo)), &ubo);
@@ -2226,6 +2285,11 @@ void UrGLBackend::BindTexturesAndUniforms(bool hasColor, bool hasUV1) {
         ubo.combineInfo[1] = static_cast<std::int32_t>(mat.legacySlotMask);
         ubo.combineInfo[2] = (mat.exprUsesVertexColorRgb ? 1 : 0) |
                              (mat.exprUsesVertexColorAlpha ? 2 : 0);
+        ubo.combineInfo[3] = (mat.hasMacro ? 1 : 0) |
+                             (mat.hasFogMap ? 2 : 0) |
+                             (mat.useVertexFog ? 4 : 0) |
+                             (mat.detailUsesTexCoord ? 8 : 0) |
+                             (mat.ue1BakedPbr ? 16 : 0);
         if (!materialUploaded_ || std::memcmp(&ubo, &lastMaterial_, sizeof(ubo)) != 0) {
             gl_.BindBuffer(GL_UNIFORM_BUFFER, uboMaterial_);
             gl_.BufferSubData(GL_UNIFORM_BUFFER, 0, static_cast<GLsizeiptr>(sizeof(ubo)), &ubo);

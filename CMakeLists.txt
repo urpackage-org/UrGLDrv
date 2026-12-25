@@ -76,11 +76,42 @@ else()
             "UT2004 libraries not found in ${UT2004_SYSTEM_DIR}; UrGLDrv.so will not be built")
     endif()
 
+    set(UT99_SYSTEM_DIR "$ENV{HOME}/Games/ut99-469/System" CACHE PATH
+        "UT99 v469f Linux System directory (read only, used for linking)")
+
+    file(GLOB URGL_UT99_SDL3 "${UT99_SYSTEM_DIR}/libSDL3.so*")
+    if(EXISTS "${UT99_SYSTEM_DIR}/Core.so" AND EXISTS "${UT99_SYSTEM_DIR}/Engine.so"
+            AND URGL_UT99_SDL3)
+        list(GET URGL_UT99_SDL3 0 URGL_UT99_SDL3_LIB)
+        add_library(UrGLDrv_UT99 SHARED
+            src/abi/ut99_469_linux/UrGLRenderDevice.cpp)
+        set_target_properties(UrGLDrv_UT99 PROPERTIES
+            OUTPUT_NAME "UrGLDrv"
+            PREFIX ""
+            LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/ut99"
+            BUILD_WITH_INSTALL_RPATH ON
+            INSTALL_RPATH "$ORIGIN")
+        target_compile_options(UrGLDrv_UT99 PRIVATE -fno-rtti)
+        target_link_options(UrGLDrv_UT99 PRIVATE
+            "-L${UT99_SYSTEM_DIR}" -Wl,--no-undefined -Wl,--allow-shlib-undefined
+            -static-libstdc++ -static-libgcc -Wl,--exclude-libs,ALL
+            $<$<CONFIG:Release>:-Wl,-s>)
+        target_link_libraries(UrGLDrv_UT99 PRIVATE
+            urgl_core -l:Core.so -l:Engine.so "${URGL_UT99_SDL3_LIB}" ${CMAKE_DL_LIBS})
+    else()
+        message(WARNING
+            "UT99 libraries not found in ${UT99_SYSTEM_DIR}; ut99/UrGLDrv.so will not be built")
+    endif()
+
     # The tests use the Linux ABI header and POSIX calls.
     enable_testing()
     add_executable(test_abi_layout tests/test_abi_layout.cpp)
     target_link_libraries(test_abi_layout PRIVATE urgl_core)
     add_test(NAME abi_layout COMMAND test_abi_layout)
+
+    add_executable(test_ut99_abi_layout tests/test_ut99_abi_layout.cpp)
+    target_link_libraries(test_ut99_abi_layout PRIVATE urgl_core)
+    add_test(NAME ut99_abi_layout COMMAND test_ut99_abi_layout)
 
     add_executable(test_sidecar_pbr tests/test_sidecar_pbr.cpp)
     target_link_libraries(test_sidecar_pbr PRIVATE urgl_core)

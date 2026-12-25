@@ -41,6 +41,8 @@ struct RenderState {
     std::array<LightDesc, kMaxLights> lights{};
 
     FogDesc fog{};
+    bool clipPlaneEnabled = false;
+    float clipPlane[4]{0.0f, 0.0f, 0.0f, 0.0f};
     StencilDesc stencil{};
     MaterialDesc material{};
 
@@ -106,6 +108,7 @@ public:
                      std::uint64_t lightmapCacheId, bool lightingOnly);
     void SetLight(int index, const LightDesc& light);
     void SetFog(const FogDesc& fog);
+    void SetClipPlane(bool enabled, float x, float y, float z, float w);
     void SetStencil(const StencilDesc& stencil);
     void SetMaterial(const MaterialDesc& material);
     void BindVertexStreams(const StreamLayout& layout);
@@ -124,6 +127,8 @@ public:
                                     std::int32_t indexSize,
                                     std::int32_t* outByteOffset = nullptr);
     GLuint UploadTexture2D(const TextureUploadDesc& desc);
+    bool UpdateTextureRect(std::uint64_t cacheId, std::int32_t x, std::int32_t y,
+                           std::int32_t w, std::int32_t h, const void* bgraData);
     GLuint UploadCubemap(const TextureUploadDesc& desc);
     GLuint LookupTexture(std::uint64_t cacheId, bool* outIsCubemap = nullptr) const;
     bool IsTextureCached(std::uint64_t cacheId, std::int32_t revision,
@@ -201,6 +206,7 @@ private:
         bool colorMask = true;
         bool stencilEnabled = false;
         StencilDesc stencil{};
+        bool clipPlaneEnabled = false;
         std::uint32_t activeTexUnit = 0;
         std::array<GLuint, kTexUnitCount> boundTex2D{}; // indexed by unit
         std::array<GLuint, kMaxTexStages> boundTexCube{}; // indexed by stage
@@ -234,7 +240,7 @@ private:
 
     static constexpr std::size_t kDynVboInitialCapacity = 8u * 1024u * 1024u;
     static constexpr std::size_t kDynIboInitialCapacity = 2u * 1024u * 1024u;
-    static constexpr std::size_t kSamplerCount = 5; // WW, WC, CW, CC, linearClamp (lightmap/RT)
+    static constexpr std::size_t kSamplerCount = 9; // 0..3 trilinear, 4 linearClamp, 5..8 nearest WW/WC/CW/CC
 
     void Log(const char* fmt, ...) const;
     bool HasGLExtension(const char* name) const;
