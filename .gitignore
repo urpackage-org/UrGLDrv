@@ -1,6 +1,9 @@
 build/
 build_win32/
 build_win64/
+build_ut99_win32/
+build_ut99_win64/
+build_ut99_436_win32/
 *.o
 *.so
 *.dll

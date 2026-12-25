@@ -1,10 +1,12 @@
 # UrGLDrv
 
-An open-source **OpenGL 4.5 Core** render device (`UrGLDrv.UrGLRenderDevice`) for **Unreal Tournament 2004**.
+An open-source **OpenGL 4.5 Core** render device (`UrGLDrv.UrGLRenderDevice`) for **Unreal Tournament 2004** and **Unreal Tournament (1999)**.
 
-UrGLDrv is a drop-in replacement for UT2004's stock `OpenGLDrv`. It targets full visual parity with stock maps and mods while adding optional modern rendering features—tangent-space normal mapping, Cook-Torrance PBR specular, sidecar `TexturesPBR/` loading, MSAA, shader-based Brightness/Contrast/Gamma, and optional bloom—without modifying `.utx` or `.u` packages so online checksums stay intact.
+UrGLDrv is a drop-in replacement for stock `OpenGLDrv`. It targets full visual parity with stock maps and mods while adding optional modern rendering features—tangent-space normal mapping, Cook-Torrance PBR specular, sidecar `TexturesPBR/` loading, MSAA, shader-based Brightness/Contrast/Gamma, and optional bloom—without modifying `.utx` or `.u` packages so online checksums stay intact.
 
-> **Status:** v0.1.1 is live across Linux x86_64 (OldUnreal v3374), Windows x86_64 (OldUnreal v3374), and Windows x86 (Retail v3369), all verified with 0 GL errors.
+> **Status:**
+> - **UT2004 (v0.1.1):** Live-verified with 0 GL errors on Linux x86_64 (OldUnreal v3374), Windows x86_64 (OldUnreal v3374), and Windows x86 (Retail v3369).
+> - **UT99:** Live-verified with 0 GL errors on OldUnreal v469f (Linux x86_64, Windows x86_64, Windows x86) and Classic Retail v436 (Windows x86) — including UWindow menus, WarpZone portals, mirrors, F9 screenshots, and `TexturesPBR/` baked-light PBR.
 
 ---
 
@@ -74,39 +76,55 @@ cmake --build build -j
 ctest --test-dir build --output-on-failure
 ```
 
-This produces `build/UrGLDrv.so` and runs the ABI layout, sidecar PBR, and config unit tests.
+This produces `build/UrGLDrv.so` (UT2004 v3374), `build/ut99/UrGLDrv.so` (UT99 v469f), and runs the ABI layout, sidecar PBR, and config unit tests.
 
-### Windows x64 (OldUnreal v3374) & Windows x86 (Retail v3369)
+### Windows x64 & Windows x86 (UT2004 + UT99)
 
 Requirements: Visual Studio 2022 Build Tools (MSVC). No engine `.lib` files or external SDKs are needed — `Core.dll` and `Engine.dll` symbols are resolved at runtime, and the CRT is linked statically (`/MT`).
 
 ```bat
-:: Windows x64 (OldUnreal UT2004 v3374) — from "x64 Native Tools Command Prompt"
+:: UT2004 Windows x64 (OldUnreal v3374) — from "x64 Native Tools Command Prompt"
 scripts\build_win64.bat
 
-:: Windows x86 (Retail UT2004 v3369) — from "x86 Native Tools Command Prompt"
+:: UT2004 Windows x86 (Retail v3369) — from "x86 Native Tools Command Prompt"
 scripts\build_win32.bat
+
+:: UT99 Windows x64 (OldUnreal v469f) — from "x64 Native Tools Command Prompt"
+scripts\build_ut99_win64.bat
+
+:: UT99 Windows x86 (OldUnreal v469f) — from "x86 Native Tools Command Prompt"
+scripts\build_ut99_win32.bat
+
+:: UT99 Windows x86 (Classic Retail v436) — from "x86 Native Tools Command Prompt"
+scripts\build_ut99_436_win32.bat
 ```
 
-Outputs `build_win64\UrGLDrv.dll` and `build_win32\UrGLDrv.dll`. CMake with `-A x64` or `-A Win32` is also supported.
+Outputs `build_win64\UrGLDrv.dll`, `build_win32\UrGLDrv.dll`, `build_ut99_win64\UrGLDrv.dll`, `build_ut99_win32\UrGLDrv.dll`, and `build_ut99_436_win32\UrGLDrv.dll`. CMake with `-A x64` or `-A Win32` is also supported for UT2004.
 
 ---
 
 ## Quick Start (How to Use)
 
-1. **Pick the right driver for your UT2004 install:**
-   - **Windows (OldUnreal v3374 64-bit):** `build_win64\UrGLDrv.dll`
-   - **Windows (Classic Retail / Steam v3369 32-bit):** `build_win32\UrGLDrv.dll`
-   - **Linux (OldUnreal v3374 64-bit):** `build/UrGLDrv.so`
-2. **Copy two files into your UT2004 `System/` folder:**
-   - The `UrGLDrv.dll` (or `UrGLDrv.so`) from step 1
-   - `System/UrGLDrv.int`
-3. **Enable it in `UT2004.ini`** (inside `System/`, or `~/.ut2004/System/UT2004.ini` on Linux):
-   Find `[Engine.Engine]` and change `RenderDevice=` to:
+1. **Pick the right driver for your install:**
+   - **UT2004 Windows (OldUnreal v3374 64-bit):** `build_win64\UrGLDrv.dll` + `System/UrGLDrv.int`
+   - **UT2004 Windows (Classic Retail / Steam v3369 32-bit):** `build_win32\UrGLDrv.dll` + `System/UrGLDrv.int`
+   - **UT2004 Linux (OldUnreal v3374 64-bit):** `build/UrGLDrv.so` + `System/UrGLDrv.int`
+   - **UT99 Windows (OldUnreal v469f 64-bit):** `build_ut99_win64\UrGLDrv.dll` + `System/ut99/UrGLDrv.int`
+   - **UT99 Windows (OldUnreal v469f 32-bit):** `build_ut99_win32\UrGLDrv.dll` + `System/ut99/UrGLDrv.int`
+   - **UT99 Windows (Classic Retail v436 32-bit):** `build_ut99_436_win32\UrGLDrv.dll` + `System/ut99/UrGLDrv.int`
+   - **UT99 Linux (OldUnreal v469f 64-bit):** `build/ut99/UrGLDrv.so` + `System/ut99/UrGLDrv.int`
+2. **Copy both files into your game's `System/` folder.**
+3. **Enable it in your game INI:**
+   - **UT2004 (`UT2004.ini`):** under `[Engine.Engine]`, set `RenderDevice=UrGLDrv.UrGLRenderDevice`
+   - **UT99 (`UnrealTournament.ini`):** under `[Engine.Engine]`, set `GameRenderDevice=UrGLDrv.UrGLRenderDevice` and `WindowedRenderDevice=UrGLDrv.UrGLRenderDevice`
 
 ```ini
 [Engine.Engine]
+; UT2004:
 RenderDevice=UrGLDrv.UrGLRenderDevice
+; UT99:
+; GameRenderDevice=UrGLDrv.UrGLRenderDevice
+; WindowedRenderDevice=UrGLDrv.UrGLRenderDevice
 ```
 
 4. **Launch UT2004** — that's it! To switch back anytime, just change `RenderDevice=` back to `D3DDrv.D3DRenderDevice` or `OpenGLDrv.OpenGLRenderDevice`.
@@ -181,9 +199,11 @@ FlipNormalY=0
 
 UrGLDrv splits its OpenGL 4.5 Core backend (`src/gl/`) from thin platform/version ABI adapters (`src/abi/`). See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for verified ABI offsets and vtable layouts.
 
-- [x] **Milestone 1 — Linux x86_64 (OldUnreal v3374):** Core GL 4.5 pipeline, stock parity, post-processing, sidecar PBR, normal mapping, nested combiners, and live GPU benchmarks.
-- [x] **Milestone 2 — Windows x86_64 (OldUnreal v3374):** Thin Win64 ABI + WGL adapter over the shared `src/gl/` core, live-verified on AMD Radeon with 0 GL errors.
-- [x] **Milestone 3 — Windows x86 (Retail v3369):** Thin Win32 ABI + WGL adapter for classic retail UT2004 installs, live-verified on AMD Radeon with 0 GL errors.
+- [x] **Milestone 1 — UT2004 Linux x86_64 (OldUnreal v3374):** Core GL 4.5 pipeline, stock parity, post-processing, sidecar PBR, normal mapping, nested combiners, and live GPU benchmarks.
+- [x] **Milestone 2 — UT2004 Windows x86_64 (OldUnreal v3374):** Thin Win64 ABI + WGL adapter over the shared `src/gl/` core, live-verified on AMD Radeon with 0 GL errors.
+- [x] **Milestone 3 — UT2004 Windows x86 (Retail v3369):** Thin Win32 ABI + WGL adapter for classic retail UT2004 installs, live-verified on AMD Radeon with 0 GL errors.
+- [x] **Milestone 4 — UT99 Linux x86_64 (OldUnreal v469f):** Clean-room UE1 v469f Linux x64 adapter with portals/mirrors (`NearClip`), `PF_Highlighted`, `UpdateTextureRect`, F9 `ReadPixels`, and baked-light `TexturesPBR/` shading, live-verified with 0 GL errors.
+- [x] **Milestone 5 — UT99 Windows (OldUnreal v469f x64/x86 + Classic Retail v436 x86):** Unified MSVC Win64/Win32 WGL adapter over shared `urgl_core`, live-verified on AMD Radeon with 0 GL errors and clean exit across both OldUnreal v469f and Classic Retail v436.
 
 ---
 

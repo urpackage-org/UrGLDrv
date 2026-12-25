@@ -60,6 +60,7 @@ void TestEnv() {
     ApplyConfigEnv(c, &FakeEnv);
     CHECK(c.msaa == 4 && c.bloom && c.vsync && c.anisotropy == 16 && !c.sidecarPbr);
 
+    c.anisotropy = 4;
     gEnv = {{"URGL_MSAA", "0"}, {"URGL_BLOOM", "0"}, {"URGL_VSYNC", "false"},
             {"URGL_ANISOTROPY", "99"}, {"URGL_SIDECAR_PBR", "1"}};
     ApplyConfigEnv(c, &FakeEnv);
@@ -113,8 +114,10 @@ void TestHomeFallback(const fs::path& dir) {
     std::ofstream(system / "UrGLDrv.ini") << "[UrGLDrv.UrGLRenderDevice]\nMSAA=8\n";
     const auto config = LoadConfig();
     CHECK(config.bloom && config.msaa == 8);
-    std::ofstream("System/UrGLDrv.ini") << "[UrGLDrv.UrGLRenderDevice]\nMSAA=2\n";
-    CHECK(LoadConfig().msaa == 2);
+    // Shipping System/UrGLDrv.ini supplies defaults, while user home UrGLDrv.ini overlays them.
+    std::ofstream("System/UrGLDrv.ini") << "[UrGLDrv.UrGLRenderDevice]\nMSAA=2\nAnisotropy=4\n";
+    const auto overlaid = LoadConfig();
+    CHECK(overlaid.msaa == 8 && overlaid.anisotropy == 4);
     fs::current_path(original);
 }
 

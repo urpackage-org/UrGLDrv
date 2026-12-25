@@ -139,6 +139,8 @@ std::uint8_t Masked(std::uint32_t pixel, std::uint32_t mask, std::uint8_t fallba
 
 bool ReadFile(const fs::path& path, std::uintmax_t maxBytes, std::vector<std::uint8_t>& out) {
     std::error_code ec;
+    const fs::file_status st = fs::symlink_status(path, ec);
+    if (ec || fs::is_symlink(st) || !fs::is_regular_file(st)) return false;
     const std::uintmax_t size = fs::file_size(path, ec);
     if (ec || size == 0 || size > maxBytes) return false;
     std::ifstream in(path, std::ios::binary);
@@ -508,27 +510,53 @@ void SidecarStore::Load() {
         const std::string ext = Lower(raw);
         return ext == ".dds" || ext == ".tga";
     };
+    struct DiscoveredFile {
+        std::string key;
+        std::string sortPath;
+        fs::path path;
+    };
+    std::vector<DiscoveredFile> discovered;
     std::error_code ec;
-    std::size_t scanned = 0; // directory entries of any kind, subfolders included
     for (fs::directory_iterator it(root_, ec), end; !ec && it != end; it.increment(ec)) {
-        if (++scanned > kMaxScanEntries) break;
         std::error_code entryEc;
+        const fs::file_status st = fs::symlink_status(it->path(), entryEc);
+        if (entryEc || fs::is_symlink(st)) continue;
         std::string rawName;
         if (!safeStr(it->path().filename(), rawName)) continue;
         const std::string name = Lower(rawName);
-        if (it->is_directory(entryEc)) {
+        if (fs::is_directory(st)) {
             std::error_code subEc;
             for (fs::directory_iterator sub(it->path(), subEc); !subEc && sub != end;
                  sub.increment(subEc)) {
-                if (++scanned > kMaxScanEntries) break;
+                std::error_code subStatEc;
+                const fs::file_status subSt = fs::symlink_status(sub->path(), subStatEc);
+                if (subStatEc || fs::is_symlink(subSt) || !fs::is_regular_file(subSt)) continue;
                 if (!isMap(sub->path())) continue;
                 std::string rawSub;
-                if (!safeStr(sub->path().filename(), rawSub)) continue;
-                files_.emplace(name + "/" + Lower(rawSub), sub->path());
+                std::string sortPath;
+                if (!safeStr(sub->path().filename(), rawSub) || !safeStr(sub->path(), sortPath)) {
+                    continue;
+                }
+                discovered.push_back({name + "/" + Lower(rawSub), std::move(sortPath),
+                                      sub->path()});
             }
-        } else if (isMap(it->path())) {
-            files_.emplace(name, it->path());
+        } else if (fs::is_regular_file(st) && isMap(it->path())) {
+            std::string sortPath;
+            if (!safeStr(it->path(), sortPath)) continue;
+            discovered.push_back({name, std::move(sortPath), it->path()});
         }
+    }
+
+    // Sort before capping so discovery never depends on filesystem directory order.
+    std::sort(discovered.begin(), discovered.end(),
+              [](const DiscoveredFile& a, const DiscoveredFile& b) {
+                  if (a.key != b.key) return a.key < b.key;
+                  return a.sortPath < b.sortPath;
+              });
+    const bool truncated = discovered.size() > kMaxScanEntries;
+    const std::size_t limit = std::min(discovered.size(), kMaxScanEntries);
+    for (std::size_t i = 0; i < limit; ++i) {
+        files_.emplace(std::move(discovered[i].key), std::move(discovered[i].path));
     }
 
     for (const fs::path& ini : iniFiles_) {
@@ -537,7 +565,7 @@ void SidecarStore::Load() {
             ini_.Parse({reinterpret_cast<const char*>(bytes.data()), bytes.size()});
         }
     }
-    if (log_ && scanned > kMaxScanEntries) {
+    if (log_ && truncated) {
         log_("UrGLDrv: TexturesPBR/ has more than 8192 entries; the rest are ignored");
     }
     if (log_ && !files_.empty()) {
@@ -565,13 +593,12 @@ void SidecarStore::Forget(std::uint64_t engineCacheId, bool lostUpload) {
     if (it == byCacheId_.end()) return;
     // Normal engine evictions can reuse named uploads. A lost GL upload cannot.
     if (lostUpload) {
-        const auto& lost = it->second;
-        for (auto named = byName_.begin(); named != byName_.end(); ++named) {
+        const auto& lost = it->second.result;
+        if (const auto named = byName_.find(it->second.nameKey); named != byName_.end()) {
             const auto& entry = named->second;
             if (entry.normalId == lost.normalId && entry.ormId == lost.ormId &&
                 entry.emissiveId == lost.emissiveId) {
                 byName_.erase(named);
-                break;
             }
         }
     }
@@ -588,7 +615,7 @@ void SidecarStore::Clear() {
 
 const SidecarLookupResult* SidecarStore::Find(std::uint64_t engineCacheId) const {
     const auto it = byCacheId_.find(engineCacheId);
-    return it == byCacheId_.end() ? nullptr : &it->second;
+    return it == byCacheId_.end() ? nullptr : &it->second.result;
 }
 
 bool SidecarStore::HasMap(const std::string& pkg, const std::string& tex, char suffix) const {
@@ -688,15 +715,16 @@ const SidecarLookupResult& SidecarStore::Resolve(std::uint64_t engineCacheId,
             }
             named = byName_.emplace(key, result).first;
         }
-        return byCacheId_.emplace(engineCacheId, named->second).first->second;
+        return byCacheId_.emplace(engineCacheId, CacheEntry{named->second, key}).first->second.result;
     } catch (const fs::filesystem_error& e) {
         LogFailure(tex.c_str(), e.code().message().c_str());
     } catch (const std::exception& e) {
         LogFailure(tex.c_str(), e.what());
     }
     try {
-        byName_.emplace(Lower(pkg + "." + tex), SidecarLookupResult{});
-        return byCacheId_.emplace(engineCacheId, SidecarLookupResult{}).first->second;
+        const std::string key = Lower(pkg + "." + tex);
+        byName_.emplace(key, SidecarLookupResult{});
+        return byCacheId_.emplace(engineCacheId, CacheEntry{SidecarLookupResult{}, key}).first->second.result;
     } catch (const std::exception&) {
         static const SidecarLookupResult kMiss{};
         return kMiss;

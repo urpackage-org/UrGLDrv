@@ -52,6 +52,7 @@ else()
         "UT2004 v3374 Linux System directory (read only, used for linking)")
 
     file(GLOB URGL_SDL3 "${UT2004_SYSTEM_DIR}/libSDL3.so*")
+    list(SORT URGL_SDL3)
     if(EXISTS "${UT2004_SYSTEM_DIR}/Core.so" AND EXISTS "${UT2004_SYSTEM_DIR}/Engine.so"
             AND URGL_SDL3)
         list(GET URGL_SDL3 0 URGL_SDL3_LIB)
@@ -80,6 +81,7 @@ else()
         "UT99 v469f Linux System directory (read only, used for linking)")
 
     file(GLOB URGL_UT99_SDL3 "${UT99_SYSTEM_DIR}/libSDL3.so*")
+    list(SORT URGL_UT99_SDL3)
     if(EXISTS "${UT99_SYSTEM_DIR}/Core.so" AND EXISTS "${UT99_SYSTEM_DIR}/Engine.so"
             AND URGL_UT99_SDL3)
         list(GET URGL_UT99_SDL3 0 URGL_UT99_SDL3_LIB)
@@ -120,4 +122,10 @@ else()
     add_executable(test_config tests/test_config.cpp)
     target_link_libraries(test_config PRIVATE urgl_core)
     add_test(NAME config COMMAND test_config)
+
+    add_executable(test_material_translate tests/test_material_translate.cpp
+        src/abi/linux_3374/material_translate.cpp)
+    target_compile_options(test_material_translate PRIVATE -fno-rtti)
+    target_link_libraries(test_material_translate PRIVATE urgl_core)
+    add_test(NAME material_translate COMMAND test_material_translate)
 endif()

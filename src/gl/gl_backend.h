@@ -179,6 +179,8 @@ private:
         bool isCubemap = false;
         TexClamp uClamp = TexClamp::Wrap;
         TexClamp vClamp = TexClamp::Wrap;
+        TexFormat format = TexFormat::RGBA8;
+        int numMips = 0;
     };
 
     struct RenderTargetEntry {
@@ -290,6 +292,7 @@ private:
 
     int anisotropy_ = 8;
     bool sidecarPbr_ = true;
+    bool configApplied_ = false;
 
     GLApi gl_;
     LogFn log_;

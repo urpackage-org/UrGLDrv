@@ -120,6 +120,11 @@ private:
     std::uint64_t Upload(Image image, const UploadFn& upload);
     void LogFailure(const char* what, const char* error) const;
 
+    struct CacheEntry {
+        SidecarLookupResult result;
+        std::string nameKey;
+    };
+
     LogFn log_;
     bool configured_ = false;
     bool loaded_ = false;
@@ -128,7 +133,7 @@ private:
     std::unordered_map<std::string, std::filesystem::path> files_; // lowercase relative name
     MaterialsIni ini_;
     std::unordered_map<std::string, SidecarLookupResult> byName_;
-    std::unordered_map<std::uint64_t, SidecarLookupResult> byCacheId_;
+    std::unordered_map<std::uint64_t, CacheEntry> byCacheId_;
     std::uint64_t nextId_ = kSidecarCacheIdBase;
 };
 

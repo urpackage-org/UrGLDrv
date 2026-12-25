@@ -75,7 +75,12 @@ bool LoadWglExtensions() {
     wc.lpfnWndProc = DefWindowProcW;
     wc.hInstance = instance;
     wc.lpszClassName = L"UrGLDrvBootstrap";
-    if (!RegisterClassW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return false;
+    bool registeredClass = false;
+    if (RegisterClassW(&wc)) {
+        registeredClass = true;
+    } else if (GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
+        return false;
+    }
 
     const HWND window = CreateWindowExW(0, wc.lpszClassName, L"", WS_OVERLAPPEDWINDOW, 0, 0, 1, 1,
                                         nullptr, nullptr, instance, nullptr);
@@ -100,7 +105,7 @@ bool LoadWglExtensions() {
         }
         DestroyWindow(window);
     }
-    UnregisterClassW(wc.lpszClassName, instance);
+    if (registeredClass) UnregisterClassW(wc.lpszClassName, instance);
     return gWgl.createContext != nullptr;
 }
 
@@ -162,7 +167,11 @@ void* GetGLProc(const char* name) {
 }
 
 void Utf8ToWide(const char* text, wchar_t* out, int capacity) {
-    if (capacity <= 0) return;
+    if (!out || capacity <= 0) return;
+    if (!text) {
+        out[0] = 0;
+        return;
+    }
     // UTF-16 never needs more units than UTF-8 has bytes, so clamping the input is enough.
     std::size_t bytes = std::strlen(text);
     const auto limit = static_cast<std::size_t>(capacity - 1);
@@ -182,17 +191,19 @@ FullscreenSnapshot SaveFullscreenState() {
 
 bool ApplyFullscreenMode(const void* owner, int width, int height, int bpp) {
     if (width <= 0 || height <= 0 || bpp <= 0) return false;
+    // The WGL context is always 32-bit RGBA; modern Windows rejects 16bpp modes (UT99 v436 default).
+    const int targetBpp = (bpp < 32) ? 32 : bpp;
     DEVMODEW mode{};
     mode.dmSize = sizeof(mode);
     mode.dmPelsWidth = static_cast<DWORD>(width);
     mode.dmPelsHeight = static_cast<DWORD>(height);
-    mode.dmBitsPerPel = static_cast<DWORD>(bpp);
+    mode.dmBitsPerPel = static_cast<DWORD>(targetBpp);
     mode.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL;
     if (ChangeDisplaySettingsW(&mode, CDS_FULLSCREEN) != DISP_CHANGE_SUCCESSFUL) return false;
     gModeOwner = owner;
     gModeWidth = width;
     gModeHeight = height;
-    gModeBpp = bpp;
+    gModeBpp = targetBpp;
     return true;
 }
 
@@ -215,6 +226,23 @@ void RollbackFullscreenState(const void* caller, const FullscreenSnapshot& prev)
 }
 
 void DesktopSize(int* width, int* height) {
+    if (!width || !height) return;
+    DEVMODEW dm{};
+    dm.dmSize = sizeof(dm);
+    if (EnumDisplaySettingsW(nullptr, ENUM_REGISTRY_SETTINGS, &dm) &&
+        dm.dmPelsWidth > 0 && dm.dmPelsHeight > 0) {
+        *width = static_cast<int>(dm.dmPelsWidth);
+        *height = static_cast<int>(dm.dmPelsHeight);
+        return;
+    }
+    dm = {};
+    dm.dmSize = sizeof(dm);
+    if (EnumDisplaySettingsW(nullptr, ENUM_CURRENT_SETTINGS, &dm) &&
+        dm.dmPelsWidth > 0 && dm.dmPelsHeight > 0) {
+        *width = static_cast<int>(dm.dmPelsWidth);
+        *height = static_cast<int>(dm.dmPelsHeight);
+        return;
+    }
     *width = GetSystemMetrics(SM_CXSCREEN);
     *height = GetSystemMetrics(SM_CYSCREEN);
 }
@@ -222,20 +250,27 @@ void DesktopSize(int* width, int* height) {
 bool WglContext::Create(void* hwnd, LogFn log) {
     Destroy();
     log_ = log;
+    const auto emitLog = [log](const char* msg) {
+        if (log) log(msg);
+    };
+    if (!hwnd) {
+        emitLog("UrGLDrv: null window handle");
+        return false;
+    }
     if (!LoadWglExtensions()) {
-        log("UrGLDrv: wglCreateContextAttribsARB is not available");
+        emitLog("UrGLDrv: wglCreateContextAttribsARB is not available");
         return false;
     }
     const HWND window = static_cast<HWND>(hwnd);
     const HDC dc = GetDC(window);
     if (!dc) {
-        log("UrGLDrv: GetDC failed");
+        emitLog("UrGLDrv: GetDC failed");
         return false;
     }
     window_ = window;
     dc_ = dc;
     if (!EnsurePixelFormat(dc, log_)) {
-        log("UrGLDrv: no usable pixel format");
+        emitLog("UrGLDrv: no usable pixel format");
         Destroy();
         return false;
     }
@@ -245,7 +280,7 @@ bool WglContext::Create(void* hwnd, LogFn log) {
     };
     context_ = gWgl.createContext(dc, nullptr, attribs);
     if (!context_ || !wglMakeCurrent(dc, static_cast<HGLRC>(context_))) {
-        log("UrGLDrv: cannot create an OpenGL 4.5 Core context");
+        emitLog("UrGLDrv: cannot create an OpenGL 4.5 Core context");
         Destroy();
         return false;
     }
@@ -253,16 +288,18 @@ bool WglContext::Create(void* hwnd, LogFn log) {
 }
 
 bool WglContext::MakeCurrent(void* hwnd) {
-    if (!context_ || hwnd != window_ || !IsWindow(static_cast<HWND>(hwnd))) return false;
+    if (!context_ || !hwnd || hwnd != window_ || !IsWindow(static_cast<HWND>(hwnd))) return false;
     const HDC dc = static_cast<HDC>(dc_);
-    // A recycled HWND value belongs to a new window without a pixel format.
+    if (!dc) return false;
+    // Guard against recycled HWND/HDC handles belonging to a different window.
+    if (WindowFromDC(dc) != static_cast<HWND>(window_)) return false;
     if (GetPixelFormat(dc) == 0) return false;
     if (wglGetCurrentContext() == context_ && wglGetCurrentDC() == dc) return true;
     return wglMakeCurrent(dc, static_cast<HGLRC>(context_)) != FALSE;
 }
 
 bool WglContext::Rebind(void* hwnd) {
-    if (!context_) return false;
+    if (!context_ || !hwnd) return false;
     const HWND window = static_cast<HWND>(hwnd);
     const HDC dc = GetDC(window);
     if (!dc) return false;
@@ -299,10 +336,26 @@ void WglContext::Swap() {
     if (dc_) SwapBuffers(static_cast<HDC>(dc_));
 }
 
+HINSTANCE gModuleInstance = nullptr;
+
+bool ModuleFilePath(wchar_t* out, int capacity) {
+    if (!out || capacity <= 0) return false;
+    out[0] = 0;
+    if (!gModuleInstance) return false;
+    const DWORD n = GetModuleFileNameW(gModuleInstance, out, static_cast<DWORD>(capacity));
+    if (n == 0 || n >= static_cast<DWORD>(capacity)) {
+        out[0] = 0;
+        return false;
+    }
+    out[n] = 0;
+    return true;
+}
+
 } // namespace urgl_win32
 
 BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID) {
     if (reason == DLL_PROCESS_ATTACH) {
+        urgl_win32::gModuleInstance = instance;
         DisableThreadLibraryCalls(instance);
         // Core and Engine are already loaded; the class must exist before LoadLibrary returns.
         UrGLDrvProcessAttach();

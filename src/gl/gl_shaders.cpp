@@ -523,21 +523,25 @@ vec3 computePbrLighting(vec3 n, vec3 nGeo, vec3 albedo, float roughness, float m
 
     // UE1 CPU-lit surfaces/meshes with TexturesPBR/ sidecars: derive normal relief and
     // Cook-Torrance GGX specular from baked lightmap/Gouraud irradiance.
-    if (useDynamicLighting == 0 && (uCombineInfo.w & 16) != 0) {
-        vec3 baseLight;
-        if (!useLights) {
-            baseLight = (useVertexColor != 0 && (uCombineInfo.z & 1) == 0) ? vColor.rgb : vec3(1.0);
-        } else {
-            baseLight = min(lighting, vec3(1.0));
-            if (modulateLighting2X != 0) baseLight *= 2.0;
-        }
+    int blendMode = uMatFlags0.y;
+    bool blendSupportsBakedPbr = (blendMode != 1 && blendMode != 5 && blendMode != 7);
+    if (blendSupportsBakedPbr && useDynamicLighting == 0 && (uCombineInfo.w & 16) != 0) {
+        vec3 baseLight = useLights
+            ? min(lighting, vec3(1.0))
+            : ((useVertexColor != 0 && (uCombineInfo.z & 1) == 0) ? vColor.rgb : vec3(1.0));
+        if (useLights && modulateLighting2X != 0) baseLight *= 2.0;
         vec3 v = safeNormalize(uCamWorldPos.xyz - vWorldPos, n);
         // UE1 camera space has +Y down and +Z forward; overhead key sits slightly above and right.
-        vec3 ldir = safeNormalize(v + vec3(0.2, -0.35, 0.0), n);
+        // uView maps world->camera, so transpose(mat3(uView)) maps the offset back to world space.
+        vec3 keyOffsetWorld = transpose(mat3(uView)) * vec3(0.2, -0.35, 0.0);
+        vec3 ldir = safeNormalize(v + keyOffsetWorld, n);
         float nv = max(dot(n, v), 1e-4);
         float nl = max(dot(n, ldir), 0.0);
-        float nlGeo = max(dot(nGeo, ldir), 0.2);
-        float relief = clamp(0.6 + 0.4 * (nl / nlGeo), 0.5, 1.35);
+        float relief = 1.0;
+        if (uMatFlags3.y != 0) {
+            float nlGeo = max(dot(nGeo, ldir), 0.2);
+            relief = clamp(0.6 + 0.4 * (nl / nlGeo), 0.5, 1.35);
+        }
         float rough = clamp(roughness, 0.045, 1.0);
         float a2 = rough * rough * rough * rough;
         vec3 f0 = mix(vec3(0.04), albedo, metallic);
@@ -603,6 +607,24 @@ vec3 computePbrLighting(vec3 n, vec3 nGeo, vec3 albedo, float roughness, float m
     return lighting;
 }
 
+// Applies UE1 FogMap or per-vertex fog using the same blend-mode rules as distance fog.
+vec3 applyLayeredFog(vec3 rgb, float alpha, int blendMode, vec4 fog) {
+    float fogA = clamp(fog.a, 0.0, 1.0);
+    if (blendMode == 4 || blendMode == 5 || blendMode == 6) {
+        return rgb * (1.0 - fogA);
+    }
+    if (blendMode == 1) {
+        return mix(rgb, vec3(0.5), fogA);
+    }
+    if (blendMode == 3) {
+        return mix(rgb, vec3(alpha), fogA);
+    }
+    if (blendMode == 8) {
+        return clamp(rgb * (1.0 - fogA) + fog.rgb * alpha, 0.0, 1.0);
+    }
+    return clamp(rgb * (1.0 - fogA) + fog.rgb, 0.0, 1.0);
+}
+
 )GLSL" R"GLSL(
 void main() {
     int mode = uMatFlags0.x;
@@ -666,6 +688,9 @@ void main() {
         else if (mode == 1) albedo = shaderDiffuse().rgb;
         else if (mode == 2 && uCombinerExprRef >= 0) albedo = EvalOperand(uCombinerExprRef).rgb;
         else albedo = SAMPLE_STAGE(0, 1.0).rgb;
+        if (mode == 0 && (uCombineInfo.w & 1) != 0) {
+            albedo = clamp(albedo * SAMPLE_STAGE(2, 1.0).rgb * 2.0, 0.0, 1.0);
+        }
         lighting = computePbrLighting(n, nGeo, albedo, roughness, metallic, pbrSpec) * ao;
         pbrSpec *= specScale * ao;
     }
@@ -731,6 +756,11 @@ void main() {
         outColor = vec4(lighting, 1.0);
     }
 
+    if (blendMode == 1 || blendMode == 5 || blendMode == 7) {
+        pbrSpec = vec3(0.0);
+    } else if (blendMode == 8) {
+        pbrSpec *= clamp(outColor.a, 0.0, 1.0);
+    }
     outColor.rgb += pbrSpec; // zero on the stock path
     outColor *= uColorModTint * uGlobalColor;
 
@@ -742,17 +772,15 @@ void main() {
         discard;
     }
 
-    outColor.rgb = clamp(outColor.rgb, 0.0, 1.0);
+    outColor = clamp(outColor, 0.0, 1.0);
 
     // UE1 per-surface FogMap (stage 3) and per-vertex Gouraud/Tile fog (vSpecular).
     if ((uCombineInfo.w & 2) != 0) {
         vec4 fm = SAMPLE_STAGE(3, 1.0);
-        if (blendMode == 4) outColor.rgb = clamp(outColor.rgb + fm.rgb, 0.0, 1.0);
-        else outColor.rgb = clamp(outColor.rgb * (1.0 - fm.a) + fm.rgb, 0.0, 1.0);
+        outColor.rgb = applyLayeredFog(outColor.rgb, outColor.a, blendMode, fm);
     }
     if ((uCombineInfo.w & 4) != 0) {
-        if (blendMode == 4) outColor.rgb = clamp(outColor.rgb + vSpecular.rgb, 0.0, 1.0);
-        else outColor.rgb = clamp(outColor.rgb * (1.0 - vSpecular.a) + vSpecular.rgb, 0.0, 1.0);
+        outColor.rgb = applyLayeredFog(outColor.rgb, outColor.a, blendMode, vSpecular);
     }
 
     if (fogEnabled != 0) {
@@ -762,6 +790,7 @@ void main() {
         if (blendMode == 4 || blendMode == 5 || blendMode == 6) fogRgb = vec3(0.0);
         else if (blendMode == 1) fogRgb = vec3(0.5);
         else if (blendMode == 3) fogRgb = vec3(outColor.a); // clear texels stay invisible
+        else if (blendMode == 8) fogRgb *= outColor.a; // keep transparent premultiplied texels clear
         outColor.rgb = mix(outColor.rgb, fogRgb, fogFactor);
     }
 

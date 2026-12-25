@@ -70,7 +70,7 @@ struct FakeGLState {
     GLuint lastArraySubDataBuffer = 0;
     GLintptr lastArraySubDataOffset = -1;
     std::unordered_map<GLuint, float> samplerLodBias;
-    GLuint samplerIds[8]{};
+    GLuint samplerIds[9]{};
     GLenum lastCullFace = 0;
     GLenum lastDepthFunc = 0;
     GLboolean lastDepthMask = GL_TRUE;
@@ -150,7 +150,7 @@ void FakeGenSamplers(GLsizei n, GLuint* out) {
     gFake.genSamplersCalls += n;
     for (GLsizei i = 0; i < n; ++i) {
         out[i] = gFake.nextId++;
-        if (i < 8) gFake.samplerIds[i] = out[i];
+        if (i < 9) gFake.samplerIds[i] = out[i];
     }
 }
 void FakeDeleteSamplers(GLsizei n, const GLuint*) { gFake.deleteSamplersCalls += n; }
@@ -369,6 +369,31 @@ static_assert(kUClientContrastOffset == 0xc8);
 static_assert(kUClientGammaOffset == 0xcc);
 static_assert(kUTextureDetailOffset == 0x90);
 static_assert(kUTextureDetailScaleOffset == 0x98);
+
+// ViewFogBlock std140 layout: mat4 = 64 bytes, vec4/ivec4 = 16 bytes.
+static_assert(alignof(ViewFogUBO) == 16);
+static_assert(offsetof(ViewFogUBO, view) == 0);
+static_assert(offsetof(ViewFogUBO, proj) == 64);
+static_assert(offsetof(ViewFogUBO, camWorldPos) == 128);
+static_assert(offsetof(ViewFogUBO, fogParams) == 144);
+static_assert(offsetof(ViewFogUBO, fogColor) == 160);
+static_assert(offsetof(ViewFogUBO, viewFlags) == 176);
+static_assert(offsetof(ViewFogUBO, clipPlane) == 192);
+static_assert(sizeof(ViewFogUBO) == 208);
+
+// ObjectLightBlock std140 layout: mat4 = 64 bytes, vec4/ivec4 = 16 bytes.
+static_assert(alignof(ObjectLightUBO) == 16);
+static_assert(offsetof(ObjectLightUBO, model) == 0);
+static_assert(offsetof(ObjectLightUBO, ambientColor) == 64);
+static_assert(offsetof(ObjectLightUBO, globalColor) == 80);
+static_assert(offsetof(ObjectLightUBO, lightFlags) == 96);
+static_assert(offsetof(ObjectLightUBO, objectFlags) == 112);
+static_assert(offsetof(ObjectLightUBO, lightPos) == 128);
+static_assert(offsetof(ObjectLightUBO, lightDir) == 256);
+static_assert(offsetof(ObjectLightUBO, lightColor) == 384);
+static_assert(offsetof(ObjectLightUBO, lightEnabled) == 512);
+static_assert(offsetof(ObjectLightUBO, lightDirectional) == 544);
+static_assert(sizeof(ObjectLightUBO) == 576);
 
 // MaterialBlock std140 layout: mat4 = 64 bytes, vec4/ivec4 = 16 bytes.
 static_assert(kMaxTexStages == 6);
@@ -719,6 +744,9 @@ int main() {
     CHECK(Near(gFake.samplerLodBias[gFake.samplerIds[0]], -0.5f));
     CHECK(Near(gFake.samplerLodBias[gFake.samplerIds[3]], -0.5f));
     CHECK(Near(gFake.samplerLodBias[gFake.samplerIds[4]], 0.0f));
+    CHECK(gFake.samplerIds[8] != 0 &&
+          Near(gFake.samplerLodBias[gFake.samplerIds[5]], 0.0f) &&
+          Near(gFake.samplerLodBias[gFake.samplerIds[8]], 0.0f));
     CHECK(gFake.uboBindings[0] != 0 && gFake.uboBindings[1] != 0 && gFake.uboBindings[2] != 0);
 
     gFake.stencilMaskCalls = 0;

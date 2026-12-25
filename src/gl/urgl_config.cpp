@@ -99,18 +99,29 @@ fs::path ModuleDir() {
 #endif
 }
 
+bool SamePath(const fs::path& a, const fs::path& b) {
+    if (a == b) return true;
+    std::error_code ec;
+    return fs::equivalent(a, b, ec) && !ec;
+}
+
+void AppendUniqueIni(std::vector<fs::path>& inis, const fs::path& candidate) {
+    if (candidate.empty()) return;
+    std::error_code ec;
+    if (!fs::is_regular_file(candidate, ec) || ec) return;
+    for (const fs::path& existing : inis) {
+        if (SamePath(existing, candidate)) return;
+    }
+    inis.push_back(candidate);
+}
+
 fs::path FindIni(const fs::path& moduleDir, const char* name) {
     std::error_code ec;
-    if (!moduleDir.empty() && fs::is_regular_file(moduleDir / name, ec)) return moduleDir / name;
-    if (fs::is_regular_file(name, ec)) return name;
-    const auto local = fs::path("System") / name;
-#ifndef _WIN32
-    if (!fs::is_regular_file(local, ec)) {
-        if (const char* home = std::getenv("HOME"); home && *home)
-            return fs::path(home) / ".ut2004" / "System" / name;
+    if (!moduleDir.empty() && fs::is_regular_file(moduleDir / name, ec) && !ec) {
+        return moduleDir / name;
     }
-#endif
-    return local;
+    if (fs::is_regular_file(name, ec) && !ec) return name;
+    return fs::path("System") / name;
 }
 
 } // namespace
@@ -200,17 +211,20 @@ Config LoadConfig() {
     std::vector<fs::path> inis;
     try {
         const fs::path dir = ModuleDir();
-        const fs::path localUt = FindIni(dir, "UT2004.ini");
-        if (!localUt.empty()) inis.push_back(localUt);
+        AppendUniqueIni(inis, FindIni(dir, "UT2004.ini"));
 #ifndef _WIN32
-        if (const char* home = std::getenv("HOME"); home && *home) {
-            const fs::path homeUt = fs::path(home) / ".ut2004" / "System" / "UT2004.ini";
-            std::error_code ec;
-            if (fs::is_regular_file(homeUt, ec) && homeUt != localUt) inis.push_back(homeUt);
+        const char* home = std::getenv("HOME");
+        if (home && *home) {
+            AppendUniqueIni(inis, fs::path(home) / ".ut2004" / "System" / "UT2004.ini");
         }
 #endif
-        const fs::path urgl = FindIni(dir, "UrGLDrv.ini");
-        if (!urgl.empty()) inis.push_back(urgl);
+        AppendUniqueIni(inis, FindIni(dir, "UrGLDrv.ini"));
+#ifndef _WIN32
+        if (home && *home) {
+            // Overlay user-home UrGLDrv.ini after shipping System/UrGLDrv.ini.
+            AppendUniqueIni(inis, fs::path(home) / ".ut2004" / "System" / "UrGLDrv.ini");
+        }
+#endif
     } catch (...) {
     }
     return LoadConfig(inis);

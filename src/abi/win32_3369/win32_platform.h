@@ -15,6 +15,8 @@ void* GetGLProc(const char* name);
 
 // Converts UTF-8 to UTF-16, truncating on a character boundary. Always terminates out.
 void Utf8ToWide(const char* text, wchar_t* out, int capacity);
+// Full path to the UrGLDrv.dll binary; false on failure. Always terminates out if capacity > 0.
+bool ModuleFilePath(wchar_t* out, int capacity);
 
 // Snapshot of the current fullscreen mode owner and dimensions for SetRes() rollback.
 struct FullscreenSnapshot {

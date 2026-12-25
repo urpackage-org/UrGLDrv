@@ -19,34 +19,53 @@ struct GLTexFormatInfo {
     GLenum format = 0;
     GLenum type = 0;
     std::size_t blockBytes = 0;
+    std::size_t bytesPerPixel = 0;
     bool swizzleGrayscale = false;
 };
 
 GLTexFormatInfo MapTexFormat(TexFormat fmt) {
     switch (fmt) {
     case TexFormat::RGBA8:
-        return {true, false, GL_RGBA8, GL_BGRA, GL_UNSIGNED_BYTE, 0, false};
+        return {true, false, GL_RGBA8, GL_BGRA, GL_UNSIGNED_BYTE, 0, 4, false};
     case TexFormat::RGB8:
-        return {true, false, GL_RGB8, GL_RGB, GL_UNSIGNED_BYTE, 0, false};
+        return {true, false, GL_RGB8, GL_RGB, GL_UNSIGNED_BYTE, 0, 3, false};
     case TexFormat::L8:
-        return {true, false, GL_R8, GL_RED, GL_UNSIGNED_BYTE, 0, true};
+        return {true, false, GL_R8, GL_RED, GL_UNSIGNED_BYTE, 0, 1, true};
     case TexFormat::G16:
-        return {true, false, GL_R16, GL_RED, GL_UNSIGNED_SHORT, 0, true};
+        return {true, false, GL_R16, GL_RED, GL_UNSIGNED_SHORT, 0, 2, true};
     case TexFormat::DXT1:
-        return {true, true, GL_COMPRESSED_RGBA_S3TC_DXT1_EXT, 0, 0, 8, false};
+        return {true, true, GL_COMPRESSED_RGBA_S3TC_DXT1_EXT, 0, 0, 8, 0, false};
     case TexFormat::DXT3:
-        return {true, true, GL_COMPRESSED_RGBA_S3TC_DXT3_EXT, 0, 0, 16, false};
+        return {true, true, GL_COMPRESSED_RGBA_S3TC_DXT3_EXT, 0, 0, 16, 0, false};
     case TexFormat::DXT5:
-        return {true, true, GL_COMPRESSED_RGBA_S3TC_DXT5_EXT, 0, 0, 16, false};
+        return {true, true, GL_COMPRESSED_RGBA_S3TC_DXT5_EXT, 0, 0, 16, 0, false};
     default:
         return {};
     }
 }
 
-std::size_t MinCompressedMipSize(int w, int h, std::size_t blockBytes) {
-    const std::size_t bw = static_cast<std::size_t>(std::max(1, (w + 3) / 4));
-    const std::size_t bh = static_cast<std::size_t>(std::max(1, (h + 3) / 4));
-    return bw * bh * blockBytes;
+bool MinCompressedMipSize(int w, int h, std::size_t blockBytes, std::size_t* outBytes) {
+    if (w <= 0 || h <= 0 || blockBytes == 0 || !outBytes) return false;
+    const std::size_t bw = (static_cast<std::size_t>(w) + 3u) / 4u;
+    const std::size_t bh = (static_cast<std::size_t>(h) + 3u) / 4u;
+    const std::size_t maxSize = std::numeric_limits<std::size_t>::max();
+    if (bw > maxSize / bh) return false;
+    const std::size_t blocks = bw * bh;
+    if (blocks > maxSize / blockBytes) return false;
+    *outBytes = blocks * blockBytes;
+    return true;
+}
+
+bool MinUncompressedMipSize(int w, int h, std::size_t bytesPerPixel, std::size_t* outBytes) {
+    if (w <= 0 || h <= 0 || bytesPerPixel == 0 || !outBytes) return false;
+    const std::size_t sw = static_cast<std::size_t>(w);
+    const std::size_t sh = static_cast<std::size_t>(h);
+    const std::size_t maxSize = std::numeric_limits<std::size_t>::max();
+    if (sw > maxSize / sh) return false;
+    const std::size_t pixels = sw * sh;
+    if (pixels > maxSize / bytesPerPixel) return false;
+    *outBytes = pixels * bytesPerPixel;
+    return true;
 }
 
 GLenum MapCompareFunc(std::int32_t fn) {
@@ -71,30 +90,39 @@ GLenum MapStencilOp(std::int32_t op) {
 bool MapPrimitive(PrimitiveType type, std::int32_t numPrimitives, GLenum* outMode,
                   GLsizei* outCount) {
     if (numPrimitives <= 0) return false;
+    const std::int64_t n = numPrimitives;
+    std::int64_t count = 0;
+    GLenum mode = GL_TRIANGLES;
     switch (type) {
     case PrimitiveType::TriangleList:
-        *outMode = GL_TRIANGLES;
-        *outCount = static_cast<GLsizei>(numPrimitives * 3);
-        return true;
+        mode = GL_TRIANGLES;
+        count = n * 3;
+        break;
     case PrimitiveType::TriangleStrip:
-        *outMode = GL_TRIANGLE_STRIP;
-        *outCount = static_cast<GLsizei>(numPrimitives + 2);
-        return true;
+        mode = GL_TRIANGLE_STRIP;
+        count = n + 2;
+        break;
     case PrimitiveType::TriangleFan:
-        *outMode = GL_TRIANGLE_FAN;
-        *outCount = static_cast<GLsizei>(numPrimitives + 2);
-        return true;
+        mode = GL_TRIANGLE_FAN;
+        count = n + 2;
+        break;
     case PrimitiveType::PointList:
-        *outMode = GL_POINTS;
-        *outCount = static_cast<GLsizei>(numPrimitives);
-        return true;
+        mode = GL_POINTS;
+        count = n;
+        break;
     case PrimitiveType::LineList:
-        *outMode = GL_LINES;
-        *outCount = static_cast<GLsizei>(numPrimitives * 2);
-        return true;
+        mode = GL_LINES;
+        count = n * 2;
+        break;
     default:
         return false;
     }
+    if (count <= 0 || count > static_cast<std::int64_t>(std::numeric_limits<std::int32_t>::max())) {
+        return false;
+    }
+    *outMode = mode;
+    *outCount = static_cast<GLsizei>(count);
+    return true;
 }
 
 constexpr std::size_t AlignUp16(std::size_t n) {
@@ -198,6 +226,7 @@ void UrGLBackend::ApplyConfig(const Config& config) {
     SetBloom(config.bloom, bloomThreshold_, bloomIntensity_);
     SetAnisotropy(config.anisotropy);
     SetSidecarPbr(config.sidecarPbr);
+    configApplied_ = true;
 }
 
 bool UrGLBackend::HasGLExtension(const char* name) const {
@@ -514,11 +543,15 @@ bool UrGLBackend::Init(GetProcFn getProc) {
         return false;
     }
     gl_.GetIntegerv(GL_MAX_SAMPLES, &maxSamples_);
-    if (const char* env = std::getenv("URGL_MSAA"); env && *env) {
-        SetMsaaSamples(std::atoi(env));
-    }
-    if (const char* env = std::getenv("URGL_BLOOM"); env && *env) {
-        SetBloom(EnvValueEnables(env), bloomThreshold_, bloomIntensity_);
+    if (!configApplied_) {
+        // Standalone callers may invoke Init() without ApplyConfig(); reuse urgl_config parsing
+        // so invalid env values cannot clobber previously set MSAA/bloom values.
+        Config envCfg;
+        envCfg.msaa = msaaSamples_;
+        envCfg.bloom = bloomEnabled_;
+        ApplyConfigEnv(envCfg);
+        SetMsaaSamples(envCfg.msaa);
+        SetBloom(envCfg.bloom, bloomThreshold_, bloomIntensity_);
     }
     ready_ = true;
     return true;
@@ -1328,6 +1361,8 @@ GLuint UrGLBackend::UploadTexture2D(const TextureUploadDesc& desc) {
     gl_.PixelStorei(GL_UNPACK_ALIGNMENT, 1);
     gl_.BindTexture(GL_TEXTURE_2D, tex);
 
+    constexpr std::size_t kMaxGLSizei =
+        static_cast<std::size_t>(std::numeric_limits<GLsizei>::max());
     int uploadedMips = 0;
     for (int m = 0; m < mipCap; ++m) {
         const MipData& mip = desc.mips[0][m];
@@ -1335,10 +1370,19 @@ GLuint UrGLBackend::UploadTexture2D(const TextureUploadDesc& desc) {
         const int mw = mip.width > 0 ? mip.width : std::max(1, desc.width >> m);
         const int mh = mip.height > 0 ? mip.height : std::max(1, desc.height >> m);
         if (fmt.compressed) {
-            if (mip.size < MinCompressedMipSize(mw, mh, fmt.blockBytes)) break;
+            std::size_t minBytes = 0;
+            if (!MinCompressedMipSize(mw, mh, fmt.blockBytes, &minBytes) ||
+                mip.size < minBytes || mip.size > kMaxGLSizei) {
+                break;
+            }
             gl_.CompressedTexImage2D(GL_TEXTURE_2D, m, fmt.internalFormat, mw, mh, 0,
                                      static_cast<GLsizei>(mip.size), mip.data);
         } else {
+            std::size_t minBytes = 0;
+            if (!MinUncompressedMipSize(mw, mh, fmt.bytesPerPixel, &minBytes) ||
+                minBytes > kMaxGLSizei || mip.size < minBytes || mip.size > kMaxGLSizei) {
+                break;
+            }
             gl_.TexImage2D(GL_TEXTURE_2D, m, static_cast<GLint>(fmt.internalFormat), mw, mh, 0,
                            fmt.format, fmt.type, mip.data);
         }
@@ -1379,7 +1423,8 @@ GLuint UrGLBackend::UploadTexture2D(const TextureUploadDesc& desc) {
         glState_.boundTex2D[glState_.activeTexUnit] = 0;
 
     texCache_[desc.cacheId] = TextureEntry{
-        tex, desc.revision, desc.width, desc.height, false, desc.uClamp, desc.vClamp};
+        tex, desc.revision, desc.width, desc.height, false, desc.uClamp, desc.vClamp,
+        desc.format, uploadedMips};
     objectLightDirty_ = true;
     materialDirty_ = true;
     return tex;
@@ -1389,12 +1434,20 @@ bool UrGLBackend::UpdateTextureRect(std::uint64_t cacheId, std::int32_t x, std::
                                     std::int32_t w, std::int32_t h, const void* bgraData) {
     if (!ready_ || !cacheId || !bgraData || x < 0 || y < 0 || w <= 0 || h <= 0) return false;
     auto it = texCache_.find(cacheId);
-    if (it == texCache_.end() || !it->second.handle || it->second.isCubemap) return false;
-    if (x + w > it->second.width || y + h > it->second.height) return false;
+    if (it == texCache_.end()) return false;
+    const TextureEntry& entry = it->second;
+    if (!entry.handle || entry.isCubemap ||
+        (entry.format != TexFormat::RGBA8 && entry.format != TexFormat::RGB8)) {
+        return false;
+    }
+    if (x > entry.width || y > entry.height || w > entry.width - x || h > entry.height - y) {
+        return false;
+    }
 
     gl_.PixelStorei(GL_UNPACK_ALIGNMENT, 1);
-    gl_.BindTexture(GL_TEXTURE_2D, it->second.handle);
+    gl_.BindTexture(GL_TEXTURE_2D, entry.handle);
     gl_.TexSubImage2D(GL_TEXTURE_2D, 0, x, y, w, h, GL_BGRA, GL_UNSIGNED_BYTE, bgraData);
+    if (entry.numMips > 1) gl_.GenerateMipmap(GL_TEXTURE_2D);
     gl_.BindTexture(GL_TEXTURE_2D, 0);
     if (glState_.activeTexUnit < glState_.boundTex2D.size())
         glState_.boundTex2D[glState_.activeTexUnit] = 0;
@@ -1438,6 +1491,8 @@ GLuint UrGLBackend::UploadCubemap(const TextureUploadDesc& desc) {
     gl_.PixelStorei(GL_UNPACK_ALIGNMENT, 1);
     gl_.BindTexture(GL_TEXTURE_CUBE_MAP, tex);
 
+    constexpr std::size_t kMaxGLSizei =
+        static_cast<std::size_t>(std::numeric_limits<GLsizei>::max());
     int minMipsAcrossFaces = mipCap;
     for (std::size_t f = 0; f < kMaxCubemapFaces; ++f) {
         const GLenum target = GL_TEXTURE_CUBE_MAP_POSITIVE_X + static_cast<GLenum>(f);
@@ -1448,10 +1503,19 @@ GLuint UrGLBackend::UploadCubemap(const TextureUploadDesc& desc) {
             const int mw = mip.width > 0 ? mip.width : std::max(1, desc.width >> m);
             const int mh = mip.height > 0 ? mip.height : std::max(1, desc.height >> m);
             if (fmt.compressed) {
-                if (mip.size < MinCompressedMipSize(mw, mh, fmt.blockBytes)) break;
+                std::size_t minBytes = 0;
+                if (!MinCompressedMipSize(mw, mh, fmt.blockBytes, &minBytes) ||
+                    mip.size < minBytes || mip.size > kMaxGLSizei) {
+                    break;
+                }
                 gl_.CompressedTexImage2D(target, m, fmt.internalFormat, mw, mh, 0,
                                          static_cast<GLsizei>(mip.size), mip.data);
             } else {
+                std::size_t minBytes = 0;
+                if (!MinUncompressedMipSize(mw, mh, fmt.bytesPerPixel, &minBytes) ||
+                    minBytes > kMaxGLSizei || mip.size < minBytes || mip.size > kMaxGLSizei) {
+                    break;
+                }
                 gl_.TexImage2D(target, m, static_cast<GLint>(fmt.internalFormat), mw, mh, 0,
                                fmt.format, fmt.type, mip.data);
             }
@@ -1495,7 +1559,8 @@ GLuint UrGLBackend::UploadCubemap(const TextureUploadDesc& desc) {
         glState_.boundTexCube[glState_.activeTexUnit - kCubeTexUnitBase] = 0;
 
     texCache_[desc.cacheId] = TextureEntry{
-        tex, desc.revision, desc.width, desc.height, true, TexClamp::Clamp, TexClamp::Clamp};
+        tex, desc.revision, desc.width, desc.height, true, TexClamp::Clamp, TexClamp::Clamp,
+        desc.format, minMipsAcrossFaces};
     objectLightDirty_ = true;
     materialDirty_ = true;
     return tex;
@@ -1943,7 +2008,7 @@ bool UrGLBackend::BindVertexLayout(const StreamLayout& layout, bool* outHasColor
         std::min(layout.streamCount, static_cast<std::uint32_t>(kMaxVertexStreams));
     for (std::uint32_t s = 0; s < streamCount; ++s) {
         const StreamBinding& sb = layout.streams[s];
-        if (!sb.vbo || sb.stride <= 0 || sb.attribCount == 0) continue;
+        if (!sb.vbo || sb.stride <= 0 || sb.baseOffset < 0 || sb.attribCount == 0) continue;
         if (sb.vbo != lastVbo) {
             gl_.BindBuffer(GL_ARRAY_BUFFER, sb.vbo);
             lastVbo = sb.vbo;
@@ -2285,8 +2350,8 @@ void UrGLBackend::BindTexturesAndUniforms(bool hasColor, bool hasUV1) {
         ubo.combineInfo[1] = static_cast<std::int32_t>(mat.legacySlotMask);
         ubo.combineInfo[2] = (mat.exprUsesVertexColorRgb ? 1 : 0) |
                              (mat.exprUsesVertexColorAlpha ? 2 : 0);
-        ubo.combineInfo[3] = (mat.hasMacro ? 1 : 0) |
-                             (mat.hasFogMap ? 2 : 0) |
+        ubo.combineInfo[3] = ((mat.hasMacro && resolvedValid[2]) ? 1 : 0) |
+                             ((mat.hasFogMap && resolvedValid[3]) ? 2 : 0) |
                              (mat.useVertexFog ? 4 : 0) |
                              (mat.detailUsesTexCoord ? 8 : 0) |
                              (mat.ue1BakedPbr ? 16 : 0);
@@ -2347,9 +2412,10 @@ void UrGLBackend::DrawDynQuads(std::int32_t numQuads, std::int32_t vertexStride,
 
     const std::int32_t clampedQuads =
         std::min<std::int32_t>(numQuads, static_cast<std::int32_t>(kMaxQuads));
-    const std::size_t bytes =
-        static_cast<std::size_t>(clampedQuads) * 4u * static_cast<std::size_t>(vertexStride);
-    if (bytes > scratch_.size()) return;
+    if (clampedQuads <= 0 || vertexStride <= 0) return;
+    const std::size_t vertCount = static_cast<std::size_t>(clampedQuads) * 4u;
+    if (static_cast<std::size_t>(vertexStride) > scratch_.size() / vertCount) return;
+    const std::size_t bytes = vertCount * static_cast<std::size_t>(vertexStride);
 
     std::int32_t vboByteOffset = 0;
     const GLuint vbo = UploadDynamicVertexBuffer(scratch_.data(), bytes, &vboByteOffset);

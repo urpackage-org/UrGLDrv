@@ -16,6 +16,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <limits>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -71,6 +72,7 @@ constexpr int kSdlContextDebugFlag = 0x0001;
 
 constexpr std::uint64_t kMaskedP8Salt = 0x9e3779b97f4a7c15ULL;
 constexpr std::uint64_t kAlphaP8Salt = 0x517cc1b727220a95ULL;
+constexpr std::uint64_t kClampTileSalt = 0x2545f4914f6cdd1dULL;
 constexpr std::int32_t kDefaultMaxTextureSize = 4096;
 
 struct UrGLVertex {
@@ -96,6 +98,7 @@ struct TexMeta {
     bool preserveAlpha = false;
     bool isLightmap = false;
     bool isFogMap = false;
+    bool clamped = false;
     bool stale = false;
 };
 
@@ -206,7 +209,7 @@ inline std::uint8_t Expand5(unsigned v) { return static_cast<std::uint8_t>((v <<
 inline std::uint8_t Expand6(unsigned v) { return static_cast<std::uint8_t>((v << 2) | (v >> 4)); }
 
 inline std::uint8_t ScaleLmChannel(std::uint8_t c, bool isFogMap) {
-    const unsigned v = c & 0x7fu;
+    const unsigned v = std::min<unsigned>(c, 127u);
     if (isFogMap) return static_cast<std::uint8_t>(std::min(255u, (v * 255u) / 127u));
     return static_cast<std::uint8_t>(std::min(255u, v * 2u));
 }
@@ -317,13 +320,27 @@ struct TextureLoadGuard {
     bool loaded = false;
 
     explicit TextureLoadGuard(FTextureInfo& tex) : info(&tex) {
-        if (info->Texture && info->Mips[0] && !info->Mips[0]->DataPtr) {
+        if (!info->Texture) return;
+        const int numMips = std::min<int>(info->NumMips, MAX_MIPS);
+        bool needsLoad = false;
+        for (int i = 0; i < numMips; ++i) {
+            if (info->Mips[i] && !info->Mips[i]->DataPtr) {
+                needsLoad = true;
+                break;
+            }
+        }
+        if (needsLoad) {
             info->Load();
             loaded = true;
         }
     }
-    ~TextureLoadGuard() {
-        if (loaded && info) info->Unload();
+    ~TextureLoadGuard() noexcept {
+        if (loaded && info) {
+            try {
+                info->Unload();
+            } catch (...) {
+            }
+        }
     }
 };
 
@@ -353,36 +370,59 @@ std::size_t CompressedMipBytes(INT w, INT h, std::size_t blockBytes) {
     return bw * bh * blockBytes;
 }
 
-std::uint64_t MakeTextureKey(const FTextureInfo& info, DWORD polyFlags) {
+std::uint64_t MakeTextureKey(const FTextureInfo& info, DWORD polyFlags, bool clampTile) {
     std::uint64_t key = static_cast<std::uint64_t>(info.CacheID);
     if (info.Format == TEXF_P8) {
         if (polyFlags & PF_Masked) key ^= kMaskedP8Salt;
         if (polyFlags & (PF_Highlighted | PF_AlphaBlend)) key ^= kAlphaP8Salt;
     }
+    if (clampTile) key ^= kClampTileSalt;
     return key;
 }
 
+int CollectSiblingKeys(const FTextureInfo& info, std::uint64_t (&out)[8]) {
+    const std::uint64_t baseKey = static_cast<std::uint64_t>(info.CacheID);
+    const int variants = (info.Format == TEXF_P8) ? 4 : 1;
+    int n = 0;
+    for (int v = 0; v < variants; ++v) {
+        std::uint64_t k = baseKey;
+        if (v & 1) k ^= kMaskedP8Salt;
+        if (v & 2) k ^= kAlphaP8Salt;
+        out[n++] = k;
+        out[n++] = k ^ kClampTileSalt;
+    }
+    return n;
+}
+
 std::uint64_t EnsureTexture(DeviceState& s, const FTextureInfo& infoConst, DWORD polyFlags,
-                            bool isLightmap, bool isFogMap) {
+                            bool isLightmap, bool isFogMap, bool clampTile = false) {
     auto& info = const_cast<FTextureInfo&>(infoConst);
     if (!info.CacheID || info.NumMips <= 0 || !info.Mips[0]) return 0;
 
     const bool masked = !isLightmap && !isFogMap && ((polyFlags & PF_Masked) != 0);
     const bool preserveAlpha =
         !isLightmap && !isFogMap && ((polyFlags & (PF_Highlighted | PF_AlphaBlend)) != 0);
-    const std::uint64_t glKey = MakeTextureKey(info, (isLightmap || isFogMap) ? 0u : polyFlags);
-    TexMeta& meta = s.texMeta[glKey];
+    const bool clamp = isLightmap || isFogMap || clampTile;
+    const bool saltClamp = !isLightmap && !isFogMap && clampTile;
+    const std::uint64_t glKey =
+        MakeTextureKey(info, (isLightmap || isFogMap) ? 0u : polyFlags, saltClamp);
+    if (!glKey) return 0;
+
+    const auto existingIt = s.texMeta.find(glKey);
+    const TexMeta* existing = (existingIt != s.texMeta.end()) ? &existingIt->second : nullptr;
+    const std::int32_t prevRevision = existing ? existing->revision : 0;
     const bool realtimeDirty = info.bRealtimeChanged != 0;
     const bool paletteDirty =
-        (info.Format == TEXF_P8) && (meta.revision > 0) &&
-        (meta.paletteCacheId != static_cast<std::uint64_t>(info.PaletteCacheID));
+        existing && (info.Format == TEXF_P8) && (prevRevision > 0) &&
+        (existing->paletteCacheId != static_cast<std::uint64_t>(info.PaletteCacheID));
     const bool roleDirty =
-        (meta.revision > 0) &&
-        (meta.isFogMap != isFogMap || meta.isLightmap != isLightmap || meta.masked != masked ||
-         meta.preserveAlpha != preserveAlpha);
+        existing && (prevRevision > 0) &&
+        (existing->isFogMap != isFogMap || existing->isLightmap != isLightmap ||
+         existing->masked != masked || existing->preserveAlpha != preserveAlpha ||
+         existing->clamped != clamp);
 
-    if (!realtimeDirty && !paletteDirty && !roleDirty && !meta.stale && meta.revision > 0 &&
-        s.backend.IsTextureCached(glKey, meta.revision)) {
+    if (existing && !realtimeDirty && !paletteDirty && !roleDirty && !existing->stale &&
+        prevRevision > 0 && s.backend.IsTextureCached(glKey, prevRevision)) {
         return glKey;
     }
 
@@ -392,12 +432,11 @@ std::uint64_t EnsureTexture(DeviceState& s, const FTextureInfo& infoConst, DWORD
     const int maxMips = std::min<int>(info.NumMips, MAX_MIPS);
     urgl::TextureUploadDesc desc{};
     desc.cacheId = glKey;
-    desc.revision = meta.revision + 1;
+    desc.revision = (prevRevision < std::numeric_limits<std::int32_t>::max()) ? (prevRevision + 1) : 1;
     desc.width = info.Mips[0]->USize > 0 ? info.Mips[0]->USize : info.USize;
     desc.height = info.Mips[0]->VSize > 0 ? info.Mips[0]->VSize : info.VSize;
     if (desc.width <= 0 || desc.height <= 0) return 0;
     desc.isCubemap = false;
-    const bool clamp = isLightmap || isFogMap;
     desc.uClamp = clamp ? urgl::TexClamp::Clamp : urgl::TexClamp::Wrap;
     desc.vClamp = clamp ? urgl::TexClamp::Clamp : urgl::TexClamp::Wrap;
 
@@ -414,6 +453,11 @@ std::uint64_t EnsureTexture(DeviceState& s, const FTextureInfo& infoConst, DWORD
     for (int m = 0; m < maxMips; ++m) {
         const FMipmapBase* mip = info.Mips[m];
         if (!mip || !mip->DataPtr || mip->USize <= 0 || mip->VSize <= 0) break;
+        if (static_cast<std::size_t>(mip->USize) >
+            (std::numeric_limits<std::size_t>::max() / 4u) /
+                static_cast<std::size_t>(mip->VSize)) {
+            return 0;
+        }
         const std::size_t pixels =
             static_cast<std::size_t>(mip->USize) * static_cast<std::size_t>(mip->VSize);
         urgl::MipData& dst = desc.mips[0][uploadedMips];
@@ -505,6 +549,7 @@ std::uint64_t EnsureTexture(DeviceState& s, const FTextureInfo& infoConst, DWORD
     desc.numMips = uploadedMips;
     if (!s.backend.UploadTexture2D(desc)) return 0;
 
+    TexMeta meta{};
     meta.revision = desc.revision;
     meta.paletteCacheId = static_cast<std::uint64_t>(info.PaletteCacheID);
     meta.format = info.Format;
@@ -514,18 +559,15 @@ std::uint64_t EnsureTexture(DeviceState& s, const FTextureInfo& infoConst, DWORD
     meta.preserveAlpha = preserveAlpha;
     meta.isLightmap = isLightmap;
     meta.isFogMap = isFogMap;
+    meta.clamped = clamp;
     meta.stale = false;
-    if (realtimeDirty && info.Format == TEXF_P8) {
-        const std::uint64_t baseKey = static_cast<std::uint64_t>(info.CacheID);
-        const std::uint64_t sibKeys[4] = {
-            baseKey,
-            baseKey ^ kMaskedP8Salt,
-            baseKey ^ kAlphaP8Salt,
-            baseKey ^ kMaskedP8Salt ^ kAlphaP8Salt,
-        };
-        for (std::uint64_t k : sibKeys) {
-            if (k == glKey) continue;
-            auto it = s.texMeta.find(k);
+    s.texMeta[glKey] = meta;
+    if (realtimeDirty) {
+        std::uint64_t sibKeys[8];
+        const int numSibs = CollectSiblingKeys(info, sibKeys);
+        for (int i = 0; i < numSibs; ++i) {
+            if (sibKeys[i] == glKey) continue;
+            auto it = s.texMeta.find(sibKeys[i]);
             if (it != s.texMeta.end()) it->second.stale = true;
         }
     }
@@ -604,7 +646,8 @@ void ApplySidecar(DeviceState& s, const FTextureInfo& info, std::uint64_t glKey,
     } else if (polyFlags & PF_Masked) {
         mat.alphaCutout = 0.5f;
     }
-    mat.ue1BakedPbr = mat.hasNormalMap || mat.hasPbrOrm;
+    mat.ue1BakedPbr = ((polyFlags & (PF_Modulated | PF_Unlit)) == 0) &&
+                      (mat.hasNormalMap || mat.hasPbrOrm);
 }
 
 void ConfigureBlendFromPolyFlags(DWORD polyFlags, urgl::MaterialDesc& mat) {
@@ -665,6 +708,27 @@ void SyncViewportBrightness(UViewport* viewport, urgl::UrGLBackend& backend) {
     backend.SetColorCorrection(0.5f, 0.5f, gamma);
 }
 
+void SetSdlGlAttributes() {
+    SDL_GL_ResetAttributes();
+    SDL_GL_SetAttribute(kSdlMajorVersion, 4);
+    SDL_GL_SetAttribute(kSdlMinorVersion, 5);
+    SDL_GL_SetAttribute(kSdlProfileMask, kSdlProfileCore);
+    if (urgl::EnvFlagSet("URGL_GL_DEBUG")) {
+        SDL_GL_SetAttribute(kSdlContextFlags, kSdlContextDebugFlag);
+    }
+    SDL_GL_SetAttribute(kSdlRedSize, 8);
+    SDL_GL_SetAttribute(kSdlGreenSize, 8);
+    SDL_GL_SetAttribute(kSdlBlueSize, 8);
+    SDL_GL_SetAttribute(kSdlAlphaSize, 8);
+    SDL_GL_SetAttribute(kSdlDepthSize, 24);
+    SDL_GL_SetAttribute(kSdlStencilSize, 8);
+    SDL_GL_SetAttribute(kSdlDoubleBuffer, 1);
+}
+
+bool MakeDeviceCurrent(DeviceState& s) {
+    return s.context && s.window && SDL_GL_MakeCurrent(s.window, s.context) && s.backend.Ready();
+}
+
 void DestroyContext(DeviceState& s) {
     if (!s.context) return;
     if (s.window && SDL_GL_MakeCurrent(s.window, s.context)) {
@@ -680,6 +744,43 @@ void DestroyContext(DeviceState& s) {
     SDL_GL_DestroyContext(s.context);
     s.context = nullptr;
     s.window = nullptr;
+}
+
+bool EnsureContext(DeviceState& s, SDL_Window* window) {
+    if (!window) return false;
+    if (s.context) {
+        if (SDL_GL_MakeCurrent(window, s.context) && s.backend.Ready()) {
+            s.window = window;
+            return true;
+        }
+        DestroyContext(s);
+    }
+    if (!s.glLibraryLoaded) {
+        if (!SDL_GL_LoadLibrary(nullptr)) {
+            Log(SDL_GetError());
+            return false;
+        }
+        s.glLibraryLoaded = true;
+    }
+    SetSdlGlAttributes();
+    s.context = SDL_GL_CreateContext(window);
+    if (!s.context) {
+        Log(SDL_GetError());
+        return false;
+    }
+    s.window = window;
+    bool ok = false;
+    try {
+        ok = SDL_GL_MakeCurrent(window, s.context) && s.backend.Init(&GetProc);
+    } catch (...) {
+        ok = false;
+    }
+    if (!ok) {
+        DestroyContext(s);
+        return false;
+    }
+    SDL_GL_SetSwapInterval(s.config.vsync ? 1 : 0);
+    return true;
 }
 
 void CleanupDevice(DeviceState* d) {
@@ -700,9 +801,16 @@ void MaybeDumpFrame(DeviceState& s, UViewport* viewport) {
     }();
     if (!dumpPath || !*dumpPath || !viewport) return;
     if (++frameNum != targetFrame) return;
+    if (!s.backend.Ready()) return;
     const int w = ViewportInt(viewport, kViewportSizeXOffset);
     const int h = ViewportInt(viewport, kViewportSizeYOffset);
-    if (w <= 0 || h <= 0) return;
+    const int bw = s.backend.Width();
+    const int bh = s.backend.Height();
+    if (w <= 0 || h <= 0 || bw <= 0 || bh <= 0 || w > bw || h > bh) return;
+    if (static_cast<std::size_t>(w) >
+        (std::numeric_limits<std::size_t>::max() / 4u) / static_cast<std::size_t>(h)) {
+        return;
+    }
     std::vector<std::uint8_t> bgra(static_cast<std::size_t>(w) * static_cast<std::size_t>(h) * 4u);
     s.backend.ReadPixels(w, h, bgra.data(), false);
     if (FILE* f = std::fopen(dumpPath, "wb")) {
@@ -777,446 +885,538 @@ void ApplyDeviceCaps(UUrGLRenderDevice* self) {
 // --- URenderDeviceOldUnreal469 slots ----------------------------------------
 UBOOL DeviceSetRes(UUrGLRenderDevice* self, INT newX, INT newY, INT newColorBytes,
                    UBOOL fullscreen) {
-    UViewport* viewport = self->Viewport;
-    if (!viewport) return 0;
-    DeviceState& s = StateOf(self);
+    try {
+        UViewport* viewport = self ? self->Viewport : nullptr;
+        if (!viewport) return 0;
+        DeviceState& s = StateOf(self);
 
-    if (!s.glLibraryLoaded) {
-        if (!SDL_GL_LoadLibrary(nullptr)) {
-            Log(SDL_GetError());
+        if (!s.glLibraryLoaded) {
+            if (!SDL_GL_LoadLibrary(nullptr)) {
+                Log(SDL_GetError());
+                return 0;
+            }
+            s.glLibraryLoaded = true;
+        }
+        SetSdlGlAttributes();
+
+        const DWORD blitFlags =
+            (fullscreen ? BLIT_Fullscreen : 0u) | BLIT_OpenGL | BLIT_HardwarePaint;
+        const INT colorBytes = newColorBytes > 0 ? newColorBytes : 4;
+        using ResizeFn = UBOOL (*)(UViewport*, DWORD, INT, INT, INT);
+        if (!reinterpret_cast<ResizeFn>(ViewportSlot(viewport, kViewportResizeSlot))(
+                viewport, blitFlags, newX, newY, colorBytes)) {
+            Log("UrGLDrv: ResizeViewport returned 0");
             return 0;
         }
-        s.glLibraryLoaded = true;
-    }
-    SDL_GL_ResetAttributes();
-    SDL_GL_SetAttribute(kSdlMajorVersion, 4);
-    SDL_GL_SetAttribute(kSdlMinorVersion, 5);
-    SDL_GL_SetAttribute(kSdlProfileMask, kSdlProfileCore);
-    if (urgl::EnvFlagSet("URGL_GL_DEBUG")) {
-        SDL_GL_SetAttribute(kSdlContextFlags, kSdlContextDebugFlag);
-    }
-    SDL_GL_SetAttribute(kSdlRedSize, 8);
-    SDL_GL_SetAttribute(kSdlGreenSize, 8);
-    SDL_GL_SetAttribute(kSdlBlueSize, 8);
-    SDL_GL_SetAttribute(kSdlAlphaSize, 8);
-    SDL_GL_SetAttribute(kSdlDepthSize, 24);
-    SDL_GL_SetAttribute(kSdlStencilSize, 8);
-    SDL_GL_SetAttribute(kSdlDoubleBuffer, 1);
 
-    const DWORD blitFlags = (fullscreen ? BLIT_Fullscreen : 0u) | BLIT_OpenGL | BLIT_HardwarePaint;
-    const INT colorBytes = newColorBytes > 0 ? newColorBytes : 4;
-    using ResizeFn = UBOOL (*)(UViewport*, DWORD, INT, INT, INT);
-    if (!reinterpret_cast<ResizeFn>(ViewportSlot(viewport, kViewportResizeSlot))(
-            viewport, blitFlags, newX, newY, colorBytes)) {
-        Log("UrGLDrv: ResizeViewport returned 0");
+        SDL_Window* window = ViewportWindow(viewport);
+        if (!window) {
+            Log("UrGLDrv: viewport has no window");
+            return 0;
+        }
+        if (!EnsureContext(s, window)) return 0;
+        SDL_GL_SetSwapInterval(s.config.vsync ? 1 : 0);
+        s.width = ViewportInt(viewport, kViewportSizeXOffset);
+        s.height = ViewportInt(viewport, kViewportSizeYOffset);
+        s.backend.Resize(s.width, s.height);
+        return 1;
+    } catch (...) {
         return 0;
     }
-
-    SDL_Window* window = ViewportWindow(viewport);
-    if (!window) {
-        Log("UrGLDrv: viewport has no window");
-        return 0;
-    }
-    if (s.context) {
-        s.window = window;
-        if (!SDL_GL_MakeCurrent(window, s.context)) DestroyContext(s);
-    }
-    if (!s.context) {
-        s.context = SDL_GL_CreateContext(window);
-        if (!s.context) {
-            Log(SDL_GetError());
-            return 0;
-        }
-        s.window = window;
-        if (!SDL_GL_MakeCurrent(window, s.context) || !s.backend.Init(&GetProc)) {
-            DestroyContext(s);
-            return 0;
-        }
-    }
-    SDL_GL_SetSwapInterval(s.config.vsync ? 1 : 0);
-    s.width = ViewportInt(viewport, kViewportSizeXOffset);
-    s.height = ViewportInt(viewport, kViewportSizeYOffset);
-    s.backend.Resize(s.width, s.height);
-    return 1;
 }
 
 UBOOL DeviceInit(UUrGLRenderDevice* self, UViewport* inViewport, INT newX, INT newY,
                  INT newColorBytes, UBOOL fullscreen) {
-    self->Viewport = inViewport;
-    ApplyDeviceCaps(self);
-    StateOf(self);
-    Log("UrGLDrv: Init (UT99 v469f, OpenGL 4.5 Core)");
-    return DeviceSetRes(self, newX, newY, newColorBytes, fullscreen);
+    try {
+        if (!self) return 0;
+        self->Viewport = inViewport;
+        ApplyDeviceCaps(self);
+        StateOf(self);
+        Log("UrGLDrv: Init (UT99 v469f, OpenGL 4.5 Core)");
+        return DeviceSetRes(self, newX, newY, newColorBytes, fullscreen);
+    } catch (...) {
+        return 0;
+    }
 }
 
-void DeviceExit(UUrGLRenderDevice* self) { DeleteDevice(self); }
+void DeviceExit(UUrGLRenderDevice* self) {
+    try {
+        DeleteDevice(self);
+    } catch (...) {
+    }
+}
 
 using DestroyFn = void (*)(UUrGLRenderDevice*);
 DestroyFn gBaseDestroy = nullptr;
 DestroyFn gBaseShutdownAfterError = nullptr;
 
 void DeviceDestroy(UUrGLRenderDevice* self) {
-    DeleteDevice(self);
-    if (gBaseDestroy) gBaseDestroy(self);
+    try {
+        DeleteDevice(self);
+    } catch (...) {
+    }
+    try {
+        if (gBaseDestroy) gBaseDestroy(self);
+    } catch (...) {
+    }
 }
 
 void DeviceShutdownAfterError(UUrGLRenderDevice* self) {
-    DeleteDevice(self);
-    if (gBaseShutdownAfterError) gBaseShutdownAfterError(self);
+    // Skip GL teardown and SDL_GL_UnloadLibrary() after an engine crash so an
+    // unstable driver/context cannot mask the original crash log.
+    try {
+        if (self && self->Device) {
+            self->Device->frameActive = false;
+            self->Device->flashPending = false;
+        }
+    } catch (...) {
+    }
+    try {
+        if (gBaseShutdownAfterError) gBaseShutdownAfterError(self);
+    } catch (...) {
+    }
 }
 
 void DeviceD1(UUrGLRenderDevice* self) {
-    DeleteDevice(self);
-    URenderDevice469D2(self);
+    try {
+        DeleteDevice(self);
+    } catch (...) {
+    }
+    try {
+        URenderDevice469D2(self);
+    } catch (...) {
+    }
 }
 
 void DeviceD0(UUrGLRenderDevice* self) {
     DeviceD1(self);
-    UObjectOperatorDelete(self, sizeof(UUrGLRenderDevice));
+    try {
+        UObjectOperatorDelete(self, sizeof(UUrGLRenderDevice));
+    } catch (...) {
+    }
 }
 
 void DeviceFlush(UUrGLRenderDevice* self, UBOOL /*allowPrecache*/) {
-    if (!self || !self->Device) return;
-    DeviceState& s = *self->Device;
-    if (s.window && s.context && SDL_GL_MakeCurrent(s.window, s.context)) {
-        s.backend.FlushAllResources();
+    try {
+        if (!self || !self->Device) return;
+        DeviceState& s = *self->Device;
+        if (s.context && s.window && SDL_GL_MakeCurrent(s.window, s.context)) {
+            s.backend.FlushAllResources();
+        } else if (s.context) {
+            DestroyContext(s);
+        }
+        s.texMeta.clear();
+        s.sidecars.Clear();
+    } catch (...) {
     }
-    s.texMeta.clear();
-    s.sidecars.Clear();
 }
 
 void DeviceSetSceneNode(UUrGLRenderDevice* self, FSceneNode* frame) {
-    if (!self || !self->Device || !frame || frame->FX2 <= 0.0f || frame->FY2 <= 0.0f) return;
-    DeviceState& s = *self->Device;
-    if (!s.backend.Ready()) return;
+    try {
+        if (!self || !self->Device || !frame) return;
+        if (!std::isfinite(frame->FX) || frame->FX <= 0.0f ||
+            !std::isfinite(frame->FY) || frame->FY <= 0.0f ||
+            !std::isfinite(frame->FX2) || frame->FX2 <= 0.0f ||
+            !std::isfinite(frame->FY2) || frame->FY2 <= 0.0f ||
+            !std::isfinite(frame->Proj.Z) || frame->Proj.Z <= 0.0f) {
+            return;
+        }
+        DeviceState& s = *self->Device;
+        if (!s.backend.Ready()) return;
 
-    s.backend.SetViewport(frame->XB, frame->YB, frame->X, frame->Y);
-    const float zNear = 0.5f;
-    const float zFar = 32768.0f;
-    const float sx = frame->Proj.Z / frame->FX2;
-    const float sy = -frame->Proj.Z / frame->FY2;
-    const float A = (zFar + zNear) / (zFar - zNear);
-    const float C = (-2.0f * zFar * zNear) / (zFar - zNear);
+        s.backend.SetViewport(frame->XB, frame->YB, frame->X, frame->Y);
+        const float zNear = 0.5f;
+        const float zFar = 131072.0f;
+        const float sx = frame->Proj.Z / frame->FX2;
+        const float sy = -frame->Proj.Z / frame->FY2;
+        const float A = (zFar + zNear) / (zFar - zNear);
+        const float C = (-2.0f * zFar * zNear) / (zFar - zNear);
 
-    urgl::Mat4 proj{};
-    proj.m[0] = sx;
-    proj.m[5] = sy;
-    proj.m[10] = A;
-    proj.m[11] = 1.0f;
-    proj.m[14] = C;
-    proj.m[15] = 0.0f;
+        urgl::Mat4 proj{};
+        proj.m[0] = sx;
+        proj.m[5] = sy;
+        proj.m[10] = A;
+        proj.m[11] = 1.0f;
+        proj.m[14] = C;
+        proj.m[15] = 0.0f;
 
-    s.backend.SetTransform(urgl::TransformType::LocalToWorld, urgl::Mat4::Identity());
-    s.backend.SetTransform(urgl::TransformType::WorldToCamera, urgl::Mat4::Identity());
-    s.backend.SetTransform(urgl::TransformType::CameraToScreen, proj);
-    s.backend.State().cullMode = static_cast<int>(urgl::CullMode::None);
-    s.backend.State().zBias = 0;
-    s.backend.SetGlobalColor({1.0f, 1.0f, 1.0f, 1.0f});
-    s.backend.SetFog({false, 0.0f, 1.0f, {0.0f, 0.0f, 0.0f, 1.0f}});
-    const float ncLenSq = frame->NearClip.X * frame->NearClip.X +
-                          frame->NearClip.Y * frame->NearClip.Y +
-                          frame->NearClip.Z * frame->NearClip.Z;
-    const bool useClip = (ncLenSq > 1e-6f) && std::isfinite(ncLenSq) &&
-                         std::isfinite(frame->NearClip.W);
-    s.backend.SetClipPlane(useClip, frame->NearClip.X, frame->NearClip.Y, frame->NearClip.Z,
-                           frame->NearClip.W);
+        s.backend.SetTransform(urgl::TransformType::LocalToWorld, urgl::Mat4::Identity());
+        s.backend.SetTransform(urgl::TransformType::WorldToCamera, urgl::Mat4::Identity());
+        s.backend.SetTransform(urgl::TransformType::CameraToScreen, proj);
+        s.backend.State().cullMode = static_cast<int>(urgl::CullMode::None);
+        s.backend.State().zBias = 0;
+        s.backend.SetGlobalColor({1.0f, 1.0f, 1.0f, 1.0f});
+        s.backend.SetFog({false, 0.0f, 1.0f, {0.0f, 0.0f, 0.0f, 1.0f}});
+        const float ncLenSq = frame->NearClip.X * frame->NearClip.X +
+                              frame->NearClip.Y * frame->NearClip.Y +
+                              frame->NearClip.Z * frame->NearClip.Z;
+        const bool useClip = (ncLenSq > 1e-6f) && std::isfinite(ncLenSq) &&
+                             std::isfinite(frame->NearClip.W);
+        s.backend.SetClipPlane(useClip, frame->NearClip.X, frame->NearClip.Y, frame->NearClip.Z,
+                               frame->NearClip.W);
+    } catch (...) {
+    }
 }
 
 void DeviceLock(UUrGLRenderDevice* self, FPlane flashScale, FPlane flashFog, FPlane screenClear,
                 DWORD renderLockFlags, BYTE* /*hitData*/, INT* hitSize) {
     if (hitSize) *hitSize = 0;
-    if (!self || !self->Viewport) return;
-    DeviceState& s = StateOf(self);
-    if (!s.context) return;
+    try {
+        if (!self || !self->Viewport) return;
+        DeviceState& s = StateOf(self);
 
-    SyncViewportBrightness(self->Viewport, s.backend);
-    SDL_Window* window = ViewportWindow(self->Viewport);
-    if (!window || !SDL_GL_MakeCurrent(window, s.context) || !s.backend.Ready()) return;
-    s.window = window;
-    s.width = ViewportInt(self->Viewport, kViewportSizeXOffset);
-    s.height = ViewportInt(self->Viewport, kViewportSizeYOffset);
-    s.flashScale = flashScale;
-    s.flashFog = flashFog;
-    s.flashPending = true;
-    s.frameActive = true;
+        SyncViewportBrightness(self->Viewport, s.backend);
+        SDL_Window* window = ViewportWindow(self->Viewport);
+        if (!window || !EnsureContext(s, window) || !s.backend.Ready()) return;
+        s.width = ViewportInt(self->Viewport, kViewportSizeXOffset);
+        s.height = ViewportInt(self->Viewport, kViewportSizeYOffset);
+        s.flashScale = flashScale;
+        s.flashFog = flashFog;
+        s.flashPending = true;
+        s.frameActive = true;
 
-    s.backend.BeginFrame(s.width, s.height);
-    const bool clearColor = (renderLockFlags & LOCKR_ClearScreen) != 0;
-    s.backend.Clear(clearColor, Clamp01(screenClear.X), Clamp01(screenClear.Y),
-                    Clamp01(screenClear.Z), 1.0f, true, 1.0f, false, 0);
+        s.backend.BeginFrame(s.width, s.height);
+        const bool clearColor = (renderLockFlags & LOCKR_ClearScreen) != 0;
+        s.backend.Clear(clearColor, Clamp01(screenClear.X), Clamp01(screenClear.Y),
+                        Clamp01(screenClear.Z), 1.0f, true, 1.0f, false, 0);
+    } catch (...) {
+        if (self && self->Device) {
+            self->Device->frameActive = false;
+            self->Device->flashPending = false;
+        }
+    }
 }
 
 void DeviceEndFlash(UUrGLRenderDevice* self) {
-    if (!self || !self->Device) return;
-    DeviceState& s = *self->Device;
-    if (!s.frameActive || !s.flashPending) return;
-    s.flashPending = false;
+    try {
+        if (!self || !self->Device) return;
+        DeviceState& s = *self->Device;
+        if (!s.frameActive || !s.flashPending) return;
+        s.flashPending = false;
 
-    const bool doScale = std::fabs(s.flashScale.X - 0.5f) > 1e-3f ||
-                         std::fabs(s.flashScale.Y - 0.5f) > 1e-3f ||
-                         std::fabs(s.flashScale.Z - 0.5f) > 1e-3f;
-    const bool doFog = std::fabs(s.flashFog.X) > 1e-3f || std::fabs(s.flashFog.Y) > 1e-3f ||
-                       std::fabs(s.flashFog.Z) > 1e-3f;
-    if (!doScale && !doFog) return;
+        const bool doScale = std::fabs(s.flashScale.X - 0.5f) > 1e-3f ||
+                             std::fabs(s.flashScale.Y - 0.5f) > 1e-3f ||
+                             std::fabs(s.flashScale.Z - 0.5f) > 1e-3f;
+        const bool doFog = std::fabs(s.flashFog.X) > 1e-3f || std::fabs(s.flashFog.Y) > 1e-3f ||
+                           std::fabs(s.flashFog.Z) > 1e-3f;
+        if (!doScale && !doFog) return;
 
-    s.backend.PushState();
-    s.backend.SetViewport(0, 0, s.width, s.height);
-    s.backend.SetTransform(urgl::TransformType::LocalToWorld, urgl::Mat4::Identity());
-    s.backend.SetTransform(urgl::TransformType::WorldToCamera, urgl::Mat4::Identity());
-    s.backend.SetTransform(urgl::TransformType::CameraToScreen, urgl::Mat4::Identity());
-    s.backend.SetLighting(false, false, false, 0, false);
-    s.backend.SetFog({false, 0.0f, 1.0f, {0.0f, 0.0f, 0.0f, 1.0f}});
-    s.backend.SetClipPlane(false, 0.0f, 0.0f, 0.0f, 0.0f);
-    s.backend.SetGlobalColor({1.0f, 1.0f, 1.0f, 1.0f});
-    s.backend.State().cullMode = static_cast<int>(urgl::CullMode::None);
+        s.vertScratch.resize(6);
+        s.backend.PushState();
+        struct StatePopGuard {
+            urgl::UrGLBackend& backend;
+            ~StatePopGuard() noexcept {
+                try {
+                    backend.PopState();
+                } catch (...) {
+                }
+            }
+        } popGuard{s.backend};
+        s.backend.SetViewport(0, 0, s.width, s.height);
+        s.backend.SetTransform(urgl::TransformType::LocalToWorld, urgl::Mat4::Identity());
+        s.backend.SetTransform(urgl::TransformType::WorldToCamera, urgl::Mat4::Identity());
+        s.backend.SetTransform(urgl::TransformType::CameraToScreen, urgl::Mat4::Identity());
+        s.backend.SetLighting(false, false, false, 0, false);
+        s.backend.SetFog({false, 0.0f, 1.0f, {0.0f, 0.0f, 0.0f, 1.0f}});
+        s.backend.SetClipPlane(false, 0.0f, 0.0f, 0.0f, 0.0f);
+        s.backend.SetGlobalColor({1.0f, 1.0f, 1.0f, 1.0f});
+        s.backend.State().cullMode = static_cast<int>(urgl::CullMode::None);
 
-    s.vertScratch.resize(6);
-    const auto setPos = [&](int i, float x, float y) {
-        UrGLVertex& v = s.vertScratch[static_cast<std::size_t>(i)] = {};
-        v.pos[0] = x;
-        v.pos[1] = y;
-        v.pos[2] = 0.0f;
-        v.diffuse = 0xffffffffu;
-    };
-    setPos(0, -1.0f, -1.0f);
-    setPos(1, 1.0f, -1.0f);
-    setPos(2, 1.0f, 1.0f);
-    setPos(3, -1.0f, -1.0f);
-    setPos(4, 1.0f, 1.0f);
-    setPos(5, -1.0f, 1.0f);
+        const auto setPos = [&](int i, float x, float y) {
+            UrGLVertex& v = s.vertScratch[static_cast<std::size_t>(i)] = {};
+            v.pos[0] = x;
+            v.pos[1] = y;
+            v.pos[2] = 0.0f;
+            v.diffuse = 0xffffffffu;
+        };
+        setPos(0, -1.0f, -1.0f);
+        setPos(1, 1.0f, -1.0f);
+        setPos(2, 1.0f, 1.0f);
+        setPos(3, -1.0f, -1.0f);
+        setPos(4, 1.0f, 1.0f);
+        setPos(5, -1.0f, 1.0f);
 
-    const auto drawPass = [&](urgl::BlendMode mode, const FPlane& c) {
-        urgl::MaterialDesc mat{};
-        mat.mode = urgl::MaterialMode::Simple;
-        mat.blendMode = mode;
-        mat.useConstantColor = true;
-        mat.constantColor = {Clamp01(c.X), Clamp01(c.Y), Clamp01(c.Z), 1.0f};
-        mat.useVertexColor = false;
-        mat.zTest = false;
-        mat.zWrite = false;
-        mat.twoSided = true;
-        s.backend.SetMaterial(mat);
-        EmitDynamicAndDraw(s, urgl::PrimitiveType::TriangleList, 2);
-    };
+        const auto drawPass = [&](urgl::BlendMode mode, const FPlane& c) {
+            urgl::MaterialDesc mat{};
+            mat.mode = urgl::MaterialMode::Simple;
+            mat.blendMode = mode;
+            mat.useConstantColor = true;
+            mat.constantColor = {Clamp01(c.X), Clamp01(c.Y), Clamp01(c.Z), 1.0f};
+            mat.useVertexColor = false;
+            mat.zTest = false;
+            mat.zWrite = false;
+            mat.twoSided = true;
+            s.backend.SetMaterial(mat);
+            EmitDynamicAndDraw(s, urgl::PrimitiveType::TriangleList, 2);
+        };
 
-    if (doScale) drawPass(urgl::BlendMode::Modulate, s.flashScale);
-    if (doFog) drawPass(urgl::BlendMode::Translucent, s.flashFog);
-    s.backend.PopState();
+        if (doScale) drawPass(urgl::BlendMode::Modulate, s.flashScale);
+        if (doFog) drawPass(urgl::BlendMode::Translucent, s.flashFog);
+    } catch (...) {
+    }
 }
 
 void DeviceUnlock(UUrGLRenderDevice* self, UBOOL blit) {
-    if (!self || !self->Device) return;
-    DeviceState& s = *self->Device;
-    if (!s.frameActive) return;
-    DeviceEndFlash(self);
-    s.backend.EndFrame();
-    MaybeDumpFrame(s, self->Viewport);
-    if (blit && s.window) SDL_GL_SwapWindow(s.window);
-    s.backend.FlushDiagnostics();
-    s.frameActive = false;
+    try {
+        if (!self || !self->Device) return;
+        DeviceState& s = *self->Device;
+        if (!s.frameActive) return;
+        if (!MakeDeviceCurrent(s)) {
+            s.backend.FlushDiagnostics();
+            s.frameActive = false;
+            s.flashPending = false;
+            return;
+        }
+        DeviceEndFlash(self);
+        s.backend.EndFrame();
+        MaybeDumpFrame(s, self->Viewport);
+        if (blit && s.window) SDL_GL_SwapWindow(s.window);
+        s.backend.FlushDiagnostics();
+        s.frameActive = false;
+    } catch (...) {
+        if (self && self->Device) {
+            self->Device->frameActive = false;
+            self->Device->flashPending = false;
+        }
+    }
 }
 
 void DeviceClearZ(UUrGLRenderDevice* self, FSceneNode*) {
-    if (!self || !self->Device || !self->Device->backend.Ready()) return;
-    self->Device->backend.Clear(false, 0.0f, 0.0f, 0.0f, 1.0f, true, 1.0f, false, 0);
+    try {
+        if (!self || !self->Device || !MakeDeviceCurrent(*self->Device)) return;
+        self->Device->backend.Clear(false, 0.0f, 0.0f, 0.0f, 1.0f, true, 1.0f, false, 0);
+    } catch (...) {
+    }
 }
 
 void DeviceDrawComplexSurface(UUrGLRenderDevice* self, FSceneNode* frame, FSurfaceInfo& surface,
                               FSurfaceFacet& facet) {
-    if (!self || !self->Device || !frame || !surface.Texture || !facet.Polys) return;
-    DeviceState& s = *self->Device;
-    if (!s.backend.Ready()) return;
-    const DWORD polyFlags = surface.PolyFlags;
-    if (polyFlags & PF_Invisible) return;
+    try {
+        if (!self || !self->Device || !frame || !surface.Texture || !facet.Polys) return;
+        DeviceState& s = *self->Device;
+        if (!s.backend.Ready()) return;
+        const DWORD polyFlags = surface.PolyFlags;
+        if (polyFlags & PF_Invisible) return;
 
-    const std::uint64_t texKey = EnsureTexture(s, *surface.Texture, polyFlags, false, false);
-    if (!texKey) return;
+        const std::uint64_t texKey = EnsureTexture(s, *surface.Texture, polyFlags, false, false);
+        if (!texKey) return;
 
-    const bool useLightmap =
-        surface.LightMap && !(polyFlags & (PF_Unlit | PF_Modulated));
-    const std::uint64_t lmKey =
-        useLightmap ? EnsureTexture(s, *surface.LightMap, 0u, true, false) : 0u;
-    const std::uint64_t macroKey =
-        surface.MacroTexture ? EnsureTexture(s, *surface.MacroTexture, 0u, false, false) : 0u;
-    const std::uint64_t fogKey =
-        surface.FogMap ? EnsureTexture(s, *surface.FogMap, 0u, false, true) : 0u;
-    const std::uint64_t detKey =
-        surface.DetailTexture ? EnsureTexture(s, *surface.DetailTexture, 0u, false, false) : 0u;
+        const bool useLightmap =
+            surface.LightMap && !(polyFlags & (PF_Unlit | PF_Modulated));
+        const std::uint64_t lmKey =
+            useLightmap ? EnsureTexture(s, *surface.LightMap, 0u, true, false) : 0u;
+        const std::uint64_t macroKey =
+            surface.MacroTexture ? EnsureTexture(s, *surface.MacroTexture, 0u, false, false) : 0u;
+        const bool useFogMap = surface.FogMap && !(polyFlags & PF_Modulated);
+        const std::uint64_t fogKey =
+            useFogMap ? EnsureTexture(s, *surface.FogMap, 0u, false, true) : 0u;
+        const std::uint64_t detKey =
+            surface.DetailTexture ? EnsureTexture(s, *surface.DetailTexture, 0u, false, false) : 0u;
 
-    const FTextureInfo& tex = *surface.Texture;
-    const float invDiffU = SafeInvScale(tex.UScale, tex.USize);
-    const float invDiffV = SafeInvScale(tex.VScale, tex.VSize);
-    const float invLmU = lmKey ? SafeInvScale(surface.LightMap->UScale, surface.LightMap->USize) : 0.0f;
-    const float invLmV = lmKey ? SafeInvScale(surface.LightMap->VScale, surface.LightMap->VSize) : 0.0f;
-    const float invMacroU =
-        macroKey ? SafeInvScale(surface.MacroTexture->UScale, surface.MacroTexture->USize) : 0.0f;
-    const float invMacroV =
-        macroKey ? SafeInvScale(surface.MacroTexture->VScale, surface.MacroTexture->VSize) : 0.0f;
-    const float invFogU = fogKey ? SafeInvScale(surface.FogMap->UScale, surface.FogMap->USize) : 0.0f;
-    const float invFogV = fogKey ? SafeInvScale(surface.FogMap->VScale, surface.FogMap->VSize) : 0.0f;
-    const float invDetU =
-        detKey ? SafeInvScale(surface.DetailTexture->UScale, surface.DetailTexture->USize) : 0.0f;
-    const float invDetV =
-        detKey ? SafeInvScale(surface.DetailTexture->VScale, surface.DetailTexture->VSize) : 0.0f;
+        const FTextureInfo& tex = *surface.Texture;
+        const float invDiffU = SafeInvScale(tex.UScale, tex.USize);
+        const float invDiffV = SafeInvScale(tex.VScale, tex.VSize);
+        const float invLmU =
+            lmKey ? SafeInvScale(surface.LightMap->UScale, surface.LightMap->USize) : 0.0f;
+        const float invLmV =
+            lmKey ? SafeInvScale(surface.LightMap->VScale, surface.LightMap->VSize) : 0.0f;
+        const float invMacroU =
+            macroKey ? SafeInvScale(surface.MacroTexture->UScale, surface.MacroTexture->USize) : 0.0f;
+        const float invMacroV =
+            macroKey ? SafeInvScale(surface.MacroTexture->VScale, surface.MacroTexture->VSize) : 0.0f;
+        const float invFogU =
+            fogKey ? SafeInvScale(surface.FogMap->UScale, surface.FogMap->USize) : 0.0f;
+        const float invFogV =
+            fogKey ? SafeInvScale(surface.FogMap->VScale, surface.FogMap->VSize) : 0.0f;
+        const float invDetU =
+            detKey ? SafeInvScale(surface.DetailTexture->UScale, surface.DetailTexture->USize) : 0.0f;
+        const float invDetV =
+            detKey ? SafeInvScale(surface.DetailTexture->VScale, surface.DetailTexture->VSize) : 0.0f;
 
-    const auto makeVert = [&](const FTransform* pt) -> UrGLVertex {
-        UrGLVertex v{};
-        v.pos[0] = pt->Point.X;
-        v.pos[1] = pt->Point.Y;
-        v.pos[2] = pt->Point.Z;
-        v.norm[0] = facet.MapCoords.ZAxis.X;
-        v.norm[1] = facet.MapCoords.ZAxis.Y;
-        v.norm[2] = facet.MapCoords.ZAxis.Z;
-        v.diffuse = 0xffffffffu;
-        v.specular = 0u;
+        const auto makeVert = [&](const FTransform* pt) -> UrGLVertex {
+            UrGLVertex v{};
+            v.pos[0] = pt->Point.X;
+            v.pos[1] = pt->Point.Y;
+            v.pos[2] = pt->Point.Z;
+            v.norm[0] = facet.MapCoords.ZAxis.X;
+            v.norm[1] = facet.MapCoords.ZAxis.Y;
+            v.norm[2] = facet.MapCoords.ZAxis.Z;
+            v.diffuse = 0xffffffffu;
+            v.specular = 0u;
 
-        const FVector rel = SubVec(pt->Point, facet.MapCoords.Origin);
-        const float u = DotVec(rel, facet.MapCoords.XAxis);
-        const float vv = DotVec(rel, facet.MapCoords.YAxis);
-        v.uv0[0] = (u - tex.Pan.X) * invDiffU;
-        v.uv0[1] = (vv - tex.Pan.Y) * invDiffV;
-        if (lmKey) {
-            const FTextureInfo& lm = *surface.LightMap;
-            v.uv1[0] = (u - lm.Pan.X + 0.5f * lm.UScale) * invLmU;
-            v.uv1[1] = (vv - lm.Pan.Y + 0.5f * lm.VScale) * invLmV;
+            const FVector rel = SubVec(pt->Point, facet.MapCoords.Origin);
+            const float u = DotVec(rel, facet.MapCoords.XAxis);
+            const float vv = DotVec(rel, facet.MapCoords.YAxis);
+            v.uv0[0] = (u - tex.Pan.X) * invDiffU;
+            v.uv0[1] = (vv - tex.Pan.Y) * invDiffV;
+            if (lmKey) {
+                const FTextureInfo& lm = *surface.LightMap;
+                v.uv1[0] = (u - lm.Pan.X + 0.5f * lm.UScale) * invLmU;
+                v.uv1[1] = (vv - lm.Pan.Y + 0.5f * lm.VScale) * invLmV;
+            }
+            if (macroKey) {
+                const FTextureInfo& macro = *surface.MacroTexture;
+                v.uv2[0] = (u - macro.Pan.X) * invMacroU;
+                v.uv2[1] = (vv - macro.Pan.Y) * invMacroV;
+            }
+            if (fogKey) {
+                const FTextureInfo& fm = *surface.FogMap;
+                v.uv3[0] = (u - fm.Pan.X + 0.5f * fm.UScale) * invFogU;
+                v.uv3[1] = (vv - fm.Pan.Y + 0.5f * fm.VScale) * invFogV;
+            }
+            if (detKey) {
+                const FTextureInfo& det = *surface.DetailTexture;
+                v.uv4[0] = (u - det.Pan.X) * invDetU;
+                v.uv4[1] = (vv - det.Pan.Y) * invDetV;
+            }
+            return v;
+        };
+
+        s.vertScratch.clear();
+        for (FSavedPoly* poly = facet.Polys; poly; poly = poly->Next) {
+            if (poly->NumPts < 3) continue;
+            const UrGLVertex v0 = makeVert(poly->Pts[0]);
+            for (INT i = 1; i + 1 < poly->NumPts; ++i) {
+                s.vertScratch.push_back(v0);
+                s.vertScratch.push_back(makeVert(poly->Pts[i]));
+                s.vertScratch.push_back(makeVert(poly->Pts[i + 1]));
+            }
         }
+        if (s.vertScratch.empty()) return;
+
+        urgl::MaterialDesc mat{};
+        mat.mode = urgl::MaterialMode::Simple;
+        mat.useVertexColor = false;
+        mat.modulateLighting2X = true;
+        mat.zTest = true;
+        mat.zWrite = ((polyFlags & PF_NoOcclude) == 0) || ((polyFlags & PF_Masked) != 0) ||
+                     ((polyFlags & PF_Occlude) != 0);
+        ConfigureBlendFromPolyFlags(polyFlags, mat);
+
+        mat.stages[0].texCacheId = texKey;
+        mat.stages[0].isValid = true;
+        mat.stages[0].coordSource = 0;
+
         if (macroKey) {
-            const FTextureInfo& macro = *surface.MacroTexture;
-            v.uv2[0] = (u - macro.Pan.X) * invMacroU;
-            v.uv2[1] = (vv - macro.Pan.Y) * invMacroV;
+            mat.hasMacro = true;
+            mat.stages[2].texCacheId = macroKey;
+            mat.stages[2].isValid = true;
+            mat.stages[2].coordSource = 2;
         }
         if (fogKey) {
-            const FTextureInfo& fm = *surface.FogMap;
-            v.uv3[0] = (u - fm.Pan.X + 0.5f * fm.UScale) * invFogU;
-            v.uv3[1] = (vv - fm.Pan.Y + 0.5f * fm.VScale) * invFogV;
+            mat.hasFogMap = true;
+            mat.stages[3].texCacheId = fogKey;
+            mat.stages[3].isValid = true;
+            mat.stages[3].coordSource = 3;
         }
         if (detKey) {
-            const FTextureInfo& det = *surface.DetailTexture;
-            v.uv4[0] = (u - det.Pan.X) * invDetU;
-            v.uv4[1] = (vv - det.Pan.Y) * invDetV;
+            mat.hasDetail = true;
+            mat.detailCacheId = detKey;
+            mat.detailUsesTexCoord = true;
+            mat.stages[4].coordSource = 4;
         }
-        return v;
-    };
+        ApplySidecar(s, tex, texKey, polyFlags, mat);
 
-    s.vertScratch.clear();
-    for (FSavedPoly* poly = facet.Polys; poly; poly = poly->Next) {
-        if (poly->NumPts < 3) continue;
-        const UrGLVertex v0 = makeVert(poly->Pts[0]);
-        for (INT i = 1; i + 1 < poly->NumPts; ++i) {
-            s.vertScratch.push_back(v0);
-            s.vertScratch.push_back(makeVert(poly->Pts[i]));
-            s.vertScratch.push_back(makeVert(poly->Pts[i + 1]));
-        }
+        s.backend.SetLighting(false, lmKey != 0, true, lmKey, false);
+        s.backend.SetMaterial(mat);
+        EmitDynamicAndDraw(s, urgl::PrimitiveType::TriangleList,
+                           static_cast<std::int32_t>(s.vertScratch.size() / 3));
+    } catch (...) {
     }
-    if (s.vertScratch.empty()) return;
-
-    urgl::MaterialDesc mat{};
-    mat.mode = urgl::MaterialMode::Simple;
-    mat.useVertexColor = false;
-    mat.modulateLighting2X = true;
-    mat.zTest = true;
-    mat.zWrite = ((polyFlags & PF_NoOcclude) == 0) || ((polyFlags & PF_Masked) != 0) ||
-                 ((polyFlags & PF_Occlude) != 0);
-    ConfigureBlendFromPolyFlags(polyFlags, mat);
-
-    mat.stages[0].texCacheId = texKey;
-    mat.stages[0].isValid = true;
-    mat.stages[0].coordSource = 0;
-
-    if (macroKey) {
-        mat.hasMacro = true;
-        mat.stages[2].texCacheId = macroKey;
-        mat.stages[2].isValid = true;
-        mat.stages[2].coordSource = 2;
-    }
-    if (fogKey) {
-        mat.hasFogMap = true;
-        mat.stages[3].texCacheId = fogKey;
-        mat.stages[3].isValid = true;
-        mat.stages[3].coordSource = 3;
-    }
-    if (detKey) {
-        mat.hasDetail = true;
-        mat.detailCacheId = detKey;
-        mat.detailUsesTexCoord = true;
-        mat.stages[4].coordSource = 4;
-    }
-    ApplySidecar(s, tex, texKey, polyFlags, mat);
-
-    s.backend.SetLighting(false, lmKey != 0, true, lmKey, false);
-    s.backend.SetMaterial(mat);
-    EmitDynamicAndDraw(s, urgl::PrimitiveType::TriangleList,
-                       static_cast<std::int32_t>(s.vertScratch.size() / 3));
 }
 
 void DeviceDrawGouraudPolygon(UUrGLRenderDevice* self, FSceneNode* frame, FTextureInfo& info,
                               FTransTexture** pts, int numPts, DWORD polyFlags,
                               FSpanBuffer* /*span*/) {
-    if (!self || !self->Device || !frame || !pts || numPts < 3) return;
-    DeviceState& s = *self->Device;
-    if (!s.backend.Ready()) return;
-    if (polyFlags & PF_Invisible) return;
+    try {
+        if (!self || !self->Device || !frame || !pts || numPts < 3) return;
+        DeviceState& s = *self->Device;
+        if (!s.backend.Ready()) return;
+        if (polyFlags & PF_Invisible) return;
 
-    const std::uint64_t texKey = EnsureTexture(s, info, polyFlags, false, false);
-    if (!texKey) return;
+        const std::uint64_t texKey = EnsureTexture(s, info, polyFlags, false, false);
+        if (!texKey) return;
 
-    const float invU = SafeInvScale(info.UScale, info.USize);
-    const float invV = SafeInvScale(info.VScale, info.VSize);
-    const bool unlitOrMod = (polyFlags & (PF_Unlit | PF_Modulated)) != 0;
-    const bool alphaBlend = (polyFlags & PF_AlphaBlend) != 0;
-    const bool hasFog = ((polyFlags & PF_RenderFog) != 0) && ((polyFlags & PF_Modulated) == 0);
+        const float invU = SafeInvScale(info.UScale, info.USize);
+        const float invV = SafeInvScale(info.VScale, info.VSize);
+        const bool modulated = (polyFlags & PF_Modulated) != 0;
+        const bool unlit = (polyFlags & PF_Unlit) != 0;
+        const bool highlighted =
+            ((polyFlags & PF_Highlighted) != 0) && !(polyFlags & (PF_Translucent | PF_Modulated));
+        const bool alphaBlend = (polyFlags & PF_AlphaBlend) != 0;
+        const bool hasFog = ((polyFlags & PF_RenderFog) != 0) && !modulated;
 
-    const auto makeVert = [&](const FTransTexture* pt) -> UrGLVertex {
-        UrGLVertex v{};
-        v.pos[0] = pt->Point.X;
-        v.pos[1] = pt->Point.Y;
-        v.pos[2] = pt->Point.Z;
-        v.norm[0] = pt->Normal.X;
-        v.norm[1] = pt->Normal.Y;
-        v.norm[2] = pt->Normal.Z;
-        const float alpha = alphaBlend ? pt->Light.W : 1.0f;
-        v.diffuse = unlitOrMod ? PackBGRA(255, 255, 255, FloatToByte(alpha))
-                               : PackPlaneBGRA(pt->Light, alpha);
-        v.specular = hasFog ? PackPlaneBGRA(pt->Fog) : 0u;
-        v.uv0[0] = pt->U * invU;
-        v.uv0[1] = pt->V * invV;
-        return v;
-    };
+        const auto makeVert = [&](const FTransTexture* pt) -> UrGLVertex {
+            UrGLVertex v{};
+            v.pos[0] = pt->Point.X;
+            v.pos[1] = pt->Point.Y;
+            v.pos[2] = pt->Point.Z;
+            v.norm[0] = pt->Normal.X;
+            v.norm[1] = pt->Normal.Y;
+            v.norm[2] = pt->Normal.Z;
+            if (modulated) {
+                v.diffuse = 0xffffffffu;
+            } else if (highlighted) {
+                const float a = (pt->Light.W > 0.0f) ? Clamp01(pt->Light.W) : 1.0f;
+                const float r = unlit ? 1.0f : pt->Light.X;
+                const float g = unlit ? 1.0f : pt->Light.Y;
+                const float b = unlit ? 1.0f : pt->Light.Z;
+                v.diffuse = PackBGRA(FloatToByte(b * a), FloatToByte(g * a),
+                                     FloatToByte(r * a), FloatToByte(a));
+            } else {
+                const float alpha = alphaBlend ? pt->Light.W : 1.0f;
+                v.diffuse = unlit ? PackBGRA(255, 255, 255, FloatToByte(alpha))
+                                  : PackPlaneBGRA(pt->Light, alpha);
+            }
+            v.specular = hasFog ? PackPlaneBGRA(pt->Fog) : 0u;
+            v.uv0[0] = pt->U * invU;
+            v.uv0[1] = pt->V * invV;
+            return v;
+        };
 
-    s.vertScratch.clear();
-    const UrGLVertex v0 = makeVert(pts[0]);
-    for (int i = 1; i + 1 < numPts; ++i) {
-        s.vertScratch.push_back(v0);
-        s.vertScratch.push_back(makeVert(pts[i]));
-        s.vertScratch.push_back(makeVert(pts[i + 1]));
+        s.vertScratch.clear();
+        const UrGLVertex v0 = makeVert(pts[0]);
+        for (int i = 1; i + 1 < numPts; ++i) {
+            s.vertScratch.push_back(v0);
+            s.vertScratch.push_back(makeVert(pts[i]));
+            s.vertScratch.push_back(makeVert(pts[i + 1]));
+        }
+
+        urgl::MaterialDesc mat{};
+        mat.mode = urgl::MaterialMode::Simple;
+        mat.useVertexColor = true;
+        mat.useVertexFog = hasFog;
+        mat.zTest = true;
+        mat.zWrite = ((polyFlags & PF_NoOcclude) == 0) || ((polyFlags & PF_Masked) != 0) ||
+                     ((polyFlags & PF_Occlude) != 0);
+        ConfigureBlendFromPolyFlags(polyFlags, mat);
+        mat.stages[0].texCacheId = texKey;
+        mat.stages[0].isValid = true;
+        mat.stages[0].coordSource = 0;
+        ApplySidecar(s, info, texKey, polyFlags, mat);
+
+        s.backend.SetLighting(false, false, false, 0, false);
+        s.backend.SetMaterial(mat);
+        EmitDynamicAndDraw(s, urgl::PrimitiveType::TriangleList,
+                           static_cast<std::int32_t>(s.vertScratch.size() / 3));
+    } catch (...) {
     }
-
-    urgl::MaterialDesc mat{};
-    mat.mode = urgl::MaterialMode::Simple;
-    mat.useVertexColor = true;
-    mat.useVertexFog = hasFog;
-    mat.zTest = true;
-    mat.zWrite = ((polyFlags & PF_NoOcclude) == 0) || ((polyFlags & PF_Masked) != 0) ||
-                 ((polyFlags & PF_Occlude) != 0);
-    ConfigureBlendFromPolyFlags(polyFlags, mat);
-    mat.stages[0].texCacheId = texKey;
-    mat.stages[0].isValid = true;
-    mat.stages[0].coordSource = 0;
-    ApplySidecar(s, info, texKey, polyFlags, mat);
-
-    s.backend.SetLighting(false, false, false, 0, false);
-    s.backend.SetMaterial(mat);
-    EmitDynamicAndDraw(s, urgl::PrimitiveType::TriangleList,
-                       static_cast<std::int32_t>(s.vertScratch.size() / 3));
 }
 
-void EmitTileList(DeviceState& s, const FSceneNode* frame, const FTextureInfo& info,
-                  const FTileRect* tiles, INT numTiles, FLOAT Z, const FPlane& color,
-                  const FPlane& fog, DWORD polyFlags) {
-    if (!frame || !tiles || numTiles <= 0 || !s.backend.Ready()) return;
-    if (polyFlags & PF_Invisible) return;
+bool TileStaysInBounds(const FTileRect& t, float maxU, float maxV) {
+    const float u0 = t.U;
+    const float v0 = t.V;
+    const float u1 = t.U + t.UL;
+    const float v1 = t.V + t.VL;
+    return std::isfinite(u0) && std::isfinite(v0) && std::isfinite(u1) && std::isfinite(v1) &&
+           std::min(u0, u1) >= 0.0f && std::max(u0, u1) <= maxU && std::min(v0, v1) >= 0.0f &&
+           std::max(v0, v1) <= maxV;
+}
 
-    const std::uint64_t texKey = EnsureTexture(s, info, polyFlags, false, false);
+void EmitTileRun(DeviceState& s, const FSceneNode* frame, const FTextureInfo& info,
+                 const FTileRect* tiles, INT numTiles, FLOAT Z, const FPlane& color,
+                 const FPlane& fog, DWORD polyFlags, bool clampUV) {
+    const std::uint64_t texKey = EnsureTexture(s, info, polyFlags, false, false, clampUV);
     if (!texKey) return;
 
     const float z = (Z < 0.55f) ? 0.55f : Z;
@@ -1297,93 +1497,125 @@ void EmitTileList(DeviceState& s, const FSceneNode* frame, const FTextureInfo& i
     EmitDynamicAndDraw(s, urgl::PrimitiveType::TriangleList, numTiles * 2);
 }
 
+void EmitTileList(DeviceState& s, const FSceneNode* frame, const FTextureInfo& info,
+                  const FTileRect* tiles, INT numTiles, FLOAT Z, const FPlane& color,
+                  const FPlane& fog, DWORD polyFlags) {
+    if (!frame || !tiles || numTiles <= 0 || !s.backend.Ready()) return;
+    if (polyFlags & PF_Invisible) return;
+
+    const bool canClamp = (info.USize > 0 && info.VSize > 0);
+    const float maxU = static_cast<float>(info.USize);
+    const float maxV = static_cast<float>(info.VSize);
+    for (INT start = 0; start < numTiles;) {
+        const bool clampUV = canClamp && TileStaysInBounds(tiles[start], maxU, maxV);
+        INT end = start + 1;
+        while (end < numTiles && (canClamp && TileStaysInBounds(tiles[end], maxU, maxV)) == clampUV) {
+            ++end;
+        }
+        EmitTileRun(s, frame, info, tiles + start, end - start, Z, color, fog, polyFlags, clampUV);
+        start = end;
+    }
+}
+
 void DeviceDrawTile(UUrGLRenderDevice* self, FSceneNode* frame, FTextureInfo& info, FLOAT X,
                     FLOAT Y, FLOAT XL, FLOAT YL, FLOAT U, FLOAT V, FLOAT UL, FLOAT VL,
                     FSpanBuffer* /*span*/, FLOAT Z, FPlane color, FPlane fog, DWORD polyFlags) {
-    if (!self || !self->Device) return;
-    const FTileRect rect{X, Y, XL, YL, U, V, UL, VL};
-    EmitTileList(*self->Device, frame, info, &rect, 1, Z, color, fog, polyFlags);
+    try {
+        if (!self || !self->Device) return;
+        const FTileRect rect{X, Y, XL, YL, U, V, UL, VL};
+        EmitTileList(*self->Device, frame, info, &rect, 1, Z, color, fog, polyFlags);
+    } catch (...) {
+    }
 }
 
 void DeviceDrawTileList(UUrGLRenderDevice* self, const FSceneNode* frame, const FTextureInfo& info,
                         const FTileRect* tiles, INT numTiles, FSpanBuffer* /*span*/, FLOAT Z,
                         FPlane color, FPlane fog, DWORD polyFlags) {
-    if (!self || !self->Device) return;
-    EmitTileList(*self->Device, frame, info, tiles, numTiles, Z, color, fog, polyFlags);
+    try {
+        if (!self || !self->Device) return;
+        EmitTileList(*self->Device, frame, info, tiles, numTiles, Z, color, fog, polyFlags);
+    } catch (...) {
+    }
 }
 
 void DeviceDraw2DLine(UUrGLRenderDevice* self, FSceneNode* frame, FPlane color, DWORD /*lineFlags*/,
                       FVector p1, FVector p2) {
-    if (!self || !self->Device || !frame || !self->Device->backend.Ready()) return;
-    DeviceState& s = *self->Device;
-    const float z = 1.0f;
-    const float rz = (frame->RProj.Z != 0.0f && std::isfinite(frame->RProj.Z))
-                         ? z * frame->RProj.Z
-                         : z;
+    try {
+        if (!self || !self->Device || !frame || !self->Device->backend.Ready()) return;
+        DeviceState& s = *self->Device;
+        const float z = 1.0f;
+        const float rz = (frame->RProj.Z != 0.0f && std::isfinite(frame->RProj.Z))
+                             ? z * frame->RProj.Z
+                             : z;
 
-    s.vertScratch.resize(2);
-    auto& v0 = s.vertScratch[0] = {};
-    v0.pos[0] = (p1.X - frame->FX2) * rz;
-    v0.pos[1] = (p1.Y - frame->FY2) * rz;
-    v0.pos[2] = z;
-    v0.diffuse = 0xffffffffu;
-    auto& v1 = s.vertScratch[1] = {};
-    v1.pos[0] = (p2.X - frame->FX2) * rz;
-    v1.pos[1] = (p2.Y - frame->FY2) * rz;
-    v1.pos[2] = z;
-    v1.diffuse = 0xffffffffu;
+        s.vertScratch.resize(2);
+        auto& v0 = s.vertScratch[0] = {};
+        v0.pos[0] = (p1.X - frame->FX2) * rz;
+        v0.pos[1] = (p1.Y - frame->FY2) * rz;
+        v0.pos[2] = z;
+        v0.diffuse = 0xffffffffu;
+        auto& v1 = s.vertScratch[1] = {};
+        v1.pos[0] = (p2.X - frame->FX2) * rz;
+        v1.pos[1] = (p2.Y - frame->FY2) * rz;
+        v1.pos[2] = z;
+        v1.diffuse = 0xffffffffu;
 
-    urgl::MaterialDesc mat{};
-    mat.mode = urgl::MaterialMode::Simple;
-    mat.blendMode = urgl::BlendMode::Overwrite;
-    mat.useConstantColor = true;
-    mat.constantColor = {Clamp01(color.X), Clamp01(color.Y), Clamp01(color.Z), 1.0f};
-    mat.useVertexColor = false;
-    mat.zTest = false;
-    mat.zWrite = false;
-    mat.twoSided = true;
+        urgl::MaterialDesc mat{};
+        mat.mode = urgl::MaterialMode::Simple;
+        mat.blendMode = urgl::BlendMode::Overwrite;
+        mat.useConstantColor = true;
+        mat.constantColor = {Clamp01(color.X), Clamp01(color.Y), Clamp01(color.Z), 1.0f};
+        mat.useVertexColor = false;
+        mat.zTest = false;
+        mat.zWrite = false;
+        mat.twoSided = true;
 
-    s.backend.SetLighting(false, false, false, 0, false);
-    s.backend.SetMaterial(mat);
-    EmitDynamicAndDraw(s, urgl::PrimitiveType::LineList, 1);
+        s.backend.SetLighting(false, false, false, 0, false);
+        s.backend.SetMaterial(mat);
+        EmitDynamicAndDraw(s, urgl::PrimitiveType::LineList, 1);
+    } catch (...) {
+    }
 }
 
 void DeviceDraw2DPoint(UUrGLRenderDevice* self, FSceneNode* frame, FPlane color,
                        DWORD /*lineFlags*/, FLOAT x1, FLOAT y1, FLOAT x2, FLOAT y2, FLOAT Z) {
-    if (!self || !self->Device || !frame || !self->Device->backend.Ready()) return;
-    DeviceState& s = *self->Device;
-    const float z = (Z < 0.55f) ? 0.55f : Z;
-    const float rz = (frame->RProj.Z != 0.0f && std::isfinite(frame->RProj.Z))
-                         ? z * frame->RProj.Z
-                         : z;
+    try {
+        if (!self || !self->Device || !frame || !self->Device->backend.Ready()) return;
+        DeviceState& s = *self->Device;
+        const float z = (Z < 0.55f) ? 0.55f : Z;
+        const float rz = (frame->RProj.Z != 0.0f && std::isfinite(frame->RProj.Z))
+                             ? z * frame->RProj.Z
+                             : z;
 
-    const auto corner = [&](float sx, float sy) -> UrGLVertex {
-        UrGLVertex v{};
-        v.pos[0] = (sx - frame->FX2) * rz;
-        v.pos[1] = (sy - frame->FY2) * rz;
-        v.pos[2] = z;
-        v.diffuse = 0xffffffffu;
-        return v;
-    };
-    const UrGLVertex tl = corner(x1, y1);
-    const UrGLVertex tr = corner(x2, y1);
-    const UrGLVertex br = corner(x2, y2);
-    const UrGLVertex bl = corner(x1, y2);
-    s.vertScratch = {tl, tr, br, tl, br, bl};
+        const auto corner = [&](float sx, float sy) -> UrGLVertex {
+            UrGLVertex v{};
+            v.pos[0] = (sx - frame->FX2) * rz;
+            v.pos[1] = (sy - frame->FY2) * rz;
+            v.pos[2] = z;
+            v.diffuse = 0xffffffffu;
+            return v;
+        };
+        const UrGLVertex tl = corner(x1, y1);
+        const UrGLVertex tr = corner(x2, y1);
+        const UrGLVertex br = corner(x2, y2);
+        const UrGLVertex bl = corner(x1, y2);
+        s.vertScratch = {tl, tr, br, tl, br, bl};
 
-    urgl::MaterialDesc mat{};
-    mat.mode = urgl::MaterialMode::Simple;
-    mat.blendMode = urgl::BlendMode::Overwrite;
-    mat.useConstantColor = true;
-    mat.constantColor = {Clamp01(color.X), Clamp01(color.Y), Clamp01(color.Z), 1.0f};
-    mat.useVertexColor = false;
-    mat.zTest = false;
-    mat.zWrite = false;
-    mat.twoSided = true;
+        urgl::MaterialDesc mat{};
+        mat.mode = urgl::MaterialMode::Simple;
+        mat.blendMode = urgl::BlendMode::Overwrite;
+        mat.useConstantColor = true;
+        mat.constantColor = {Clamp01(color.X), Clamp01(color.Y), Clamp01(color.Z), 1.0f};
+        mat.useVertexColor = false;
+        mat.zTest = false;
+        mat.zWrite = false;
+        mat.twoSided = true;
 
-    s.backend.SetLighting(false, false, false, 0, false);
-    s.backend.SetMaterial(mat);
-    EmitDynamicAndDraw(s, urgl::PrimitiveType::TriangleList, 2);
+        s.backend.SetLighting(false, false, false, 0, false);
+        s.backend.SetMaterial(mat);
+        EmitDynamicAndDraw(s, urgl::PrimitiveType::TriangleList, 2);
+    } catch (...) {
+    }
 }
 
 void DevicePushHit(UUrGLRenderDevice*, const BYTE*, INT) {}
@@ -1394,29 +1626,37 @@ void DeviceGetStats(UUrGLRenderDevice*, TCHAR* result) {
 }
 
 void DeviceReadPixels(UUrGLRenderDevice* self, FColor* pixels) {
-    if (!self || !self->Device || !self->Viewport || !pixels) return;
-    DeviceState& s = *self->Device;
-    if (!s.context) return;
-    SDL_Window* window = ViewportWindow(self->Viewport);
-    if (!window || !SDL_GL_MakeCurrent(window, s.context)) return;
-    s.window = window;
+    try {
+        if (!self || !self->Device || !self->Viewport || !pixels) return;
+        DeviceState& s = *self->Device;
+        if (!s.context || !s.backend.Ready()) return;
+        SDL_Window* window = ViewportWindow(self->Viewport);
+        if (!window || !SDL_GL_MakeCurrent(window, s.context)) return;
+        s.window = window;
 
-    const int w = ViewportInt(self->Viewport, kViewportSizeXOffset);
-    const int h = ViewportInt(self->Viewport, kViewportSizeYOffset);
-    if (w <= 0 || h <= 0) return;
+        const int w = ViewportInt(self->Viewport, kViewportSizeXOffset);
+        const int h = ViewportInt(self->Viewport, kViewportSizeYOffset);
+        const int bw = s.backend.Width();
+        const int bh = s.backend.Height();
+        if (w <= 0 || h <= 0 || bw <= 0 || bh <= 0 || w > bw || h > bh) return;
 
-    const std::size_t count = static_cast<std::size_t>(w) * static_cast<std::size_t>(h);
-    // Engine.so ReadPixels expects top-down BGRA with opaque alpha (verified against OpenGLDrv.so).
-    auto* bytes = reinterpret_cast<std::uint8_t*>(pixels);
-    s.backend.ReadPixels(w, h, bytes, false);
-    for (std::size_t i = 0; i < count; ++i) {
-        bytes[i * 4u + 3u] = 255u;
+        const std::size_t count = static_cast<std::size_t>(w) * static_cast<std::size_t>(h);
+        // Engine.so ReadPixels expects top-down BGRA with opaque alpha (verified against OpenGLDrv.so).
+        auto* bytes = reinterpret_cast<std::uint8_t*>(pixels);
+        s.backend.ReadPixels(w, h, bytes, false);
+        for (std::size_t i = 0; i < count; ++i) {
+            bytes[i * 4u + 3u] = 255u;
+        }
+    } catch (...) {
     }
 }
 
 void DevicePrecacheTexture(UUrGLRenderDevice* self, FTextureInfo& info, DWORD polyFlags) {
-    if (!self || !self->Device || !self->Device->backend.Ready()) return;
-    (void)EnsureTexture(*self->Device, info, polyFlags, false, false);
+    try {
+        if (!self || !self->Device || !MakeDeviceCurrent(*self->Device)) return;
+        (void)EnsureTexture(*self->Device, info, polyFlags, false, false);
+    } catch (...) {
+    }
 }
 
 UBOOL DeviceSupportsTextureFormat(UUrGLRenderDevice*, ETextureFormat format) {
@@ -1438,15 +1678,20 @@ UBOOL DeviceSupportsTextureFormat(UUrGLRenderDevice*, ETextureFormat format) {
 
 bool UpdateOneTextureKey(DeviceState& s, const FTextureInfo& info, std::uint64_t glKey,
                          const TexMeta& meta, INT u, INT v, INT ul, INT vl) {
-    if (info.NumMips > 1) return false;
+    if (info.NumMips <= 0 || info.NumMips > 1) return false;
     const FMipmapBase* mip = info.Mips[0];
-    if (!mip || !mip->DataPtr) return false;
-    if (u < 0 || v < 0 || ul <= 0 || vl <= 0) return false;
-    if (u + ul > mip->USize || v + vl > mip->VSize) return false;
-    if (u + ul > meta.width || v + vl > meta.height) return false;
+    if (!mip || !mip->DataPtr || mip->USize <= 0 || mip->VSize <= 0) return false;
+    if (meta.width <= 0 || meta.height <= 0) return false;
+    if (u < 0 || v < 0 || ul <= 0 || vl <= 0 || u > mip->USize || v > mip->VSize ||
+        ul > mip->USize - u || vl > mip->VSize - v || u > meta.width || v > meta.height ||
+        ul > meta.width - u || vl > meta.height - v) {
+        return false;
+    }
 
     const std::size_t rowPixels = static_cast<std::size_t>(ul);
-    s.rectScratch.resize(rowPixels * static_cast<std::size_t>(vl) * 4u);
+    const std::size_t numRows = static_cast<std::size_t>(vl);
+    if (rowPixels > (std::numeric_limits<std::size_t>::max() / 4u) / numRows) return false;
+    s.rectScratch.resize(rowPixels * numRows * 4u);
 
     for (INT y = 0; y < vl; ++y) {
         const std::size_t srcRowOffset =
@@ -1522,41 +1767,56 @@ bool UpdateOneTextureKey(DeviceState& s, const FTextureInfo& info, std::uint64_t
 
 void DeviceUpdateTextureRect(UUrGLRenderDevice* self, FTextureInfo& info, INT u, INT v, INT ul,
                              INT vl) {
-    if (!self || !self->Device || !info.CacheID || !info.Mips[0]) return;
-    DeviceState& s = *self->Device;
-    if (!s.backend.Ready()) return;
-
-    const std::uint64_t baseKey = static_cast<std::uint64_t>(info.CacheID);
-    const std::uint64_t keys[4] = {
-        baseKey,
-        baseKey ^ kMaskedP8Salt,
-        baseKey ^ kAlphaP8Salt,
-        baseKey ^ kMaskedP8Salt ^ kAlphaP8Salt,
-    };
-    const int numKeys = (info.Format == TEXF_P8) ? 4 : 1;
-    bool anyFound = false;
-    for (int i = 0; i < numKeys; ++i) {
-        if (s.texMeta.find(keys[i]) != s.texMeta.end()) {
-            anyFound = true;
+    try {
+        if (!self || !self->Device || !info.CacheID || !info.Mips[0]) return;
+        if (info.NumMips <= 0 || info.NumMips > 1) return;
+        switch (info.Format) {
+        case TEXF_BGRA8_LM:
+        case TEXF_BGRA8:
+        case TEXF_RGB8:
+        case TEXF_R5G6B5:
+        case TEXF_P8:
             break;
+        default:
+            return;
         }
-    }
-    if (!anyFound) return;
+        const FMipmapBase* mip0 = info.Mips[0];
+        if (!mip0 || mip0->USize <= 0 || mip0->VSize <= 0) return;
+        if (u < 0 || v < 0 || ul <= 0 || vl <= 0 || u > mip0->USize || v > mip0->VSize ||
+            ul > mip0->USize - u || vl > mip0->VSize - v) {
+            return;
+        }
 
-    TextureLoadGuard guard(info);
-    if (!info.Mips[0] || !info.Mips[0]->DataPtr) return;
+        DeviceState& s = *self->Device;
+        if (!MakeDeviceCurrent(s)) return;
 
-    bool allSucceeded = true;
-    for (int i = 0; i < numKeys; ++i) {
-        const auto it = s.texMeta.find(keys[i]);
-        if (it != s.texMeta.end()) {
-            if (!UpdateOneTextureKey(s, info, keys[i], it->second, u, v, ul, vl)) {
-                it->second.stale = true;
-                allSucceeded = false;
+        std::uint64_t keys[8];
+        const int numKeys = CollectSiblingKeys(info, keys);
+        bool anyFound = false;
+        for (int i = 0; i < numKeys; ++i) {
+            if (s.texMeta.find(keys[i]) != s.texMeta.end()) {
+                anyFound = true;
+                break;
             }
         }
+        if (!anyFound) return;
+
+        TextureLoadGuard guard(info);
+        if (!info.Mips[0] || !info.Mips[0]->DataPtr) return;
+
+        bool allSucceeded = true;
+        for (int i = 0; i < numKeys; ++i) {
+            const auto it = s.texMeta.find(keys[i]);
+            if (it != s.texMeta.end()) {
+                if (!UpdateOneTextureKey(s, info, keys[i], it->second, u, v, ul, vl)) {
+                    it->second.stale = true;
+                    allSucceeded = false;
+                }
+            }
+        }
+        if (allSucceeded) info.bRealtimeChanged = 0;
+    } catch (...) {
     }
-    if (allSucceeded) info.bRealtimeChanged = 0;
 }
 
 // --- vtable and class registration ------------------------------------------
@@ -1664,14 +1924,17 @@ DWORD CheckedInstanceSize() {
 } // namespace
 
 void UUrGLRenderDevice::InternalConstructor(void* X) {
-    if (!X) return;
-    UObjectBaseConstructor(X);
-    auto* self = static_cast<UUrGLRenderDevice*>(X);
-    void** table = DeviceVTable();
-    void** primary = table + kVtPrimary;
-    std::memcpy(X, &primary, sizeof(primary));
-    self->ExecBase.VTable = table + kVtExecAddressPoint;
-    self->Device = nullptr;
+    try {
+        if (!X) return;
+        UObjectBaseConstructor(X);
+        auto* self = static_cast<UUrGLRenderDevice*>(X);
+        void** table = DeviceVTable();
+        void** primary = table + kVtPrimary;
+        std::memcpy(X, &primary, sizeof(primary));
+        self->ExecBase.VTable = table + kVtExecAddressPoint;
+        self->Device = nullptr;
+    } catch (...) {
+    }
 }
 
 void UUrGLRenderDevice::StaticConstructor() {}

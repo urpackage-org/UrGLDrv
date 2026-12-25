@@ -1,0 +1,470 @@
+// Standalone unit tests for urgl_linux::TranslateMaterial against stub UE2 objects and fake GL.
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+
+#include "../src/abi/linux_3374/material_translate.h"
+
+extern "C" {
+alignas(16) BYTE gStubUModifierClass[kUClassStorage] __asm__("_ZN9UModifier18PrivateStaticClassE"){};
+alignas(16) BYTE gStubUTexModifierClass[kUClassStorage] __asm__("_ZN12UTexModifier18PrivateStaticClassE"){};
+alignas(16) BYTE gStubUFinalBlendClass[kUClassStorage] __asm__("_ZN11UFinalBlend18PrivateStaticClassE"){};
+alignas(16) BYTE gStubUColorModifierClass[kUClassStorage] __asm__("_ZN14UColorModifier18PrivateStaticClassE"){};
+alignas(16) BYTE gStubUOpacityModifierClass[kUClassStorage] __asm__("_ZN16UOpacityModifier18PrivateStaticClassE"){};
+alignas(16) BYTE gStubUShaderClass[kUClassStorage] __asm__("_ZN7UShader18PrivateStaticClassE"){};
+alignas(16) BYTE gStubUCombinerClass[kUClassStorage] __asm__("_ZN9UCombiner18PrivateStaticClassE"){};
+alignas(16) BYTE gStubUBitmapMaterialClass[kUClassStorage] __asm__("_ZN15UBitmapMaterial18PrivateStaticClassE"){};
+alignas(16) BYTE gStubUTextureClass[kUClassStorage] __asm__("_ZN8UTexture18PrivateStaticClassE"){};
+alignas(16) BYTE gStubUCubemapClass[kUClassStorage] __asm__("_ZN8UCubemap18PrivateStaticClassE"){};
+alignas(16) BYTE gStubUConstantMaterialClass[kUClassStorage] __asm__("_ZN17UConstantMaterial18PrivateStaticClassE"){};
+alignas(16) BYTE gStubUVertexColorClass[kUClassStorage] __asm__("_ZN12UVertexColor18PrivateStaticClassE"){};
+alignas(16) BYTE gStubUTerrainMaterialClass[kUClassStorage] __asm__("_ZN16UTerrainMaterial18PrivateStaticClassE"){};
+alignas(16) BYTE gStubUParticleMaterialClass[kUClassStorage] __asm__("_ZN17UParticleMaterial18PrivateStaticClassE"){};
+alignas(16) BYTE gStubUProjectorMaterialClass[kUClassStorage] __asm__("_ZN18UProjectorMaterial18PrivateStaticClassE"){};
+FArray gStubFNameNames __asm__("_ZN5FName5NamesE"){};
+}
+
+static int failures = 0;
+#define CHECK(x)                                                          \
+    do {                                                                  \
+        if (!(x)) {                                                       \
+            std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #x);      \
+            ++failures;                                                   \
+        }                                                                 \
+    } while (0)
+
+namespace {
+
+using namespace urgl;
+using namespace urgl_linux;
+
+constexpr std::size_t kStubMatSize = 0x180;
+constexpr std::size_t kStubExtraPtrOffset = 0x140;
+constexpr std::size_t kStubExtraColorOffset = 0x148;
+
+template <typename T>
+void WriteOffset(void* base, std::size_t offset, const T& value) {
+    std::memcpy(static_cast<BYTE*>(base) + offset, &value, sizeof(T));
+}
+
+bool Near(float a, float b) { return std::fabs(a - b) < 1e-4f; }
+
+// Minimal fake GL for UrGLBackend::Init and UploadTexture2D.
+GLuint gNextGlId = 1;
+
+void Noop() {}
+const GLubyte* FakeGetString(GLenum) { return reinterpret_cast<const GLubyte*>("fake"); }
+void FakeGetIntegerv(GLenum name, GLint* out) {
+    *out = (name == GL_MAJOR_VERSION) ? 4 : (name == GL_MAX_SAMPLES) ? 8 : 6;
+}
+void FakeGetFloatv(GLenum, GLfloat* out) { *out = 0.0f; }
+GLenum FakeCheckFramebufferStatus(GLenum) { return GL_FRAMEBUFFER_COMPLETE; }
+void FakeGenIds(GLsizei n, GLuint* out) {
+    for (GLsizei i = 0; i < n; ++i) out[i] = gNextGlId++;
+}
+GLuint FakeCreateShader(GLenum) { return gNextGlId++; }
+GLuint FakeCreateProgram() { return gNextGlId++; }
+void FakeGetShaderiv(GLuint, GLenum pname, GLint* out) {
+    *out = (pname == GL_COMPILE_STATUS) ? 1 : 0;
+}
+void FakeGetProgramiv(GLuint, GLenum pname, GLint* out) {
+    *out = (pname == GL_LINK_STATUS) ? 1 : 0;
+}
+GLint FakeGetUniformLocation(GLuint, const GLchar*) { return 1; }
+
+void* FakeProc(const char* name) {
+    const auto is = [name](const char* n) { return std::strcmp(name, n) == 0; };
+    if (is("glGetString")) return reinterpret_cast<void*>(&FakeGetString);
+    if (is("glGetIntegerv")) return reinterpret_cast<void*>(&FakeGetIntegerv);
+    if (is("glGetFloatv")) return reinterpret_cast<void*>(&FakeGetFloatv);
+    if (is("glCheckFramebufferStatus")) return reinterpret_cast<void*>(&FakeCheckFramebufferStatus);
+    if (is("glGenBuffers") || is("glGenVertexArrays") || is("glGenFramebuffers") ||
+        is("glGenRenderbuffers") || is("glGenTextures") || is("glGenSamplers")) {
+        return reinterpret_cast<void*>(&FakeGenIds);
+    }
+    if (is("glCreateShader")) return reinterpret_cast<void*>(&FakeCreateShader);
+    if (is("glCreateProgram")) return reinterpret_cast<void*>(&FakeCreateProgram);
+    if (is("glGetShaderiv")) return reinterpret_cast<void*>(&FakeGetShaderiv);
+    if (is("glGetProgramiv")) return reinterpret_cast<void*>(&FakeGetProgramiv);
+    if (is("glGetUniformLocation")) return reinterpret_cast<void*>(&FakeGetUniformLocation);
+    return reinterpret_cast<void*>(&Noop);
+}
+
+void Quiet(const char*) {}
+
+struct FakeTexture : FTexture {
+    QWORD cacheId = 0;
+    INT revision = 1;
+    INT width = 4;
+    INT height = 4;
+    std::uint8_t bgra[4]{128, 128, 128, 255};
+
+    QWORD GetCacheId() override { return cacheId; }
+    INT GetRevision() override { return revision; }
+    FBaseTexture* GetBaseTextureInterface() override { return this; }
+    FCubemap* GetCubemapInterface() override { return nullptr; }
+    FTexture* GetTextureInterface() override { return this; }
+    FCompositeTexture* GetCompositeTextureInterface() override { return nullptr; }
+    FRenderTarget* GetRenderTargetInterface() override { return nullptr; }
+    INT GetWidth() override { return width; }
+    INT GetHeight() override { return height; }
+    INT GetFirstMip() override { return 0; }
+    INT GetNumMips() override { return 1; }
+    ETextureFormat GetFormat() override { return TEXF_RGBA8; }
+    ETexClampMode GetUClamp() override { return TC_Wrap; }
+    ETexClampMode GetVClamp() override { return TC_Wrap; }
+    void* GetRawTextureData(INT) override { return nullptr; }
+    void GetTextureData(INT, void* dest, INT destStride, ETextureFormat, UBOOL) override {
+        auto* out = static_cast<std::uint8_t*>(dest);
+        for (INT y = 0; y < height; ++y) {
+            for (INT x = 0; x < width; ++x) {
+                std::memcpy(out + y * destStride + x * 4, bgra, 4);
+            }
+        }
+    }
+    void UnloadRawTextureData(INT) override {}
+    UTexture* GetUTexture() override { return nullptr; }
+    UBOOL IsValidMip(INT mip) override { return mip == 0 ? 1 : 0; }
+};
+
+void StubPreSet(UMaterial*, FLOAT) {}
+UMaterial* StubCheckFallback(UMaterial*) { return nullptr; }
+FBaseTexture* StubGetRenderInterface(UMaterial* mat) {
+    return ReadOffset<FBaseTexture*>(mat, kStubExtraPtrOffset);
+}
+UMaterial* StubBitmapGet(UMaterial* mat, double, UViewport*) { return mat; }
+FColor StubConstantGetColor(UMaterial* mat, FLOAT) {
+    return ReadOffset<FColor>(mat, kStubExtraColorOffset);
+}
+
+void* gBaseVtbl[48]{};
+void* gBitmapVtbl[48]{};
+void* gConstVtbl[48]{};
+
+void InitVtables() {
+    auto initCommon = [](void** vtbl) {
+        std::memset(vtbl, 0, sizeof(void*) * 48);
+        vtbl[kUMaterialPreSetMaterialSlot] = reinterpret_cast<void*>(&StubPreSet);
+        vtbl[kUMaterialCheckFallbackSlot] = reinterpret_cast<void*>(&StubCheckFallback);
+    };
+    initCommon(gBaseVtbl);
+    initCommon(gBitmapVtbl);
+    gBitmapVtbl[kUBitmapGetRenderInterfaceSlot] = reinterpret_cast<void*>(&StubGetRenderInterface);
+    gBitmapVtbl[kUBitmapGetSlot] = reinterpret_cast<void*>(&StubBitmapGet);
+    initCommon(gConstVtbl);
+    gConstVtbl[kUConstantMaterialGetColorSlot] = reinterpret_cast<void*>(&StubConstantGetColor);
+}
+
+struct StubMat {
+    alignas(16) BYTE mem[kStubMatSize]{};
+
+    StubMat(void** vtbl, DWORD matType, void* cls = nullptr) {
+        WriteOffset<void*>(mem, 0, vtbl);
+        WriteOffset<DWORD>(mem, kUMaterialTypeOffset, matType);
+        WriteOffset<void*>(mem, kUObjectClassOffset, cls);
+    }
+
+    UMaterial* Ptr() { return reinterpret_cast<UMaterial*>(mem); }
+};
+
+StubMat MakeTexture(FakeTexture& tex, DWORD matType = MT_Texture, void* cls = gStubUTextureClass) {
+    StubMat m(gBitmapVtbl, matType, cls);
+    WriteOffset<FBaseTexture*>(m.mem, kStubExtraPtrOffset, &tex);
+    return m;
+}
+
+StubMat MakeConstant(FColor c) {
+    StubMat m(gConstVtbl, MT_ConstantMaterial, gStubUConstantMaterialClass);
+    WriteOffset<FColor>(m.mem, kStubExtraColorOffset, c);
+    return m;
+}
+
+StubMat MakeVertexColor() {
+    return StubMat(gBaseVtbl, MT_VertexColor, gStubUVertexColorClass);
+}
+
+StubMat MakeColorMod(UMaterial* inner, FColor c, DWORD flags = 0) {
+    StubMat m(gBaseVtbl, MT_ColorModifier, gStubUColorModifierClass);
+    WriteOffset<UMaterial*>(m.mem, kUModifierMaterialOffset, inner);
+    WriteOffset<FColor>(m.mem, kUColorModifierColorOffset, c);
+    WriteOffset<DWORD>(m.mem, kUColorModifierFlagsOffset, flags);
+    return m;
+}
+
+StubMat MakeOpacityMod(UMaterial* inner, UMaterial* opacity, DWORD flags = 0) {
+    StubMat m(gBaseVtbl, MT_OpacityModifier, gStubUOpacityModifierClass);
+    WriteOffset<UMaterial*>(m.mem, kUModifierMaterialOffset, inner);
+    WriteOffset<UMaterial*>(m.mem, kUOpacityModifierOpacityOffset, opacity);
+    WriteOffset<DWORD>(m.mem, kUOpacityModifierFlagsOffset, flags);
+    return m;
+}
+
+StubMat MakeCombiner(BYTE op, BYTE ao, UMaterial* m1, UMaterial* m2, UMaterial* mask = nullptr,
+                     DWORD flags = 0) {
+    StubMat m(gBaseVtbl, MT_Combiner, gStubUCombinerClass);
+    WriteOffset<BYTE>(m.mem, kUCombinerCombineOperationOffset, op);
+    WriteOffset<BYTE>(m.mem, kUCombinerAlphaOperationOffset, ao);
+    WriteOffset<UMaterial*>(m.mem, kUCombinerMaterial1Offset, m1);
+    WriteOffset<UMaterial*>(m.mem, kUCombinerMaterial2Offset, m2);
+    WriteOffset<UMaterial*>(m.mem, kUCombinerMaskOffset, mask);
+    WriteOffset<DWORD>(m.mem, kUCombinerFlagsOffset, flags);
+    return m;
+}
+
+StubMat MakeShader(UMaterial* diffuse, UMaterial* opacity = nullptr, UMaterial* spec = nullptr,
+                   UMaterial* specMask = nullptr, UMaterial* selfIllum = nullptr,
+                   DWORD flags = 0) {
+    StubMat m(gBaseVtbl, MT_Shader, gStubUShaderClass);
+    WriteOffset<UMaterial*>(m.mem, kUShaderDiffuseOffset, diffuse);
+    WriteOffset<UMaterial*>(m.mem, kUShaderOpacityOffset, opacity);
+    WriteOffset<UMaterial*>(m.mem, kUShaderSpecularOffset, spec);
+    WriteOffset<UMaterial*>(m.mem, kUShaderSpecularityMaskOffset, specMask);
+    WriteOffset<UMaterial*>(m.mem, kUShaderSelfIlluminationOffset, selfIllum);
+    WriteOffset<DWORD>(m.mem, kUShaderFlagsOffset, flags);
+    return m;
+}
+
+void TestVertexColorDetection(UrGLBackend& backend, SidecarStore& sidecars) {
+    FakeTexture tex1{};
+    tex1.cacheId = 0x1001;
+    FakeTexture tex2{};
+    tex2.cacheId = 0x1002;
+    FakeTexture tex3{};
+    tex3.cacheId = 0x1003;
+    FakeTexture tex4{};
+    tex4.cacheId = 0x1004;
+    StubMat t1 = MakeTexture(tex1);
+    StubMat t2 = MakeTexture(tex2);
+    StubMat t3 = MakeTexture(tex3);
+    StubMat t4 = MakeTexture(tex4);
+    StubMat vcol = MakeVertexColor();
+
+    // Linear nested UVertexColor inside UShader diffuse combiner.
+    StubMat comb = MakeCombiner(2, 3, t1.Ptr(), vcol.Ptr());
+    StubMat sh = MakeShader(comb.Ptr());
+    MaterialDesc desc = TranslateMaterial(backend, sidecars, sh.Ptr(), nullptr, 0.0f, false);
+    CHECK(desc.diffuseExprRef >= kExprNodeBase);
+    CHECK(desc.exprUsesVertexColorRgb);
+    CHECK(desc.exprUsesVertexColorAlpha);
+
+    // Direct UVertexColor as UShader diffuse.
+    StubMat shDirect = MakeShader(vcol.Ptr());
+    desc = TranslateMaterial(backend, sidecars, shDirect.Ptr(), nullptr, 0.0f, false);
+    CHECK(desc.diffuseExprRef == kExprVertexColor);
+    CHECK(desc.exprUsesVertexColorRgb);
+    CHECK(desc.exprUsesVertexColorAlpha);
+
+    // Diamond DAG with nested UVertexColor (shared leaf referenced on 3 paths).
+    StubMat leafVc = MakeCombiner(2, 3, t1.Ptr(), vcol.Ptr());
+    StubMat mid1 = MakeCombiner(3, 3, leafVc.Ptr(), t2.Ptr());
+    StubMat mid2 = MakeCombiner(4, 3, leafVc.Ptr(), t3.Ptr());
+    StubMat topVc = MakeCombiner(5, 3, mid1.Ptr(), mid2.Ptr(), leafVc.Ptr());
+    desc = TranslateMaterial(backend, sidecars, topVc.Ptr(), nullptr, 0.0f, false);
+    CHECK(desc.mode == MaterialMode::Combiner);
+    CHECK(desc.combinerExprRef >= kExprNodeBase);
+    CHECK(desc.exprUsesVertexColorRgb);
+    CHECK(desc.exprUsesVertexColorAlpha);
+
+    // Same diamond DAG without UVertexColor (must not falsely report vertex color or overflow).
+    StubMat leafNoVc = MakeCombiner(2, 3, t1.Ptr(), t4.Ptr());
+    StubMat midNo1 = MakeCombiner(3, 3, leafNoVc.Ptr(), t2.Ptr());
+    StubMat midNo2 = MakeCombiner(4, 3, leafNoVc.Ptr(), t3.Ptr());
+    StubMat topNoVc = MakeCombiner(5, 3, midNo1.Ptr(), midNo2.Ptr(), leafNoVc.Ptr());
+    desc = TranslateMaterial(backend, sidecars, topNoVc.Ptr(), nullptr, 0.0f, false);
+    CHECK(desc.mode == MaterialMode::Combiner);
+    CHECK(desc.combinerExprRef >= kExprNodeBase);
+    CHECK(!desc.exprUsesVertexColorRgb);
+    CHECK(!desc.exprUsesVertexColorAlpha);
+
+    // SelfIllumination does not multiply by lighting; must not clear diffuse vertex color.
+    StubMat shSelf = MakeShader(t1.Ptr(), nullptr, nullptr, nullptr, vcol.Ptr());
+    desc = TranslateMaterial(backend, sidecars, shSelf.Ptr(), nullptr, 0.0f, false);
+    CHECK(desc.selfIllumExprRef == kExprVertexColor);
+    CHECK(!desc.exprUsesVertexColorRgb);
+    CHECK(!desc.exprUsesVertexColorAlpha);
+
+    // Specular only multiplies by lighting when performLightingOnSpecular (bit 3) is set.
+    StubMat shSpecUnlit = MakeShader(t1.Ptr(), nullptr, vcol.Ptr(), nullptr, nullptr, 0);
+    desc = TranslateMaterial(backend, sidecars, shSpecUnlit.Ptr(), nullptr, 0.0f, false);
+    CHECK(desc.specularExprRef == kExprVertexColor);
+    CHECK(!desc.exprUsesVertexColorRgb);
+    CHECK(!desc.exprUsesVertexColorAlpha);
+
+    StubMat shSpecLit = MakeShader(t1.Ptr(), nullptr, vcol.Ptr(), nullptr, nullptr, 0x08u);
+    desc = TranslateMaterial(backend, sidecars, shSpecLit.Ptr(), nullptr, 0.0f, false);
+    CHECK(desc.specularExprRef == kExprVertexColor);
+    CHECK(desc.exprUsesVertexColorRgb);
+    CHECK(!desc.exprUsesVertexColorAlpha);
+}
+
+void TestConstantDiffuseWithOpacityExpr(UrGLBackend& backend, SidecarStore& sidecars) {
+    FakeTexture tex{};
+    tex.cacheId = 0x2001;
+    StubMat t1 = MakeTexture(tex);
+    StubMat diffConst = MakeConstant(FColor{50, 100, 200, 255}); // B=50, G=100, R=200, A=255
+    StubMat opacityExpr = MakeColorMod(t1.Ptr(), FColor{255, 255, 255, 128});
+    StubMat sh = MakeShader(diffConst.Ptr(), opacityExpr.Ptr());
+
+    const MaterialDesc desc = TranslateMaterial(backend, sidecars, sh.Ptr(), nullptr, 0.0f, false);
+    CHECK(desc.mode == MaterialMode::Shader);
+    CHECK(!desc.useConstantColor);
+    CHECK(desc.diffuseExprRef >= kExprNodeBase);
+    CHECK((desc.legacySlotMask & (1u << 1)) == 0);
+
+    const CombineNode& node = desc.combineNodes[desc.diffuseExprRef - kExprNodeBase];
+    CHECK(node.alphaOp == AlphaOp::UseAlphaMat2);
+    CHECK(node.arg1 >= kExprConstBase &&
+          node.arg1 < kExprConstBase + static_cast<int>(kMaxExtraConstColors));
+    const Color4f& col = desc.extraConstColors[node.arg1 - kExprConstBase];
+    CHECK(Near(col.r, 200.0f / 255.0f) && Near(col.g, 100.0f / 255.0f) &&
+          Near(col.b, 50.0f / 255.0f) && Near(col.a, 1.0f));
+}
+
+void TestResolveStageAndOpacityStage(UrGLBackend& backend, SidecarStore& sidecars) {
+    FakeTexture tex1{};
+    tex1.cacheId = 0x3001;
+    FakeTexture tex2{};
+    tex2.cacheId = 0x3002;
+    FakeTexture tex3{};
+    tex3.cacheId = 0x3003;
+    StubMat t1 = MakeTexture(tex1);
+    StubMat t2 = MakeTexture(tex2);
+    StubMat t3 = MakeTexture(tex3);
+
+    // CO_Use_ColorFromMaterial2 (op=1) selects m2 even when m1 is also populated.
+    StubMat combM2 = MakeCombiner(1, 3, t1.Ptr(), t2.Ptr());
+    StubMat shM2 = MakeShader(t1.Ptr(), nullptr, nullptr, combM2.Ptr());
+    MaterialDesc desc = TranslateMaterial(backend, sidecars, shM2.Ptr(), nullptr, 0.0f, false);
+    CHECK(desc.stages[3].isValid && desc.stages[3].texCacheId == tex2.cacheId);
+
+    // CO_Use_ColorFromMask (op=7) selects mask.
+    StubMat combMask = MakeCombiner(7, 3, t1.Ptr(), t2.Ptr(), t3.Ptr());
+    StubMat shMask = MakeShader(t1.Ptr(), nullptr, nullptr, combMask.Ptr());
+    desc = TranslateMaterial(backend, sidecars, shMask.Ptr(), nullptr, 0.0f, false);
+    CHECK(desc.stages[3].isValid && desc.stages[3].texCacheId == tex3.cacheId);
+
+    // CO_Use_ColorFromMaterial1 (op=0) selects m1.
+    StubMat combM1 = MakeCombiner(0, 3, t1.Ptr(), t2.Ptr());
+    StubMat shM1 = MakeShader(t2.Ptr(), nullptr, nullptr, combM1.Ptr());
+    desc = TranslateMaterial(backend, sidecars, shM1.Ptr(), nullptr, 0.0f, false);
+    CHECK(desc.stages[3].isValid && desc.stages[3].texCacheId == tex1.cacheId);
+
+    // Opacity expression with constant leaf must not pre-occupy stage 1; Specular expression reuses it.
+    StubMat cRed = MakeConstant(FColor{0, 0, 255, 128});
+    StubMat opComb = MakeCombiner(0, 3, cRed.Ptr(), nullptr);
+    StubMat specComb = MakeCombiner(2, 3, t2.Ptr(), t3.Ptr());
+    StubMat shNoWaste = MakeShader(t1.Ptr(), opComb.Ptr(), specComb.Ptr());
+    desc = TranslateMaterial(backend, sidecars, shNoWaste.Ptr(), nullptr, 0.0f, false);
+    CHECK(!desc.stages[1].hasConstColor);
+    CHECK(desc.stages[1].isValid && desc.stages[1].texCacheId == tex2.cacheId);
+}
+
+void TestDetailOnTextureSubclass(UrGLBackend& backend, SidecarStore& sidecars) {
+    alignas(16) BYTE customTexClass[kUClassStorage]{};
+    WriteOffset<void*>(customTexClass, kUClassSuperClassOffset, gStubUTextureClass);
+
+    FakeTexture baseTex{};
+    baseTex.cacheId = 0x4001;
+    FakeTexture normalTex{};
+    normalTex.cacheId = 0x4002;
+    normalTex.bgra[0] = 255; // B
+    normalTex.bgra[1] = 128; // G
+    normalTex.bgra[2] = 128; // R
+    normalTex.bgra[3] = 255; // A
+
+    StubMat normMat = MakeTexture(normalTex);
+    // MT_BitmapMaterial without MT_Texture, deriving from UTextureClass.
+    StubMat subTex = MakeTexture(baseTex, MT_BitmapMaterial, customTexClass);
+    WriteOffset<UMaterial*>(subTex.mem, kUTextureDetailOffset, normMat.Ptr());
+    WriteOffset<FLOAT>(subTex.mem, kUTextureDetailScaleOffset, 1.0f);
+
+    const MaterialDesc desc =
+        TranslateMaterial(backend, sidecars, subTex.Ptr(), nullptr, 0.0f, false);
+    CHECK(desc.hasNormalMap);
+    CHECK(desc.normalMapCacheId == normalTex.cacheId);
+}
+
+void TestSimpleOpacityExprOverride(UrGLBackend& backend, SidecarStore& sidecars) {
+    FakeTexture tex1{};
+    tex1.cacheId = 0x5001;
+    FakeTexture tex2{};
+    tex2.cacheId = 0x5002;
+    StubMat t1 = MakeTexture(tex1);
+    StubMat t2 = MakeTexture(tex2);
+    StubMat opExpr = MakeColorMod(t2.Ptr(), FColor{255, 255, 255, 128});
+
+    // UTexture base + expression opacity override routes through ExprCompiler.
+    StubMat wrappedTex = MakeOpacityMod(t1.Ptr(), opExpr.Ptr());
+    MaterialDesc desc =
+        TranslateMaterial(backend, sidecars, wrappedTex.Ptr(), nullptr, 0.0f, false);
+    CHECK(desc.mode == MaterialMode::Shader);
+    CHECK(desc.diffuseExprRef >= kExprNodeBase);
+    CHECK(desc.blendMode == BlendMode::AlphaBlend);
+    CHECK(!desc.zWrite);
+    CHECK((desc.legacySlotMask & (1u << 1)) == 0);
+    CHECK(desc.combineNodes[desc.diffuseExprRef - kExprNodeBase].arg1 == kExprStageBase);
+    CHECK(Near(desc.extraConstColors[0].a, 128.0f / 255.0f));
+
+    // UConstantMaterial base + UCombiner opacity override preserves constant color.
+    StubMat cMat = MakeConstant(FColor{30, 200, 10, 255});
+    StubMat opComb = MakeCombiner(0, 3, t2.Ptr(), nullptr);
+    StubMat wrappedConst = MakeOpacityMod(cMat.Ptr(), opComb.Ptr());
+    desc = TranslateMaterial(backend, sidecars, wrappedConst.Ptr(), nullptr, 0.0f, false);
+    CHECK(desc.mode == MaterialMode::Shader);
+    CHECK(!desc.useConstantColor);
+    CHECK(desc.diffuseExprRef >= kExprNodeBase);
+    CHECK(desc.blendMode == BlendMode::AlphaBlend);
+    CHECK(!desc.zWrite);
+    const CombineNode& cNode = desc.combineNodes[desc.diffuseExprRef - kExprNodeBase];
+    CHECK(cNode.arg1 >= kExprConstBase &&
+          cNode.arg1 < kExprConstBase + static_cast<int>(kMaxExtraConstColors));
+    const Color4f& col = desc.extraConstColors[cNode.arg1 - kExprConstBase];
+    CHECK(Near(col.r, 10.0f / 255.0f) && Near(col.g, 200.0f / 255.0f) &&
+          Near(col.b, 30.0f / 255.0f));
+
+    // UVertexColor base + expression opacity override uses kExprVertexColor and flags both channels.
+    StubMat vMat = MakeVertexColor();
+    StubMat wrappedVert = MakeOpacityMod(vMat.Ptr(), opExpr.Ptr());
+    desc = TranslateMaterial(backend, sidecars, wrappedVert.Ptr(), nullptr, 0.0f, false);
+    CHECK(desc.mode == MaterialMode::Shader);
+    CHECK(desc.diffuseExprRef >= kExprNodeBase);
+    CHECK(desc.combineNodes[desc.diffuseExprRef - kExprNodeBase].arg1 == kExprVertexColor);
+    CHECK(desc.exprUsesVertexColorRgb);
+    CHECK(desc.exprUsesVertexColorAlpha);
+    CHECK(desc.blendMode == BlendMode::AlphaBlend);
+    CHECK(!desc.zWrite);
+
+    // Plain bitmap opacity override stays on the Simple fast path.
+    StubMat wrappedPlain = MakeOpacityMod(t1.Ptr(), t2.Ptr());
+    desc = TranslateMaterial(backend, sidecars, wrappedPlain.Ptr(), nullptr, 0.0f, false);
+    CHECK(desc.mode == MaterialMode::Simple);
+    CHECK(desc.diffuseExprRef == kExprUnused);
+    CHECK(desc.stages[1].isValid && desc.stages[1].texCacheId == tex2.cacheId);
+    CHECK(desc.blendMode == BlendMode::AlphaBlend);
+    CHECK(!desc.zWrite);
+}
+
+} // namespace
+
+int main() {
+    InitVtables();
+    ClearTextureAnalysis();
+
+    UrGLBackend backend(&Quiet);
+    CHECK(backend.Init(&FakeProc));
+    SidecarStore sidecars;
+    sidecars.Configure(std::filesystem::temp_directory_path() / "urgl-test-empty-sidecars", {});
+
+    TestVertexColorDetection(backend, sidecars);
+    TestConstantDiffuseWithOpacityExpr(backend, sidecars);
+    TestResolveStageAndOpacityStage(backend, sidecars);
+    TestDetailOnTextureSubclass(backend, sidecars);
+    TestSimpleOpacityExprOverride(backend, sidecars);
+
+    backend.Shutdown();
+    if (failures) return 1;
+    std::printf("all checks passed\n");
+    return 0;
+}
