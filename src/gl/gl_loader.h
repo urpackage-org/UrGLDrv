@@ -83,6 +83,7 @@ constexpr GLenum GL_FRAMEBUFFER = 0x8D40, GL_READ_FRAMEBUFFER = 0x8CA8,
                  GL_DRAW_FRAMEBUFFER = 0x8CA9, GL_RENDERBUFFER = 0x8D41,
                  GL_COLOR_ATTACHMENT0 = 0x8CE0, GL_DEPTH_STENCIL_ATTACHMENT = 0x821A,
                  GL_DEPTH24_STENCIL8 = 0x88F0, GL_FRAMEBUFFER_COMPLETE = 0x8CD5;
+constexpr GLenum GL_RGBA16F = 0x881A, GL_MAX_SAMPLES = 0x8D57;
 
 // X(return type, name without "gl", argument list)
 #define URGL_FUNCTIONS(X) \
@@ -177,6 +178,7 @@ constexpr GLenum GL_FRAMEBUFFER = 0x8D40, GL_READ_FRAMEBUFFER = 0x8CA8,
     X(void, DeleteRenderbuffers, (GLsizei, const GLuint*)) \
     X(void, BindRenderbuffer, (GLenum, GLuint)) \
     X(void, RenderbufferStorage, (GLenum, GLenum, GLsizei, GLsizei)) \
+    X(void, RenderbufferStorageMultisample, (GLenum, GLsizei, GLenum, GLsizei, GLsizei)) \
     X(void, FramebufferRenderbuffer, (GLenum, GLenum, GLenum, GLuint)) \
     X(void, DebugMessageCallback, (GLDEBUGPROC, const void*))
 

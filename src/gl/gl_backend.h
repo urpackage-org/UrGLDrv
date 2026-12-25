@@ -64,6 +64,12 @@ public:
     void Shutdown();
     bool Ready() const { return ready_; }
 
+    // Post-processing settings. They survive Init() and take effect at the next BeginFrame().
+    // Stock UT2004 identity is brightness 0.5, contrast 0.5, gamma 1.0.
+    void SetColorCorrection(float brightness, float contrast, float gamma);
+    void SetMsaaSamples(int samples); // <= 1 disables MSAA
+    void SetBloom(bool enable, float threshold, float intensity);
+
     void Resize(int w, int h);
     void BeginFrame(int w, int h);
     void SetViewport(int x, int y, int w, int h);
@@ -192,6 +198,25 @@ private:
         bool elementArrayValid = false;
     };
 
+    // Offscreen scene buffer used instead of FBO 0 when post-processing is needed.
+    struct SceneTargets {
+        GLuint fbo = 0;
+        GLuint colorRbo = 0;   // multisample color (MSAA only)
+        GLuint depthRbo = 0;
+        GLuint resolveFbo = 0; // MSAA only
+        GLuint colorTex = 0;   // single-sample color that the post pass reads
+        int requestedSamples = 0;
+        bool multisampled = false;
+        bool hdr = false;
+    };
+
+    struct BloomTargets {
+        GLuint fbo[2]{};
+        GLuint tex[2]{};
+        int width = 0;
+        int height = 0;
+    };
+
     static constexpr std::size_t kDynVboInitialCapacity = 8u * 1024u * 1024u;
     static constexpr std::size_t kDynIboInitialCapacity = 2u * 1024u * 1024u;
     static constexpr std::size_t kSamplerCount = 5; // WW, WC, CW, CC, linearClamp (lightmap/RT)
@@ -201,6 +226,12 @@ private:
     bool InitPipelineObjects();
     void DestroyPipelineObjects();
     void DestroyCopyTarget();
+    GLuint DefaultFramebuffer() const { return scene_.fbo; } // 0 on the fast path
+    void PrepareSceneTargets();
+    bool CreateSceneTargets(int samples, bool hdr);
+    GLuint CreateColorTexture(int w, int h, GLenum internalFormat);
+    void DestroySceneTargets();
+    void CompositeScene(GLuint dstFbo);
     void DestroyRenderTarget(RenderTargetEntry& rt);
     void ForgetTextureHandle(GLuint handle);
     GLuint LookupTextureInfo(std::uint64_t cacheId, bool* outIsCubemap, int* outSamplerIdx) const;
@@ -220,6 +251,20 @@ private:
     int width_ = 0, height_ = 0;
     GLuint copyFbo_ = 0, copyRbo_ = 0;
     bool presented_ = false;
+
+    float brightness_ = 0.5f, contrast_ = 0.5f, gamma_ = 1.0f;
+    int msaaSamples_ = 0;
+    int maxSamples_ = 0;
+    bool bloomEnabled_ = false;
+    float bloomThreshold_ = 0.8f, bloomIntensity_ = 0.5f;
+    SceneTargets scene_{};
+    BloomTargets bloomTargets_{};
+    PostPrograms post_{};
+    GLuint postVao_ = 0;
+    // Last configuration that could not be created, so it is not retried every frame.
+    bool sceneFailed_ = false;
+    int failedSamples_ = 0;
+    bool failedHdr_ = false;
 
     ShaderProgram shader_;
     GLuint vao_ = 0;

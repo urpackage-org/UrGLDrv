@@ -89,15 +89,35 @@ struct FakeGLState {
     bool polygonOffsetEnabled = false;
     GLuint boundFbo = 0;
     GLint lastUniform1i = -1;
+    int msStorageCalls = 0;
+    GLsizei lastSamples = 0;
+    int blitCalls = 0;
+    int deleteVaoCalls = 0;
+    int colorTex16FCalls = 0;
+    GLuint lastDrawArraysFbo = 0;
+    bool failFbo = false;
 };
 
 FakeGLState gFake;
 
 void Noop() {}
 const GLubyte* FakeGetString(GLenum) { return reinterpret_cast<const GLubyte*>("fake"); }
-void FakeGetIntegerv(GLenum name, GLint* out) { *out = name == GL_MAJOR_VERSION ? 4 : 6; }
+void FakeGetIntegerv(GLenum name, GLint* out) {
+    *out = name == GL_MAJOR_VERSION ? 4 : name == GL_MAX_SAMPLES ? 8 : 6;
+}
 void FakeGetFloatv(GLenum, GLfloat* out) { *out = 0.0f; }
-GLenum FakeCheckFramebufferStatus(GLenum) { return GL_FRAMEBUFFER_COMPLETE; }
+GLenum FakeCheckFramebufferStatus(GLenum) {
+    return gFake.failFbo ? 0 : GL_FRAMEBUFFER_COMPLETE;
+}
+void FakeRenderbufferStorageMultisample(GLenum, GLsizei samples, GLenum, GLsizei, GLsizei) {
+    ++gFake.msStorageCalls;
+    gFake.lastSamples = samples;
+}
+void FakeBlitFramebuffer(GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLbitfield,
+                         GLenum) {
+    ++gFake.blitCalls;
+}
+void FakeDeleteVertexArrays(GLsizei n, const GLuint*) { gFake.deleteVaoCalls += n; }
 void FakeViewport(GLint x, GLint y, GLsizei w, GLsizei h) {
     gFake.viewportArgs[0] = x;
     gFake.viewportArgs[1] = y;
@@ -231,8 +251,10 @@ void FakeBufferSubData(GLenum target, GLintptr offset, GLsizeiptr size, const vo
         }
     }
 }
-void FakeTexImage2D(GLenum, GLint, GLint, GLsizei, GLsizei, GLint, GLenum, GLenum, const void*) {
+void FakeTexImage2D(GLenum, GLint, GLint internalFormat, GLsizei, GLsizei, GLint, GLenum, GLenum,
+                    const void*) {
     ++gFake.texImage2DCalls;
+    if (internalFormat == static_cast<GLint>(GL_RGBA16F)) ++gFake.colorTex16FCalls;
 }
 void FakeCompressedTexImage2D(GLenum, GLint, GLenum, GLsizei, GLsizei, GLint, GLsizei,
                               const void*) {
@@ -241,6 +263,7 @@ void FakeCompressedTexImage2D(GLenum, GLint, GLenum, GLsizei, GLsizei, GLint, GL
 void FakeDrawArrays(GLenum mode, GLint, GLsizei count) {
     gFake.lastDrawMode = mode;
     gFake.lastDrawCount = count;
+    gFake.lastDrawArraysFbo = gFake.boundFbo;
     ++gFake.drawArraysCalls;
 }
 void FakeDrawElements(GLenum mode, GLsizei count, GLenum, const void*) {
@@ -275,6 +298,10 @@ void FakeBlendFuncSeparate(GLenum srcRGB, GLenum dstRGB, GLenum, GLenum) {
 
 void* FakeProc(const char* name) {
     const auto is = [name](const char* n) { return std::strcmp(name, n) == 0; };
+    if (is("glRenderbufferStorageMultisample"))
+        return reinterpret_cast<void*>(&FakeRenderbufferStorageMultisample);
+    if (is("glBlitFramebuffer")) return reinterpret_cast<void*>(&FakeBlitFramebuffer);
+    if (is("glDeleteVertexArrays")) return reinterpret_cast<void*>(&FakeDeleteVertexArrays);
     if (is("glGetString")) return reinterpret_cast<void*>(&FakeGetString);
     if (is("glGetIntegerv")) return reinterpret_cast<void*>(&FakeGetIntegerv);
     if (is("glGetFloatv")) return reinterpret_cast<void*>(&FakeGetFloatv);
@@ -334,6 +361,126 @@ void* MissingProc(const char*) { return nullptr; }
 void Quiet(const char*) {}
 
 bool Near(float a, float b) { return std::fabs(a - b) < 1e-5f; }
+
+// M1.3 A1: scene FBO, MSAA, color correction and bloom.
+void TestPostProcess() {
+    gFake = FakeGLState{};
+    UrGLBackend p(&Quiet);
+    CHECK(p.Init(&FakeProc));
+
+    // Fast path: render straight to FBO 0 with no extra pass.
+    p.BeginFrame(64, 32);
+    CHECK(gFake.boundFbo == 0);
+    p.EndFrame();
+    CHECK(gFake.drawArraysCalls == 0 && gFake.msStorageCalls == 0);
+
+    // Color correction turns on the scene FBO and one composite pass into FBO 0.
+    p.SetColorCorrection(0.6f, 0.5f, 1.0f);
+    p.BeginFrame(64, 32);
+    const GLuint scene = gFake.boundFbo;
+    CHECK(scene != 0);
+    p.EndFrame();
+    CHECK(gFake.drawArraysCalls == 1 && gFake.lastDrawArraysFbo == 0 && gFake.boundFbo == 0);
+
+    // ReadPixels mid-frame composites offscreen, then restores the scene FBO.
+    p.BeginFrame(64, 32);
+    std::vector<std::uint8_t> px(2 * 2 * 4);
+    p.ReadPixels(2, 2, px.data(), false);
+    CHECK(gFake.drawArraysCalls == 2 && gFake.lastDrawArraysFbo != 0 &&
+          gFake.lastDrawArraysFbo != scene);
+    CHECK(gFake.boundFbo == scene);
+
+    // Leaving a render target returns to the scene FBO, including through PopState.
+    CHECK(p.SetRenderTarget(0x1, 16, 16));
+    CHECK(gFake.boundFbo != scene && gFake.boundFbo != 0);
+    CHECK(p.SetRenderTarget(0, 0, 0));
+    CHECK(gFake.boundFbo == scene);
+    p.PushState();
+    CHECK(p.SetRenderTarget(0x1, 16, 16));
+    p.PopState();
+    CHECK(gFake.boundFbo == scene);
+
+    // Back to identity: scene buffers are released.
+    int fbos = gFake.deleteFboCalls;
+    int rbos = gFake.deleteRboCalls;
+    int texs = gFake.deleteTexturesCalls;
+    p.SetColorCorrection(0.5f, 0.5f, 1.0f);
+    p.BeginFrame(64, 32);
+    CHECK(gFake.boundFbo == 0);
+    CHECK(gFake.deleteFboCalls == fbos + 1 && gFake.deleteRboCalls == rbos + 1 &&
+          gFake.deleteTexturesCalls == texs + 1);
+
+    // MSAA: multisample color + depth, resolve blit, then the copy blit.
+    p.SetMsaaSamples(4);
+    p.BeginFrame(64, 32);
+    CHECK(gFake.boundFbo != 0 && gFake.msStorageCalls == 2 && gFake.lastSamples == 4);
+    p.BeginFrame(64, 32);
+    CHECK(gFake.msStorageCalls == 2); // unchanged config is reused
+    const int blits = gFake.blitCalls;
+    p.EndFrame();
+    CHECK(gFake.blitCalls == blits + 2);
+    p.SetMsaaSamples(64);
+    p.BeginFrame(64, 32);
+    CHECK(gFake.lastSamples == 8); // clamped to GL_MAX_SAMPLES
+
+    // Viewport resize recreates the scene, resolve and copy buffers.
+    fbos = gFake.deleteFboCalls;
+    const int msBefore = gFake.msStorageCalls;
+    p.BeginFrame(80, 40);
+    CHECK(gFake.deleteFboCalls == fbos + 3 && gFake.msStorageCalls == msBefore + 2);
+
+    // Bloom: HDR buffers and bright + two blur + composite passes.
+    p.SetMsaaSamples(0);
+    p.SetBloom(true, 0.8f, 0.5f);
+    const int hdrBefore = gFake.colorTex16FCalls;
+    p.BeginFrame(80, 40);
+    CHECK(gFake.colorTex16FCalls == hdrBefore + 3);
+    int draws = gFake.drawArraysCalls;
+    p.EndFrame();
+    CHECK(gFake.drawArraysCalls == draws + 4 && gFake.lastDrawArraysFbo == 0);
+    fbos = gFake.deleteFboCalls;
+    p.SetBloom(false, 0.8f, 0.5f);
+    p.BeginFrame(80, 40);
+    CHECK(gFake.boundFbo == 0 && gFake.deleteFboCalls == fbos + 3);
+
+    // Shutdown with everything active releases every object.
+    p.SetMsaaSamples(4);
+    p.SetBloom(true, 0.8f, 0.5f);
+    p.BeginFrame(80, 40);
+    fbos = gFake.deleteFboCalls;
+    rbos = gFake.deleteRboCalls;
+    texs = gFake.deleteTexturesCalls;
+    const int progs = gFake.deleteProgramCalls;
+    const int vaos = gFake.deleteVaoCalls;
+    p.Shutdown();
+    CHECK(gFake.deleteFboCalls == fbos + 6);      // scene, resolve, 2 bloom, copy, RT
+    CHECK(gFake.deleteRboCalls == rbos + 4);      // MS color, MS depth, copy, RT depth
+    CHECK(gFake.deleteTexturesCalls == texs + 6); // resolve, 2 bloom, RT, white, black cube
+    CHECK(gFake.deleteProgramCalls == progs + 4 && gFake.deleteVaoCalls == vaos + 2);
+
+    // Environment variables, and fallback to FBO 0 when the buffers cannot be created.
+    setenv("URGL_MSAA", "4", 1);
+    setenv("URGL_BLOOM", "1", 1);
+    UrGLBackend e(&Quiet);
+    CHECK(e.Init(&FakeProc));
+    unsetenv("URGL_MSAA");
+    unsetenv("URGL_BLOOM");
+    int ms = gFake.msStorageCalls;
+    e.BeginFrame(64, 32);
+    CHECK(gFake.boundFbo != 0 && gFake.msStorageCalls == ms + 2);
+    gFake.failFbo = true;
+    e.SetMsaaSamples(2);
+    e.BeginFrame(64, 32);
+    CHECK(gFake.boundFbo == 0);
+    ms = gFake.msStorageCalls;
+    e.BeginFrame(64, 32);
+    CHECK(gFake.msStorageCalls == ms); // failed config is not retried every frame
+    draws = gFake.drawArraysCalls;
+    e.EndFrame();
+    CHECK(gFake.drawArraysCalls == draws);
+    gFake.failFbo = false;
+    e.Shutdown();
+}
 
 } // namespace
 
@@ -403,6 +550,8 @@ int main() {
 
     gFake = FakeGLState{};
     unsetenv("URGL_GL_DEBUG");
+    unsetenv("URGL_MSAA");
+    unsetenv("URGL_BLOOM");
     UrGLBackend b(&Quiet);
     CHECK(b.Init(&FakeProc));
     CHECK(b.ShaderHandle() != 0);
@@ -844,6 +993,8 @@ int main() {
     b.Shutdown();
     CHECK(!b.Ready());
     CHECK(gFake.deleteSamplersCalls == shDelSamp + 5);
+
+    TestPostProcess();
 
     if (failures) return 1;
     std::printf("all checks passed\n");

@@ -57,6 +57,10 @@ class ShaderProgram {
 public:
     using LogFn = void (*)(const char*);
 
+    // Compiles and links a vertex + fragment pair. Returns 0 on failure.
+    static GLuint BuildProgram(const GLApi& gl, const char* vsSource, const char* fsSource,
+                               LogFn log);
+
     bool Init(const GLApi& gl, LogFn log);
     void Destroy(const GLApi& gl);
     void Reset();
@@ -70,6 +74,20 @@ private:
 
     GLuint program_ = 0;
     UberUniforms uniforms_{};
+};
+
+// Fullscreen-triangle post-process programs. Samplers use fixed bindings (0 = source,
+// 1 = bloom) and each program takes one vec4 of parameters at location 0:
+//   composite: brightness, contrast, gamma, bloomIntensity
+//   bright:    threshold
+//   blur:      texel step (x, y)
+struct PostPrograms {
+    GLuint composite = 0;
+    GLuint bright = 0;
+    GLuint blur = 0;
+
+    bool Init(const GLApi& gl, ShaderProgram::LogFn log);
+    void Destroy(const GLApi& gl);
 };
 
 } // namespace urgl

@@ -1,6 +1,7 @@
 #include "gl_shaders.h"
 
 #include <cstdio>
+#include <initializer_list>
 #include <vector>
 
 namespace urgl {
@@ -411,6 +412,79 @@ void main() {
 }
 )GLSL";
 
+const char* kPostVertexShaderSrc = R"GLSL(
+#version 450 core
+
+layout(location = 0) out vec2 vUV;
+
+void main() {
+    vec2 p = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);
+    vUV = p;
+    gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
+}
+)GLSL";
+
+// Stock UT2004 Brightness/Contrast/Gamma, with optional additive bloom applied first.
+const char* kCompositeFragmentShaderSrc = R"GLSL(
+#version 450 core
+
+layout(location = 0) in vec2 vUV;
+layout(location = 0) out vec4 fragColor;
+layout(binding = 0) uniform sampler2D uScene;
+layout(binding = 1) uniform sampler2D uBloom;
+layout(location = 0) uniform vec4 uParams; // brightness, contrast, gamma, bloomIntensity
+
+void main() {
+    float uBrightness = uParams.x;
+    float uContrast = uParams.y;
+    float uGamma = uParams.z;
+
+    vec3 rgb = texture(uScene, vUV).rgb;
+    if (uParams.w > 0.0) rgb += texture(uBloom, vUV).rgb * uParams.w;
+    rgb = clamp(rgb, 0.0, 1.0);
+
+    float C = mix(0.25, 1.75, uContrast);
+    rgb = clamp((rgb - 0.5) * C + uBrightness, 0.0, 1.0);
+    rgb = pow(rgb, vec3(1.0 / max(uGamma, 0.05)));
+    fragColor = vec4(rgb, 1.0);
+}
+)GLSL";
+
+const char* kBrightFragmentShaderSrc = R"GLSL(
+#version 450 core
+
+layout(location = 0) in vec2 vUV;
+layout(location = 0) out vec4 fragColor;
+layout(binding = 0) uniform sampler2D uScene;
+layout(location = 0) uniform vec4 uParams; // x = threshold
+
+void main() {
+    vec3 rgb = texture(uScene, vUV).rgb;
+    float peak = max(rgb.r, max(rgb.g, rgb.b));
+    float keep = max(peak - uParams.x, 0.0) / max(peak, 1e-4);
+    fragColor = vec4(rgb * keep, 1.0);
+}
+)GLSL";
+
+// Separable 9-tap Gaussian folded into 5 bilinear fetches.
+const char* kBlurFragmentShaderSrc = R"GLSL(
+#version 450 core
+
+layout(location = 0) in vec2 vUV;
+layout(location = 0) out vec4 fragColor;
+layout(binding = 0) uniform sampler2D uSource;
+layout(location = 0) uniform vec4 uParams; // xy = texel step along the blur axis
+
+void main() {
+    vec2 inner = uParams.xy * 1.3846153846;
+    vec2 outer = uParams.xy * 3.2307692308;
+    vec3 sum = texture(uSource, vUV).rgb * 0.2270270270;
+    sum += (texture(uSource, vUV + inner).rgb + texture(uSource, vUV - inner).rgb) * 0.3162162162;
+    sum += (texture(uSource, vUV + outer).rgb + texture(uSource, vUV - outer).rgb) * 0.0702702703;
+    fragColor = vec4(sum, 1.0);
+}
+)GLSL";
+
 void LogMsg(ShaderProgram::LogFn log, const char* msg) {
     if (log) log(msg);
     else std::fprintf(stderr, "%s\n", msg);
@@ -457,15 +531,14 @@ void ShaderProgram::CacheUniforms(const GLApi& gl) {
     uniforms_.lightmap = loc("uLightmap");
 }
 
-bool ShaderProgram::Init(const GLApi& gl, LogFn log) {
-    Destroy(gl);
-
-    const GLuint vs = CompileStage(gl, GL_VERTEX_SHADER, kVertexShaderSrc, log);
-    if (!vs) return false;
-    const GLuint fs = CompileStage(gl, GL_FRAGMENT_SHADER, kFragmentShaderSrc, log);
+GLuint ShaderProgram::BuildProgram(const GLApi& gl, const char* vsSource, const char* fsSource,
+                                   LogFn log) {
+    const GLuint vs = CompileStage(gl, GL_VERTEX_SHADER, vsSource, log);
+    if (!vs) return 0;
+    const GLuint fs = CompileStage(gl, GL_FRAGMENT_SHADER, fsSource, log);
     if (!fs) {
         gl.DeleteShader(vs);
-        return false;
+        return 0;
     }
 
     const GLuint prog = gl.CreateProgram();
@@ -473,7 +546,7 @@ bool ShaderProgram::Init(const GLApi& gl, LogFn log) {
         gl.DeleteShader(vs);
         gl.DeleteShader(fs);
         LogMsg(log, "UrGLDrv: glCreateProgram failed");
-        return false;
+        return 0;
     }
     gl.AttachShader(prog, vs);
     gl.AttachShader(prog, fs);
@@ -493,10 +566,34 @@ bool ShaderProgram::Init(const GLApi& gl, LogFn log) {
         std::snprintf(msg, sizeof(msg), "UrGLDrv: shader link failed: %.960s", buf.data());
         LogMsg(log, msg);
         gl.DeleteProgram(prog);
-        return false;
+        return 0;
     }
+    return prog;
+}
 
-    program_ = prog;
+bool PostPrograms::Init(const GLApi& gl, ShaderProgram::LogFn log) {
+    Destroy(gl);
+    composite = ShaderProgram::BuildProgram(gl, kPostVertexShaderSrc, kCompositeFragmentShaderSrc,
+                                            log);
+    bright = ShaderProgram::BuildProgram(gl, kPostVertexShaderSrc, kBrightFragmentShaderSrc, log);
+    blur = ShaderProgram::BuildProgram(gl, kPostVertexShaderSrc, kBlurFragmentShaderSrc, log);
+    if (composite && bright && blur) return true;
+    Destroy(gl);
+    return false;
+}
+
+void PostPrograms::Destroy(const GLApi& gl) {
+    for (GLuint* prog : {&composite, &bright, &blur}) {
+        if (*prog) gl.DeleteProgram(*prog);
+        *prog = 0;
+    }
+}
+
+bool ShaderProgram::Init(const GLApi& gl, LogFn log) {
+    Destroy(gl);
+
+    program_ = BuildProgram(gl, kVertexShaderSrc, kFragmentShaderSrc, log);
+    if (!program_) return false;
     CacheUniforms(gl);
 
     // Bind fixed sampler units once.
