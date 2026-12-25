@@ -16,13 +16,13 @@ del /q "%OUT%\*.obj" 2>nul
 
 set "CFLAGS=/nologo /c /std:c++20 /O2 /EHsc /MT /W3 /D_CRT_SECURE_NO_WARNINGS /DNOMINMAX"
 
-cl %CFLAGS% /Fo"%OUT%\\" src\gl\gl_loader.cpp src\gl\gl_shaders.cpp src\gl\gl_backend.cpp src\gl\sidecar_pbr.cpp
+cl %CFLAGS% /Fo"%OUT%\\" src\gl\gl_loader.cpp src\gl\gl_shaders.cpp src\gl\gl_backend.cpp src\gl\sidecar_pbr.cpp src\gl\urgl_config.cpp
 if errorlevel 1 goto :fail
 
 cl %CFLAGS% /GR- /Fo"%OUT%\\" src\abi\win32_3369\UrGLRenderDevice.cpp src\abi\win32_3369\win32_platform.cpp src\abi\linux_3374\material_translate.cpp
 if errorlevel 1 goto :fail
 
-link /nologo /DLL /MACHINE:X86 /OUT:"%OUT%\UrGLDrv.dll" "%OUT%\*.obj" opengl32.lib gdi32.lib user32.lib
+link /nologo /DLL /Brepro /MACHINE:X86 /OUT:"%OUT%\UrGLDrv.dll" "%OUT%\*.obj" opengl32.lib gdi32.lib user32.lib
 if errorlevel 1 goto :fail
 
 dumpbin /nologo /exports "%OUT%\UrGLDrv.dll" > "%OUT%\exports.txt"

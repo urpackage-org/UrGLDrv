@@ -3,14 +3,17 @@
 #pragma once
 
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
 #include <unordered_map>
 #include <vector>
 
 #include "gl_loader.h"
 #include "gl_shaders.h"
 #include "gl_types.h"
+#include "urgl_config.h"
 
 namespace urgl {
 
@@ -62,6 +65,8 @@ public:
     bool Init(GetProcFn getProc);
     // Releases GL objects. Call while the context is still current.
     void Shutdown();
+    // Drains queued GL debug messages and logs the optional FPS summary (no GL calls).
+    void FlushDiagnostics();
     bool Ready() const { return ready_; }
 
     // Post-processing settings. They survive Init() and take effect at the next BeginFrame().
@@ -69,6 +74,12 @@ public:
     void SetColorCorrection(float brightness, float contrast, float gamma);
     void SetMsaaSamples(int samples); // <= 1 disables MSAA
     void SetBloom(bool enable, float threshold, float intensity);
+    // Clamped to 1..16 and the driver limit; takes effect at the next Init().
+    void SetAnisotropy(int level);
+    void SetSidecarPbr(bool enable) { sidecarPbr_ = enable; }
+    bool SidecarPbrEnabled() const { return sidecarPbr_; }
+    // MSAA, bloom, anisotropy and sidecar PBR. VSync belongs to the platform adapter.
+    void ApplyConfig(const Config& config);
 
     void Resize(int w, int h);
     void BeginFrame(int w, int h);
@@ -243,6 +254,32 @@ private:
     void BindElementArray(GLuint ibo);
     static void URGL_APIENTRY DebugCallback(GLenum, GLenum, GLuint, GLenum, GLsizei,
                                             const GLchar*, const void*);
+    void DrainDebugMessages();
+    void CountFrame();
+    void LogFpsSummary();
+
+    // The driver may call DebugCallback from its own threads: it only queues.
+    static constexpr std::size_t kDebugQueueSize = 64;
+    static constexpr unsigned kMaxDebugLogged = 256; // per session
+    struct DebugMessage {
+        GLuint id = 0;
+        char text[256]{};
+    };
+    std::mutex debugMutex_;
+    std::array<DebugMessage, kDebugQueueSize> debugQueue_{};
+    std::size_t debugQueued_ = 0;
+    unsigned debugLogged_ = 0;
+
+    // URGL_FPS_LOG=1
+    static constexpr unsigned kFpsWarmupFrames = 60;
+    bool fpsLog_ = false;
+    unsigned fpsWarmup_ = 0;
+    std::uint64_t fpsFrames_ = 0;
+    std::chrono::steady_clock::time_point fpsLast_{};
+    double fpsSeconds_ = 0.0, fpsMinMs_ = 0.0, fpsMaxMs_ = 0.0;
+
+    int anisotropy_ = 8;
+    bool sidecarPbr_ = true;
 
     GLApi gl_;
     LogFn log_;

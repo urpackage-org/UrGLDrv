@@ -8,6 +8,7 @@
 
 #include <cstdint>
 
+#include "../../gl/urgl_config.h"
 #include "win32_platform.h"
 
 namespace urgl_win32 {
@@ -21,6 +22,7 @@ constexpr int kDrawToWindow = 0x2001, kAcceleration = 0x2003, kSupportOpenGL = 0
               kFullAcceleration = 0x2027, kTypeRgba = 0x202B;
 constexpr int kMajorVersion = 0x2091, kMinorVersion = 0x2092, kProfileMask = 0x9126,
               kCoreProfileBit = 0x1;
+constexpr int kContextFlags = 0x2094, kContextDebugBit = 0x1;
 
 using ChoosePixelFormatFn = BOOL(WINAPI*)(HDC, const int*, const FLOAT*, UINT, int*, UINT*);
 using CreateContextFn = HGLRC(WINAPI*)(HDC, HGLRC, const int*);
@@ -182,7 +184,8 @@ bool WglContext::Create(void* hwnd, LogFn log) {
         return false;
     }
     const int attribs[] = {
-        kMajorVersion, 4, kMinorVersion, 5, kProfileMask, kCoreProfileBit, 0,
+        kMajorVersion, 4, kMinorVersion, 5, kProfileMask, kCoreProfileBit,
+        kContextFlags, urgl::EnvFlagSet("URGL_GL_DEBUG") ? kContextDebugBit : 0, 0,
     };
     context_ = gWgl.createContext(dc, nullptr, attribs);
     if (!context_ || !wglMakeCurrent(dc, static_cast<HGLRC>(context_))) {

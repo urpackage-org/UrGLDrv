@@ -115,6 +115,7 @@ public:
 private:
     void ConfigureFromEnvironment();
     void Load();
+    bool HasMap(const std::string& pkg, const std::string& tex, char suffix) const;
     bool LoadMap(const std::string& pkg, const std::string& tex, char suffix, Image& out) const;
     std::uint64_t Upload(Image image, const UploadFn& upload);
     void LogFailure(const char* what, const char* error) const;

@@ -1,0 +1,201 @@
+#include "urgl_config.h"
+
+#include <algorithm>
+#include <charconv>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <fstream>
+#include <string>
+#include <system_error>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <dlfcn.h>
+#endif
+
+namespace urgl {
+
+namespace fs = std::filesystem;
+
+namespace {
+
+constexpr std::uintmax_t kMaxIniBytes = 1024u * 1024u;
+
+std::string Lower(std::string_view s) {
+    std::string out(s);
+    for (char& c : out) {
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    }
+    return out;
+}
+
+std::string_view Trim(std::string_view s) {
+    const auto space = [](char c) { return c == ' ' || c == '\t' || c == '\r'; };
+    while (!s.empty() && space(s.front())) s.remove_prefix(1);
+    while (!s.empty() && space(s.back())) s.remove_suffix(1);
+    return s;
+}
+
+bool ParseInt(std::string_view s, int& out) {
+    int value = 0;
+    const auto res = std::from_chars(s.data(), s.data() + s.size(), value);
+    if (res.ec != std::errc{} || res.ptr != s.data() + s.size()) return false;
+    out = value;
+    return true;
+}
+
+void ParseIniBool(std::string_view s, bool& out) {
+    const std::string v = Lower(s);
+    if (v == "1" || v == "true") out = true;
+    else if (v == "0" || v == "false") out = false;
+}
+
+// Unreal saves an INI as UTF-16LE once it holds non-ANSI text. The settings are all ASCII.
+std::string NarrowUtf16(std::string_view text) {
+    std::string out;
+    out.reserve(text.size() / 2);
+    for (std::size_t i = 2; i + 1 < text.size(); i += 2) {
+        out.push_back(text[i + 1] == '\0' ? text[i] : '?');
+    }
+    return out;
+}
+
+bool ReadIni(const fs::path& path, std::string& out) {
+    std::error_code ec;
+    const std::uintmax_t size = fs::file_size(path, ec);
+    if (ec || size == 0 || size > kMaxIniBytes) return false;
+    std::ifstream in(path, std::ios::binary);
+    if (!in) return false;
+    out.resize(static_cast<std::size_t>(size));
+    in.read(out.data(), static_cast<std::streamsize>(out.size()));
+    return in.gcount() == static_cast<std::streamsize>(out.size());
+}
+
+// Folder holding this DLL / .so; empty when unknown.
+fs::path ModuleDir() {
+#ifdef _WIN32
+    HMODULE module = nullptr;
+    wchar_t path[MAX_PATH];
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            reinterpret_cast<LPCWSTR>(&ModuleDir), &module)) {
+        return {};
+    }
+    const DWORD length = GetModuleFileNameW(module, path, MAX_PATH);
+    if (length == 0 || length >= MAX_PATH) return {};
+    return fs::path(path).parent_path();
+#else
+    Dl_info info{};
+    if (!dladdr(reinterpret_cast<const void*>(&ModuleDir), &info) || !info.dli_fname) return {};
+    return fs::path(info.dli_fname).parent_path();
+#endif
+}
+
+fs::path FindIni(const fs::path& moduleDir, const char* name) {
+    std::error_code ec;
+    if (!moduleDir.empty() && fs::is_regular_file(moduleDir / name, ec)) return moduleDir / name;
+    if (fs::is_regular_file(name, ec)) return name;
+    return fs::path("System") / name;
+}
+
+} // namespace
+
+bool EnvValueEnables(std::string_view value) {
+    const std::string v = Lower(value);
+    return v != "0" && v != "false" && v != "off" && v != "no";
+}
+
+bool EnvFlagSet(const char* name) {
+    const char* value = std::getenv(name);
+    return value && *value && std::string_view(value) != "0";
+}
+
+void ParseConfigIni(std::string_view text, Config& config) {
+    std::string narrowed;
+    if (text.substr(0, 2) == "\xFF\xFE") {
+        narrowed = NarrowUtf16(text);
+        text = narrowed;
+    } else if (text.substr(0, 3) == "\xEF\xBB\xBF") {
+        text.remove_prefix(3);
+    }
+    bool inSection = false;
+    while (!text.empty()) {
+        const std::size_t eol = text.find('\n');
+        std::string_view line = text.substr(0, eol);
+        text.remove_prefix(eol == std::string_view::npos ? text.size() : eol + 1);
+        line = Trim(line.substr(0, line.find(';')));
+        if (line.empty()) continue;
+        if (line.front() == '[') {
+            inSection = Lower(line) == "[urgldrv.urglrenderdevice]";
+            continue;
+        }
+        const std::size_t eq = line.find('=');
+        if (!inSection || eq == std::string_view::npos) continue;
+        const std::string key = Lower(Trim(line.substr(0, eq)));
+        const std::string_view value = Trim(line.substr(eq + 1));
+        int n = 0;
+        if (key == "msaa") {
+            if (ParseInt(value, n) && (n == 0 || n == 2 || n == 4 || n == 8)) config.msaa = n;
+        } else if (key == "anisotropy") {
+            if (ParseInt(value, n) && n >= 1 && n <= 16) config.anisotropy = n;
+        } else if (key == "bloom") {
+            ParseIniBool(value, config.bloom);
+        } else if (key == "usevsync") {
+            ParseIniBool(value, config.vsync);
+        } else if (key == "sidecarpbr") {
+            ParseIniBool(value, config.sidecarPbr);
+        }
+    }
+}
+
+void ApplyConfigEnv(Config& config, EnvFn env) {
+    const auto get = [env](const char* name) -> const char* {
+        const char* value = env ? env(name) : std::getenv(name);
+        return value && *value ? value : nullptr;
+    };
+    if (const char* v = get("URGL_MSAA")) {
+        int n = 0;
+        if (ParseInt(v, n) && (n == 0 || n == 2 || n == 4 || n == 8)) config.msaa = n;
+    }
+    if (const char* v = get("URGL_BLOOM")) config.bloom = EnvValueEnables(v);
+    if (const char* v = get("URGL_VSYNC")) config.vsync = EnvValueEnables(v);
+    if (const char* v = get("URGL_ANISOTROPY")) {
+        int n = 0;
+        if (ParseInt(v, n)) config.anisotropy = std::clamp(n, 1, 16);
+    }
+    if (const char* v = get("URGL_SIDECAR_PBR")) config.sidecarPbr = EnvValueEnables(v);
+}
+
+Config LoadConfig(const std::vector<fs::path>& iniFiles, EnvFn env) {
+    Config config;
+    // No exception may escape into the engine; an unreadable file leaves the defaults.
+    try {
+        for (const fs::path& ini : iniFiles) {
+            std::string text;
+            if (ReadIni(ini, text)) ParseConfigIni(text, config);
+        }
+    } catch (...) {
+    }
+    ApplyConfigEnv(config, env);
+    return config;
+}
+
+Config LoadConfig() {
+    std::vector<fs::path> inis;
+    try {
+        const fs::path dir = ModuleDir();
+        inis = {FindIni(dir, "UT2004.ini"), FindIni(dir, "UrGLDrv.ini")};
+    } catch (...) {
+    }
+    return LoadConfig(inis);
+}
+
+} // namespace urgl

@@ -655,7 +655,7 @@ bool ApplySidecar(urgl::UrGLBackend& backend, urgl::SidecarStore& sidecars,
     bool iniCutout = false;
     const urgl::TexStageDesc& diffuse = desc.stages[0];
     if (bitmap.frame && bitmap.baseTex && diffuse.isValid && !diffuse.isCubemap &&
-        sidecars.Active()) {
+        backend.SidecarPbrEnabled() && sidecars.Active()) {
         const urgl::SidecarLookupResult& side = LookupSidecar(
             backend, sidecars, bitmap.frame, diffuse.texCacheId,
             MapClamp(bitmap.baseTex->GetUClamp()), MapClamp(bitmap.baseTex->GetVClamp()));

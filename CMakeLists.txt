@@ -4,18 +4,21 @@ project(UrGLDrv LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 if(NOT CMAKE_BUILD_TYPE)
-    set(CMAKE_BUILD_TYPE RelWithDebInfo CACHE STRING "Build type" FORCE)
+    set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
 endif()
 if(MSVC)
     add_compile_options(/W3 /EHsc)
     add_compile_definitions(_CRT_SECURE_NO_WARNINGS NOMINMAX)
 else()
     add_compile_options(-Wall -Wextra -Wno-unused-parameter)
+    # Keep the builder's source path out of binaries, debug builds included.
+    add_compile_options("-ffile-prefix-map=${CMAKE_SOURCE_DIR}=.")
 endif()
 
 add_library(urgl_core STATIC src/gl/gl_loader.cpp src/gl/gl_shaders.cpp src/gl/gl_backend.cpp
-    src/gl/sidecar_pbr.cpp)
+    src/gl/sidecar_pbr.cpp src/gl/urgl_config.cpp)
 set_target_properties(urgl_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_link_libraries(urgl_core PUBLIC ${CMAKE_DL_LIBS})
 
 if(WIN32)
     if(NOT MSVC)
@@ -42,6 +45,7 @@ if(WIN32)
         MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
     set_target_properties(UrGLDrv PROPERTIES PREFIX "")
     target_compile_options(UrGLDrv PRIVATE /GR-)
+    target_link_options(UrGLDrv PRIVATE /Brepro) # reproducible: no build timestamp
     target_link_libraries(UrGLDrv PRIVATE urgl_core opengl32 gdi32 user32)
 else()
     set(UT2004_SYSTEM_DIR "$ENV{HOME}/Games/ut2004-3374/System" CACHE PATH
@@ -60,7 +64,10 @@ else()
             INSTALL_RPATH "$ORIGIN")
         target_compile_options(UrGLDrv PRIVATE -fno-rtti)
         target_link_options(UrGLDrv PRIVATE
-            "-L${UT2004_SYSTEM_DIR}" -Wl,--no-undefined -Wl,--allow-shlib-undefined)
+            "-L${UT2004_SYSTEM_DIR}" -Wl,--no-undefined -Wl,--allow-shlib-undefined
+            # Carry the C++ runtime so older distros can load the .so, without exporting it.
+            -static-libstdc++ -static-libgcc -Wl,--exclude-libs,ALL
+            $<$<CONFIG:Release>:-Wl,-s>)
         # -l: records plain file names, so the .so drops into any System/ folder.
         target_link_libraries(UrGLDrv PRIVATE
             urgl_core -l:Core.so -l:Engine.so "${URGL_SDL3_LIB}" ${CMAKE_DL_LIBS})
@@ -78,4 +85,8 @@ else()
     add_executable(test_sidecar_pbr tests/test_sidecar_pbr.cpp)
     target_link_libraries(test_sidecar_pbr PRIVATE urgl_core)
     add_test(NAME sidecar_pbr COMMAND test_sidecar_pbr)
+
+    add_executable(test_config tests/test_config.cpp)
+    target_link_libraries(test_config PRIVATE urgl_core)
+    add_test(NAME config COMMAND test_config)
 endif()

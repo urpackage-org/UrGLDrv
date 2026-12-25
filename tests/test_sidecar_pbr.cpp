@@ -265,6 +265,27 @@ void TestStore(const fs::path& dir) {
     CHECK(!store.Active());
 }
 
+// _S is inverted into roughness, and only when there is no _R.
+void TestSpecular(const fs::path& dir) {
+    const fs::path root = dir / "SpecPBR";
+    fs::create_directories(root);
+    WriteFile(root / "Gloss_S.tga", Tga(2, 1, 1, 24, 0, {200, 200, 200}));
+    WriteFile(root / "Both_S.tga", Tga(2, 1, 1, 24, 0, {200, 200, 200}));
+    WriteFile(root / "Both_R.tga", Tga(2, 1, 1, 24, 0, {30, 30, 30}));
+
+    SidecarStore store;
+    store.Configure(root, {});
+    Image orm;
+    const SidecarStore::UploadFn upload = [&](std::uint64_t, const std::vector<Image>& mips) {
+        orm = mips.at(0);
+        return true;
+    };
+    CHECK(store.Resolve(1, "Pkg", "Gloss", upload).ormChannels == kOrmHasRoughness);
+    CHECK(!orm.bgra.empty() && Pixel(orm, 0, 0, 0, 55, 255, 255));
+    CHECK(store.Resolve(2, "Pkg", "Both", upload).ormChannels == kOrmHasRoughness);
+    CHECK(!orm.bgra.empty() && Pixel(orm, 0, 0, 0, 30, 255, 255));
+}
+
 } // namespace
 
 int main() {
@@ -281,6 +302,7 @@ int main() {
         return 1;
     }
     TestStore(pattern);
+    TestSpecular(pattern);
     std::error_code ec;
     fs::remove_all(pattern, ec);
 

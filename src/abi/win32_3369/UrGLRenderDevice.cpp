@@ -309,6 +309,9 @@ private:
 
 // --- device -----------------------------------------------------------------
 struct DeviceState {
+    DeviceState() { backend.ApplyConfig(config); }
+
+    urgl::Config config = urgl::LoadConfig();
     urgl::UrGLBackend backend{&Log};
     urgl::SidecarStore sidecars{&Log};
     FUrGLRenderInterface renderInterface{backend, sidecars};
@@ -335,15 +338,17 @@ void* ViewportWindow(UViewport* viewport) {
     return reinterpret_cast<Fn>(VTableSlot(viewport, kViewportGetWindowSlot))(viewport);
 }
 
-// Keeps the context while the window stays the same, otherwise rebuilds it.
+void ApplySwapInterval(DeviceState& s) { s.gl.SetSwapInterval(s.config.vsync ? 1 : 0); }
+
+// Keeps the context, moving it to a new window if needed; rebuilds only when that fails.
 bool EnsureContext(DeviceState& s, void* window) {
     if (s.gl.HasContext()) {
         if (s.gl.MakeCurrent(window)) return true;
         if (s.gl.Rebind(window)) {
-            s.backend.Shutdown();
-        } else {
-            s.backend.Init(nullptr); // forgets every handle without calling GL
+            ApplySwapInterval(s);
+            return true;
         }
+        s.backend.Init(nullptr); // forgets every handle without calling GL
         s.sidecars.Clear();
         urgl_linux::ClearTextureAnalysis();
         s.gl.Destroy();
@@ -353,8 +358,7 @@ bool EnsureContext(DeviceState& s, void* window) {
         s.gl.Destroy();
         return false;
     }
-    const char* vsync = std::getenv("URGL_VSYNC");
-    s.gl.SetSwapInterval(vsync && *vsync && std::strcmp(vsync, "0") != 0 ? 1 : 0);
+    ApplySwapInterval(s);
     return true;
 }
 
@@ -372,7 +376,12 @@ void CleanupDevice(UUrGLRenderDevice* self) {
     if (s->gl.HasContext()) {
         // The window may be gone already; then the handles die with the context.
         if (s->gl.MakeCurrent()) s->backend.Shutdown();
-        else s->backend.Init(nullptr);
+        else {
+            s->backend.FlushDiagnostics();
+            s->backend.Init(nullptr);
+        }
+    } else {
+        s->backend.FlushDiagnostics();
     }
     s->sidecars.Clear();
     urgl_linux::ClearTextureAnalysis();

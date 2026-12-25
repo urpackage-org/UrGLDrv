@@ -1,0 +1,41 @@
+// Player settings: [UrGLDrv.UrGLRenderDevice] in UT2004.ini / UrGLDrv.ini, overridden by
+// URGL_* environment variables. No GL and no engine dependencies.
+#pragma once
+
+#include <filesystem>
+#include <string_view>
+#include <vector>
+
+namespace urgl {
+
+struct Config {
+    int msaa = 0; // 0, 2, 4, 8
+    bool bloom = false;
+    bool vsync = false;
+    int anisotropy = 8; // 1..16
+    bool sidecarPbr = true;
+};
+
+// Same contract as std::getenv; replaceable so tests need not touch the process environment.
+using EnvFn = const char* (*)(const char*);
+
+// True when the variable is set, not empty and not "0".
+bool EnvFlagSet(const char* name);
+
+// How URGL_* switches are read: anything but "0", "false", "off" or "no" turns them on.
+bool EnvValueEnables(std::string_view value);
+
+// Applies the keys of the [UrGLDrv.UrGLRenderDevice] section; invalid values are ignored.
+// Accepts ANSI, UTF-8 and UTF-16LE (with BOM) text.
+void ParseConfigIni(std::string_view text, Config& config);
+
+// Applies URGL_MSAA, URGL_BLOOM, URGL_VSYNC, URGL_ANISOTROPY and URGL_SIDECAR_PBR.
+void ApplyConfigEnv(Config& config, EnvFn env = nullptr);
+
+// Reads the INI files in order (missing or over 1 MB: skipped), then the environment.
+Config LoadConfig(const std::vector<std::filesystem::path>& iniFiles, EnvFn env = nullptr);
+
+// Searches next to this library, then the working directory and its System/ folder.
+Config LoadConfig();
+
+} // namespace urgl

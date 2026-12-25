@@ -27,7 +27,13 @@ namespace fs = std::filesystem;
 
 namespace {
 
-constexpr std::uintmax_t kMaxFileBytes = 512u * 1024u * 1024u;
+constexpr std::uintmax_t kMaxIniBytes = 1024u * 1024u;
+#if defined(_WIN32) && !defined(_WIN64)
+constexpr std::uintmax_t kMaxMapBytes = 96u * 1024u * 1024u;
+#else
+constexpr std::uintmax_t kMaxMapBytes = 384u * 1024u * 1024u;
+#endif
+constexpr std::size_t kMaxScanEntries = 8192;
 
 std::uint16_t Le16(const std::uint8_t* p) {
     return static_cast<std::uint16_t>(p[0] | (p[1] << 8));
@@ -131,10 +137,10 @@ std::uint8_t Masked(std::uint32_t pixel, std::uint32_t mask, std::uint8_t fallba
     return static_cast<std::uint8_t>(value * 255u / maxValue);
 }
 
-bool ReadFile(const fs::path& path, std::vector<std::uint8_t>& out) {
+bool ReadFile(const fs::path& path, std::uintmax_t maxBytes, std::vector<std::uint8_t>& out) {
     std::error_code ec;
     const std::uintmax_t size = fs::file_size(path, ec);
-    if (ec || size == 0 || size > kMaxFileBytes) return false;
+    if (ec || size == 0 || size > maxBytes) return false;
     std::ifstream in(path, std::ios::binary);
     if (!in) return false;
     out.resize(static_cast<std::size_t>(size));
@@ -483,7 +489,9 @@ void SidecarStore::Load() {
         return ext == ".dds" || ext == ".tga";
     };
     std::error_code ec;
+    std::size_t scanned = 0; // directory entries of any kind, subfolders included
     for (fs::directory_iterator it(root_, ec), end; !ec && it != end; it.increment(ec)) {
+        if (++scanned > kMaxScanEntries) break;
         std::error_code entryEc;
         std::string rawName;
         if (!safeStr(it->path().filename(), rawName)) continue;
@@ -492,6 +500,7 @@ void SidecarStore::Load() {
             std::error_code subEc;
             for (fs::directory_iterator sub(it->path(), subEc); !subEc && sub != end;
                  sub.increment(subEc)) {
+                if (++scanned > kMaxScanEntries) break;
                 if (!isMap(sub->path())) continue;
                 std::string rawSub;
                 if (!safeStr(sub->path().filename(), rawSub)) continue;
@@ -504,9 +513,12 @@ void SidecarStore::Load() {
 
     for (const fs::path& ini : iniFiles_) {
         std::vector<std::uint8_t> bytes;
-        if (ReadFile(ini, bytes)) {
+        if (ReadFile(ini, kMaxIniBytes, bytes)) {
             ini_.Parse({reinterpret_cast<const char*>(bytes.data()), bytes.size()});
         }
+    }
+    if (log_ && scanned > kMaxScanEntries) {
+        log_("UrGLDrv: TexturesPBR/ has more than 8192 entries; the rest are ignored");
     }
     if (log_ && !files_.empty()) {
         char msg[256];
@@ -519,6 +531,8 @@ bool SidecarStore::Active() {
     if (!loaded_) {
         try {
             Load();
+        } catch (const fs::filesystem_error& e) {
+            LogFailure("scan", e.code().message().c_str()); // what() would name the full path
         } catch (const std::exception& e) {
             LogFailure("scan", e.what()); // keep whatever was listed before the failure
         }
@@ -539,6 +553,16 @@ const SidecarLookupResult* SidecarStore::Find(std::uint64_t engineCacheId) const
     return it == byCacheId_.end() ? nullptr : &it->second;
 }
 
+bool SidecarStore::HasMap(const std::string& pkg, const std::string& tex, char suffix) const {
+    const std::string base = Lower(tex) + "_" + Lower(std::string_view(&suffix, 1));
+    for (const std::string& prefix : {Lower(pkg) + "/", std::string()}) {
+        for (const char* ext : {".dds", ".tga"}) {
+            if (files_.count(prefix + base + ext)) return true;
+        }
+    }
+    return false;
+}
+
 bool SidecarStore::LoadMap(const std::string& pkg, const std::string& tex, char suffix,
                            Image& out) const {
     const std::string base = Lower(tex) + "_" + suffix;
@@ -547,7 +571,7 @@ bool SidecarStore::LoadMap(const std::string& pkg, const std::string& tex, char 
             const auto it = files_.find(prefix + base + ext);
             if (it == files_.end()) continue;
             std::vector<std::uint8_t> bytes;
-            if (ReadFile(it->second, bytes) &&
+            if (ReadFile(it->second, kMaxMapBytes, bytes) &&
                 (ext[1] == 'd' ? DecodeDDS(bytes.data(), bytes.size(), out)
                                : DecodeTGA(bytes.data(), bytes.size(), out))) {
                 return true;
@@ -555,7 +579,7 @@ bool SidecarStore::LoadMap(const std::string& pkg, const std::string& tex, char 
             if (log_) {
                 char msg[512];
                 std::snprintf(msg, sizeof(msg), "UrGLDrv: cannot load sidecar %.400s",
-                              it->second.string().c_str());
+                              it->second.filename().string().c_str());
                 log_(msg);
             }
         }
@@ -591,7 +615,18 @@ const SidecarLookupResult& SidecarStore::Resolve(std::uint64_t engineCacheId,
 
                 Image ao, rough, metal, orm;
                 const bool hasAo = LoadMap(pkg, tex, 'a', ao);
-                const bool hasRough = LoadMap(pkg, tex, 'r', rough);
+                bool hasRough = LoadMap(pkg, tex, 'r', rough);
+                // Specular / gloss maps stand in only when there is no _R file at all.
+                if (!HasMap(pkg, tex, 'r') && LoadMap(pkg, tex, 's', rough)) {
+                    for (std::size_t i = 0; i + 3 < rough.bgra.size(); i += 4) {
+                        const int b = rough.bgra[i + 0];
+                        const int g = rough.bgra[i + 1];
+                        const int r = rough.bgra[i + 2];
+                        const int lum = (r * 77 + g * 150 + b * 29 + 128) >> 8;
+                        rough.bgra[i + 2] = static_cast<std::uint8_t>(255 - lum);
+                    }
+                    hasRough = true;
+                }
                 const bool hasMetal = LoadMap(pkg, tex, 'm', metal);
                 const std::uint8_t channels =
                     PackORM(hasAo ? &ao : nullptr, hasRough ? &rough : nullptr,
@@ -614,6 +649,8 @@ const SidecarLookupResult& SidecarStore::Resolve(std::uint64_t engineCacheId,
             named = byName_.emplace(key, result).first;
         }
         return byCacheId_.emplace(engineCacheId, named->second).first->second;
+    } catch (const fs::filesystem_error& e) {
+        LogFailure(tex.c_str(), e.code().message().c_str());
     } catch (const std::exception& e) {
         LogFailure(tex.c_str(), e.what());
     }

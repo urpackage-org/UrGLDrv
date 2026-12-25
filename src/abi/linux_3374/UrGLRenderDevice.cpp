@@ -48,9 +48,10 @@ namespace {
 enum {
     kSdlRedSize = 0, kSdlGreenSize = 1, kSdlBlueSize = 2, kSdlAlphaSize = 3,
     kSdlDoubleBuffer = 5, kSdlDepthSize = 6, kSdlStencilSize = 7,
-    kSdlMajorVersion = 17, kSdlMinorVersion = 18, kSdlProfileMask = 20,
+    kSdlMajorVersion = 17, kSdlMinorVersion = 18, kSdlContextFlags = 19, kSdlProfileMask = 20,
 };
 constexpr int kSdlProfileCore = 1;
+constexpr int kSdlContextDebugFlag = 0x0001;
 
 void Log(const char* message) {
     if (!GLog) {
@@ -341,6 +342,9 @@ private:
 };
 
 struct DeviceState {
+    DeviceState() { backend.ApplyConfig(config); }
+
+    urgl::Config config = urgl::LoadConfig();
     urgl::UrGLBackend backend{&Log};
     urgl::SidecarStore sidecars{&Log};
     FUrGLRenderInterface renderInterface{backend, sidecars};
@@ -427,6 +431,9 @@ UBOOL DeviceSetRes(UUrGLRenderDevice* self, UViewport* viewport, INT newX, INT n
     SDL_GL_SetAttribute(kSdlMajorVersion, 4);
     SDL_GL_SetAttribute(kSdlMinorVersion, 5);
     SDL_GL_SetAttribute(kSdlProfileMask, kSdlProfileCore);
+    if (urgl::EnvFlagSet("URGL_GL_DEBUG")) {
+        SDL_GL_SetAttribute(kSdlContextFlags, kSdlContextDebugFlag);
+    }
     SDL_GL_SetAttribute(kSdlRedSize, 8);
     SDL_GL_SetAttribute(kSdlGreenSize, 8);
     SDL_GL_SetAttribute(kSdlBlueSize, 8);
@@ -460,8 +467,8 @@ UBOOL DeviceSetRes(UUrGLRenderDevice* self, UViewport* viewport, INT newX, INT n
             DestroyContext(s);
             return 0;
         }
-        SDL_GL_SetSwapInterval(0);
     }
+    SDL_GL_SetSwapInterval(s.config.vsync ? 1 : 0);
     s.backend.Resize(ViewportInt(viewport, kViewportSizeXOffset),
                      ViewportInt(viewport, kViewportSizeYOffset));
     GIsOpenGL = 1;

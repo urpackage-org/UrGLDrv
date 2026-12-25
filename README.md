@@ -31,15 +31,18 @@ Captured live on Linux x86_64 (OldUnreal UT2004 v3374, AMD Radeon RX 9070 XT, Me
 
 ### Modern Rendering & Sidecar PBR
 - **Zero-cost fast path:** Stock maps with neutral color settings (`0.5 / 0.5 / 1.0`) and no sidecars skip the offscreen FBO and PBR shader branches completely.
-- **Post-processing:** Offscreen scene FBO with configurable MSAA (`URGL_MSAA`), live UT2004 Brightness/Contrast/Gamma correction, and optional half-res separable Gaussian bloom (`URGL_BLOOM=1`).
-- **Sidecar `TexturesPBR/` loader:** Automatically loads external `_N` (normal), `_R` (roughness), `_M` (metallic), `_A` (ambient occlusion), and `_E` (emissive) maps in `.dds` or `.tga` format without touching original `.utx` packages.
+- **Post-processing:** Offscreen scene FBO with configurable MSAA (`0`/`2`/`4`/`8`), live UT2004 Brightness/Contrast/Gamma correction, and optional half-res separable Gaussian bloom.
+- **Sidecar `TexturesPBR/` loader (maps, meshes, vehicles, weapons & characters):** Automatically upgrades any `UTexture` across BSP world geometry, static meshes, vehicles, weapons, and character packs using external `_N` (normal), `_R` (roughness), `_S` (specular/gloss fallback when `_R` is absent), `_M` (metallic), `_A` (ambient occlusion), and `_E` (emissive) maps in `.dds` or `.tga` format — without modifying original `.utx` packages. *(Multi-layer `UTerrainMaterial` terrain splats currently render with their stock blended textures.)*
 - **Normal mapping & PBR:** Screen-space cotangent-frame normal mapping (both via sidecar `_N` and the UT2004 `DetailScale=1.0` convention), Cook-Torrance GGX specular, normal-perturbed cubemap reflections, per-material `BareSkinMatte` lock, and alpha hair cutout.
+- **Drop-in & portable:** Static C/C++ runtime on Windows (`/MT`, no Visual C++ Redistributable required) and Linux (`-static-libstdc++ -static-libgcc`), reproducible stripped release builds, and zero network or telemetry code.
 
 ---
 
-## Performance Benchmark
+## Performance Benchmarks
 
-Measured head-to-head on an AMD Radeon RX 9070 XT (1280×720, `UseVSync=False`, `URGL_GL_DEBUG=0`, identical `SDL_GL_SwapWindow` frame counter over a 4-second window after 120 warmup frames):
+### Linux x86_64 — AMD Radeon RX 9070 XT (1280×720, `UseVSync=False`, `URGL_GL_DEBUG=0`)
+
+Measured head-to-head with an identical `SDL_GL_SwapWindow` frame counter over a 4-second window after 120 warmup frames:
 
 | Map | Stock `OpenGLDrv.so` | `UrGLDrv` (Fast-Path `0.5/0.5/1.0`) | `UrGLDrv` (Post-Process `0.8/0.7/0.8`) |
 | :--- | :---: | :---: | :---: |
@@ -48,9 +51,20 @@ Measured head-to-head on an AMD Radeon RX 9070 XT (1280×720, `UseVSync=False`, 
 
 Both fast-path and post-process modes stay pegged at UT2004's ~1000 FPS engine tick ceiling at 1280×720.
 
+### Windows x86_64 — AMD Radeon Integrated Graphics (Legion, 1280×720, `UseVSync=False`)
+
+Measured live via `URGL_FPS_LOG=1` on OldUnreal UT2004 v3374 (0 GL errors even with a real OpenGL debug context):
+
+| Map | `UrGLDrv` (Fast-Path) | `UrGLDrv` (4× MSAA + Bloom) |
+| :--- | :---: | :---: |
+| `DM-Rankin` | **197.2 FPS** | **129.0 FPS** |
+| `ONS-Torlan` | **132.8 FPS** | **67.5 FPS** |
+
 ---
 
-## Building (Linux x86_64)
+## Building
+
+### Linux x86_64 (OldUnreal v3374)
 
 Requirements: CMake 3.20+, a C++20 compiler (`g++` or `clang++`), and standard Linux headers. No external GL or image libraries are required.
 
@@ -60,26 +74,75 @@ cmake --build build -j
 ctest --test-dir build --output-on-failure
 ```
 
-This produces `build/UrGLDrv.so` and runs the ABI layout and sidecar PBR unit tests.
+This produces `build/UrGLDrv.so` and runs the ABI layout, sidecar PBR, and config unit tests.
+
+### Windows x64 (OldUnreal v3374) & Windows x86 (Retail v3369)
+
+Requirements: Visual Studio 2022 Build Tools (MSVC). No engine `.lib` files or external SDKs are needed — `Core.dll` and `Engine.dll` symbols are resolved at runtime, and the CRT is linked statically (`/MT`).
+
+```bat
+:: Windows x64 (OldUnreal UT2004 v3374) — from "x64 Native Tools Command Prompt"
+scripts\build_win64.bat
+
+:: Windows x86 (Retail UT2004 v3369) — from "x86 Native Tools Command Prompt"
+scripts\build_win32.bat
+```
+
+Outputs `build_win64\UrGLDrv.dll` and `build_win32\UrGLDrv.dll`. CMake with `-A x64` or `-A Win32` is also supported.
 
 ---
 
-## Installation & Configuration
+## Quick Start (How to Use)
 
-1. Copy `build/UrGLDrv.so` into your OldUnreal UT2004 v3374 `System/` directory.
-2. In `UT2004.ini`, set:
+1. **Pick the right driver for your UT2004 install:**
+   - **Windows (OldUnreal v3374 64-bit):** `build_win64\UrGLDrv.dll`
+   - **Windows (Classic Retail / Steam v3369 32-bit):** `build_win32\UrGLDrv.dll`
+   - **Linux (OldUnreal v3374 64-bit):** `build/UrGLDrv.so`
+2. **Copy two files into your UT2004 `System/` folder:**
+   - The `UrGLDrv.dll` (or `UrGLDrv.so`) from step 1
+   - `System/UrGLDrv.int`
+3. **Enable it in `UT2004.ini`** (inside `System/`, or `~/.ut2004/System/UT2004.ini` on Linux):
+   Find `[Engine.Engine]` and change `RenderDevice=` to:
 
 ```ini
 [Engine.Engine]
 RenderDevice=UrGLDrv.UrGLRenderDevice
 ```
 
+4. **Launch UT2004** — that's it! To switch back anytime, just change `RenderDevice=` back to `D3DDrv.D3DRenderDevice` or `OpenGLDrv.OpenGLRenderDevice`.
+
+> **Multiplayer & menu note:** UT2004's in-game Video menu uses a hardcoded renderer list in `GUI2K4.u`, so editing `RenderDevice=` in `UT2004.ini` is the reliable way to enable UrGLDrv. Because UrGLDrv modifies zero `.u` packages, it works on standard and OldUnreal v3374 multiplayer servers out of the box (legacy 2004 AntiTCC servers that enforce a hardcoded renderer whitelist may still require a stock renderer).
+
+### Optional Settings (`UrGLDrv.ini` or `UT2004.ini`)
+
+To turn on MSAA, Bloom, VSync, or tweak anisotropy, add this section to `UrGLDrv.ini` (or `UT2004.ini`) right next to the driver in `System/` (`UrGLDrv.ini` takes priority):
+
+```ini
+[UrGLDrv.UrGLRenderDevice]
+HighDetailActors=True
+SuperHighDetailActors=True
+DetailTextures=True
+MSAA=0
+Bloom=False
+UseVSync=False
+Anisotropy=8
+SidecarPBR=True
+```
+
+*(Note: A `UT2004.ini` kept in a per-user folder such as `~/.ut2004/System` is not read by `UrGLDrv`'s config loader — put `UrGLDrv.ini` next to `UrGLDrv.so` instead.)*
+
 ### Runtime Environment Variables
+
+These override the INI settings.
 
 | Variable | Default | Description |
 | :--- | :---: | :--- |
 | `URGL_MSAA` | `0` | MSAA sample count (`0`, `2`, `4`, `8`). |
 | `URGL_BLOOM` | `0` | Set to `1` to enable half-resolution Gaussian bloom. |
+| `URGL_VSYNC` | `0` | Set to `1` to enable vertical sync. |
+| `URGL_ANISOTROPY` | `8` | Anisotropic filtering (`1`–`16`). |
+| `URGL_SIDECAR_PBR` | `1` | Set to `0` to ignore `TexturesPBR/` and its material overrides. |
+| `URGL_FPS_LOG` | `0` | Set to `1` to log an FPS summary when the renderer shuts down. |
 | `URGL_SIDECAR_DIR` | `../TexturesPBR` | Override path to the `TexturesPBR/` sidecar directory. |
 | `URGL_GL_DEBUG` | `0` | Set to `1` to enable OpenGL `KHR_debug` error logging in `UT2004.log`. |
 | `URGL_DUMP_FRAME` | `0` | Frame index to dump to disk via `ReadPixels` (pair with `URGL_DUMP_PATH`). |
@@ -94,6 +157,7 @@ Place sidecar textures in `<UT2004>/TexturesPBR/` (either flat as `<TexName>_N.d
 | :--- | :--- | :--- |
 | `_N` | Tangent-space normal map | `.dds`, `.tga` |
 | `_R` | Roughness (packed into ORM green) | `.dds`, `.tga` |
+| `_S` | Specular / gloss, inverted into roughness when there is no `_R` | `.dds`, `.tga` |
 | `_M` | Metallic (packed into ORM blue) | `.dds`, `.tga` |
 | `_A` | Ambient occlusion (packed into ORM red) | `.dds`, `.tga` |
 | `_E` | Emissive map | `.dds`, `.tga` |
@@ -118,8 +182,8 @@ FlipNormalY=0
 UrGLDrv splits its OpenGL 4.5 Core backend (`src/gl/`) from thin platform/version ABI adapters (`src/abi/`). See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for verified ABI offsets and vtable layouts.
 
 - [x] **Milestone 1 — Linux x86_64 (OldUnreal v3374):** Core GL 4.5 pipeline, stock parity, post-processing, sidecar PBR, normal mapping, nested combiners, and live GPU benchmarks.
-- [ ] **Milestone 2 — Windows x86_64 (OldUnreal v3374):** Thin Win64 ABI + WGL adapter over the shared `src/gl/` core.
-- [ ] **Milestone 3 — Windows x86 (Retail v3369):** Thin Win32 ABI + WGL adapter for classic retail UT2004 installs.
+- [x] **Milestone 2 — Windows x86_64 (OldUnreal v3374):** Thin Win64 ABI + WGL adapter over the shared `src/gl/` core, live-verified on AMD Radeon with 0 GL errors.
+- [x] **Milestone 3 — Windows x86 (Retail v3369):** Thin Win32 ABI + WGL adapter for classic retail UT2004 installs, live-verified on AMD Radeon with 0 GL errors.
 
 ---
 

@@ -129,7 +129,75 @@ void UrGLBackend::Log(const char* fmt, ...) const {
 void URGL_APIENTRY UrGLBackend::DebugCallback(GLenum, GLenum type, GLuint id, GLenum, GLsizei,
                                               const GLchar* message, const void* user) {
     if (type != GL_DEBUG_TYPE_ERROR || !user) return;
-    static_cast<const UrGLBackend*>(user)->Log("UrGLDrv: GL error %u: %s", id, message);
+    // GL hands back the pointer we registered, which was a non-const backend.
+    auto* self = static_cast<UrGLBackend*>(const_cast<void*>(user));
+    const std::lock_guard<std::mutex> lock(self->debugMutex_);
+    if (self->debugQueued_ >= kDebugQueueSize) return; // drop: the frame is already flooded
+    DebugMessage& slot = self->debugQueue_[self->debugQueued_++];
+    slot.id = id;
+    std::snprintf(slot.text, sizeof(slot.text), "%s", message ? message : "");
+}
+
+void UrGLBackend::DrainDebugMessages() {
+    std::array<DebugMessage, kDebugQueueSize> pending;
+    std::size_t count = 0;
+    {
+        const std::lock_guard<std::mutex> lock(debugMutex_);
+        count = debugQueued_;
+        std::copy_n(debugQueue_.begin(), count, pending.begin());
+        debugQueued_ = 0;
+    }
+    for (std::size_t i = 0; i < count && debugLogged_ < kMaxDebugLogged; ++i) {
+        Log("UrGLDrv: GL error %u: %s", pending[i].id, pending[i].text);
+        if (++debugLogged_ == kMaxDebugLogged) {
+            Log("UrGLDrv: further GL errors are not logged");
+        }
+    }
+}
+
+void UrGLBackend::CountFrame() {
+    const auto now = std::chrono::steady_clock::now();
+    if (fpsWarmup_ < kFpsWarmupFrames) {
+        ++fpsWarmup_;
+    } else {
+        const double seconds = std::chrono::duration<double>(now - fpsLast_).count();
+        // Skip >1s stalls (map loads, alt-tab) so they don't skew frame stats.
+        if (seconds > 0.0 && seconds < 1.0) {
+            const double ms = seconds * 1000.0;
+            fpsMinMs_ = fpsFrames_ ? std::min(fpsMinMs_, ms) : ms;
+            fpsMaxMs_ = std::max(fpsMaxMs_, ms);
+            fpsSeconds_ += seconds;
+            ++fpsFrames_;
+        }
+    }
+    fpsLast_ = now;
+}
+
+void UrGLBackend::LogFpsSummary() {
+    if (fpsFrames_ && fpsSeconds_ > 0.0) {
+        Log("UrGLDrv: FPS summary: %.1f avg (%llu frames in %.2fs, min/max frame %.1f/%.1f ms)",
+            static_cast<double>(fpsFrames_) / fpsSeconds_,
+            static_cast<unsigned long long>(fpsFrames_), fpsSeconds_, fpsMinMs_, fpsMaxMs_);
+    }
+    fpsWarmup_ = 0;
+    fpsFrames_ = 0;
+    fpsSeconds_ = fpsMinMs_ = fpsMaxMs_ = 0.0;
+}
+
+void UrGLBackend::FlushDiagnostics() {
+    DrainDebugMessages();
+    LogFpsSummary();
+}
+
+void UrGLBackend::SetAnisotropy(int level) {
+    anisotropy_ = std::clamp(level, 1, 16);
+}
+
+void UrGLBackend::ApplyConfig(const Config& config) {
+    SetMsaaSamples(config.msaa);
+    SetBloom(config.bloom, bloomThreshold_, bloomIntensity_);
+    SetAnisotropy(config.anisotropy);
+    SetSidecarPbr(config.sidecarPbr);
 }
 
 bool UrGLBackend::HasGLExtension(const char* name) const {
@@ -256,7 +324,8 @@ bool UrGLBackend::InitPipelineObjects() {
         gl_.GetFloatv(GL_MAX_TEXTURE_MAX_ANISOTROPY, &maxAniso);
     }
     const bool useAniso = (maxAniso >= 2.0f);
-    const float targetAniso = useAniso ? std::min(8.0f, maxAniso) : 1.0f;
+    const float targetAniso =
+        useAniso ? std::min(static_cast<float>(anisotropy_), maxAniso) : 1.0f;
 
     gl_.GenSamplers(static_cast<GLsizei>(kSamplerCount), samplers_.data());
     constexpr GLenum kWrapModes[4][2] = {
@@ -419,8 +488,8 @@ bool UrGLBackend::Init(GetProcFn getProc) {
         return false;
     }
 
-    const char* dbgEnv = std::getenv("URGL_GL_DEBUG");
-    debugEnabled_ = (dbgEnv && dbgEnv[0] != '\0' && std::strcmp(dbgEnv, "0") != 0);
+    debugEnabled_ = EnvFlagSet("URGL_GL_DEBUG");
+    fpsLog_ = EnvFlagSet("URGL_FPS_LOG");
     if (debugEnabled_) {
         gl_.Enable(GL_DEBUG_OUTPUT);
         gl_.DebugMessageCallback(&UrGLBackend::DebugCallback, this);
@@ -431,6 +500,7 @@ bool UrGLBackend::Init(GetProcFn getProc) {
             gl_.DebugMessageCallback(nullptr, nullptr);
             debugEnabled_ = false;
         }
+        DrainDebugMessages(); // no EndFrame() will follow
         return false;
     }
     gl_.GetIntegerv(GL_MAX_SAMPLES, &maxSamples_);
@@ -438,7 +508,7 @@ bool UrGLBackend::Init(GetProcFn getProc) {
         SetMsaaSamples(std::atoi(env));
     }
     if (const char* env = std::getenv("URGL_BLOOM"); env && *env) {
-        SetBloom(std::strcmp(env, "0") != 0, bloomThreshold_, bloomIntensity_);
+        SetBloom(EnvValueEnables(env), bloomThreshold_, bloomIntensity_);
     }
     ready_ = true;
     return true;
@@ -729,6 +799,8 @@ void UrGLBackend::Shutdown() {
     debugEnabled_ = false;
     ready_ = false;
     width_ = height_ = 0;
+    DrainDebugMessages();
+    LogFpsSummary();
 }
 
 void UrGLBackend::Resize(int w, int h) {
@@ -911,6 +983,8 @@ void UrGLBackend::EndFrame() {
         gl_.Enable(GL_SCISSOR_TEST);
     }
     presented_ = true;
+    if (debugEnabled_) DrainDebugMessages();
+    if (fpsLog_ && ready_) CountFrame();
 }
 
 void UrGLBackend::ReadPixels(int w, int h, std::uint8_t* out_bgra, bool flipped) {
