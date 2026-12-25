@@ -570,7 +570,7 @@ void main() {
     float fogEnd = uFogParams.y;
 
     // Stock materials take the first branch and do no PBR work.
-    bool pbr = (uMatFlags3.y != 0 || uMatFlags3.z != 0) && mode <= 2;
+    bool pbr = (uMatFlags3.y != 0 || uMatFlags3.z != 0) && (mode <= 2 || mode == 4);
     vec3 lighting;
     vec3 pbrSpec = vec3(0.0);
     float reflDamp = 1.0;
@@ -658,8 +658,12 @@ void main() {
         // Terrain: stage[0] diffuse with vStageUV[0], stage[1] alpha weight with aTexCoord0.
         vec4 diff = SAMPLE_STAGE(0, 1.0);
         float alpha = (STAGE_VALID(1) != 0) ? texture(uTex2D[1], vBaseUV).a : diff.a;
+        vec3 terrainRgb = diff.rgb * lighting;
+        if (STAGE_VALID(4) != 0) {
+            terrainRgb += SAMPLE_STAGE(4, 1.0).rgb;
+        }
         cutAlpha = alpha;
-        outColor = vec4(diff.rgb * lighting, alpha);
+        outColor = vec4(terrainRgb, alpha);
     } else {
         outColor = vec4(lighting, 1.0);
     }

@@ -1323,8 +1323,9 @@ urgl::MaterialDesc TranslateMaterial(urgl::UrGLBackend& backend, urgl::SidecarSt
             layerMod.hasTexMod = true;
             layerMod.coordSource = kTexCoordSourceWorldCoords;
             std::memcpy(layerMod.texMatrix.m, &layerMat, sizeof(layerMod.texMatrix.m));
+            ResolvedBitmap layerBitmap{};
             ResolveStage(backend, layerTex, viewport, timeSeconds, &layerMod, desc.stages[0],
-                         nullptr, nullptr, nullptr, nullptr);
+                         nullptr, nullptr, nullptr, nullptr, 0, &layerBitmap);
             if (alphaWeight) {
                 ResolveStage(backend, alphaWeight, viewport, timeSeconds, nullptr, desc.stages[1],
                              nullptr, nullptr, nullptr, nullptr);
@@ -1346,6 +1347,9 @@ urgl::MaterialDesc TranslateMaterial(urgl::UrGLBackend& backend, urgl::SidecarSt
             }
             desc.twoSided = false;
             desc.useVertexColor = true;
+            // Sidecar PBR (_N/_R/_S/_M/_A/_E) per terrain layer; keep alpha weight blending intact.
+            ApplySidecar(backend, sidecars, layerBitmap, false, false, desc);
+            desc.alphaCutout = 0.0f;
         } else {
             desc.mode = urgl::MaterialMode::Simple;
             desc.useVertexColor = true;
