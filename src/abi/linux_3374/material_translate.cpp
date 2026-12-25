@@ -5,7 +5,9 @@
 #include <cmath>
 #include <cstring>
 #include <deque>
+#include <exception>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -310,11 +312,19 @@ void ApplyModifierTexState(const ModifierAccum& mod, urgl::TexStageDesc& stage) 
     stage.texMatrix = mod.texMatrix;
 }
 
+// The bitmap a stage ended up on. For animations `head` owns the Detail properties, while
+// `frame` is the texture that supplies the pixels, cache id and name.
+struct ResolvedBitmap {
+    UMaterial* head = nullptr;
+    UMaterial* frame = nullptr;
+    FBaseTexture* baseTex = nullptr;
+};
+
 void ResolveStage(urgl::UrGLBackend& backend, UMaterial* mat, UViewport* viewport,
                   float timeSeconds, const ModifierAccum* outerMod, urgl::TexStageDesc& stage,
                   urgl::Color4f* outConstColor, bool* outHasConstColor, bool* outVertexColor,
                   urgl::Color4f* outStageTint, int depth = 0,
-                  UMaterial** outTexture = nullptr) {
+                  ResolvedBitmap* outBitmap = nullptr) {
     if (outHasConstColor) *outHasConstColor = false;
     if (outVertexColor) *outVertexColor = false;
     if (!mat || depth >= kMaxStageDepth) return;
@@ -346,8 +356,9 @@ void ResolveStage(urgl::UrGLBackend& backend, UMaterial* mat, UViewport* viewpor
                                                 &UCubemapClass)))
                                 ? frame
                                 : base;
-        if (outTexture) *outTexture = base; // animation head carries the Detail properties
+        if (outBitmap) *outBitmap = {base, texMat, nullptr};
         if (FBaseTexture* baseTex = BitmapGetRenderInterface(texMat)) {
+            if (outBitmap) outBitmap->baseTex = baseTex;
             const CachedTexRef ref = CacheBaseTexture(backend, baseTex);
             if (ref.valid) {
                 stage.texCacheId = ref.cacheId;
@@ -374,17 +385,80 @@ void ResolveStage(urgl::UrGLBackend& backend, UMaterial* mat, UViewport* viewpor
     if (IsMat(base, MT_Shader, &UShaderClass)) {
         UMaterial* innerDiff = ReadOffset<UMaterial*>(base, kUShaderDiffuseOffset);
         ResolveStage(backend, innerDiff, viewport, timeSeconds, &stageMod, stage, outConstColor,
-                     outHasConstColor, outVertexColor, outStageTint, depth + 1, outTexture);
+                     outHasConstColor, outVertexColor, outStageTint, depth + 1, outBitmap);
         return;
     }
     if (IsMat(base, MT_Combiner, &UCombinerClass)) {
         UMaterial* innerM1 = ReadOffset<UMaterial*>(base, kUCombinerMaterial1Offset);
         ResolveStage(backend, innerM1, viewport, timeSeconds, &stageMod, stage, outConstColor,
-                     outHasConstColor, outVertexColor, outStageTint, depth + 1, outTexture);
+                     outHasConstColor, outVertexColor, outStageTint, depth + 1, outBitmap);
     }
 }
 
-// UShader::Detail wins over the diffuse UTexture::Detail. DetailScale == 1.0 marks a normal map.
+struct NormalMapGuess {
+    INT revision = 0;
+    bool isNormal = false;
+};
+std::unordered_map<std::uint64_t, NormalMapGuess> gNormalMapGuesses; // render thread only
+
+// Averages a small mip: tangent-space normals are mostly blue with R and G near the middle.
+bool SampleLooksLikeNormalMap(FTexture* tex) {
+    const INT width = tex->GetWidth();
+    const INT height = tex->GetHeight();
+    const INT numMips = tex->GetNumMips();
+    if (width <= 0 || height <= 0 || tex->GetFormat() == TEXF_NODATA) return false;
+
+    // First valid mip of at most 16x16, otherwise the smallest valid one.
+    INT pick = -1;
+    for (INT m = std::max(0, tex->GetFirstMip()); m < numMips && m < 31; ++m) {
+        if (!tex->IsValidMip(m)) continue;
+        pick = m;
+        if ((width >> m) <= 16 && (height >> m) <= 16) break;
+    }
+    if (pick < 0) return false;
+
+    const std::size_t w = static_cast<std::size_t>(std::max(1, width >> pick));
+    const std::size_t h = static_cast<std::size_t>(std::max(1, height >> pick));
+    // Padded to whole 4x4 blocks in case the engine decodes tiny DXT mips block-wise.
+    std::vector<std::uint8_t> bgra(((w + 3) & ~std::size_t{3}) * ((h + 3) & ~std::size_t{3}) * 4u);
+    tex->GetTextureData(pick, bgra.data(), static_cast<INT>(w * 4), TEXF_RGBA8, 0);
+
+    std::uint64_t sumB = 0;
+    std::uint64_t sumG = 0;
+    std::uint64_t sumR = 0;
+    for (std::size_t i = 0; i < w * h; ++i) {
+        sumB += bgra[i * 4 + 0];
+        sumG += bgra[i * 4 + 1];
+        sumR += bgra[i * 4 + 2];
+    }
+    const double scale = 1.0 / (255.0 * static_cast<double>(w * h));
+    const double b = static_cast<double>(sumB) * scale;
+    const double g = static_cast<double>(sumG) * scale;
+    const double r = static_cast<double>(sumR) * scale;
+    return b > 0.65 && r >= 0.35 && r <= 0.65 && g >= 0.35 && g <= 0.65;
+}
+
+// Sampled at most once per (cacheId, revision).
+bool IsLikelyNormalMap(FBaseTexture* baseTex) {
+    if (!baseTex || baseTex->GetRenderTargetInterface() != nullptr) return false;
+    const std::uint64_t cacheId = static_cast<std::uint64_t>(baseTex->GetCacheId());
+    const INT revision = baseTex->GetRevision();
+    try {
+        const auto it = gNormalMapGuesses.find(cacheId);
+        if (it != gNormalMapGuesses.end() && it->second.revision == revision) {
+            return it->second.isNormal;
+        }
+        FTexture* tex = baseTex->GetTextureInterface();
+        const bool isNormal = tex && SampleLooksLikeNormalMap(tex);
+        gNormalMapGuesses[cacheId] = {revision, isNormal};
+        return isNormal;
+    } catch (const std::exception&) {
+        return false;
+    }
+}
+
+// UShader::Detail wins over the diffuse UTexture::Detail. DetailScale == 1.0 marks a normal map,
+// provided the pixels look like one.
 void ResolveDetail(urgl::UrGLBackend& backend, UMaterial* shader, UMaterial* diffuseTex,
                    UViewport* viewport, float timeSeconds, urgl::MaterialDesc& desc) {
     UMaterial* detailMat = nullptr;
@@ -398,14 +472,15 @@ void ResolveDetail(urgl::UrGLBackend& backend, UMaterial* shader, UMaterial* dif
         scale = ReadOffset<FLOAT>(diffuseTex, kUTextureDetailScaleOffset);
     }
     if (!detailMat || !std::isfinite(scale)) return;
-    const bool isNormalMap = std::fabs(scale - 1.0f) < 0.001f;
-    if (!isNormalMap && scale <= 0.0f) return;
+    const bool unitScale = std::fabs(scale - 1.0f) < 0.001f;
+    if (!unitScale && scale <= 0.0f) return;
 
     urgl::TexStageDesc stage{};
+    ResolvedBitmap bitmap{};
     ResolveStage(backend, detailMat, viewport, timeSeconds, nullptr, stage, nullptr, nullptr,
-                 nullptr, nullptr);
+                 nullptr, nullptr, 0, &bitmap);
     if (!stage.isValid || stage.isCubemap) return;
-    if (isNormalMap) {
+    if (unitScale && IsLikelyNormalMap(bitmap.baseTex)) {
         desc.hasNormalMap = true;
         desc.normalMapCacheId = stage.texCacheId;
     } else {
@@ -469,10 +544,13 @@ void ApplyShaderOutputBlending(std::uint8_t outputBlending, bool hasOpacity,
 }
 
 bool UploadSidecar(urgl::UrGLBackend& backend, std::uint64_t cacheId,
-                   const std::vector<urgl::Image>& mips) {
+                   const std::vector<urgl::Image>& mips, urgl::TexClamp uClamp,
+                   urgl::TexClamp vClamp) {
     if (mips.empty()) return false;
     urgl::TextureUploadDesc desc{};
     desc.cacheId = cacheId;
+    desc.uClamp = uClamp; // the backend picks the sampler from these
+    desc.vClamp = vClamp;
     desc.revision = 1;
     desc.width = mips[0].width;
     desc.height = mips[0].height;
@@ -486,10 +564,12 @@ bool UploadSidecar(urgl::UrGLBackend& backend, std::uint64_t cacheId,
 }
 
 // UObject::GetFullName runs at most once per diffuse texture cache id.
+// `diffuseTex` must be the texture `cacheId` came from. Sidecars take its clamp modes.
 const urgl::SidecarLookupResult& LookupSidecar(urgl::UrGLBackend& backend,
                                                urgl::SidecarStore& sidecars,
                                                const UMaterial* diffuseTex,
-                                               std::uint64_t cacheId) {
+                                               std::uint64_t cacheId, urgl::TexClamp uClamp,
+                                               urgl::TexClamp vClamp) {
     if (const urgl::SidecarLookupResult* known = sidecars.Find(cacheId)) {
         const auto lost = [&backend](std::uint64_t id) {
             return id != 0 && !backend.ResourceCached(id);
@@ -501,31 +581,41 @@ const urgl::SidecarLookupResult& LookupSidecar(urgl::UrGLBackend& backend,
         sidecars.Clear();
     }
 
-    TCHAR wide[4096];
-    wide[0] = 0;
-    const TCHAR* full = UObjectGetFullName(diffuseTex, wide);
-    std::string name;
-    for (std::size_t i = 0; full && full[i] && i < 4095; ++i) {
-        name.push_back(full[i] > 0 && full[i] < 128 ? static_cast<char>(full[i]) : '?');
+    try {
+        TCHAR wide[4096];
+        wide[0] = 0;
+        const TCHAR* full = UObjectGetFullName(diffuseTex, wide);
+        std::string name;
+        for (std::size_t i = 0; full && full[i] && i < 4095; ++i) {
+            name.push_back(full[i] > 0 && full[i] < 128 ? static_cast<char>(full[i]) : '?');
+        }
+        std::string pkg;
+        std::string tex;
+        urgl::ParseUTextureFullName(name.c_str(), pkg, tex); // failure leaves a cached miss
+        return sidecars.Resolve(
+            cacheId, pkg, tex,
+            [&backend, uClamp, vClamp](std::uint64_t id, const std::vector<urgl::Image>& mips) {
+                return UploadSidecar(backend, id, mips, uClamp, vClamp);
+            });
+    } catch (const std::exception&) {
+        // Building the name failed: an empty name resolves to a cached miss.
+        return sidecars.Resolve(cacheId, std::string(), std::string(), {});
     }
-    std::string pkg;
-    std::string tex;
-    urgl::ParseUTextureFullName(name.c_str(), pkg, tex); // failure leaves a cached miss
-    return sidecars.Resolve(cacheId, pkg, tex,
-                            [&backend](std::uint64_t id, const std::vector<urgl::Image>& mips) {
-                                return UploadSidecar(backend, id, mips);
-                            });
 }
 
 // Adds sidecar maps, INI overrides and alpha cutout to a material whose diffuse is stage 0.
-void ApplySidecar(urgl::UrGLBackend& backend, urgl::SidecarStore& sidecars,
-                  const UMaterial* diffuseTex, bool defaultCutout, bool keepBlend,
+// Returns true when the cutout was set by UrGLDrv_Materials.ini.
+bool ApplySidecar(urgl::UrGLBackend& backend, urgl::SidecarStore& sidecars,
+                  const ResolvedBitmap& bitmap, bool defaultCutout, bool keepBlend,
                   urgl::MaterialDesc& desc) {
     float cutout = defaultCutout ? 0.5f : 0.0f;
+    bool iniCutout = false;
     const urgl::TexStageDesc& diffuse = desc.stages[0];
-    if (diffuseTex && diffuse.isValid && !diffuse.isCubemap && sidecars.Active()) {
-        const urgl::SidecarLookupResult& side =
-            LookupSidecar(backend, sidecars, diffuseTex, diffuse.texCacheId);
+    if (bitmap.frame && bitmap.baseTex && diffuse.isValid && !diffuse.isCubemap &&
+        sidecars.Active()) {
+        const urgl::SidecarLookupResult& side = LookupSidecar(
+            backend, sidecars, bitmap.frame, diffuse.texCacheId,
+            MapClamp(bitmap.baseTex->GetUClamp()), MapClamp(bitmap.baseTex->GetVClamp()));
         const urgl::MaterialOverrides& ini = side.ini;
         if (side.normalId) {
             desc.hasNormalMap = true;
@@ -543,6 +633,7 @@ void ApplySidecar(urgl::UrGLBackend& backend, urgl::SidecarStore& sidecars,
         desc.bareSkinMatte = ini.bareSkinMatte.value_or(desc.bareSkinMatte);
         desc.flipNormalY = ini.flipNormalY.value_or(desc.flipNormalY);
         cutout = ini.alphaCutout.value_or(cutout);
+        iniCutout = ini.alphaCutout.has_value();
 
         // Emissive takes the self-illumination slots only when the material leaves them free.
         if (side.emissiveId && !desc.useConstantColor && !desc.stages[4].isValid &&
@@ -562,6 +653,7 @@ void ApplySidecar(urgl::UrGLBackend& backend, urgl::SidecarStore& sidecars,
             desc.zWrite = true;
         }
     }
+    return iniCutout;
 }
 
 urgl::BlendMode MapParticleBlending(INT blending) {
@@ -579,6 +671,10 @@ urgl::BlendMode MapParticleBlending(INT blending) {
 }
 
 } // namespace
+
+void ForgetTextureAnalysis(std::uint64_t cacheId) { gNormalMapGuesses.erase(cacheId); }
+
+void ClearTextureAnalysis() { gNormalMapGuesses.clear(); }
 
 CachedTexRef CacheBaseTexture(urgl::UrGLBackend& backend, FBaseTexture* baseTex) {
     if (!baseTex) return {};
@@ -729,6 +825,7 @@ urgl::MaterialDesc TranslateMaterial(urgl::UrGLBackend& backend, urgl::SidecarSt
     }
 
     ModifierAccum rootMod{};
+    bool iniAlphaCutout = false;
     UMaterial* base = UnwrapModifiers(material, timeSeconds, rootMod);
     desc.colorModTint = rootMod.colorModTint;
     desc.twoSided = rootMod.colorModTwoSided;
@@ -749,9 +846,9 @@ urgl::MaterialDesc TranslateMaterial(urgl::UrGLBackend& backend, urgl::SidecarSt
 
         bool hasConstDiff = false;
         urgl::Color4f constDiff{};
-        UMaterial* diffuseTex = nullptr;
+        ResolvedBitmap diffuse{};
         ResolveStage(backend, diffuseMat, viewport, timeSeconds, &rootMod, desc.stages[0],
-                     &constDiff, &hasConstDiff, nullptr, &desc.colorModTint, 0, &diffuseTex);
+                     &constDiff, &hasConstDiff, nullptr, &desc.colorModTint, 0, &diffuse);
         if (hasConstDiff) {
             desc.useConstantColor = true;
             desc.constantColor = constDiff;
@@ -768,7 +865,7 @@ urgl::MaterialDesc TranslateMaterial(urgl::UrGLBackend& backend, urgl::SidecarSt
                      nullptr, nullptr, nullptr, nullptr);
         ResolveStage(backend, selfIllumMaskMat, viewport, timeSeconds, &rootMod, desc.stages[5],
                      nullptr, nullptr, nullptr, nullptr);
-        ResolveDetail(backend, base, diffuseTex, viewport, timeSeconds, desc);
+        ResolveDetail(backend, base, diffuse.head, viewport, timeSeconds, desc);
 
         const DWORD flags = ReadOffset<DWORD>(base, kUShaderFlagsOffset);
         desc.twoSided = desc.twoSided || ((flags & 0x01u) != 0) || ((flags & 0x20u) != 0);
@@ -784,11 +881,13 @@ urgl::MaterialDesc TranslateMaterial(urgl::UrGLBackend& backend, urgl::SidecarSt
             desc.blendMode = urgl::BlendMode::AlphaBlend;
             desc.zWrite = false;
         }
+        // Checked before ApplySidecar, so hasNormalMap means the shader's own detail normal map.
         const bool hairCutout =
-            opacityMat != nullptr &&
-            std::fabs(ReadOffset<FLOAT>(base, kUShaderDetailScaleOffset) - 1.0f) < 0.001f &&
+            ReadOffset<UMaterial*>(base, kUShaderDetailOffset) != nullptr && desc.hasNormalMap &&
+            desc.stages[1].isValid && !rootMod.opacityOverride &&
             (outBlend == OB_Normal || outBlend == OB_Masked);
-        ApplySidecar(backend, sidecars, diffuseTex, hairCutout, rootMod.colorModAlphaBlend, desc);
+        iniAlphaCutout = ApplySidecar(backend, sidecars, diffuse, hairCutout,
+                                      rootMod.colorModAlphaBlend, desc);
     } else if (IsMat(base, MT_Combiner, &UCombinerClass)) {
         UMaterial* m1 = ReadOffset<UMaterial*>(base, kUCombinerMaterial1Offset);
         UMaterial* m2 = ReadOffset<UMaterial*>(base, kUCombinerMaterial2Offset);
@@ -832,10 +931,10 @@ urgl::MaterialDesc TranslateMaterial(urgl::UrGLBackend& backend, urgl::SidecarSt
                ClassIsA(reinterpret_cast<const UObject*>(base), &UTextureClass) ||
                ClassIsA(reinterpret_cast<const UObject*>(base), &UCubemapClass)) {
         desc.mode = urgl::MaterialMode::Simple;
-        UMaterial* diffuseTex = nullptr;
+        ResolvedBitmap diffuse{};
         ResolveStage(backend, base, viewport, timeSeconds, &rootMod, desc.stages[0], nullptr,
-                     nullptr, nullptr, nullptr, 0, &diffuseTex);
-        ResolveDetail(backend, nullptr, diffuseTex, viewport, timeSeconds, desc);
+                     nullptr, nullptr, nullptr, 0, &diffuse);
+        ResolveDetail(backend, nullptr, diffuse.head, viewport, timeSeconds, desc);
         if (IsMat(base, MT_Texture, &UTextureClass)) {
             // Verified against Engine.so UTexture::IsTransparent/RequiresSorting and OpenGLDrv.so 0x2e383:
             // offset +0xc8 bit 0 = bMasked, bit 1 = bAlphaTexture, bit 2 = bTwoSided.
@@ -866,7 +965,8 @@ urgl::MaterialDesc TranslateMaterial(urgl::UrGLBackend& backend, urgl::SidecarSt
             desc.blendMode = urgl::BlendMode::AlphaBlend;
             desc.zWrite = false;
         }
-        ApplySidecar(backend, sidecars, diffuseTex, false, rootMod.colorModAlphaBlend, desc);
+        iniAlphaCutout = ApplySidecar(backend, sidecars, diffuse, false,
+                                      rootMod.colorModAlphaBlend, desc);
     } else if (IsMat(base, MT_ConstantMaterial, &UConstantMaterialClass)) {
         desc.mode = urgl::MaterialMode::Simple;
         desc.useConstantColor = true;
@@ -1008,6 +1108,8 @@ urgl::MaterialDesc TranslateMaterial(urgl::UrGLBackend& backend, urgl::SidecarSt
         desc.alphaTest = rootMod.fbAlphaTest;
         desc.alphaRef = rootMod.fbAlphaRef;
         desc.twoSided = desc.twoSided || rootMod.fbTwoSided;
+        // FinalBlend states its own alpha rules; only an explicit INI cutout survives it.
+        if (!iniAlphaCutout) desc.alphaCutout = 0.0f;
     }
 
     return desc;

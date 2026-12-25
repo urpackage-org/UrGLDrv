@@ -529,6 +529,9 @@ bool UrGLBackend::CreateSceneTargets(int samples, bool hdr) {
         gl_.Disable(GL_SCISSOR_TEST);
         gl_.ColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
         gl_.DepthMask(GL_TRUE);
+        gl_.StencilMask(~0u);
+        gl_.ClearDepthf(1.0f);
+        gl_.ClearStencil(0);
         gl_.ClearColor(0.0f, 0.0f, 0.0f, 1.0f);
         gl_.Clear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
         gl_.Enable(GL_SCISSOR_TEST);

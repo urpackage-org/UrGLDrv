@@ -17,6 +17,10 @@ struct CachedTexRef {
 
 CachedTexRef CacheBaseTexture(urgl::UrGLBackend& backend, FBaseTexture* baseTex);
 
+// Drops remembered per-texture pixel checks (cache ids may be reused after a flush).
+void ForgetTextureAnalysis(std::uint64_t cacheId);
+void ClearTextureAnalysis();
+
 urgl::MaterialDesc TranslateMaterial(urgl::UrGLBackend& backend, urgl::SidecarStore& sidecars,
                                      UMaterial* material, UViewport* viewport, float timeSeconds,
                                      bool lightingOnly);

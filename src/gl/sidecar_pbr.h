@@ -112,6 +112,7 @@ private:
     void Load();
     bool LoadMap(const std::string& pkg, const std::string& tex, char suffix, Image& out) const;
     std::uint64_t Upload(Image image, const UploadFn& upload);
+    void LogFailure(const char* what, const char* error) const;
 
     LogFn log_;
     bool configured_ = false;

@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <fstream>
 #include <initializer_list>
+#include <new>
 #include <string>
 #include <vector>
 
@@ -142,6 +143,37 @@ void TestDds() {
     CHECK(DecodeDDS(five.data(), five.size(), img) && Pixel(img, 3, 3, 0, 0, 255, 128));
 }
 
+// Huge headers with little data must be refused before any pixel memory is allocated.
+void TestMalformed() {
+    Image img;
+    const auto untouched = [&img] { return img.width == 0 && img.bgra.empty(); };
+
+    for (const int type : {2, 10}) {
+        Bytes t = Tga(type, 0, 0, 32, 0, {0x81, 1, 2, 3, 4});
+        t[13] = t[15] = 0x20; // 8192x8192
+        CHECK(!DecodeTGA(t.data(), t.size(), img) && untouched());
+    }
+    // 129 pixels need at least two RLE packets.
+    Bytes rle = Tga(10, 129, 1, 24, 0, {0xff, 1, 2, 3});
+    CHECK(!DecodeTGA(rle.data(), rle.size(), img) && untouched());
+
+    Bytes dxt = DdsHeader(8192, 8192);
+    Put32(dxt, 80, 0x4);
+    std::memcpy(dxt.data() + 84, "DXT5", 4);
+    dxt.resize(dxt.size() + 16, 0);
+    CHECK(!DecodeDDS(dxt.data(), dxt.size(), img) && untouched());
+    Put32(dxt, 16, 0xffffffffu);
+    CHECK(!DecodeDDS(dxt.data(), dxt.size(), img) && untouched());
+
+    Bytes raw = DdsHeader(8192, 8192);
+    Put32(raw, 80, 0x40);
+    Put32(raw, 88, 32);
+    Put32(raw, 92, 0x00ff0000u);
+    raw.resize(raw.size() + 4, 0);
+    CHECK(!DecodeDDS(raw.data(), raw.size(), img) && untouched());
+    CHECK(!DecodeDDS(raw.data(), 127, img) && untouched());
+}
+
 void TestOrm() {
     Image ao{1, 1, {0, 0, 50, 255}};
     Image rough{2, 1, {0, 0, 60, 255, 0, 0, 70, 255}};
@@ -214,6 +246,15 @@ void TestStore(const fs::path& dir) {
     store.Clear();
     CHECK(store.Resolve(3, "Pkg", "Plain", upload).normalId != 0);
 
+    // A throwing load stays inside the store and is remembered as a miss.
+    store.Clear();
+    const SidecarStore::UploadFn failing = [](std::uint64_t, const std::vector<Image>&) -> bool {
+        throw std::bad_alloc();
+    };
+    CHECK(!store.Resolve(5, "Pkg", "Skin", failing).normalId && store.Find(5) != nullptr);
+    const int before = uploads;
+    CHECK(!store.Resolve(6, "Pkg", "Skin", upload).normalId && uploads == before);
+
     // INI only, then nothing at all.
     const fs::path ini = dir / "UrGLDrv_Materials.ini";
     WriteFile(ini, Bytes{'[', 'S', ']', '\n', 'M', 'e', 't', 'a', 'l', 'l', 'i', 'c', '=', '1'});
@@ -230,6 +271,7 @@ int main() {
     TestNames();
     TestTga();
     TestDds();
+    TestMalformed();
     TestOrm();
     TestIni();
 

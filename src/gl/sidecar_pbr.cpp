@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <fstream>
 #include <system_error>
 #include <utility>
@@ -27,11 +28,13 @@ std::uint32_t Le32(const std::uint8_t* p) {
            (static_cast<std::uint32_t>(p[2]) << 16) | (static_cast<std::uint32_t>(p[3]) << 24);
 }
 
+bool ValidDimensions(std::uint32_t w, std::uint32_t h) {
+    return w != 0 && h != 0 && w <= static_cast<std::uint32_t>(kMaxSidecarDimension) &&
+           h <= static_cast<std::uint32_t>(kMaxSidecarDimension);
+}
+
 bool Allocate(Image& out, std::uint32_t w, std::uint32_t h) {
-    if (w == 0 || h == 0 || w > static_cast<std::uint32_t>(kMaxSidecarDimension) ||
-        h > static_cast<std::uint32_t>(kMaxSidecarDimension)) {
-        return false;
-    }
+    if (!ValidDimensions(w, h)) return false;
     out.width = static_cast<int>(w);
     out.height = static_cast<int>(h);
     out.bgra.assign(static_cast<std::size_t>(w) * h * 4u, 0);
@@ -169,10 +172,14 @@ bool DecodeTGA(const std::uint8_t* data, std::size_t size, Image& out) {
 
     std::size_t pos = 18 + idLength;
     if (colorMapType == 1) pos += mapLength * ((mapBits + 7) / 8);
-    if (pos > size || !Allocate(out, w, h)) return false;
+    if (pos > size || !ValidDimensions(w, h)) return false;
 
+    // Reject short files before allocating: an RLE packet covers at most 128 pixels.
     const std::size_t srcBytes = bpp / 8;
     const std::size_t count = static_cast<std::size_t>(w) * h;
+    const std::size_t minBytes = rle ? (count + 127) / 128 * (1 + srcBytes) : count * srcBytes;
+    if (minBytes > size - pos || !Allocate(out, w, h)) return false;
+
     const bool topDown = (descriptor & 0x20u) != 0;
     const bool rightToLeft = (descriptor & 0x10u) != 0;
 
@@ -224,11 +231,11 @@ bool DecodeDDS(const std::uint8_t* data, std::size_t size, Image& out) {
         const bool dxt3 = std::memcmp(cc, "DXT3", 4) == 0;
         const bool dxt5 = std::memcmp(cc, "DXT5", 4) == 0;
         if (!dxt1 && !dxt3 && !dxt5) return false;
-        if (!Allocate(out, w, h)) return false;
+        if (!ValidDimensions(w, h)) return false;
         const std::size_t blockBytes = dxt1 ? 8 : 16;
         const std::size_t bw = (w + 3) / 4;
         const std::size_t bh = (h + 3) / 4;
-        if (bw * bh * blockBytes > available) return false;
+        if (bw * bh * blockBytes > available || !Allocate(out, w, h)) return false;
         for (std::size_t by = 0; by < bh; ++by) {
             for (std::size_t bx = 0; bx < bw; ++bx) {
                 const std::uint8_t* block = pixels + (by * bw + bx) * blockBytes;
@@ -253,11 +260,10 @@ bool DecodeDDS(const std::uint8_t* data, std::size_t size, Image& out) {
     const std::uint32_t gMask = Le32(data + 96);
     const std::uint32_t bMask = Le32(data + 100);
     const std::uint32_t aMask = (pfFlags & 0x1u) ? Le32(data + 104) : 0u; // DDPF_ALPHAPIXELS
-    if (rMask == 0) return false;
-    if (!Allocate(out, w, h)) return false;
+    if (rMask == 0 || !ValidDimensions(w, h)) return false;
     const std::size_t srcBytes = bits / 8;
     const std::size_t count = static_cast<std::size_t>(w) * h;
-    if (count * srcBytes > available) return false;
+    if (count * srcBytes > available || !Allocate(out, w, h)) return false;
     for (std::size_t i = 0; i < count; ++i) {
         std::uint32_t pixel = 0;
         for (std::size_t c = 0; c < srcBytes; ++c) {
@@ -479,7 +485,13 @@ void SidecarStore::Load() {
 }
 
 bool SidecarStore::Active() {
-    if (!loaded_) Load();
+    if (!loaded_) {
+        try {
+            Load();
+        } catch (const std::exception& e) {
+            LogFailure("scan", e.what()); // keep whatever was listed before the failure
+        }
+    }
     return !files_.empty() || !ini_.Empty();
 }
 
@@ -529,45 +541,65 @@ const SidecarLookupResult& SidecarStore::Resolve(std::uint64_t engineCacheId,
                                                  const std::string& pkg, const std::string& tex,
                                                  const UploadFn& upload) {
     if (const SidecarLookupResult* known = Find(engineCacheId)) return *known;
-    if (!loaded_) Load();
 
-    const std::string key = Lower(pkg + "." + tex);
-    auto named = byName_.find(key);
-    if (named == byName_.end()) {
-        SidecarLookupResult result;
-        if (!tex.empty()) {
-            result.ini = ini_.Find(pkg, tex);
+    // No exception may escape into the engine; a failed load is remembered as a miss.
+    try {
+        if (!loaded_) Load();
 
-            Image normal;
-            if (LoadMap(pkg, tex, 'n', normal)) {
-                result.normalId = Upload(std::move(normal), upload);
-            }
+        const std::string key = Lower(pkg + "." + tex);
+        auto named = byName_.find(key);
+        if (named == byName_.end()) {
+            SidecarLookupResult result;
+            if (!tex.empty()) {
+                result.ini = ini_.Find(pkg, tex);
 
-            Image ao, rough, metal, orm;
-            const bool hasAo = LoadMap(pkg, tex, 'a', ao);
-            const bool hasRough = LoadMap(pkg, tex, 'r', rough);
-            const bool hasMetal = LoadMap(pkg, tex, 'm', metal);
-            const std::uint8_t channels =
-                PackORM(hasAo ? &ao : nullptr, hasRough ? &rough : nullptr,
-                        hasMetal ? &metal : nullptr, orm);
-            if (channels) {
-                result.ormId = Upload(std::move(orm), upload);
-                if (result.ormId) result.ormChannels = channels;
-            }
-
-            Image emissive;
-            if (LoadMap(pkg, tex, 'e', emissive)) {
-                // The self-illumination mask reads alpha: make black texels leave lighting alone.
-                for (std::size_t i = 0; i + 3 < emissive.bgra.size(); i += 4) {
-                    emissive.bgra[i + 3] = std::max(
-                        {emissive.bgra[i], emissive.bgra[i + 1], emissive.bgra[i + 2]});
+                Image normal;
+                if (LoadMap(pkg, tex, 'n', normal)) {
+                    result.normalId = Upload(std::move(normal), upload);
                 }
-                result.emissiveId = Upload(std::move(emissive), upload);
+
+                Image ao, rough, metal, orm;
+                const bool hasAo = LoadMap(pkg, tex, 'a', ao);
+                const bool hasRough = LoadMap(pkg, tex, 'r', rough);
+                const bool hasMetal = LoadMap(pkg, tex, 'm', metal);
+                const std::uint8_t channels =
+                    PackORM(hasAo ? &ao : nullptr, hasRough ? &rough : nullptr,
+                            hasMetal ? &metal : nullptr, orm);
+                if (channels) {
+                    result.ormId = Upload(std::move(orm), upload);
+                    if (result.ormId) result.ormChannels = channels;
+                }
+
+                Image emissive;
+                if (LoadMap(pkg, tex, 'e', emissive)) {
+                    // The self-illumination mask reads alpha: black texels leave lighting alone.
+                    for (std::size_t i = 0; i + 3 < emissive.bgra.size(); i += 4) {
+                        emissive.bgra[i + 3] = std::max(
+                            {emissive.bgra[i], emissive.bgra[i + 1], emissive.bgra[i + 2]});
+                    }
+                    result.emissiveId = Upload(std::move(emissive), upload);
+                }
             }
+            named = byName_.emplace(key, result).first;
         }
-        named = byName_.emplace(key, result).first;
+        return byCacheId_.emplace(engineCacheId, named->second).first->second;
+    } catch (const std::exception& e) {
+        LogFailure(tex.c_str(), e.what());
     }
-    return byCacheId_.emplace(engineCacheId, named->second).first->second;
+    try {
+        byName_.emplace(Lower(pkg + "." + tex), SidecarLookupResult{});
+        return byCacheId_.emplace(engineCacheId, SidecarLookupResult{}).first->second;
+    } catch (const std::exception&) {
+        static const SidecarLookupResult kMiss{};
+        return kMiss;
+    }
+}
+
+void SidecarStore::LogFailure(const char* what, const char* error) const {
+    if (!log_) return;
+    char msg[512];
+    std::snprintf(msg, sizeof(msg), "UrGLDrv: sidecar %.200s failed: %.200s", what, error);
+    log_(msg);
 }
 
 } // namespace urgl

@@ -390,6 +390,7 @@ void DestroyContext(DeviceState& s) {
     if (s.window && SDL_GL_MakeCurrent(s.window, s.context)) {
         s.backend.Shutdown();
     }
+    s.sidecars.Clear(); // its texture ids die with the context
     SDL_GL_DestroyContext(s.context);
     s.context = nullptr;
     s.window = nullptr;
@@ -486,6 +487,7 @@ void DeviceFlush(UUrGLRenderDevice* self, UViewport*) {
     if (s.window && s.context) SDL_GL_MakeCurrent(s.window, s.context);
     s.backend.FlushAllResources();
     s.sidecars.Clear(); // also rescans TexturesPBR/ on next use
+    urgl_linux::ClearTextureAnalysis();
 }
 void DeviceFlushResource(UUrGLRenderDevice* self, QWORD cacheId) {
     if (!self || !self->Device) return;
@@ -493,6 +495,7 @@ void DeviceFlushResource(UUrGLRenderDevice* self, QWORD cacheId) {
     if (s.window && s.context) SDL_GL_MakeCurrent(s.window, s.context);
     s.backend.FlushResource(static_cast<std::uint64_t>(cacheId));
     s.sidecars.Forget(static_cast<std::uint64_t>(cacheId));
+    urgl_linux::ForgetTextureAnalysis(static_cast<std::uint64_t>(cacheId));
 }
 UBOOL DeviceResourceCached(UUrGLRenderDevice* self, QWORD cacheId) {
     if (!self || !self->Device) return 0;

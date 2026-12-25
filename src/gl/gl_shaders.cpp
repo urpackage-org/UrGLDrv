@@ -76,6 +76,7 @@ layout(std140, binding = 2) uniform MaterialBlock {
 };
 
 out vec3 vWorldPos;
+out vec3 vRelWorldPos; // camera-relative, so screen derivatives stay precise far from the origin
 out vec3 vWorldNormal;
 out vec4 vColor;
 out vec2 vLightUV;
@@ -158,6 +159,7 @@ void main() {
     }
 
     vWorldPos = worldPos.xyz;
+    vRelWorldPos = worldPos.xyz - uCamWorldPos.xyz;
     vWorldNormal = worldNormal;
     vColor = aColor;
     vLightUV = (uObjectFlags.x != 0) ? aTexCoord1 : aTexCoord0;
@@ -170,6 +172,7 @@ const char* kFragmentShaderSrc = R"GLSL(
 #version 450 core
 
 in vec3 vWorldPos;
+in vec3 vRelWorldPos;
 in vec3 vWorldNormal;
 in vec4 vColor;
 in vec2 vLightUV;
@@ -373,8 +376,8 @@ vec2 diffuseUV() {
 // Tangent frame from screen-space derivatives; returns n when it is degenerate.
 vec3 perturbNormal(vec3 n) {
     vec2 uv = diffuseUV();
-    vec3 dp1 = dFdx(vWorldPos);
-    vec3 dp2 = dFdy(vWorldPos);
+    vec3 dp1 = dFdx(vRelWorldPos);
+    vec3 dp2 = dFdy(vRelWorldPos);
     vec2 duv1 = dFdx(uv);
     vec2 duv2 = dFdy(uv);
     vec3 dp2perp = cross(dp2, n);
@@ -441,11 +444,11 @@ vec3 computePbrLighting(vec3 n, vec3 albedo, float roughness, float metallic,
             float nl = max(dot(n, ldir), 0.0);
             if (nl <= 0.0) continue;
             vec3 h = safeNormalize(ldir + v, n);
-            float nh = max(dot(n, h), 0.0);
+            float nh = clamp(dot(n, h), 0.0, 1.0);
             float vh = max(dot(v, h), 0.0);
             vec3 f = f0 + (vec3(1.0) - f0) * pow(clamp(1.0 - vh, 0.0, 1.0), 5.0);
             float d = nh * nh * (a2 - 1.0) + 1.0;
-            float dTimesPi = a2 / max(d * d, 1e-7);
+            float dTimesPi = a2 / max(d * d, 1e-12);
             float vis = 0.5 / max(nl * sqrt(nv * nv * (1.0 - a2) + a2)
                                   + nv * sqrt(nl * nl * (1.0 - a2) + a2), 1e-5);
             vec3 radiance = uLightColor[i].rgb * (nl * atten);
@@ -518,10 +521,12 @@ void main() {
     }
     float vertAlpha = (useVertexColor != 0) ? vColor.a : 1.0;
     vec4 outColor = vec4(1.0);
+    float cutAlpha = 1.0; // texture/opacity alpha only, so fading or tinting never cuts hair away
 
     if (mode == 0) {
         vec4 base = (useConstantColor != 0) ? uConstantColor : SAMPLE_STAGE(0, 1.0);
         float alpha = (STAGE_VALID(1) != 0 || STAGE_HAS_CONST(1) != 0) ? SAMPLE_STAGE(1, 1.0).a : base.a;
+        cutAlpha = alpha;
         outColor = vec4(applyDetail(base.rgb) * lighting, alpha * vertAlpha);
     } else if (mode == 1) {
         vec4 diff = (useConstantColor != 0) ? uConstantColor : SAMPLE_STAGE(0, 1.0);
@@ -538,6 +543,7 @@ void main() {
             * ((performLightingOnSpecular != 0) ? lighting : vec3(1.0))
             * reflDamp;
         vec3 lit = base * lighting + specTerm;
+        cutAlpha = opac;
         outColor = vec4(mix(lit, selfIllum, clamp(selfIllumMask, 0.0, 1.0)), opac * vertAlpha);
     } else if (mode == 2) {
         vec4 m1 = SAMPLE_STAGE(0, 1.0);
@@ -565,6 +571,7 @@ void main() {
         else if (alphaOp == 3) a = m1.a;
         else a = m2.a;
 
+        cutAlpha = a;
         outColor = vec4(rgb * lighting, a * vertAlpha);
     } else if (mode == 3) {
         outColor = vec4(lighting, 1.0);
@@ -572,6 +579,7 @@ void main() {
         // Terrain: stage[0] diffuse with vStageUV[0], stage[1] alpha weight with aTexCoord0.
         vec4 diff = SAMPLE_STAGE(0, 1.0);
         float alpha = (STAGE_VALID(1) != 0) ? texture(uTex2D[1], vBaseUV).a : diff.a;
+        cutAlpha = alpha;
         outColor = vec4(diff.rgb * lighting, alpha);
     } else {
         outColor = vec4(lighting, 1.0);
@@ -584,7 +592,7 @@ void main() {
         discard;
     }
     float alphaCutout = uMatParams.z;
-    if (alphaCutout > 0.0 && outColor.a < alphaCutout) {
+    if (alphaCutout > 0.0 && cutAlpha < alphaCutout) {
         discard;
     }
 
@@ -625,13 +633,20 @@ layout(binding = 0) uniform sampler2D uScene;
 layout(binding = 1) uniform sampler2D uBloom;
 layout(location = 0) uniform vec4 uParams; // brightness, contrast, gamma, bloomIntensity
 
+// NaN/Inf from an HDR target would smear through bloom and tone math.
+vec3 sanitizeHdr(vec3 c) {
+    c = mix(c, vec3(0.0), isnan(c));
+    c = mix(c, vec3(0.0), isinf(c));
+    return clamp(c, 0.0, 16.0);
+}
+
 void main() {
     float uBrightness = uParams.x;
     float uContrast = uParams.y;
     float uGamma = uParams.z;
 
-    vec3 rgb = texture(uScene, vUV).rgb;
-    if (uParams.w > 0.0) rgb += texture(uBloom, vUV).rgb * uParams.w;
+    vec3 rgb = sanitizeHdr(texture(uScene, vUV).rgb);
+    if (uParams.w > 0.0) rgb += sanitizeHdr(texture(uBloom, vUV).rgb) * uParams.w;
     rgb = clamp(rgb, 0.0, 1.0);
 
     float C = mix(0.25, 1.75, uContrast);
@@ -649,8 +664,14 @@ layout(location = 0) out vec4 fragColor;
 layout(binding = 0) uniform sampler2D uScene;
 layout(location = 0) uniform vec4 uParams; // x = threshold
 
+vec3 sanitizeHdr(vec3 c) {
+    c = mix(c, vec3(0.0), isnan(c));
+    c = mix(c, vec3(0.0), isinf(c));
+    return clamp(c, 0.0, 16.0);
+}
+
 void main() {
-    vec3 rgb = texture(uScene, vUV).rgb;
+    vec3 rgb = sanitizeHdr(texture(uScene, vUV).rgb);
     float peak = max(rgb.r, max(rgb.g, rgb.b));
     float keep = max(peak - uParams.x, 0.0) / max(peak, 1e-4);
     fragColor = vec4(rgb * keep, 1.0);
