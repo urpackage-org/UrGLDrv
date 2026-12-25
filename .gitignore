@@ -1,0 +1,12 @@
+build/
+*.o
+*.so
+*.dll
+*.pdb
+*.lib
+*.exp
+.codegraph/
+.worktrees/
+__pycache__/
+*.pyc
+/work/
