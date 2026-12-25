@@ -387,14 +387,16 @@ static_assert(offsetof(MaterialUBO, matFlags0) == 688);
 static_assert(offsetof(MaterialUBO, matFlags1) == 704);
 static_assert(offsetof(MaterialUBO, matFlags2) == 720);
 static_assert(offsetof(MaterialUBO, matFlags3) == 736);
-static_assert(sizeof(MaterialUBO) == 752);
+static_assert(offsetof(MaterialUBO, pbrParams) == 752);
+static_assert(sizeof(MaterialUBO) == 768);
 
 // Sampler units must not collide and must stay within GL's guaranteed 16.
 static_assert(kDetailTexUnit == kMaxTexStages);
 static_assert(kLightmapTexUnit == kDetailTexUnit + 1);
 static_assert(kCubeTexUnitBase == kLightmapTexUnit + 1);
 static_assert(kNormalMapTexUnit == kCubeTexUnitBase + kMaxTexStages);
-static_assert(kTexUnitCount == kNormalMapTexUnit + 1 && kTexUnitCount <= 16);
+static_assert(kPbrOrmTexUnit == kNormalMapTexUnit + 1);
+static_assert(kTexUnitCount == kPbrOrmTexUnit + 1 && kTexUnitCount <= 16);
 
 // M1.3 A2: detail and normal-map binding and MaterialBlock flags.
 void TestDetailAndNormalMap() {
@@ -444,6 +446,34 @@ void TestDetailAndNormalMap() {
     draw(mat);
     CHECK(gFake.lastMaterial.matFlags3[0] == 0 && gFake.lastMaterial.matFlags3[1] == 1);
     CHECK(gFake.lastBoundTex2DUnit[kNormalMapTexUnit] == normal);
+
+    // ORM goes to unit 15; its channel bits and scalars reach MaterialBlock.
+    desc.cacheId = 0x44;
+    const GLuint orm = b.UploadTexture2D(desc);
+    mat = MaterialDesc{};
+    mat.hasPbrOrm = true;
+    mat.pbrOrmCacheId = 0x44;
+    mat.ormChannels = 2;
+    mat.roughness = 0.9f;
+    mat.bareSkinMatte = true;
+    mat.alphaCutout = 0.5f;
+    mat.flipNormalY = true;
+    draw(mat);
+    CHECK(gFake.lastBoundTex2DUnit[kPbrOrmTexUnit] == orm);
+    CHECK(gFake.lastMaterial.matFlags3[2] == 10 && gFake.lastMaterial.matFlags3[3] == 1);
+    CHECK(Near(gFake.lastMaterial.matParams[2], 0.5f));
+    CHECK(Near(gFake.lastMaterial.matParams[3], 1.0f));
+    CHECK(Near(gFake.lastMaterial.pbrParams[0], 0.9f));
+
+    // INI-only PBR has no texture: enabled, with no channel bits.
+    mat.pbrOrmCacheId = 0;
+    draw(mat);
+    CHECK(gFake.lastMaterial.matFlags3[2] == 8);
+
+    // The stock default leaves every modern feature off.
+    draw(MaterialDesc{});
+    CHECK(gFake.lastMaterial.matFlags3[1] == 0 && gFake.lastMaterial.matFlags3[2] == 0);
+    CHECK(Near(gFake.lastMaterial.matParams[2], 0.0f));
 
     // A texture that is not cached leaves the feature off.
     mat = MaterialDesc{};

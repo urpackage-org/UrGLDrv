@@ -14,6 +14,7 @@ namespace {
 //   7     : uLightmap
 //   8..13 : uTexCube[0..5]
 //   14    : uNormalMapTex
+//   15    : uPbrOrmTex
 // Uniform block bindings:
 //   0     : ViewFogBlock
 //   1     : ObjectLightBlock
@@ -71,6 +72,7 @@ layout(std140, binding = 2) uniform MaterialBlock {
     ivec4 uMatFlags1;
     ivec4 uMatFlags2;
     ivec4 uMatFlags3;
+    vec4 uPbrParams;
 };
 
 out vec3 vWorldPos;
@@ -179,7 +181,8 @@ uniform sampler2D uTex2D[6];
 uniform samplerCube uTexCube[6];
 uniform sampler2D uLightmap;
 uniform sampler2D uDetailTex;
-uniform sampler2D uNormalMapTex; // bound now, sampled from Phase B
+uniform sampler2D uNormalMapTex;
+uniform sampler2D uPbrOrmTex; // R = AO, G = roughness, B = metallic
 
 layout(std140, binding = 0) uniform ViewFogBlock {
     mat4 uView;
@@ -217,7 +220,8 @@ layout(std140, binding = 2) uniform MaterialBlock {
     ivec4 uMatFlags0;
     ivec4 uMatFlags1;
     ivec4 uMatFlags2;
-    ivec4 uMatFlags3; // x = hasDetail, y = hasNormalMap
+    ivec4 uMatFlags3; // x = hasDetail, y = hasNormalMap, z = PBR bits, w = bareSkinMatte
+    vec4 uPbrParams;  // roughness, metallic, normalStrength, specularScale
 };
 
 out vec4 fragColor;
@@ -253,10 +257,38 @@ vec4 sampleStageLiteral(sampler2D s2d, samplerCube scube, int valid, int hasCons
     return texture(s2d, uv * uvScale);
 }
 
+vec3 safeNormalize(vec3 v, vec3 fallback) {
+    float lenSq = dot(v, v);
+    return (lenSq > 1e-8) ? (v * inversesqrt(lenSq)) : fallback;
+}
+
+// Set by main() when a normal map perturbs the surface.
+bool gPerturbReflect = false;
+vec3 gNormal = vec3(0.0, 0.0, 1.0);
+
+// Redoes the vertex shader's environment-map coordinates with the perturbed normal.
+vec4 stageCoord(int idx, vec4 interpolated) {
+    if (!gPerturbReflect) return interpolated;
+    int src = getPackedInt(uTexCoordSource[0], uTexCoordSource[1], idx);
+    if (src != 10 && src != 11) return interpolated;
+    vec3 dir;
+    if (src == 10) {
+        vec3 viewDir = safeNormalize(vWorldPos - uCamWorldPos.xyz, vec3(0.0, 0.0, 1.0));
+        dir = reflect(viewDir, gNormal);
+    } else {
+        vec3 camPos = (uView * vec4(vWorldPos, 1.0)).xyz;
+        vec3 camNormal = safeNormalize(mat3(uView) * gNormal, vec3(0.0, 0.0, 1.0));
+        dir = reflect(safeNormalize(camPos, vec3(0.0, 0.0, 1.0)), camNormal);
+    }
+    vec4 coord = (STAGE_IS_CUBE(idx) != 0) ? vec4(dir, 1.0)
+                                           : vec4(dir.xy * 0.5 + 0.5, 1.0, 0.0);
+    return uTexMatrix[idx] * coord;
+}
+
 #define SAMPLE_STAGE(idx, scale) \
     sampleStageLiteral(uTex2D[idx], uTexCube[idx], STAGE_VALID(idx), STAGE_HAS_CONST(idx), \
                        uTexConstColor[idx], STAGE_IS_CUBE(idx), STAGE_PROJECTED(idx), \
-                       vStageUV[idx], (scale))
+                       stageCoord((idx), vStageUV[idx]), (scale))
 
 // Stock Modulate2X detail texture, fading out by 380 units of view depth.
 vec3 applyDetail(vec3 rgb) {
@@ -327,6 +359,109 @@ vec3 computeLighting() {
     return lighting;
 }
 
+// --- Modern path: only reached with a normal map or PBR data --------------------------
+
+vec2 diffuseUV() {
+    vec4 coord = vStageUV[0];
+    if (STAGE_PROJECTED(0) != 0) {
+        if (abs(coord.w) > 1e-6) return coord.xy / coord.w;
+        if (abs(coord.z) > 1e-6) return coord.xy / coord.z;
+    }
+    return coord.xy;
+}
+
+// Tangent frame from screen-space derivatives; returns n when it is degenerate.
+vec3 perturbNormal(vec3 n) {
+    vec2 uv = diffuseUV();
+    vec3 dp1 = dFdx(vWorldPos);
+    vec3 dp2 = dFdy(vWorldPos);
+    vec2 duv1 = dFdx(uv);
+    vec2 duv2 = dFdy(uv);
+    vec3 dp2perp = cross(dp2, n);
+    vec3 dp1perp = cross(n, dp1);
+    // Both axes come out scaled by this determinant; its sign flips with screen orientation.
+    float handed = (dot(cross(dp1, dp2), n) < 0.0) ? -1.0 : 1.0;
+    vec3 t = (dp2perp * duv1.x + dp1perp * duv2.x) * handed;
+    vec3 b = (dp2perp * duv1.y + dp1perp * duv2.y) * handed;
+    vec3 m = texture(uNormalMapTex, uv).xyz * 2.0 - 1.0;
+    float scale = max(dot(t, t), dot(b, b));
+    if (!(scale > 1e-20)) return n;
+    float invMax = inversesqrt(scale);
+    if (uMatParams.w > 0.5) m.y = -m.y;
+    m.xy *= uPbrParams.z;
+    return safeNormalize((t * invMax) * m.x + (b * invMax) * m.y + n * m.z, n);
+}
+
+// Same light model as computeLighting(), plus GGX specular and energy-conserving diffuse.
+vec3 computePbrLighting(vec3 n, vec3 albedo, float roughness, float metallic,
+                        out vec3 specular) {
+    specular = vec3(0.0);
+    int mode = uMatFlags0.x;
+    int useVertexColor = uMatFlags0.w;
+    int useStaticLighting = uLightFlags.x;
+    int useDynamicLighting = uLightFlags.y;
+    int modulateLighting2X = uLightFlags.z;
+    int hasLightmap = uLightFlags.w;
+
+    bool useLights = (useStaticLighting != 0 || useDynamicLighting != 0 || mode == 3);
+    if (!useLights) {
+        return (useVertexColor != 0) ? vColor.rgb : vec3(1.0);
+    }
+
+    vec3 lighting = uAmbientColor.rgb;
+    if (useStaticLighting != 0) {
+        if (hasLightmap != 0) {
+            lighting = texture(uLightmap, vLightUV).rgb;
+        } else if (useVertexColor != 0) {
+            lighting += vColor.rgb;
+        }
+    }
+
+    if (useDynamicLighting != 0) {
+        vec3 v = safeNormalize(uCamWorldPos.xyz - vWorldPos, n);
+        float nv = max(dot(n, v), 1e-4);
+        float rough = clamp(roughness, 0.045, 1.0);
+        float a2 = rough * rough * rough * rough;
+        vec3 f0 = mix(vec3(0.04), albedo, metallic);
+        for (int i = 0; i < 8; ++i) {
+            if (getPackedInt(uLightEnabled[0], uLightEnabled[1], i) == 0) continue;
+            vec3 ldir;
+            float atten = 1.0;
+            if (getPackedInt(uLightDirectional[0], uLightDirectional[1], i) != 0) {
+                ldir = safeNormalize(-uLightDir[i].xyz, vec3(0.0, 0.0, 1.0));
+            } else {
+                vec3 toLight = uLightPos[i].xyz - vWorldPos;
+                float dist = length(toLight);
+                float radius = uLightPos[i].w;
+                if (!(radius > 0.0 && dist < radius)) continue;
+                ldir = (dist > 1e-5) ? (toLight / dist) : vec3(0.0, 0.0, 1.0);
+                float t = 1.0 - (dist / radius);
+                atten = t * t;
+            }
+            float nl = max(dot(n, ldir), 0.0);
+            if (nl <= 0.0) continue;
+            vec3 h = safeNormalize(ldir + v, n);
+            float nh = max(dot(n, h), 0.0);
+            float vh = max(dot(v, h), 0.0);
+            vec3 f = f0 + (vec3(1.0) - f0) * pow(clamp(1.0 - vh, 0.0, 1.0), 5.0);
+            float d = nh * nh * (a2 - 1.0) + 1.0;
+            float dTimesPi = a2 / max(d * d, 1e-7);
+            float vis = 0.5 / max(nl * sqrt(nv * nv * (1.0 - a2) + a2)
+                                  + nv * sqrt(nl * nl * (1.0 - a2) + a2), 1e-5);
+            vec3 radiance = uLightColor[i].rgb * (nl * atten);
+            lighting += radiance * (vec3(1.0) - f) * (1.0 - metallic);
+            specular += radiance * f * (dTimesPi * vis);
+        }
+    }
+
+    lighting = min(lighting, vec3(1.0));
+    if (modulateLighting2X != 0) {
+        lighting *= 2.0;
+        specular *= 2.0;
+    }
+    return lighting;
+}
+
 void main() {
     int mode = uMatFlags0.x;
     int blendMode = uMatFlags0.y;
@@ -345,7 +480,42 @@ void main() {
     float fogStart = uFogParams.x;
     float fogEnd = uFogParams.y;
 
-    vec3 lighting = computeLighting();
+    // Stock materials take the first branch and do no PBR work.
+    bool pbr = (uMatFlags3.y != 0 || uMatFlags3.z != 0) && mode <= 2;
+    vec3 lighting;
+    vec3 pbrSpec = vec3(0.0);
+    float reflDamp = 1.0;
+    if (!pbr) {
+        lighting = computeLighting();
+    } else {
+        vec3 n = safeNormalize(vWorldNormal, vec3(0.0, 0.0, 1.0));
+        if (uMatFlags3.y != 0) {
+            n = perturbNormal(n);
+            gNormal = n;
+            gPerturbReflect = true;
+        }
+        float ao = 1.0;
+        float roughness = uPbrParams.x;
+        float metallic = uPbrParams.y;
+        float specScale = uPbrParams.w;
+        if ((uMatFlags3.z & 7) != 0) {
+            vec3 orm = texture(uPbrOrmTex, diffuseUV()).rgb;
+            if ((uMatFlags3.z & 1) != 0) ao = orm.r;
+            if ((uMatFlags3.z & 2) != 0) roughness = orm.g;
+            if ((uMatFlags3.z & 4) != 0) metallic = orm.b;
+        }
+        if (uMatFlags3.w != 0) {
+            // Bare skin stays matte whatever the maps say.
+            roughness = max(roughness, 0.85);
+            metallic = 0.0;
+            specScale *= 0.25;
+            reflDamp = 0.25;
+        }
+        vec3 albedo = (useConstantColor != 0 && mode != 2) ? uConstantColor.rgb
+                                                           : SAMPLE_STAGE(0, 1.0).rgb;
+        lighting = computePbrLighting(n, albedo, roughness, metallic, pbrSpec) * ao;
+        pbrSpec *= specScale * ao;
+    }
     float vertAlpha = (useVertexColor != 0) ? vColor.a : 1.0;
     vec4 outColor = vec4(1.0);
 
@@ -365,7 +535,8 @@ void main() {
         vec3 base = applyDetail(diff.rgb);
         vec3 specTerm = spec * specMask
             * ((modulateSpecular2X != 0) ? 2.0 : 1.0)
-            * ((performLightingOnSpecular != 0) ? lighting : vec3(1.0));
+            * ((performLightingOnSpecular != 0) ? lighting : vec3(1.0))
+            * reflDamp;
         vec3 lit = base * lighting + specTerm;
         outColor = vec4(mix(lit, selfIllum, clamp(selfIllumMask, 0.0, 1.0)), opac * vertAlpha);
     } else if (mode == 2) {
@@ -406,9 +577,14 @@ void main() {
         outColor = vec4(lighting, 1.0);
     }
 
+    outColor.rgb += pbrSpec; // zero on the stock path
     outColor *= uColorModTint * uGlobalColor;
 
     if (alphaTest != 0 && outColor.a < alphaRef) {
+        discard;
+    }
+    float alphaCutout = uMatParams.z;
+    if (alphaCutout > 0.0 && outColor.a < alphaCutout) {
         discard;
     }
 
@@ -546,6 +722,7 @@ void ShaderProgram::CacheUniforms(const GLApi& gl) {
     uniforms_.lightmap = loc("uLightmap");
     uniforms_.detail = loc("uDetailTex");
     uniforms_.normalMap = loc("uNormalMapTex");
+    uniforms_.pbrOrm = loc("uPbrOrmTex");
 }
 
 GLuint ShaderProgram::BuildProgram(const GLApi& gl, const char* vsSource, const char* fsSource,
@@ -626,6 +803,8 @@ bool ShaderProgram::Init(const GLApi& gl, LogFn log) {
         gl.Uniform1i(uniforms_.detail, static_cast<GLint>(kDetailTexUnit));
     if (uniforms_.normalMap >= 0)
         gl.Uniform1i(uniforms_.normalMap, static_cast<GLint>(kNormalMapTexUnit));
+    if (uniforms_.pbrOrm >= 0)
+        gl.Uniform1i(uniforms_.pbrOrm, static_cast<GLint>(kPbrOrmTexUnit));
     gl.UseProgram(0);
     return true;
 }

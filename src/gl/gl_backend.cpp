@@ -1912,6 +1912,11 @@ void UrGLBackend::BindTexturesAndUniforms(bool hasColor, bool hasUV1) {
     const std::int32_t hasDetail = bindExtra(mat.hasDetail, mat.detailCacheId, kDetailTexUnit);
     const std::int32_t hasNormalMap =
         bindExtra(mat.hasNormalMap, mat.normalMapCacheId, kNormalMapTexUnit);
+    std::int32_t pbrBits = 0;
+    if (mat.hasPbrOrm) {
+        pbrBits = 8;
+        if (bindExtra(true, mat.pbrOrmCacheId, kPbrOrmTexUnit)) pbrBits |= mat.ormChannels & 7;
+    }
 
     // Lightmap on unit 7 (bind only when active).
     const GLuint lmTex = (state_.useStaticLighting && state_.lightmapCacheId)
@@ -2009,7 +2014,8 @@ void UrGLBackend::BindTexturesAndUniforms(bool hasColor, bool hasUV1) {
 
     // UBO 2: MaterialBlock
     bool stageMetaChanged = lastMaterial_.matFlags3[0] != hasDetail ||
-                            lastMaterial_.matFlags3[1] != hasNormalMap;
+                            lastMaterial_.matFlags3[1] != hasNormalMap ||
+                            lastMaterial_.matFlags3[2] != pbrBits;
     for (std::size_t i = 0; i < kMaxTexStages; ++i) {
         if (lastMaterial_.texValid[i >> 2][i & 3] != resolvedValid[i] ||
             lastMaterial_.texIsCube[i >> 2][i & 3] != resolvedIsCube[i]) {
@@ -2061,6 +2067,14 @@ void UrGLBackend::BindTexturesAndUniforms(bool hasColor, bool hasUV1) {
         ubo.matFlags2[3] = mat.modulateSpecular2X ? 1 : 0;
         ubo.matFlags3[0] = hasDetail;
         ubo.matFlags3[1] = hasNormalMap;
+        ubo.matFlags3[2] = pbrBits;
+        ubo.matFlags3[3] = mat.bareSkinMatte ? 1 : 0;
+        ubo.matParams[2] = mat.alphaCutout;
+        ubo.matParams[3] = mat.flipNormalY ? 1.0f : 0.0f;
+        ubo.pbrParams[0] = mat.roughness;
+        ubo.pbrParams[1] = mat.metallic;
+        ubo.pbrParams[2] = mat.normalStrength;
+        ubo.pbrParams[3] = mat.specularScale;
         if (!materialUploaded_ || std::memcmp(&ubo, &lastMaterial_, sizeof(ubo)) != 0) {
             gl_.BindBuffer(GL_UNIFORM_BUFFER, uboMaterial_);
             gl_.BufferSubData(GL_UNIFORM_BUFFER, 0, static_cast<GLsizeiptr>(sizeof(ubo)), &ubo);

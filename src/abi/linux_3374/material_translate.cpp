@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstring>
 #include <deque>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -24,6 +25,9 @@ extern UClass UVertexColorClass __asm__("_ZN12UVertexColor18PrivateStaticClassE"
 extern UClass UTerrainMaterialClass __asm__("_ZN16UTerrainMaterial18PrivateStaticClassE");
 extern UClass UParticleMaterialClass __asm__("_ZN17UParticleMaterial18PrivateStaticClassE");
 extern UClass UProjectorMaterialClass __asm__("_ZN18UProjectorMaterial18PrivateStaticClassE");
+// Core.so: const TCHAR* UObject::GetFullName(TCHAR* Str) const
+const TCHAR* UObjectGetFullName(const void* obj, TCHAR* buf)
+    __asm__("_ZNK7UObject11GetFullNameEPw");
 }
 
 namespace urgl_linux {
@@ -464,6 +468,102 @@ void ApplyShaderOutputBlending(std::uint8_t outputBlending, bool hasOpacity,
     }
 }
 
+bool UploadSidecar(urgl::UrGLBackend& backend, std::uint64_t cacheId,
+                   const std::vector<urgl::Image>& mips) {
+    if (mips.empty()) return false;
+    urgl::TextureUploadDesc desc{};
+    desc.cacheId = cacheId;
+    desc.revision = 1;
+    desc.width = mips[0].width;
+    desc.height = mips[0].height;
+    desc.format = urgl::TexFormat::RGBA8;
+    desc.numMips = static_cast<std::int32_t>(std::min(mips.size(), urgl::kMaxTexMips));
+    for (std::int32_t m = 0; m < desc.numMips; ++m) {
+        const urgl::Image& img = mips[static_cast<std::size_t>(m)];
+        desc.mips[0][m] = {img.bgra.data(), img.bgra.size(), img.width, img.height};
+    }
+    return backend.UploadTexture2D(desc) != 0;
+}
+
+// UObject::GetFullName runs at most once per diffuse texture cache id.
+const urgl::SidecarLookupResult& LookupSidecar(urgl::UrGLBackend& backend,
+                                               urgl::SidecarStore& sidecars,
+                                               const UMaterial* diffuseTex,
+                                               std::uint64_t cacheId) {
+    if (const urgl::SidecarLookupResult* known = sidecars.Find(cacheId)) {
+        const auto lost = [&backend](std::uint64_t id) {
+            return id != 0 && !backend.ResourceCached(id);
+        };
+        // A re-created GL context drops our textures: start over.
+        if (!lost(known->normalId) && !lost(known->ormId) && !lost(known->emissiveId)) {
+            return *known;
+        }
+        sidecars.Clear();
+    }
+
+    TCHAR wide[4096];
+    wide[0] = 0;
+    const TCHAR* full = UObjectGetFullName(diffuseTex, wide);
+    std::string name;
+    for (std::size_t i = 0; full && full[i] && i < 4095; ++i) {
+        name.push_back(full[i] > 0 && full[i] < 128 ? static_cast<char>(full[i]) : '?');
+    }
+    std::string pkg;
+    std::string tex;
+    urgl::ParseUTextureFullName(name.c_str(), pkg, tex); // failure leaves a cached miss
+    return sidecars.Resolve(cacheId, pkg, tex,
+                            [&backend](std::uint64_t id, const std::vector<urgl::Image>& mips) {
+                                return UploadSidecar(backend, id, mips);
+                            });
+}
+
+// Adds sidecar maps, INI overrides and alpha cutout to a material whose diffuse is stage 0.
+void ApplySidecar(urgl::UrGLBackend& backend, urgl::SidecarStore& sidecars,
+                  const UMaterial* diffuseTex, bool defaultCutout, bool keepBlend,
+                  urgl::MaterialDesc& desc) {
+    float cutout = defaultCutout ? 0.5f : 0.0f;
+    const urgl::TexStageDesc& diffuse = desc.stages[0];
+    if (diffuseTex && diffuse.isValid && !diffuse.isCubemap && sidecars.Active()) {
+        const urgl::SidecarLookupResult& side =
+            LookupSidecar(backend, sidecars, diffuseTex, diffuse.texCacheId);
+        const urgl::MaterialOverrides& ini = side.ini;
+        if (side.normalId) {
+            desc.hasNormalMap = true;
+            desc.normalMapCacheId = side.normalId;
+        }
+        if (side.ormId || ini.RequestsPbr()) {
+            desc.hasPbrOrm = true;
+            desc.pbrOrmCacheId = side.ormId;
+            desc.ormChannels = side.ormChannels;
+        }
+        desc.roughness = ini.roughness.value_or(desc.roughness);
+        desc.metallic = ini.metallic.value_or(desc.metallic);
+        desc.normalStrength = ini.normalStrength.value_or(desc.normalStrength);
+        desc.specularScale = ini.specularScale.value_or(desc.specularScale);
+        desc.bareSkinMatte = ini.bareSkinMatte.value_or(desc.bareSkinMatte);
+        desc.flipNormalY = ini.flipNormalY.value_or(desc.flipNormalY);
+        cutout = ini.alphaCutout.value_or(cutout);
+
+        // Emissive takes the self-illumination slots only when the material leaves them free.
+        if (side.emissiveId && !desc.useConstantColor && !desc.stages[4].isValid &&
+            !desc.stages[4].hasConstColor) {
+            desc.stages[4] = desc.stages[0];
+            desc.stages[4].texCacheId = side.emissiveId;
+            desc.stages[5] = desc.stages[4];
+            // Plain textures have no self-illumination; the shader path is otherwise identical.
+            desc.mode = urgl::MaterialMode::Shader;
+        }
+    }
+    if (cutout > 0.0f) {
+        desc.alphaCutout = cutout;
+        // A cutout is opaque: write depth instead of blending, so strands need no sorting.
+        if (!keepBlend && desc.blendMode == urgl::BlendMode::AlphaBlend) {
+            desc.blendMode = urgl::BlendMode::Overwrite;
+            desc.zWrite = true;
+        }
+    }
+}
+
 urgl::BlendMode MapParticleBlending(INT blending) {
     // Verified against OpenGLDrv.so SetParticleMaterial jump table (0x1ed4c).
     switch (std::clamp<INT>(blending, 0, 6)) {
@@ -615,8 +715,9 @@ CachedTexRef CacheBaseTexture(urgl::UrGLBackend& backend, FBaseTexture* baseTex)
     return {cacheId, false, handle != 0};
 }
 
-urgl::MaterialDesc TranslateMaterial(urgl::UrGLBackend& backend, UMaterial* material,
-                                     UViewport* viewport, float timeSeconds, bool lightingOnly) {
+urgl::MaterialDesc TranslateMaterial(urgl::UrGLBackend& backend, urgl::SidecarStore& sidecars,
+                                     UMaterial* material, UViewport* viewport, float timeSeconds,
+                                     bool lightingOnly) {
     urgl::MaterialDesc desc{};
     if (lightingOnly) {
         desc.mode = urgl::MaterialMode::LightingOnly;
@@ -683,6 +784,11 @@ urgl::MaterialDesc TranslateMaterial(urgl::UrGLBackend& backend, UMaterial* mate
             desc.blendMode = urgl::BlendMode::AlphaBlend;
             desc.zWrite = false;
         }
+        const bool hairCutout =
+            opacityMat != nullptr &&
+            std::fabs(ReadOffset<FLOAT>(base, kUShaderDetailScaleOffset) - 1.0f) < 0.001f &&
+            (outBlend == OB_Normal || outBlend == OB_Masked);
+        ApplySidecar(backend, sidecars, diffuseTex, hairCutout, rootMod.colorModAlphaBlend, desc);
     } else if (IsMat(base, MT_Combiner, &UCombinerClass)) {
         UMaterial* m1 = ReadOffset<UMaterial*>(base, kUCombinerMaterial1Offset);
         UMaterial* m2 = ReadOffset<UMaterial*>(base, kUCombinerMaterial2Offset);
@@ -760,6 +866,7 @@ urgl::MaterialDesc TranslateMaterial(urgl::UrGLBackend& backend, UMaterial* mate
             desc.blendMode = urgl::BlendMode::AlphaBlend;
             desc.zWrite = false;
         }
+        ApplySidecar(backend, sidecars, diffuseTex, false, rootMod.colorModAlphaBlend, desc);
     } else if (IsMat(base, MT_ConstantMaterial, &UConstantMaterialClass)) {
         desc.mode = urgl::MaterialMode::Simple;
         desc.useConstantColor = true;

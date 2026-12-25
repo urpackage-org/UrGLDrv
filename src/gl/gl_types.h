@@ -194,7 +194,8 @@ constexpr std::uint32_t kDetailTexUnit = 6;
 constexpr std::uint32_t kLightmapTexUnit = 7;
 constexpr std::uint32_t kCubeTexUnitBase = 8;
 constexpr std::uint32_t kNormalMapTexUnit = 14;
-constexpr std::uint32_t kTexUnitCount = 15;
+constexpr std::uint32_t kPbrOrmTexUnit = 15;
+constexpr std::uint32_t kTexUnitCount = 16;
 
 struct TexStageDesc {
     std::uint64_t texCacheId = 0;
@@ -270,9 +271,21 @@ struct MaterialDesc {
     float detailScale = 8.0f;
     bool hasDetail = false;
     std::uint64_t detailCacheId = 0;
-    // DetailScale == 1.0 convention: the detail slot holds a normal map (lit from Phase B).
+    // Tangent-space normal map: a sidecar _N, or the detail slot when DetailScale == 1.0.
     bool hasNormalMap = false;
     std::uint64_t normalMapCacheId = 0;
+    // PBR shading requested. The ORM texture is optional (INI-only overrides have none);
+    // ormChannels says which of its channels replace the scalars below (1 AO, 2 R, 4 M).
+    bool hasPbrOrm = false;
+    std::uint64_t pbrOrmCacheId = 0;
+    std::uint8_t ormChannels = 7;
+    float roughness = 0.55f;
+    float metallic = 0.0f;
+    float normalStrength = 1.0f;
+    float specularScale = 1.0f;
+    bool bareSkinMatte = false;
+    float alphaCutout = 0.0f; // > 0: discard fragments with lower alpha
+    bool flipNormalY = false; // for OpenGL-style (+Y up) normal maps
     // [0] Diffuse/Mat1, [1] Opacity/Mat2, [2] Specular/Mask, [3] SpecMask,
     // [4] SelfIllum, [5] SelfIllumMask
     TexStageDesc stages[kMaxTexStages]{};

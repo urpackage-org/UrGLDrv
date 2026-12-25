@@ -35,7 +35,7 @@ struct alignas(16) MaterialUBO {
     float texConstColor[kMaxTexStages][4]{};
     float constantColor[4]{};
     float colorModTint[4]{};
-    float matParams[4]{}; // x = alphaRef, y = detailScale
+    float matParams[4]{}; // x = alphaRef, y = detailScale, z = alphaCutout, w = flipNormalY
     std::int32_t texCoordSource[2][4]{};
     std::int32_t texValid[2][4]{};
     std::int32_t texIsCube[2][4]{};
@@ -44,16 +44,19 @@ struct alignas(16) MaterialUBO {
     std::int32_t matFlags0[4]{}; // x = mode, y = blendMode, z = alphaTest, w = useVertexColor
     std::int32_t matFlags1[4]{}; // x = useConstantColor, y = combineOp, z = alphaOp, w = invertMask
     std::int32_t matFlags2[4]{}; // x = mod2X, y = mod4X, z = performLightingOnSpecular, w = modulateSpecular2X
-    std::int32_t matFlags3[4]{}; // x = hasDetail, y = hasNormalMap
+    // x = hasDetail, y = hasNormalMap, z = PBR (8 = on, 1/2/4 = ORM channels), w = bareSkinMatte
+    std::int32_t matFlags3[4]{};
+    float pbrParams[4]{}; // x = roughness, y = metallic, z = normalStrength, w = specularScale
 };
-static_assert(sizeof(MaterialUBO) == 752);
+static_assert(sizeof(MaterialUBO) == 768);
 
 struct UberUniforms {
     GLint tex2D[kMaxTexStages]{};
     GLint texCube[kMaxTexStages]{};
     GLint lightmap = -1;
     GLint detail = -1;
-    GLint normalMap = -1; // inactive (-1) until the shader samples it
+    GLint normalMap = -1;
+    GLint pbrOrm = -1;
 };
 
 class ShaderProgram {

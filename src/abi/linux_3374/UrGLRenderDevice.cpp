@@ -113,7 +113,8 @@ void FillStreamBinding(urgl::StreamBinding& sb, FVertexStream* stream, std::uint
 
 class FUrGLRenderInterface final : public FRenderInterface {
 public:
-    explicit FUrGLRenderInterface(urgl::UrGLBackend& backend) : B(backend) {}
+    FUrGLRenderInterface(urgl::UrGLBackend& backend, urgl::SidecarStore& sidecars)
+        : B(backend), Sidecars(sidecars) {}
 
     void SetCurrentViewport(UViewport* viewport) { currentViewport = viewport; }
 
@@ -181,7 +182,7 @@ public:
     void SetMaterial(UMaterial* Material, FString*, UMaterial**, INT* NumPasses) override {
         const float timeSeconds = ViewportTimeSeconds(currentViewport);
         const urgl::MaterialDesc desc = urgl_linux::TranslateMaterial(
-            B, Material, currentViewport, timeSeconds, B.State().lightingOnly);
+            B, Sidecars, Material, currentViewport, timeSeconds, B.State().lightingOnly);
         B.SetMaterial(desc);
         if (NumPasses) *NumPasses = 1;
     }
@@ -331,6 +332,7 @@ public:
 
 private:
     urgl::UrGLBackend& B;
+    urgl::SidecarStore& Sidecars;
     UViewport* currentViewport = nullptr;
     INT dynStride = 0;
     DWORD dynFlags = 0;
@@ -340,7 +342,8 @@ private:
 
 struct DeviceState {
     urgl::UrGLBackend backend{&Log};
-    FUrGLRenderInterface renderInterface{backend};
+    urgl::SidecarStore sidecars{&Log};
+    FUrGLRenderInterface renderInterface{backend, sidecars};
     SDL_GLContextState* context = nullptr;
     SDL_Window* window = nullptr;
     bool glLibLoaded = false;
@@ -482,12 +485,14 @@ void DeviceFlush(UUrGLRenderDevice* self, UViewport*) {
     DeviceState& s = *self->Device;
     if (s.window && s.context) SDL_GL_MakeCurrent(s.window, s.context);
     s.backend.FlushAllResources();
+    s.sidecars.Clear(); // also rescans TexturesPBR/ on next use
 }
 void DeviceFlushResource(UUrGLRenderDevice* self, QWORD cacheId) {
     if (!self || !self->Device) return;
     DeviceState& s = *self->Device;
     if (s.window && s.context) SDL_GL_MakeCurrent(s.window, s.context);
     s.backend.FlushResource(static_cast<std::uint64_t>(cacheId));
+    s.sidecars.Forget(static_cast<std::uint64_t>(cacheId));
 }
 UBOOL DeviceResourceCached(UUrGLRenderDevice* self, QWORD cacheId) {
     if (!self || !self->Device) return 0;

@@ -11,7 +11,8 @@ add_compile_options(-Wall -Wextra -Wno-unused-parameter)
 set(UT2004_SYSTEM_DIR "$ENV{HOME}/Games/ut2004-3374/System" CACHE PATH
     "UT2004 v3374 Linux System directory (read only, used for linking)")
 
-add_library(urgl_core STATIC src/gl/gl_loader.cpp src/gl/gl_shaders.cpp src/gl/gl_backend.cpp)
+add_library(urgl_core STATIC src/gl/gl_loader.cpp src/gl/gl_shaders.cpp src/gl/gl_backend.cpp
+    src/gl/sidecar_pbr.cpp)
 set_target_properties(urgl_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
 file(GLOB URGL_SDL3 "${UT2004_SYSTEM_DIR}/libSDL3.so*")
@@ -38,3 +39,7 @@ enable_testing()
 add_executable(test_abi_layout tests/test_abi_layout.cpp)
 target_link_libraries(test_abi_layout PRIVATE urgl_core)
 add_test(NAME abi_layout COMMAND test_abi_layout)
+
+add_executable(test_sidecar_pbr tests/test_sidecar_pbr.cpp)
+target_link_libraries(test_sidecar_pbr PRIVATE urgl_core)
+add_test(NAME sidecar_pbr COMMAND test_sidecar_pbr)

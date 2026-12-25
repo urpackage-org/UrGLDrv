@@ -5,6 +5,7 @@
 
 #include "../../../include/ue2_abi_3374_linux.h"
 #include "../../gl/gl_backend.h"
+#include "../../gl/sidecar_pbr.h"
 
 namespace urgl_linux {
 
@@ -16,7 +17,8 @@ struct CachedTexRef {
 
 CachedTexRef CacheBaseTexture(urgl::UrGLBackend& backend, FBaseTexture* baseTex);
 
-urgl::MaterialDesc TranslateMaterial(urgl::UrGLBackend& backend, UMaterial* material,
-                                     UViewport* viewport, float timeSeconds, bool lightingOnly);
+urgl::MaterialDesc TranslateMaterial(urgl::UrGLBackend& backend, urgl::SidecarStore& sidecars,
+                                     UMaterial* material, UViewport* viewport, float timeSeconds,
+                                     bool lightingOnly);
 
 } // namespace urgl_linux
