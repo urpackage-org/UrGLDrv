@@ -51,13 +51,14 @@ jobs:
           github_token: ${{ secrets.GITHUB_TOKEN }}
           prompt: |
             Perform a deep-dive bug audit of this pull request before merge or release.
-            Inspect all touched and connected files for:
+            Start by inspecting the PR diff (`gh pr diff`). If the PR only touches documentation or comments with no code/build/workflow logic changes, post a brief clean-pass comment immediately.
+            For code, shader, build, or workflow changes, inspect all touched and directly connected files for:
             1. Crashes, null dereferences, out-of-bounds memory access, and use-after-free.
             2. ABI, struct alignment (std140, MSVC x64/x86 SIMD/movaps, vtable/RTTI slots), calling conventions, and uncaught C++ exceptions across FFI boundaries.
             3. Signed/unsigned integer and 32-bit size_t overflows, NaN/Inf/divide-by-zero, and wrap-around bitmasks.
             4. GPU/OS state leaks, context-loss / MakeCurrent recovery, crash-handler safety, and filesystem/symlink edge cases.
             5. Shader blending/fog/PBR regressions, material translation edge cases, and missing regression tests.
 
-            Report only verified bugs grouped by HIGH, MEDIUM, and LOW with exact file:line citations and concise fixes. Skip praise and filler.
+            Post your findings as a PR comment using `gh pr comment` grouped by HIGH, MEDIUM, and LOW with exact file:line citations and concise fixes (or state 0 HIGH / 0 MEDIUM if clean). Skip praise and filler.
           claude_args: |
-            --max-turns 12
+            --max-turns 30
