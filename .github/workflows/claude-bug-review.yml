@@ -1,0 +1,63 @@
+name: Claude Deep Bug Review
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+  issue_comment:
+    types: [created]
+
+permissions:
+  contents: read
+  pull-requests: write
+  issues: write
+  id-token: write
+
+concurrency:
+  group: claude-bug-review-${{ github.event.pull_request.number || github.event.issue.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  claude-bug-audit:
+    name: Claude Code Deep Bug Audit
+    if: >-
+      github.event_name == 'pull_request' ||
+      (github.event_name == 'issue_comment' && contains(github.event.comment.body, '@claude'))
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check Claude auth secret
+        id: auth
+        env:
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          if [ -n "$CLAUDE_CODE_OAUTH_TOKEN" ] || [ -n "$ANTHROPIC_API_KEY" ]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Skipping Claude review: set CLAUDE_CODE_OAUTH_TOKEN (from 'claude setup-token') or ANTHROPIC_API_KEY in repo Actions secrets."
+          fi
+
+      - name: Run Claude Code Deep Bug Audit
+        if: steps.auth.outputs.configured == 'true'
+        uses: anthropics/claude-code-action@v1
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          prompt: |
+            Perform a deep-dive bug audit of this pull request before merge or release.
+            Inspect all touched and connected files for:
+            1. Crashes, null dereferences, out-of-bounds memory access, and use-after-free.
+            2. ABI, struct alignment (std140, MSVC x64/x86 SIMD/movaps, vtable/RTTI slots), calling conventions, and uncaught C++ exceptions across FFI boundaries.
+            3. Signed/unsigned integer and 32-bit size_t overflows, NaN/Inf/divide-by-zero, and wrap-around bitmasks.
+            4. GPU/OS state leaks, context-loss / MakeCurrent recovery, crash-handler safety, and filesystem/symlink edge cases.
+            5. Shader blending/fog/PBR regressions, material translation edge cases, and missing regression tests.
+
+            Report only verified bugs grouped by HIGH, MEDIUM, and LOW with exact file:line citations and concise fixes. Skip praise and filler.
+          claude_args: |
+            --max-turns 12

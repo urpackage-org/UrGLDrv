@@ -1,0 +1,95 @@
+name: Bug Audit CI
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+    branches: [master, main]
+  workflow_dispatch:
+
+concurrency:
+  group: bug-audit-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  linux-asan-ubsan:
+    name: Linux ASan + UBSan + Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure with ASan & UBSan
+        run: |
+          cmake -S . -B build-san \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -Wall -Wextra -Werror -Wno-unused-parameter" \
+            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
+
+      - name: Build core and unit tests
+        run: cmake --build build-san --parallel
+
+      - name: Run unit tests under ASan + UBSan
+        env:
+          ASAN_OPTIONS: detect_leaks=1:strict_string_checks=1:abort_on_error=1
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+        run: ctest --test-dir build-san --output-on-failure --verbose
+
+  linux-clang-tidy:
+    name: Linux Static Analysis (clang-tidy)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install clang-tidy
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-tidy
+
+      - name: Generate compile_commands.json
+        run: |
+          cmake -S . -B build-tidy \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+
+      - name: Run clang-tidy bug checks
+        run: |
+          clang-tidy -p build-tidy \
+            --checks="-*,bugprone-*,clang-analyzer-*,-bugprone-easily-swappable-parameters,-bugprone-narrowing-conversions,-bugprone-implicit-widening-of-multiplication-result,-bugprone-branch-clone,-bugprone-suspicious-include,-clang-analyzer-deadcode.DeadStores" \
+            --warnings-as-errors="clang-analyzer-core.*,clang-analyzer-cplusplus.*,clang-analyzer-security.*,bugprone-use-after-move,bugprone-dangling-handle,bugprone-infinite-loop,bugprone-misplaced-widening-cast,bugprone-sizeof-expression,bugprone-string-integer-assignment" \
+            src/gl/gl_loader.cpp \
+            src/gl/gl_shaders.cpp \
+            src/gl/gl_backend.cpp \
+            src/gl/sidecar_pbr.cpp \
+            src/gl/urgl_config.cpp \
+            src/abi/linux_3374/material_translate.cpp
+
+  windows-msvc-builds:
+    name: Windows MSVC Builds (x64 & x86)
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            scripts: |
+              call scripts\build_win64.bat || exit /b 1
+              call scripts\build_ut99_win64.bat || exit /b 1
+          - arch: x86
+            scripts: |
+              call scripts\build_win32.bat || exit /b 1
+              call scripts\build_ut99_win32.bat || exit /b 1
+              call scripts\build_ut99_436_win32.bat || exit /b 1
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup MSVC (${{ matrix.arch }})
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: ${{ matrix.arch }}
+
+      - name: Build Windows DLLs (${{ matrix.arch }})
+        shell: cmd
+        run: ${{ matrix.scripts }}
