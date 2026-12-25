@@ -1,0 +1,49 @@
+@echo off
+rem Builds build_win64\UrGLDrv.dll (x64, OldUnreal UT2004 v3374).
+rem Run from an "x64 Native Tools" prompt, i.e. after vcvars64.bat.
+rem No engine .lib files are needed.
+setlocal
+
+if /i not "%VSCMD_ARG_TGT_ARCH%"=="x64" (
+    echo error: run vcvars64.bat first ^(target must be x64^)
+    exit /b 1
+)
+
+pushd "%~dp0.." || exit /b 1
+set "OUT=build_win64"
+if not exist "%OUT%" mkdir "%OUT%"
+del /q "%OUT%\*.obj" 2>nul
+
+set "CFLAGS=/nologo /c /std:c++20 /O2 /EHsc /MT /W3 /D_CRT_SECURE_NO_WARNINGS /DNOMINMAX"
+
+cl %CFLAGS% /Fo"%OUT%\\" src\gl\gl_loader.cpp src\gl\gl_shaders.cpp src\gl\gl_backend.cpp src\gl\sidecar_pbr.cpp
+if errorlevel 1 goto :fail
+
+cl %CFLAGS% /GR- /Fo"%OUT%\\" src\abi\win64_3374\UrGLRenderDevice.cpp src\abi\win32_3369\win32_platform.cpp src\abi\linux_3374\material_translate.cpp
+if errorlevel 1 goto :fail
+
+link /nologo /DLL /MACHINE:X64 /OUT:"%OUT%\UrGLDrv.dll" "%OUT%\*.obj" opengl32.lib gdi32.lib user32.lib
+if errorlevel 1 goto :fail
+
+dumpbin /nologo /exports "%OUT%\UrGLDrv.dll" > "%OUT%\exports.txt"
+if errorlevel 1 goto :fail
+type "%OUT%\exports.txt"
+findstr /r /c:" GPackageUrGLDrv" "%OUT%\exports.txt" >nul
+if errorlevel 1 (
+    echo error: GPackageUrGLDrv is not exported
+    goto :fail
+)
+findstr /r /c:" autoclassUUrGLRenderDevice" "%OUT%\exports.txt" >nul
+if errorlevel 1 (
+    echo error: autoclassUUrGLRenderDevice is not exported
+    goto :fail
+)
+
+echo.
+echo OK: %CD%\%OUT%\UrGLDrv.dll
+popd
+exit /b 0
+
+:fail
+popd
+exit /b 1

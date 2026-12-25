@@ -1,10 +1,12 @@
-// Material & texture translator for UrGLDrv, shared by the v3374 Linux and v3369 Win32
-// adapters. All layout differences live in the ABI headers.
+// Material & texture translator for UrGLDrv, shared by the v3374 Linux, v3374 Win64, and
+// v3369 Win32 adapters. All layout differences live in the ABI headers.
 #pragma once
 
 #include <cstdint>
 
-#if defined(_WIN32)
+#if defined(_WIN64)
+#include "../../../include/ue2_abi_3374_win64.h"
+#elif defined(_WIN32)
 #include "../../../include/ue2_abi_3369_win32.h"
 #else
 #include "../../../include/ue2_abi_3374_linux.h"

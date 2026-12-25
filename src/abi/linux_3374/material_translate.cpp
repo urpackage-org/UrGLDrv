@@ -11,7 +11,7 @@
 #include <utility>
 #include <vector>
 
-#if !defined(_WIN32) // on Win32 these names come from the ABI header
+#if !defined(_WIN32) // on Windows (Win32/Win64) these names come from the ABI header
 extern "C" {
 extern UClass UModifierClass __asm__("_ZN9UModifier18PrivateStaticClassE");
 extern UClass UTexModifierClass __asm__("_ZN12UTexModifier18PrivateStaticClassE");

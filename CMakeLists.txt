@@ -18,14 +18,28 @@ add_library(urgl_core STATIC src/gl/gl_loader.cpp src/gl/gl_shaders.cpp src/gl/g
 set_target_properties(urgl_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
 if(WIN32)
-    # Retail UT2004 v3369 is 32-bit: configure with "-A Win32" or from an x86 tools prompt.
-    if(NOT MSVC OR NOT CMAKE_SIZEOF_VOID_P EQUAL 4)
-        message(FATAL_ERROR "UrGLDrv.dll needs MSVC targeting x86")
+    if(NOT MSVC)
+        message(FATAL_ERROR "UrGLDrv.dll needs MSVC")
     endif()
-    add_library(UrGLDrv SHARED
-        src/abi/win32_3369/UrGLRenderDevice.cpp
-        src/abi/win32_3369/win32_platform.cpp
-        src/abi/linux_3374/material_translate.cpp)
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    string(TOLOWER "${CMAKE_SYSTEM_PROCESSOR}" URGL_WIN_ARCH)
+    if(CMAKE_SIZEOF_VOID_P EQUAL 8 AND NOT URGL_WIN_ARCH MATCHES "arm")
+        # OldUnreal UT2004 v3374 is x86-64: configure with "-A x64" or from an x64 tools prompt.
+        add_library(UrGLDrv SHARED
+            src/abi/win64_3374/UrGLRenderDevice.cpp
+            src/abi/win32_3369/win32_platform.cpp
+            src/abi/linux_3374/material_translate.cpp)
+    elseif(CMAKE_SIZEOF_VOID_P EQUAL 4 AND NOT URGL_WIN_ARCH MATCHES "arm")
+        # Retail UT2004 v3369 is x86: configure with "-A Win32" or from an x86 tools prompt.
+        add_library(UrGLDrv SHARED
+            src/abi/win32_3369/UrGLRenderDevice.cpp
+            src/abi/win32_3369/win32_platform.cpp
+            src/abi/linux_3374/material_translate.cpp)
+    else()
+        message(FATAL_ERROR "Unsupported Windows target (${CMAKE_SYSTEM_PROCESSOR}, ptr=${CMAKE_SIZEOF_VOID_P})")
+    endif()
+    set_target_properties(urgl_core UrGLDrv PROPERTIES
+        MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
     set_target_properties(UrGLDrv PROPERTIES PREFIX "")
     target_compile_options(UrGLDrv PRIVATE /GR-)
     target_link_libraries(UrGLDrv PRIVATE urgl_core opengl32 gdi32 user32)

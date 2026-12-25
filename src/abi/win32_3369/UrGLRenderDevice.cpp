@@ -434,10 +434,10 @@ void __fastcall DeviceDestroy(UUrGLRenderDevice* self, void*) {
     if (gBaseDestroy) gBaseDestroy(self);
 }
 
-void __fastcall DeviceFlush(UUrGLRenderDevice* self, void*, UViewport* viewport) {
+void __fastcall DeviceFlush(UUrGLRenderDevice* self, void*, UViewport*) {
     if (!self || !self->Device) return;
     DeviceState& s = *self->Device;
-    if (BindContext(s, viewport)) s.backend.FlushAllResources();
+    if (s.gl.MakeCurrent()) s.backend.FlushAllResources();
     s.sidecars.Clear(); // also rescans TexturesPBR/ on next use
     urgl_linux::ClearTextureAnalysis();
 }
