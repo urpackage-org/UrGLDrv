@@ -1,46 +1,42 @@
-# UrGLDrv Architecture & Verified Linux v3374 ABI
+# UrGLDrv Architecture & Verified ABIs
 
-## Layered Design (3374 Linux + 3374 Win64 + 3369 Win32)
+## Layered Design (UT2004 + UT99 across Linux & Windows)
 
 ```
 src/
-├── gl/          # 100% platform/version-independent C++20 + OpenGL 4.5 Core
-│   ├── gl_loader.{h,cpp}      # Minimal GL 4.5 proc loader (SDL_GL_GetProcAddress / wglGetProcAddress)
-│   ├── gl_backend.{h,cpp}     # Context, FBO/MSAA, ReadPixels, shaders, draw pipeline
-│   ├── material_graph.{h,cpp} # Stock UE2.5 combiners + Sidecar PBR + DetailScale=1.0 normal maps
-│   └── sidecar_pbr.{h,cpp}    # TexturesPBR/<TexName>_{N,R,M,E,A}.(dds|tga|png) + UrGLDrv_Materials.ini
+├── gl/          # 100% platform/version-independent C++20 + OpenGL 4.3+ Core
+│   ├── gl_loader.{h,cpp}      # Minimal GL 4.3+ proc loader (SDL_GL_GetProcAddress / wglGetProcAddress)
+│   ├── gl_types.h             # Shared draw/material/light/vertex descriptors
+│   ├── gl_shaders.{h,cpp}     # GLSL 430 Core shaders (scene uber-shader + bloom/gamma post-process)
+│   ├── gl_backend.{h,cpp}     # FBO/MSAA, Bloom, ReadPixels, UBOs, ring buffers, draw pipeline
+│   ├── sidecar_pbr.{h,cpp}    # TexturesPBR/<Pkg>/<Tex>_{N,R,S,M,A,E}.(dds|tga) + UrGLDrv_Materials.ini
+│   └── urgl_config.{h,cpp}    # INI + URGL_* environment override parser
 └── abi/
-    ├── linux_3374/            # OldUnreal v3374 Linux x86_64 (Itanium ABI + SDL3)
-    ├── win64_3374/            # OldUnreal v3374 Windows x86_64 (MSVC ABI + WGL) [Milestone 2]
-    └── win32_3369/            # Retail v3369 Windows x86 (MSVC ABI + WGL) [Milestone 3]
+    ├── linux_3374/            # UT2004 OldUnreal v3374 Linux x86_64 (Itanium ABI + SDL3 + material_translate)
+    ├── win64_3374/            # UT2004 OldUnreal v3374 Windows x86_64 (MSVC ABI + WGL)
+    ├── win32_3369/            # UT2004 Retail/Steam v3369 Windows x86 (MSVC ABI + WGL + shared win32_platform)
+    ├── ut99_469_linux/        # UT99 OldUnreal v469f Linux x86_64 (Itanium ABI + SDL3)
+    └── ut99_469_win/          # UT99 OldUnreal v469f Win64/Win32 + Classic Retail v436 Win32 (/DURGL_UT99_436)
 ```
 
-## Verified Linux x86_64 OldUnreal v3374 ABI (Extracted from `Engine.so` & `AntiDrv.so`)
+All seven targets share the exact same `urgl_core` OpenGL 4.3+ Core backend and `TexturesPBR/` sidecar PBR pipeline.
+
+---
+
+## Verified UT2004 Linux x86_64 OldUnreal v3374 ABI (`include/ue2_abi_3374_linux.h`)
 
 ### Object & Class Layout
 - `sizeof(UObject)` = `0x50` (80 bytes)
-- `FExec` secondary base inside `USubsystem`/`URenderDevice` starts at offset `+0x50` (8 bytes vptr)
-- `sizeof(URenderDevice)` = `0xe8` (232 bytes; first derived member of `UAntiRenderDevice` starts at `+0xe8`)
-- Exported symbols required by `Core.so` package loader (`RenderDevice=UrGLDrv.UrGLRenderDevice`):
-  - `extern "C"` / C++ symbol `GPackageUrGLDrv` (const `wchar_t*` = `L"UrGLDrv"`)
+- `FExec` secondary base inside `USubsystem`/`URenderDevice` starts at offset `+0x50` (8-byte vptr)
+- `sizeof(URenderDevice)` = `0xe8` (232 bytes)
+- Exported symbols required by `Core.so` (`RenderDevice=UrGLDrv.UrGLRenderDevice`):
+  - `GPackageUrGLDrv` (`const wchar_t*` = `L"UrGLDrv"`)
   - `UUrGLRenderDevice::PrivateStaticClass` (`UClass`)
-  - `autoclassUUrGLRenderDevice` (`UClass*`, initialized to `&UUrGLRenderDevice::PrivateStaticClass`)
-  - `UUrGLRenderDevice::InternalConstructor(void* X)` -> placement `new(X) UUrGLRenderDevice()`
+  - `autoclassUUrGLRenderDevice` (`UClass*`)
+  - `UUrGLRenderDevice::InternalConstructor(void* X)`
   - `UUrGLRenderDevice::StaticConstructor()`
-- `UClass::UClass` registration signature in `Core.so`:
-  ```cpp
-  UClass(ENativeConstructor, DWORD InSize, DWORD InClassFlags, UClass* InBaseClass, UClass* InWithinClass,
-         FGuid InGuid, const TCHAR* InNameStr, const TCHAR* InPackageName, const TCHAR* InClassConfigName,
-         DWORD InFlags, void(*InClassConstructor)(void*), void(UObject::*InClassStaticConstructor)());
-  ```
-  - Verified values from `AntiDrv.so`:
-    - `InClassFlags = 0x4` (`CLASS_Config`)
-    - `InFlags = 0x04084004` (`RF_Public | RF_Standalone | RF_Transient | RF_Native | RF_Marked`)
-    - `InBaseClass = &URenderDevice::PrivateStaticClass`
-    - `InWithinClass = &UObject::PrivateStaticClass`
-    - `InNameStr = L"UrGLRenderDevice"`
-    - `InPackageName = GPackageUrGLDrv` (`L"UrGLDrv"`)
-    - `InClassConfigName = L"UrGLDrv"`
+- The `URenderDevice` vtable is cloned from `Engine.so` (`_ZTV13URenderDevice`) at runtime and slots 29..43 plus the `FExec` thunk are replaced after checking symbol size, slot count, and `FExec` offset.
+- `UViewport` vtable slot at `+0x140` returns `SDL_Window*` (SDL3).
 
 ### `URenderDevice` Vtable Layout (Slots 0..43 + `FExec` at `+0x50`)
 - `[0..28]`: `UObject` (slots 2..27) + `USubsystem::Tick(float)` (slot 28)
@@ -59,63 +55,35 @@ src/
 - `[41] +0x148`: `void ReadPixels(UViewport* Viewport, FColor* Pixels, UBOOL Flipped)`
 - `[42] +0x150`: `void SetEmulationMode(EHardwareEmulationMode Mode)`
 - `[43] +0x158`: `FRenderCaps* GetRenderCaps()`
-- Secondary vtable (`FExec` at `+0x50`): `Exec(const TCHAR*, FOutputDevice&)`
 
 ### `FRenderInterface` Vtable Layout (Slots 2..34)
-- `[ 2] +0x010`: `void PushState()`
-- `[ 3] +0x018`: `void PopState()`
-- `[ 4] +0x020`: `UBOOL SetRenderTarget(FRenderTarget* RenderTarget)`
-- `[ 5] +0x028`: `void SetViewport(INT X, INT Y, INT Width, INT Height)`
-- `[ 6] +0x030`: `void Clear(UBOOL UseColor, FColor Color, UBOOL UseDepth, FLOAT Depth, UBOOL UseStencil, DWORD Stencil)`
-- `[ 7] +0x038`: `void PushHit(const BYTE* Data, INT Count)`
-- `[ 8] +0x040`: `void PopHit(INT Count, UBOOL Force)`
-- `[ 9] +0x048`: `void SetCullMode(ECullMode CullMode)`
-- `[10] +0x050`: `void SetAmbientLight(FColor Color)`
-- `[11] +0x058`: `void EnableLighting(UBOOL UseDynamic, UBOOL UseStatic, UBOOL Modulate2X, FBaseTexture* LightmapTexture, UBOOL LightingOnly, FSphere LitSphere)`
-- `[12] +0x060`: `void SetLight(INT LightIndex, FDynamicLight* Light, FLOAT Scale)`
-- `[13] +0x068`: `void SetNPatchTesselation(FLOAT Tesselation)`
-- `[14] +0x070`: `void SetDistanceFog(UBOOL Enable, FLOAT FogStart, FLOAT FogEnd, FColor Color)`
-- `[15] +0x078`: `void SetGlobalColor(FColor Color)`
-- `[16] +0x080`: `void SetTransform(ETransformType Type, const FMatrix& Matrix)`
-- `[17] +0x088`: `void SetMaterial(UMaterial* Material, FString* ErrorString, UMaterial** ErrorMaterial, INT* NumPasses)`
-- `[18] +0x090`: `void SetStencilOp(ECompareFunction Test, DWORD Ref, DWORD Mask, EStencilOp FailOp, EStencilOp ZFailOp, EStencilOp PassOp, DWORD WriteMask)`
-- `[19] +0x098`: `void SetPrecacheMode(EPrecacheMode PrecacheMode)`
-- `[20] +0x0a0`: `void SetZBias(INT ZBias)`
-- `[21] +0x0a8`: `INT SetVertexStreams(EVertexShader Shader, FVertexStream** Streams, INT NumStreams)`
-- `[22] +0x0b0`: `INT SetDynamicStream(EVertexShader Shader, FVertexStream* Stream)`
-- `[23] +0x0b8`: `INT SetIndexBuffer(FIndexBuffer* IndexBuffer, INT BaseIndex)`
-- `[24] +0x0c0`: `INT SetDynamicIndexBuffer(FIndexBuffer* IndexBuffer, INT BaseIndex)`
-- `[25] +0x0c8`: `void DrawPrimitive(EPrimitiveType PrimitiveType, INT FirstIndex, INT NumPrimitives, INT MinIndex, INT MaxIndex)`
-- `[26] +0x0d0`: `void PixoSetHint(DWORD)`
-- `[27] +0x0d8`: `void PixoResetHint(DWORD)`
-- `[28] +0x0e0`: `FRenderTarget* PixoCreateTexture(FRenderTarget*, UBOOL)`
-- `[29] +0x0e8`: `INT LockDynBuffer(BYTE** pOutBuffer, INT numVerts, INT componentSize, DWORD componentFlags)`
-- `[30] +0x0f0`: `INT UnlockDynBuffer()`
-- `[31] +0x0f8`: `void DrawDynQuads(INT NumPrimitives)`
-- `[32] +0x100`: `void DrawQuads(INT FirstVertex, INT NumPrimitives)`
-- `[33] +0x108`: `UBOOL IsLightmapping() const`
-- `[34] +0x110`: `void ResolveRenderTarget(FRenderTarget* RenderTarget)`
+- `[ 2.. 8]`: `PushState`, `PopState`, `SetRenderTarget`, `SetViewport`, `Clear`, `PushHit`, `PopHit`
+- `[ 9..18]`: `SetCullMode`, `SetAmbientLight`, `EnableLighting`, `SetLight`, `SetNPatchTesselation`, `SetDistanceFog`, `SetGlobalColor`, `SetTransform`, `SetMaterial`, `SetStencilOp`
+- `[19..25]`: `SetPrecacheMode`, `SetZBias`, `SetVertexStreams`, `SetDynamicStream`, `SetIndexBuffer`, `SetDynamicIndexBuffer`, `DrawPrimitive`
+- `[26..34]`: `PixoSetHint`, `PixoResetHint`, `PixoCreateTexture`, `LockDynBuffer`, `UnlockDynBuffer`, `DrawDynQuads`, `DrawQuads`, `IsLightmapping`, `ResolveRenderTarget`
 
-### M1.1 implementation notes
-- The `URenderDevice` vtable is cloned from `Engine.so` (`_ZTV13URenderDevice`) at runtime and slots 29..43 plus the `FExec` thunk are replaced. Size, slot numbering and `FExec` offset are checked first; a mismatch aborts with a message.
-- **Not yet verified against the binaries or a live game:**
-  - `GetRenderCaps()` contents (placeholder `{1,0,0,0}`; compare with `AntiDrv.so`).
-  - `UAntiRenderDevice::Init()` base fields at `+0x78..0x88` (currently left untouched).
-  - `ReadPixels` meaning of `Flipped`.
-  - `LockDynBuffer` return value and `componentSize` meaning.
-  - `FColor` by-value passing; `GPackageUrGLDrv` as array rather than pointer.
+---
 
-## Windows x86 Retail v3369 (`win32_3369`)
+## Verified UT2004 Windows ABIs (`win64_3374` & `win32_3369`)
 
-Layouts and slot numbers are in `include/ue2_abi_3369_win32.h`. Not yet compiled or run.
+- Layouts and slot numbers are locked down in `include/ue2_abi_3374_win64.h`, `include/ue2_abi_3369_win32.h`, and tested in `tests/test_win_abi_layout.cpp`.
+- `Core.dll` and `Engine.dll` exports are resolved at runtime with `GetProcAddress` — zero engine `.lib` files required.
+- Static CRT (`/MT`) and reproducible linker output (`/Brepro`) require no Visual C++ Redistributable.
+- `win32_3369` (Retail / Steam v3369): `FExec::Exec` receives `this = device + 0x2c`; `FRenderInterface` has 31 slots; `FTexture` has 18 slots; `EnableLighting` takes `FSphere` by value; display mode switching and rollback are handled in `win32_platform.cpp`.
 
-- `Core.dll` / `Engine.dll` exports are resolved with `GetProcAddress`; no `.lib` files. The class is registered from `DllMain`.
-- `FExec::Exec` receives `this = device + 0x2c`.
-- `FRenderInterface` has 31 slots; `FTexture` has 18 (no `IsValidMip`).
-- `ResizeViewport` flags are `(Fullscreen ? 0x01 : 0) | 0x80`, read from `OpenGLDrv.dll` bytes.
-- `EnableLighting` takes `FSphere` by value (assumed from `ret 0x24` in `OpenGLDrv.dll`; confirm in a disassembler).
-- The driver switches the display mode itself for fullscreen.
+---
 
-### `UViewport` Window Handle (Linux)
-- `UViewport` vtable slot at `+0x140` returns `void*` (`SDL_Window*` on Linux SDL3).
-- `Present(Viewport)` calls `SDL_GL_SwapWindow((SDL_Window*)Viewport->GetWindow())`.
+## Verified UT99 ABIs (`ut99_469_linux` & `ut99_469_win`)
+
+- **OldUnreal v469f Linux x64 (`include/ue1_abi_469_linux.h`):** Clean-room UE1 `URenderDeviceOldUnreal469` adapter over SDL3 and `urgl_core`. Supports `NearClip` WarpZone portals and mirrors via `GL_CLIP_DISTANCE0`, `PF_Highlighted` premultiplied blending, `PF_NoSmooth` nearest-neighbor sampling, `UpdateTextureRect`, F9 `ReadPixels`, and baked-light `TexturesPBR/` normal/ORM PBR shading.
+- **OldUnreal v469f Windows x64/x86 (`include/ue1_abi_469_win.h`):** Unified MSVC adapter reusing `win32_platform.{h,cpp}` and runtime `GetProcAddress` resolution. Handles MSVC x64 8-byte-aligned hidden-pointer by-value 16-byte struct parameters (`FPlaneParam`/`FVectorParam`, `alignof == 4`).
+- **Classic Retail v436 Windows x86 (`/DURGL_UT99_436`):** Exports inline UTF-16LE `GPackage[]`, inherits `URenderDevice` (`0xbc`/`0xc0`, 53-slot vtable), reads `kViewportColorBytesOffset = 0x78`, and disables `PF_AlphaTexture` so retail `PF_CloudWavy` skies stay opaque.
+
+---
+
+## Verification & Automated Testing
+
+- **Unit & ABI tests (`ctest`, 7/7 on Linux + 5/6 on Windows MSVC x64/x86):** `abi_layout`, `ut99_abi_layout`, `sidecar_pbr`, `config`, `material_translate`, `parser_fuzz`, `gl_backend_headless`, and `test_win_abi_layout`.
+- **Shader compliance:** `scripts/validate_shaders.py` validates all 6 embedded GLSL 430 Core shaders and all 4 linked programs with Khronos `glslangValidator`.
+- **Static & dynamic analysis:** GitHub Actions CI runs ASan + UBSan + LSan, Mesa `llvmpipe` headless OpenGL + UBSan, parallel `clang-tidy`, CodeQL, and Windows MSVC x64/x86 builds + tests on every push.
+- **Live offscreen smoke suite:** `scripts/smoke_test_linux.sh` tests UT2004 (`DM-Rankin`, `ONS-Torlan`) and UT99 (`DM-Deck16][`, `CTF-Coret`, `DM-Fractal`) inside `bwrap` read-only sandboxes under `gamescope --backend headless` with `MSAA=4`, `Bloom=1`, and `URGL_GL_DEBUG=1`.

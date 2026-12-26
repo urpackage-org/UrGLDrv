@@ -1,27 +1,56 @@
 # UrGLDrv
 
+[![Release v0.2.0](https://img.shields.io/badge/release-v0.2.0-FFB61C?style=flat-square&labelColor=111111)](https://github.com/urpackage-org/UrGLDrv/releases/tag/v0.2.0)
+[![Bug Audit CI](https://github.com/urpackage-org/UrGLDrv/actions/workflows/bug-audit-ci.yml/badge.svg)](https://github.com/urpackage-org/UrGLDrv/actions/workflows/bug-audit-ci.yml)
+![OpenGL 4.3+ Core](https://img.shields.io/badge/OpenGL-4.3%2B%20Core-26D9B8?style=flat-square&labelColor=111111)
+![Games: UT2004 & UT99](https://img.shields.io/badge/games-UT2004%20%26%20UT99-3A7BD5?style=flat-square&labelColor=111111)
+[![License: MPL-2.0](https://img.shields.io/badge/license-MPL--2.0-7C8594?style=flat-square&labelColor=111111)](LICENSE)
+
 An open-source **OpenGL 4.3+ Core** render device (`UrGLDrv.UrGLRenderDevice`) for **Unreal Tournament 2004** and **Unreal Tournament (1999)**.
 
-UrGLDrv is a drop-in replacement for stock `OpenGLDrv`. It targets full visual parity with stock maps and mods while adding optional modern rendering features—tangent-space normal mapping, Cook-Torrance PBR specular, sidecar `TexturesPBR/` loading, MSAA, shader-based Brightness/Contrast/Gamma, and optional bloom—without modifying `.utx` or `.u` packages so online checksums stay intact.
+UrGLDrv is a drop-in replacement for stock `OpenGLDrv`. It targets visual parity with stock maps and mods while adding optional modern rendering features (tangent-space normal mapping, Cook-Torrance PBR specular, sidecar `TexturesPBR/` loading, MSAA, shader-based Brightness/Contrast/Gamma, and optional bloom) without modifying `.utx` or `.u` packages, so online checksums stay intact.
 
 > **Status (v0.2.0):**
 > - **UT2004:** Live-verified with 0 GL errors on Linux x86_64 (OldUnreal v3374), Windows x86_64 (OldUnreal v3374), and Windows x86 (Retail / Steam v3369).
-> - **UT99:** Live-verified with 0 GL errors on OldUnreal v469f (Linux x86_64, Windows x86_64, Windows x86) and Classic Retail v436 (Windows x86) — including UWindow menus, WarpZone portals, mirrors, F9 screenshots, and `TexturesPBR/` baked-light PBR.
-> - **GPU support:** Requires OpenGL 4.3+ Core (AMD GCN+, NVIDIA GTX 400+, Intel Haswell HD 4200+ / Iris Xe / Arc). Uses pure standard OpenGL with zero vendor-specific extensions and strict Khronos `glslangValidator`-verified GLSL 4.30 Core shaders. Live-tested on AMD GPUs (Linux & Windows) and Mesa `llvmpipe`; NVIDIA and Intel feedback is welcome!
+> - **UT99:** Live-verified with 0 GL errors on OldUnreal v469f (Linux x86_64, Windows x86_64, Windows x86) and Classic Retail v436 (Windows x86), including UWindow menus, WarpZone portals, mirrors, F9 screenshots, and `TexturesPBR/` baked-light PBR.
+> - **GPU support:** Requires OpenGL 4.3+ Core (AMD GCN+, NVIDIA GTX 400+, Intel Haswell HD 4200+ / Iris Xe / Arc). Uses standard OpenGL with zero vendor-specific extensions and Khronos `glslangValidator`-verified GLSL 4.30 Core shaders. Live-tested on AMD GPUs (Linux and Windows) and Mesa `llvmpipe`; NVIDIA and Intel feedback is welcome.
 
 ---
 
 ## Screenshots
 
-Captured live on Linux x86_64 (OldUnreal UT2004 v3374, AMD Radeon RX 9070 XT, Mesa 26.3.3, `URGL_GL_DEBUG=1`, 0 GL errors).
+All shots below were captured live on Linux x86_64 (`AMD Radeon RX 9070 XT`, `URGL_GL_DEBUG=1`, 0 GL errors) using drop-in `TexturesPBR/` sidecar packs with 4× MSAA and bloom. Stock `.utx` and `.u` files were left untouched.
 
-| DM-Rankin (4× MSAA + Bloom + Color Correction) | ONS-Torlan (~998 FPS) |
+### UT99 Stock vs UrGLDrv (`CityIntro`)
+
+![UT99 CityIntro Stock vs UrGLDrv v0.2.0](docs/screenshots/ut99-cityintro-stock-vs-pbr.jpg)
+*Unreal Tournament (1999) `CityIntro`: stock renderer on the left vs UrGLDrv v0.2.0 with 4× MSAA, bloom, and `TexturesPBR/` sidecar maps on the right.*
+
+### Unreal Tournament 2004: Maps and Characters (1600×900)
+
+![DM-Rankin in UrGLDrv](docs/screenshots/dm-rankin-msaa-bloom.jpg)
+*`DM-Rankin` with drop-in `TexturesPBR/` sidecars, 4× MSAA, and half-res Gaussian bloom.*
+
+| ONS-Torlan (`TexturesPBR/` + 4× MSAA + Bloom) | DM-Deck17 (`TexturesPBR/` + 4× MSAA + Bloom) |
 | :---: | :---: |
-| ![DM-Rankin](docs/screenshots/dm-rankin-msaa-bloom.jpg) | ![ONS-Torlan](docs/screenshots/ons-torlan.jpg) |
+| ![ONS-Torlan](docs/screenshots/ons-torlan.jpg) | ![DM-Deck17](docs/screenshots/dm-deck17-pbr.jpg) |
 
-| Selket Character — Front (`TexturesPBR/` + Nested Combiner) | Selket Character — Back (`TexturesPBR/` + `BareSkinMatte=1`) |
+| Selket: Front (`TexturesPBR/` + Nested Combiner) | Selket: Back (`TexturesPBR/` + `BareSkinMatte=1`) |
 | :---: | :---: |
 | ![Selket Front](docs/screenshots/selket-pbr-front.jpg) | ![Selket Back](docs/screenshots/selket-pbr-back.jpg) |
+
+### Unreal Tournament (1999): Maps and Characters (1600×900)
+
+![Xan Kriegor in CityIntro Liandri Arena](docs/screenshots/ut99-xan-pbr.jpg)
+*Xan Kriegor (`BossSkins`) in the `CityIntro` Liandri Arena with `TexturesPBR/` metallic armor shading, 4× MSAA, and bloom.*
+
+| DM-Deck16][ (`TexturesPBR/` + 4× MSAA + Bloom) | CTF-Face: Facing Worlds (`TexturesPBR/` + 4× MSAA + Bloom) |
+| :---: | :---: |
+| ![UT99 DM-Deck16 in UrGLDrv](docs/screenshots/ut99-dm-deck16-pbr.jpg) | ![UT99 CTF-Face in UrGLDrv](docs/screenshots/ut99-ctf-face-pbr.jpg) |
+
+| DM-Gothic (`TexturesPBR/` + 4× MSAA + Bloom) | DM-HyperBlast (`TexturesPBR/` + 4× MSAA + Bloom) |
+| :---: | :---: |
+| ![DM-Gothic](docs/screenshots/ut99-dm-gothic-pbr.jpg) | ![DM-HyperBlast](docs/screenshots/ut99-dm-hyperblast-pbr.jpg) |
 
 ---
 
