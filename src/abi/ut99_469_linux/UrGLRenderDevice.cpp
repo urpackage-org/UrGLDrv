@@ -711,7 +711,7 @@ void SyncViewportBrightness(UViewport* viewport, urgl::UrGLBackend& backend) {
 void SetSdlGlAttributes() {
     SDL_GL_ResetAttributes();
     SDL_GL_SetAttribute(kSdlMajorVersion, 4);
-    SDL_GL_SetAttribute(kSdlMinorVersion, 5);
+    SDL_GL_SetAttribute(kSdlMinorVersion, 3);
     SDL_GL_SetAttribute(kSdlProfileMask, kSdlProfileCore);
     if (urgl::EnvFlagSet("URGL_GL_DEBUG")) {
         SDL_GL_SetAttribute(kSdlContextFlags, kSdlContextDebugFlag);
@@ -932,7 +932,7 @@ UBOOL DeviceInit(UUrGLRenderDevice* self, UViewport* inViewport, INT newX, INT n
         self->Viewport = inViewport;
         ApplyDeviceCaps(self);
         StateOf(self);
-        Log("UrGLDrv: Init (UT99 v469f, OpenGL 4.5 Core)");
+        Log("UrGLDrv: Init (UT99 v469f, OpenGL 4.3+ Core)");
         return DeviceSetRes(self, newX, newY, newColorBytes, fullscreen);
     } catch (...) {
         return 0;

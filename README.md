@@ -1,12 +1,13 @@
 # UrGLDrv
 
-An open-source **OpenGL 4.5 Core** render device (`UrGLDrv.UrGLRenderDevice`) for **Unreal Tournament 2004** and **Unreal Tournament (1999)**.
+An open-source **OpenGL 4.3+ Core** render device (`UrGLDrv.UrGLRenderDevice`) for **Unreal Tournament 2004** and **Unreal Tournament (1999)**.
 
 UrGLDrv is a drop-in replacement for stock `OpenGLDrv`. It targets full visual parity with stock maps and mods while adding optional modern rendering features—tangent-space normal mapping, Cook-Torrance PBR specular, sidecar `TexturesPBR/` loading, MSAA, shader-based Brightness/Contrast/Gamma, and optional bloom—without modifying `.utx` or `.u` packages so online checksums stay intact.
 
-> **Status:**
-> - **UT2004 (v0.1.1):** Live-verified with 0 GL errors on Linux x86_64 (OldUnreal v3374), Windows x86_64 (OldUnreal v3374), and Windows x86 (Retail v3369).
+> **Status (v0.2.0):**
+> - **UT2004:** Live-verified with 0 GL errors on Linux x86_64 (OldUnreal v3374), Windows x86_64 (OldUnreal v3374), and Windows x86 (Retail / Steam v3369).
 > - **UT99:** Live-verified with 0 GL errors on OldUnreal v469f (Linux x86_64, Windows x86_64, Windows x86) and Classic Retail v436 (Windows x86) — including UWindow menus, WarpZone portals, mirrors, F9 screenshots, and `TexturesPBR/` baked-light PBR.
+> - **GPU support:** Requires OpenGL 4.3+ Core (AMD GCN+, NVIDIA GTX 400+, Intel Haswell HD 4200+ / Iris Xe / Arc). Uses pure standard OpenGL with zero vendor-specific extensions and strict Khronos `glslangValidator`-verified GLSL 4.30 Core shaders. Live-tested on AMD GPUs (Linux & Windows) and Mesa `llvmpipe`; NVIDIA and Intel feedback is welcome!
 
 ---
 
@@ -29,7 +30,7 @@ Captured live on Linux x86_64 (OldUnreal UT2004 v3374, AMD Radeon RX 9070 XT, Me
 ### Stock UT2004 Parity
 - Full material translation: `UShader`, `UCombiner` (including nested combiner trees), `UFinalBlend`, `UTexModifier` (panners, rotators, oscillated/projected coords, envmaps), `UColorModifier`, `UOpacityModifier`, `UTexture`, `UCubemap`, `UTerrainMaterial`, `UParticleMaterial`, and `UProjectorMaterial`.
 - Distance-faded `Detail` textures (`UTexture::Detail` and `UShader::Detail`), distance fog, lightmaps, dynamic lights, stencil shadows/portals, and FBO-backed `ReadPixels` screenshots.
-- Built on OpenGL 4.5 Core with 3 `std140` uniform buffers, dirty-flagged state shadowing, double-buffered dynamic ring buffers, and 8× anisotropic filtering with `-0.5` LOD bias.
+- Built on OpenGL 4.3+ Core with 3 `std140` uniform buffers, dirty-flagged state shadowing, double-buffered dynamic ring buffers, and 8× anisotropic filtering with `-0.5` LOD bias.
 
 ### Modern Rendering & Sidecar PBR
 - **Zero-cost fast path:** Stock maps with neutral color settings (`0.5 / 0.5 / 1.0`) and no sidecars skip the offscreen FBO and PBR shader branches completely.
@@ -129,7 +130,9 @@ RenderDevice=UrGLDrv.UrGLRenderDevice
 
 4. **Launch UT2004** — that's it! To switch back anytime, just change `RenderDevice=` back to `D3DDrv.D3DRenderDevice` or `OpenGLDrv.OpenGLRenderDevice`.
 
-> **Multiplayer & menu note:** UT2004's in-game Video menu uses a hardcoded renderer list in `GUI2K4.u`, so editing `RenderDevice=` in `UT2004.ini` is the reliable way to enable UrGLDrv. Because UrGLDrv modifies zero `.u` packages, it works on standard and OldUnreal v3374 multiplayer servers out of the box (legacy 2004 AntiTCC servers that enforce a hardcoded renderer whitelist may still require a stock renderer).
+> **Multiplayer, menu & hybrid laptop notes:**
+> - UT2004's in-game Video menu uses a hardcoded renderer list in `GUI2K4.u`, so editing `RenderDevice=` in `UT2004.ini` is the reliable way to enable UrGLDrv. Because UrGLDrv modifies zero `.u` packages, it works on standard and OldUnreal v3374 multiplayer servers out of the box (legacy 2004 AntiTCC servers that enforce a hardcoded renderer whitelist may still require a stock renderer).
+> - **Windows laptops (Intel + NVIDIA / AMD hybrid graphics):** Windows often runs classic `UT2004.exe` / `UnrealTournament.exe` on the integrated GPU by default. For maximum performance, add the game `.exe` under **Settings -> System -> Display -> Graphics** and pick **High Performance**.
 
 ### Optional Settings (`UrGLDrv.ini` or `UT2004.ini`)
 
@@ -197,9 +200,9 @@ FlipNormalY=0
 
 ## Architecture & Roadmap
 
-UrGLDrv splits its OpenGL 4.5 Core backend (`src/gl/`) from thin platform/version ABI adapters (`src/abi/`). See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for verified ABI offsets and vtable layouts.
+UrGLDrv splits its OpenGL 4.3+ Core backend (`src/gl/`) from thin platform/version ABI adapters (`src/abi/`). See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for verified ABI offsets and vtable layouts.
 
-- [x] **Milestone 1 — UT2004 Linux x86_64 (OldUnreal v3374):** Core GL 4.5 pipeline, stock parity, post-processing, sidecar PBR, normal mapping, nested combiners, and live GPU benchmarks.
+- [x] **Milestone 1 — UT2004 Linux x86_64 (OldUnreal v3374):** Core GL 4.3+ pipeline, stock parity, post-processing, sidecar PBR, normal mapping, nested combiners, and live GPU benchmarks.
 - [x] **Milestone 2 — UT2004 Windows x86_64 (OldUnreal v3374):** Thin Win64 ABI + WGL adapter over the shared `src/gl/` core, live-verified on AMD Radeon with 0 GL errors.
 - [x] **Milestone 3 — UT2004 Windows x86 (Retail v3369):** Thin Win32 ABI + WGL adapter for classic retail UT2004 installs, live-verified on AMD Radeon with 0 GL errors.
 - [x] **Milestone 4 — UT99 Linux x86_64 (OldUnreal v469f):** Clean-room UE1 v469f Linux x64 adapter with portals/mirrors (`NearClip`), `PF_Highlighted`, `UpdateTextureRect`, F9 `ReadPixels`, and baked-light `TexturesPBR/` shading, live-verified with 0 GL errors.

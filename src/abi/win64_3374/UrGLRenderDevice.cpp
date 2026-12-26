@@ -430,7 +430,7 @@ void CleanupDevice(UUrGLRenderDevice* self) {
 // --- URenderDevice slots ----------------------------------------------------
 UBOOL DeviceInit(UUrGLRenderDevice* self) {
     StateOf(self);
-    Log("UrGLDrv: Init (v3374 Win64: OpenGL 4.5 Core draw pipeline)");
+    Log("UrGLDrv: Init (v3374 Win64: OpenGL 4.3+ Core draw pipeline)");
     return 1;
 }
 

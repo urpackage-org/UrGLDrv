@@ -275,12 +275,12 @@ bool WglContext::Create(void* hwnd, LogFn log) {
         return false;
     }
     const int attribs[] = {
-        kMajorVersion, 4, kMinorVersion, 5, kProfileMask, kCoreProfileBit,
+        kMajorVersion, 4, kMinorVersion, 3, kProfileMask, kCoreProfileBit,
         kContextFlags, urgl::EnvFlagSet("URGL_GL_DEBUG") ? kContextDebugBit : 0, 0,
     };
     context_ = gWgl.createContext(dc, nullptr, attribs);
     if (!context_ || !wglMakeCurrent(dc, static_cast<HGLRC>(context_))) {
-        emitLog("UrGLDrv: cannot create an OpenGL 4.5 Core context");
+        emitLog("UrGLDrv: cannot create an OpenGL 4.3 Core context");
         Destroy();
         return false;
     }

@@ -522,8 +522,8 @@ bool UrGLBackend::Init(GetProcFn getProc) {
     GLint major = 0, minor = 0;
     gl_.GetIntegerv(GL_MAJOR_VERSION, &major);
     gl_.GetIntegerv(GL_MINOR_VERSION, &minor);
-    if (major < 4 || (major == 4 && minor < 5)) {
-        Log("UrGLDrv: OpenGL 4.5 required, got %d.%d", major, minor);
+    if (major < 4 || (major == 4 && minor < 3)) {
+        Log("UrGLDrv: OpenGL 4.3 required, got %d.%d", major, minor);
         return false;
     }
 
@@ -578,8 +578,9 @@ GLuint UrGLBackend::CreateColorTexture(int w, int h, GLenum internalFormat) {
     GLuint tex = 0;
     gl_.GenTextures(1, &tex);
     gl_.BindTexture(GL_TEXTURE_2D, tex);
+    const GLenum texType = (internalFormat == GL_RGBA16F) ? GL_FLOAT : GL_UNSIGNED_BYTE;
     gl_.TexImage2D(GL_TEXTURE_2D, 0, static_cast<GLint>(internalFormat), w, h, 0, GL_RGBA,
-                   GL_UNSIGNED_BYTE, nullptr);
+                   texType, nullptr);
     gl_.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
     gl_.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     gl_.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);

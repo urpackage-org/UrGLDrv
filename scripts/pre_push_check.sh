@@ -31,7 +31,14 @@ done
 START_NS="$(date +%s%N)"
 cd "$REPO_ROOT"
 
-echo "=== [1/2] Release build + 7/7 tests (GPU OpenGL 4.5) ==="
+if command -v glslangValidator >/dev/null 2>&1; then
+    echo "=== [0/2] Strict GLSL validation (glslangValidator) ==="
+    python3 "$REPO_ROOT/scripts/validate_shaders.py"
+else
+    echo "SKIP: glslangValidator not installed; skipping strict GLSL check"
+fi
+
+echo "=== [1/2] Release build + 7/7 tests (GPU OpenGL 4.3+) ==="
 cmake -S . -B build \
     -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_CXX_FLAGS="-O2 -Wall -Wextra -Werror -Wno-unused-parameter" >/dev/null

@@ -21,6 +21,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Validate GLSL 4.30 Core shaders (Khronos glslangValidator)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends glslang-tools
+          python3 scripts/validate_shaders.py
+
       - name: Configure with ASan & UBSan
         run: |
           cmake -S . -B build-san \
@@ -38,7 +44,7 @@ jobs:
         run: ctest --test-dir build-san --no-tests=error -E "^gl_backend_headless$" --output-on-failure --verbose
 
   linux-gl-headless:
-    name: Linux Headless OpenGL 4.5 + UBSan (Mesa llvmpipe)
+    name: Linux Headless OpenGL 4.3+ + UBSan (Mesa llvmpipe)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -174,3 +180,16 @@ jobs:
       - name: Build and test Windows DLLs (${{ matrix.arch }})
         shell: cmd
         run: ${{ matrix.scripts }}
+
+      - name: Upload built Windows DLLs (${{ matrix.arch }})
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-dlls-${{ matrix.arch }}
+          retention-days: 7
+          if-no-files-found: error
+          path: |
+            build_win64/UrGLDrv.dll
+            build_win32/UrGLDrv.dll
+            build_ut99_win64/UrGLDrv.dll
+            build_ut99_win32/UrGLDrv.dll
+            build_ut99_436_win32/UrGLDrv.dll

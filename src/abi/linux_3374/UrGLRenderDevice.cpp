@@ -489,7 +489,7 @@ void CleanupDevice(UUrGLRenderDevice* self) {
 // --- URenderDevice slots ----------------------------------------------------
 UBOOL DeviceInit(UUrGLRenderDevice* self) {
     StateOf(self);
-    Log("UrGLDrv: Init (M1.2: OpenGL 4.5 Core draw pipeline)");
+    Log("UrGLDrv: Init (UT2004 v3374 Linux: OpenGL 4.3+ Core draw pipeline)");
     return 1;
 }
 
@@ -507,7 +507,7 @@ UBOOL DeviceSetRes(UUrGLRenderDevice* self, UViewport* viewport, INT newX, INT n
     }
     SDL_GL_ResetAttributes();
     SDL_GL_SetAttribute(kSdlMajorVersion, 4);
-    SDL_GL_SetAttribute(kSdlMinorVersion, 5);
+    SDL_GL_SetAttribute(kSdlMinorVersion, 3);
     SDL_GL_SetAttribute(kSdlProfileMask, kSdlProfileCore);
     if (urgl::EnvFlagSet("URGL_GL_DEBUG")) {
         SDL_GL_SetAttribute(kSdlContextFlags, kSdlContextDebugFlag);

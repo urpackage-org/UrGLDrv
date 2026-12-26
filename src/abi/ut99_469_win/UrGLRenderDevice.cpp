@@ -897,7 +897,7 @@ UBOOL URGL_HOOK DeviceSetRes(UUrGLRenderDevice* self URGL_EDX_COMMA INT newX, IN
                                      prevColorBytes > 0 ? prevColorBytes : 4);
             }
             viewportResized = false;
-            Log("UrGLDrv: failed to create/bind OpenGL 4.5 context");
+            Log("UrGLDrv: failed to create/bind OpenGL 4.3+ context");
             return 0;
         }
 
@@ -934,11 +934,11 @@ UBOOL URGL_HOOK DeviceInit(UUrGLRenderDevice* self URGL_EDX_COMMA UViewport* inV
         ApplyDeviceCaps(self);
         StateOf(self);
 #if defined(_WIN64)
-        Log("UrGLDrv: Init (UT99 v469f Win64, OpenGL 4.5 Core)");
+        Log("UrGLDrv: Init (UT99 v469f Win64, OpenGL 4.3+ Core)");
 #elif defined(URGL_UT99_436)
-        Log("UrGLDrv: Init (UT99 v436 Win32, OpenGL 4.5 Core)");
+        Log("UrGLDrv: Init (UT99 v436 Win32, OpenGL 4.3+ Core)");
 #else
-        Log("UrGLDrv: Init (UT99 v469f Win32, OpenGL 4.5 Core)");
+        Log("UrGLDrv: Init (UT99 v469f Win32, OpenGL 4.3+ Core)");
 #endif
         return DeviceSetRes(self
 #if !defined(_WIN64)

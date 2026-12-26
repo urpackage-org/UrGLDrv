@@ -117,7 +117,7 @@ bool TryDisplay(void* display) {
         return false;
     }
     for (int debug = 1; debug >= 0 && !g_context; --debug) {
-        const EGLint contextAttribs[] = {kEglContextMajor, 4, kEglContextMinor, 5,
+        const EGLint contextAttribs[] = {kEglContextMajor, 4, kEglContextMinor, 3,
                                          kEglContextProfileMask, kEglContextCoreBit,
                                          debug ? kEglContextDebug : kEglNone, 1,
                                          kEglNone};
@@ -776,10 +776,10 @@ int main() {
         require && (std::strcmp(require, "1") == 0 || std::strcmp(require, "true") == 0);
     if (!CreateContext()) {
         if (required) {
-            std::fprintf(stderr, "ERROR: headless GL 4.5 context unavailable and required\n");
+            std::fprintf(stderr, "ERROR: headless GL 4.3+ context unavailable and required\n");
             return 1;
         }
-        std::printf("SKIP: headless GL 4.5 context unavailable\n");
+        std::printf("SKIP: headless GL 4.3+ context unavailable\n");
         return 0;
     }
     if (const char* missing = LoadGL(gl, &GetGLProc)) {

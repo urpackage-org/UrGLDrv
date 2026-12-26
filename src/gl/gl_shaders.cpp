@@ -8,7 +8,7 @@ namespace urgl {
 
 namespace {
 
-// Texture unit layout (fits within GL 4.5 Core guaranteed 16 units per stage):
+// Texture unit layout (fits within GL 4.3+ Core guaranteed 16 units per stage):
 //   0..5  : uTex2D[0..5]
 //   6     : uDetailTex
 //   7     : uLightmap
@@ -20,7 +20,7 @@ namespace {
 //   1     : ObjectLightBlock
 //   2     : MaterialBlock
 const char* kVertexShaderSrc = R"GLSL(
-#version 450 core
+#version 430 core
 
 layout(location = 0) in vec3 aPos;
 layout(location = 1) in vec3 aNormal;
@@ -81,15 +81,17 @@ layout(std140, binding = 2) uniform MaterialBlock {
     ivec4 uCombineInfo;
 };
 
-out vec3 vWorldPos;
-out vec3 vRelWorldPos; // camera-relative, so screen derivatives stay precise far from the origin
-out vec3 vWorldNormal;
-out vec4 vColor;
-out vec4 vSpecular;
-out vec2 vLightUV;
-out vec2 vBaseUV;
-out float vFogDepth;
-out vec4 vStageUV[6];
+out float gl_ClipDistance[1];
+
+layout(location = 0) out vec3 vWorldPos;
+layout(location = 1) out vec3 vRelWorldPos; // camera-relative, so screen derivatives stay precise far from the origin
+layout(location = 2) out vec3 vWorldNormal;
+layout(location = 3) out vec4 vColor;
+layout(location = 4) out vec4 vSpecular;
+layout(location = 5) out vec2 vLightUV;
+layout(location = 6) out vec2 vBaseUV;
+layout(location = 7) out float vFogDepth;
+layout(location = 8) out vec4 vStageUV[6];
 
 int getPackedInt(ivec4 v0, ivec4 v1, int idx) {
     if (idx == 0) return v0.x;
@@ -185,17 +187,17 @@ void main() {
 )GLSL";
 
 const char* kFragmentShaderSrc = R"GLSL(
-#version 450 core
+#version 430 core
 
-in vec3 vWorldPos;
-in vec3 vRelWorldPos;
-in vec3 vWorldNormal;
-in vec4 vColor;
-in vec4 vSpecular;
-in vec2 vLightUV;
-in vec2 vBaseUV;
-in float vFogDepth;
-in vec4 vStageUV[6];
+layout(location = 0) in vec3 vWorldPos;
+layout(location = 1) in vec3 vRelWorldPos;
+layout(location = 2) in vec3 vWorldNormal;
+layout(location = 3) in vec4 vColor;
+layout(location = 4) in vec4 vSpecular;
+layout(location = 5) in vec2 vLightUV;
+layout(location = 6) in vec2 vBaseUV;
+layout(location = 7) in float vFogDepth;
+layout(location = 8) in vec4 vStageUV[6];
 
 uniform sampler2D uTex2D[6];
 uniform samplerCube uTexCube[6];
@@ -257,7 +259,7 @@ layout(std140, binding = 2) uniform MaterialBlock {
 #define uSelfIllumExprRef uExprRefs.z
 #define uCombinerExprRef uExprRefs.w
 
-out vec4 fragColor;
+layout(location = 0) out vec4 fragColor;
 
 int getPackedInt(ivec4 v0, ivec4 v1, int idx) {
     if (idx == 0) return v0.x;
@@ -799,7 +801,7 @@ void main() {
 )GLSL";
 
 const char* kPostVertexShaderSrc = R"GLSL(
-#version 450 core
+#version 430 core
 
 layout(location = 0) out vec2 vUV;
 
@@ -812,7 +814,7 @@ void main() {
 
 // Stock UT2004 Brightness/Contrast/Gamma, with optional additive bloom applied first.
 const char* kCompositeFragmentShaderSrc = R"GLSL(
-#version 450 core
+#version 430 core
 
 layout(location = 0) in vec2 vUV;
 layout(location = 0) out vec4 fragColor;
@@ -844,7 +846,7 @@ void main() {
 )GLSL";
 
 const char* kBrightFragmentShaderSrc = R"GLSL(
-#version 450 core
+#version 430 core
 
 layout(location = 0) in vec2 vUV;
 layout(location = 0) out vec4 fragColor;
@@ -867,7 +869,7 @@ void main() {
 
 // Separable 9-tap Gaussian folded into 5 bilinear fetches.
 const char* kBlurFragmentShaderSrc = R"GLSL(
-#version 450 core
+#version 430 core
 
 layout(location = 0) in vec2 vUV;
 layout(location = 0) out vec4 fragColor;
