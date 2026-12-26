@@ -274,6 +274,9 @@ layout(std140, binding = 2) uniform MaterialBlock {
 #define uCombinerExprRef uExprRefs.w
 
 layout(location = 0) out vec4 fragColor;
+#ifdef URGL_SSR
+layout(location = 1) out vec4 gbuf;
+#endif
 
 int getPackedInt(ivec4 v0, ivec4 v1, int idx) {
     if (idx == 0) return v0.x;
@@ -772,6 +775,16 @@ vec3 computePbrLighting(vec3 n, vec3 nGeo, vec3 albedo, float roughness, float m
 }
 #endif
 
+#if defined(URGL_SSR) && defined(URGL_PBR)
+vec2 octEncode(vec3 n) {
+    float denom = abs(n.x) + abs(n.y) + abs(n.z);
+    if (denom > 1e-8) n /= denom;
+    else n = vec3(0.0, 0.0, 1.0);
+    vec2 s = vec2(n.x >= 0.0 ? 1.0 : -1.0, n.y >= 0.0 ? 1.0 : -1.0);
+    return ((n.z >= 0.0) ? n.xy : (1.0 - abs(n.yx)) * s) * 0.5 + 0.5;
+}
+#endif
+
 // Applies UE1 FogMap or per-vertex fog using the same blend-mode rules as distance fog.
 vec3 applyLayeredFog(vec3 rgb, float alpha, int blendMode, vec4 fog, float hi) {
     float fogA = clamp(fog.a, 0.0, 1.0);
@@ -825,6 +838,9 @@ void main() {
 
     vec3 lighting;
     float reflDamp = 1.0;
+#ifdef URGL_SSR
+    vec4 ssrGbuf = vec4(0.0);
+#endif
 #ifdef URGL_PBR
     vec3 pbrSpec = vec3(0.0);
     bool pbr = (uMatFlags3.y != 0 || uMatFlags3.z != 0) && (mode <= 2 || mode == 4);
@@ -887,6 +903,16 @@ void main() {
         if ((uCombineInfo.w & 32) != 0) {
             roughness = specAA(roughness, n);
         }
+#ifdef URGL_SSR
+        if (blendMode == 0 && (uCombineInfo.w & 64) != 0 && uMatFlags3.w == 0 &&
+            roughness <= uUpDir.w) {
+            vec3 viewN = safeNormalize(mat3(uView) * n, vec3(0.0, 0.0, -1.0));
+            vec3 viewP = (uView * vec4(vWorldPos, 1.0)).xyz;
+            if (dot(viewN, viewP) > 0.0) viewN = -viewN;
+            float maskA = (metallic >= 0.5) ? 1.0 : (1.0 / 3.0);
+            ssrGbuf = vec4(octEncode(viewN), clamp(roughness, 0.0, 1.0), maskA);
+        }
+#endif
         vec3 albedo;
         if (useConstantColor != 0 && mode != 2) albedo = uConstantColor.rgb;
         else if (mode == 1) albedo = shaderDiffuse().rgb;
@@ -1032,6 +1058,9 @@ void main() {
 #endif
 
     fragColor = outColor;
+#ifdef URGL_SSR
+    gbuf = ssrGbuf;
+#endif
 }
 )GLSL";
 
@@ -1181,6 +1210,483 @@ void main() {
 }
 )GLSL";
 
+// Half-res depth-based Ground-Truth Ambient Occlusion (GTAO): 2 slices x 4 steps per side,
+// 4x4 spatial rotation, nearest-depth neighbour normal reconstruction. Outputs RG = (ao, linZ).
+const char* kGtaoFragmentShaderSrc = R"GLSL(
+#version 430 core
+
+layout(location = 0) in vec2 vUV;
+layout(location = 0) out vec4 fragColor;
+layout(binding = 0) uniform sampler2D uDepth;
+layout(location = 0) uniform mat4 uP;
+layout(location = 4) uniform vec4 uParams; // x = radius, y = fullW, z = fullH
+
+const float kPi = 3.14159265359;
+const float kHalfPi = 1.57079632679;
+
+vec3 viewPosFromDepth(vec2 uv, float d) {
+    float ndcZ = d * 2.0 - 1.0;
+    float denom = ndcZ * uP[2][3] - uP[2][2];
+    float z = (abs(denom) > 1e-7) ? ((uP[3][2] - ndcZ * uP[3][3]) / denom) : 1e6;
+    float w = uP[2][3] * z + uP[3][3];
+    vec2 ndcXY = uv * 2.0 - 1.0;
+    float px = (abs(uP[0][0]) > 1e-7) ? uP[0][0] : 1.0;
+    float py = (abs(uP[1][1]) > 1e-7) ? uP[1][1] : 1.0;
+    vec2 xy = (ndcXY * w - vec2(uP[2][0], uP[2][1]) * z - vec2(uP[3][0], uP[3][1]))
+              / vec2(px, py);
+    return vec3(xy, z);
+}
+
+void main() {
+    vec2 fullSize = max(uParams.yz, vec2(1.0));
+    vec2 texel = 1.0 / fullSize;
+    // Snap to an exact full-res texel center so neighbour taps never alias onto the same texel.
+    vec2 baseUv = (floor(vUV * fullSize) + 0.5) * texel;
+
+    float d = textureLod(uDepth, baseUv, 0.0).r;
+    if (d >= 0.999999) {
+        fragColor = vec4(1.0, 60000.0, 0.0, 1.0);
+        return;
+    }
+
+    vec3 pos = viewPosFromDepth(baseUv, d);
+    float rawZ = abs(pos.z);
+    float linZ = (rawZ > 0.0 && rawZ < 60000.0) ? rawZ : 60000.0;
+    if (!(linZ > 1e-3 && linZ < 4100.0)) {
+        fragColor = vec4(1.0, linZ, 0.0, 1.0);
+        return;
+    }
+
+    vec2 minUv = texel * 0.5;
+    vec2 maxUv = 1.0 - minUv;
+    vec2 uvL = clamp(baseUv - vec2(texel.x, 0.0), minUv, maxUv);
+    vec2 uvR = clamp(baseUv + vec2(texel.x, 0.0), minUv, maxUv);
+    vec2 uvD = clamp(baseUv - vec2(0.0, texel.y), minUv, maxUv);
+    vec2 uvU = clamp(baseUv + vec2(0.0, texel.y), minUv, maxUv);
+
+    bool validL = (baseUv.x - texel.x >= 0.0);
+    bool validR = (baseUv.x + texel.x <= 1.0);
+    bool validD = (baseUv.y - texel.y >= 0.0);
+    bool validU = (baseUv.y + texel.y <= 1.0);
+
+    float dL = validL ? textureLod(uDepth, uvL, 0.0).r : 1.0;
+    float dR = validR ? textureLod(uDepth, uvR, 0.0).r : 1.0;
+    float dD = validD ? textureLod(uDepth, uvD, 0.0).r : 1.0;
+    float dU = validU ? textureLod(uDepth, uvU, 0.0).r : 1.0;
+    if ((dL >= 0.999999 && dR >= 0.999999) || (dD >= 0.999999 && dU >= 0.999999)) {
+        fragColor = vec4(1.0, linZ, 0.0, 1.0);
+        return;
+    }
+
+    vec3 posL = viewPosFromDepth(uvL, dL);
+    vec3 posR = viewPosFromDepth(uvR, dR);
+    vec3 posD = viewPosFromDepth(uvD, dD);
+    vec3 posU = viewPosFromDepth(uvU, dU);
+
+    vec3 dx = (dR < 0.999999 && (dL >= 0.999999 || abs(posR.z - pos.z) < abs(pos.z - posL.z)))
+        ? (posR - pos) : (pos - posL);
+    vec3 dy = (dU < 0.999999 && (dD >= 0.999999 || abs(posU.z - pos.z) < abs(pos.z - posD.z)))
+        ? (posU - pos) : (pos - posD);
+
+    vec3 n = cross(dx, dy);
+    float nLenSq = dot(n, n);
+    if (nLenSq <= 1e-12) {
+        fragColor = vec4(1.0, linZ, 0.0, 1.0);
+        return;
+    }
+    n *= inversesqrt(nLenSq);
+    if (dot(n, pos) > 0.0) n = -n;
+
+    float R = max(uParams.x, 1.0);
+    float screenR = min(R * abs(uP[0][0]) * 0.5 * fullSize.x / max(linZ, 1e-3), 64.0);
+    if (screenR < 1.5) {
+        fragColor = vec4(1.0, linZ, 0.0, 1.0);
+        return;
+    }
+
+    vec3 V = normalize(-pos);
+    float signX = (uP[0][0] >= 0.0) ? 1.0 : -1.0;
+    float signY = (uP[1][1] >= 0.0) ? 1.0 : -1.0;
+
+    ivec2 pix = ivec2(gl_FragCoord.xy);
+    float angleNoise = (1.0 / 16.0) * float((((pix.x + pix.y) & 3) << 2) + (pix.x & 3));
+    float stepNoise = 0.25 * float((pix.y - pix.x) & 3);
+
+    float aoSum = 0.0;
+    float flatSum = 0.0;
+    for (int slice = 0; slice < 2; ++slice) {
+        float phi = (float(slice) + angleNoise) * kHalfPi;
+        vec2 omega = vec2(cos(phi), sin(phi));
+        vec3 sliceDir = vec3(omega.x * signX, omega.y * signY, 0.0);
+        vec3 orthoDir = sliceDir - dot(sliceDir, V) * V;
+        float orthoLenSq = dot(orthoDir, orthoDir);
+        if (orthoLenSq <= 1e-8) {
+            aoSum += 1.0;
+            flatSum += 1.0;
+            continue;
+        }
+        orthoDir *= inversesqrt(orthoLenSq);
+        vec3 axis = cross(orthoDir, V);
+        vec3 projN = n - axis * dot(n, axis);
+        float projNLen = length(projN);
+        if (projNLen <= 1e-5) {
+            aoSum += 1.0;
+            flatSum += 1.0;
+            continue;
+        }
+        float cosGamma = clamp(dot(projN, V) / projNLen, -1.0, 1.0);
+        float gamma = (dot(projN, orthoDir) >= 0.0 ? 1.0 : -1.0) * acos(cosGamma);
+        float sinGamma = sin(gamma);
+
+        float maxCos1 = -1.0; // -omega side
+        float maxCos2 = -1.0; // +omega side
+        for (int j = 1; j <= 4; ++j) {
+            float frac = (float(j - 1) + stepNoise + 0.25) * 0.25;
+            float distPx = max(screenR * frac, 1.5);
+            vec2 off = omega * distPx * texel;
+
+            vec2 uv1 = baseUv - off;
+            if (uv1.x >= 0.0 && uv1.x <= 1.0 && uv1.y >= 0.0 && uv1.y <= 1.0) {
+                float sd1 = textureLod(uDepth, uv1, 0.0).r;
+                if (sd1 < 0.999999) {
+                    vec3 diff = viewPosFromDepth(uv1, sd1) - pos;
+                    float lenSq = dot(diff, diff);
+                    if (lenSq > 1e-6 && lenSq < R * R) {
+                        float dist = sqrt(lenSq);
+                        float falloff = smoothstep(R * 0.7, R, dist);
+                        float c = dot(diff, V) / dist - 0.015;
+                        maxCos1 = max(maxCos1, mix(c, -1.0, falloff));
+                    }
+                }
+            }
+
+            vec2 uv2 = baseUv + off;
+            if (uv2.x >= 0.0 && uv2.x <= 1.0 && uv2.y >= 0.0 && uv2.y <= 1.0) {
+                float sd2 = textureLod(uDepth, uv2, 0.0).r;
+                if (sd2 < 0.999999) {
+                    vec3 diff = viewPosFromDepth(uv2, sd2) - pos;
+                    float lenSq = dot(diff, diff);
+                    if (lenSq > 1e-6 && lenSq < R * R) {
+                        float dist = sqrt(lenSq);
+                        float falloff = smoothstep(R * 0.7, R, dist);
+                        float c = dot(diff, V) / dist - 0.015;
+                        maxCos2 = max(maxCos2, mix(c, -1.0, falloff));
+                    }
+                }
+            }
+        }
+
+        float h1 = clamp(-acos(clamp(maxCos1, -1.0, 1.0)), gamma - kHalfPi, gamma + kHalfPi);
+        float h2 = clamp( acos(clamp(maxCos2, -1.0, 1.0)), gamma - kHalfPi, gamma + kHalfPi);
+        float i1 = 0.25 * (cosGamma + 2.0 * h1 * sinGamma - cos(2.0 * h1 - gamma));
+        float i2 = 0.25 * (cosGamma + 2.0 * h2 * sinGamma - cos(2.0 * h2 - gamma));
+        float flatSlice = max(cosGamma + gamma * sinGamma, 1e-4);
+        aoSum += projNLen * (i1 + i2);
+        flatSum += projNLen * flatSlice;
+    }
+
+    float ao = clamp(aoSum / max(flatSum, 1e-4), 0.0, 1.0);
+    float distFade = (1.0 - smoothstep(2000.0, 4000.0, linZ)) * smoothstep(16.0, 40.0, linZ);
+    ao = mix(1.0, ao, distFade);
+    fragColor = vec4(ao, linZ, 0.0, 1.0);
+}
+)GLSL";
+
+// Separable depth-aware 7-tap bilateral blur for half-res GTAO (RG = ao, linZ).
+const char* kGtaoBlurFragmentShaderSrc = R"GLSL(
+#version 430 core
+
+layout(location = 0) in vec2 vUV;
+layout(location = 0) out vec4 fragColor;
+layout(binding = 0) uniform sampler2D uSource;
+layout(location = 0) uniform vec4 uParams; // xy = texel step along blur axis
+
+void main() {
+    ivec2 top = max(textureSize(uSource, 0) - ivec2(1), ivec2(0));
+    ivec2 p = clamp(ivec2(gl_FragCoord.xy), ivec2(0), top);
+    vec2 center = texelFetch(uSource, p, 0).rg;
+    float cAo = center.r;
+    float cZ = center.g;
+    if (cZ >= 59000.0) {
+        fragColor = vec4(1.0, 60000.0, 0.0, 1.0);
+        return;
+    }
+
+    ivec2 dir = ivec2(uParams.x > 0.0 ? 1 : 0, uParams.y > 0.0 ? 1 : 0);
+    const float kWeights[4] = float[4](0.26, 0.19, 0.12, 0.06);
+    float aoSum = cAo * kWeights[0];
+    float wSum = kWeights[0];
+    float invTol = 1.0 / max(cZ * 0.03, 2.0);
+
+    for (int i = 1; i <= 3; ++i) {
+        vec2 sPos = texelFetch(uSource, clamp(p + dir * i, ivec2(0), top), 0).rg;
+        if (sPos.g < 59000.0) {
+            float dzP = abs(sPos.g - cZ) * invTol;
+            float wP = kWeights[i] * exp(-dzP * dzP);
+            aoSum += sPos.r * wP;
+            wSum += wP;
+        }
+
+        vec2 sNeg = texelFetch(uSource, clamp(p - dir * i, ivec2(0), top), 0).rg;
+        if (sNeg.g < 59000.0) {
+            float dzN = abs(sNeg.g - cZ) * invTol;
+            float wN = kWeights[i] * exp(-dzN * dzN);
+            aoSum += sNeg.r * wN;
+            wSum += wN;
+        }
+    }
+
+    fragColor = vec4(clamp(aoSum / max(wSum, 1e-5), 0.0, 1.0), cZ, 0.0, 1.0);
+}
+)GLSL";
+
+// Full-res depth-aware 2x2 bilateral upsample + multiplicative GTAO apply into scene FBO.
+const char* kGtaoApplyFragmentShaderSrc = R"GLSL(
+#version 430 core
+
+layout(location = 0) in vec2 vUV;
+layout(location = 0) out vec4 fragColor;
+layout(binding = 0) uniform sampler2D uAo;
+layout(binding = 1) uniform sampler2D uDepth;
+layout(location = 0) uniform mat4 uP;
+layout(location = 4) uniform vec4 uParams; // x = strength
+
+void main() {
+    ivec2 fullSize = max(textureSize(uDepth, 0), ivec2(1));
+    ivec2 fullPix = clamp(ivec2(gl_FragCoord.xy), ivec2(0), fullSize - ivec2(1));
+    float d = texelFetch(uDepth, fullPix, 0).r;
+    if (d >= 0.999999) {
+        fragColor = vec4(1.0);
+        return;
+    }
+
+    float ndcZ = d * 2.0 - 1.0;
+    float denom = ndcZ * uP[2][3] - uP[2][2];
+    float rawZ = (abs(denom) > 1e-7) ? abs((uP[3][2] - ndcZ * uP[3][3]) / denom) : 60000.0;
+    float fullDepth = (rawZ > 0.0 && rawZ < 60000.0) ? rawZ : 60000.0;
+    if (fullDepth >= 59000.0) {
+        fragColor = vec4(1.0);
+        return;
+    }
+
+    ivec2 halfSize = max(textureSize(uAo, 0), ivec2(1));
+    vec2 halfCoord = vUV * vec2(halfSize) - 0.5;
+    ivec2 base = ivec2(floor(halfCoord));
+    vec2 frac = clamp(halfCoord - vec2(base), 0.0, 1.0);
+
+    float aoSum = 0.0;
+    float wSum = 0.0;
+    float depthScale = max(fullDepth * 0.05, 1.0);
+    for (int dy = 0; dy <= 1; ++dy) {
+        float wy = (dy == 0) ? (1.0 - frac.y) : frac.y;
+        for (int dx = 0; dx <= 1; ++dx) {
+            float wx = (dx == 0) ? (1.0 - frac.x) : frac.x;
+            ivec2 tc = clamp(base + ivec2(dx, dy), ivec2(0), halfSize - ivec2(1));
+            vec2 tap = texelFetch(uAo, tc, 0).rg;
+            if (tap.g >= 59000.0) continue;
+            float wd = 1.0 / (1.0 + abs(tap.g - fullDepth) / depthScale);
+            float w = wx * wy * wd;
+            aoSum += clamp(tap.r, 0.0, 1.0) * w;
+            wSum += w;
+        }
+    }
+
+    float ao = (wSum >= 1e-4) ? clamp(aoSum / wSum, 0.0, 1.0) : 1.0;
+    float vis = clamp(1.0 - (1.0 - ao) * max(uParams.x, 0.0), 0.0, 1.0);
+    fragColor = vec4(vec3(vis), 1.0);
+}
+)GLSL";
+
+// Single-sample MSAA G-buffer resolve (sample 0, matching depth resolve; no averaging).
+const char* kSsrResolveFragmentShaderSrc = R"GLSL(
+#version 430 core
+
+layout(location = 0) in vec2 vUV;
+layout(location = 0) out vec4 fragColor;
+layout(binding = 0) uniform sampler2DMS uMsaaGbuf;
+
+void main() {
+    ivec2 top = max(textureSize(uMsaaGbuf) - ivec2(1), ivec2(0));
+    ivec2 p = clamp(ivec2(gl_FragCoord.xy), ivec2(0), top);
+    fragColor = texelFetch(uMsaaGbuf, p, 0);
+}
+)GLSL";
+
+// Half-res Screen-Space Reflections trace: 28 quadratic steps + 4 binary refinement steps.
+const char* kSsrTraceFragmentShaderSrc = R"GLSL(
+#version 430 core
+
+layout(location = 0) in vec2 vUV;
+layout(location = 0) out vec4 outHit;
+layout(binding = 0) uniform sampler2D uColor;
+layout(binding = 1) uniform sampler2D uDepth;
+layout(binding = 2) uniform sampler2D uGbuf;
+layout(location = 0) uniform mat4 uP;
+layout(location = 4) uniform vec4 uParams; // x = maxDist, y = maxRoughness, z = strength
+
+vec3 viewPos(vec2 uv) {
+    float d = textureLod(uDepth, uv, 0.0).r;
+    float ndcZ = d * 2.0 - 1.0;
+    float denom = ndcZ * uP[2][3] - uP[2][2];
+    float z = (abs(denom) > 1e-7) ? ((uP[3][2] - ndcZ * uP[3][3]) / denom) : 1e6;
+    float w = uP[2][3] * z + uP[3][3];
+    float px = (abs(uP[0][0]) > 1e-7) ? uP[0][0] : 1.0;
+    float py = (abs(uP[1][1]) > 1e-7) ? uP[1][1] : 1.0;
+    vec2 xy = ((uv * 2.0 - 1.0) * w - vec2(uP[2][0], uP[2][1]) * z - vec2(uP[3][0], uP[3][1]))
+              / vec2(px, py);
+    return vec3(xy, z);
+}
+
+vec3 octDecode(vec2 e) {
+    e = e * 2.0 - 1.0;
+    vec3 n = vec3(e, 1.0 - abs(e.x) - abs(e.y));
+    float t = max(-n.z, 0.0);
+    n.xy += vec2(n.x >= 0.0 ? -t : t, n.y >= 0.0 ? -t : t);
+    return normalize(n);
+}
+
+// >0 when the ray point q is behind the stored depth surface at its projected screen UV.
+float behind(vec3 q, out vec2 uv) {
+    vec4 c = uP * vec4(q, 1.0);
+    uv = vec2(-1.0);
+    if (c.w <= 1e-4) return -1.0;
+    uv = (c.xy / c.w) * 0.5 + 0.5;
+    if (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0)))) return -1.0;
+    if (textureLod(uDepth, uv, 0.0).r >= 0.999999) return -1.0;
+    return abs(q.z) - abs(viewPos(uv).z);
+}
+
+void main() {
+    outHit = vec4(0.0);
+    vec4 g = textureLod(uGbuf, vUV, 0.0);
+    if (g.a < 0.2 || textureLod(uDepth, vUV, 0.0).r >= 0.999999) return;
+
+    vec3 p = viewPos(vUV);
+    vec3 n = octDecode(g.rg);
+    vec3 I = normalize(p);
+    vec3 R = reflect(I, n);
+    vec3 o = p + n * max(1.0, abs(p.z) * 0.002);
+
+    float prev = 0.0;
+    float prevDiff = -1.0;
+    for (int i = 1; i <= 28; ++i) {
+        float f = float(i) / 28.0;
+        float t = uParams.x * f * f;
+        vec2 uv;
+        float diff = behind(o + R * t, uv);
+        float thickness = max(12.0, max(t * 0.15, (t - prev) * 1.5));
+        if (prevDiff <= 0.0 && diff > 0.0 && diff < thickness) {
+            float lo = prev;
+            float hi = t;
+            for (int j = 0; j < 4; ++j) {
+                float mid = 0.5 * (lo + hi);
+                vec2 m;
+                if (behind(o + R * mid, m) > 0.0) hi = mid;
+                else lo = mid;
+            }
+            float finalDiff = behind(o + R * hi, uv);
+            if (any(lessThan(uv, vec2(0.0))) || finalDiff <= 0.0 || finalDiff >= thickness) return;
+            vec2 edge = smoothstep(vec2(0.0), vec2(0.1), min(uv, 1.0 - uv));
+            float f0 = (g.a > 0.8) ? 0.7 : 0.04;
+            float w = f0 + (1.0 - f0) * pow(1.0 - clamp(dot(-I, n), 0.0, 1.0), 5.0);
+            w *= edge.x * edge.y * (1.0 - f)
+               * (1.0 - smoothstep(0.5 * uParams.y, uParams.y, g.b))
+               * (1.0 - smoothstep(0.2, 0.6, dot(R, -I)))
+               * clamp(uParams.z, 0.0, 1.0);
+            w = clamp(w, 0.0, 1.0);
+            vec3 col = textureLod(uColor, uv, 0.0).rgb;
+            col = mix(col, vec3(0.0), isnan(col));
+            col = mix(col, vec3(0.0), isinf(col));
+            outHit = vec4(clamp(col, 0.0, 16.0) * w, w);
+            return;
+        }
+        prev = t;
+        prevDiff = diff;
+    }
+}
+)GLSL";
+
+// Full-res SSR apply into scene FBO (ONE, ONE_MINUS_SRC_ALPHA / ZERO, ONE).
+const char* kSsrApplyFragmentShaderSrc = R"GLSL(
+#version 430 core
+
+layout(location = 0) in vec2 vUV;
+layout(location = 0) out vec4 fragColor;
+layout(binding = 0) uniform sampler2D uHit;
+layout(binding = 1) uniform sampler2D uGbuf;
+layout(binding = 2) uniform sampler2D uDepth;
+
+void main() {
+    vec4 g = textureLod(uGbuf, vUV, 0.0);
+    if (g.a < 0.2 || textureLod(uDepth, vUV, 0.0).r >= 0.999999) discard;
+    vec4 hit = textureLod(uHit, vUV, 0.0);
+    hit = mix(hit, vec4(0.0), isnan(hit));
+    hit = mix(hit, vec4(0.0), isinf(hit));
+    fragColor = vec4(clamp(hit.rgb, 0.0, 16.0), clamp(hit.a, 0.0, 1.0));
+}
+)GLSL";
+
+// Luma-based edge antialiasing (FXAA 3.11-style quality filter); runs before HUD.
+const char* kFxaaFragmentShaderSrc = R"GLSL(
+#version 430 core
+
+layout(location = 0) in vec2 vUV;
+layout(location = 0) out vec4 fragColor;
+layout(binding = 0) uniform sampler2D uSource;
+layout(location = 0) uniform vec4 uParams; // xy = 1/size
+
+float L(vec3 c) { return dot(c, vec3(0.299, 0.587, 0.114)); }
+vec3 S(vec2 uv) { return textureLod(uSource, uv, 0.0).rgb; }
+
+void main() {
+    vec2 px = uParams.xy;
+    vec3 m = S(vUV);
+    float nw = L(S(vUV + vec2(-px.x, -px.y)));
+    float ne = L(S(vUV + vec2( px.x, -px.y)));
+    float sw = L(S(vUV + vec2(-px.x,  px.y)));
+    float se = L(S(vUV + px));
+    float lm = L(m);
+    float lo = min(lm, min(min(nw, ne), min(sw, se)));
+    float hi = max(lm, max(max(nw, ne), max(sw, se)));
+    if (hi - lo < max(0.0312, hi * 0.125)) {
+        fragColor = vec4(m, 1.0);
+        return;
+    }
+    vec2 d = vec2((sw + se) - (nw + ne), (nw + sw) - (ne + se));
+    float reduce = max((nw + ne + sw + se) * 0.03125, 1.0 / 128.0);
+    d = clamp(d / (min(abs(d.x), abs(d.y)) + reduce), -8.0, 8.0) * px;
+    vec3 a = 0.5 * (S(vUV - d / 6.0) + S(vUV + d / 6.0));
+    vec3 b = 0.5 * a + 0.25 * (S(vUV - d * 0.5) + S(vUV + d * 0.5));
+    float lb = L(b);
+    fragColor = vec4((lb < lo || lb > hi) ? a : b, 1.0);
+}
+)GLSL";
+
+// Contrast-Adaptive Sharpening (after AMD FidelityFX CAS, MIT License); runs before HUD.
+const char* kCasFragmentShaderSrc = R"GLSL(
+#version 430 core
+
+layout(location = 0) in vec2 vUV;
+layout(location = 0) out vec4 fragColor;
+layout(binding = 0) uniform sampler2D uSource;
+layout(location = 0) uniform vec4 uParams; // x = sharpen 0..1
+
+void main() {
+    ivec2 p = ivec2(gl_FragCoord.xy);
+    ivec2 top = max(textureSize(uSource, 0) - ivec2(1), ivec2(0));
+    vec3 e = texelFetch(uSource, clamp(p, ivec2(0), top), 0).rgb;
+    vec3 b = texelFetch(uSource, clamp(p + ivec2(0, -1), ivec2(0), top), 0).rgb;
+    vec3 d = texelFetch(uSource, clamp(p + ivec2(-1, 0), ivec2(0), top), 0).rgb;
+    vec3 f = texelFetch(uSource, clamp(p + ivec2(1, 0), ivec2(0), top), 0).rgb;
+    vec3 h = texelFetch(uSource, clamp(p + ivec2(0, 1), ivec2(0), top), 0).rgb;
+    vec3 mn = min(e, min(min(b, d), min(f, h)));
+    vec3 mx = max(e, max(max(b, d), max(f, h)));
+    vec3 amp = sqrt(clamp(min(mn, 1.0 - mx) / max(mx, vec3(1e-4)), 0.0, 1.0));
+    vec3 w = -amp / mix(8.0, 5.0, clamp(uParams.x, 0.0, 1.0));
+    fragColor = vec4(clamp((e + (b + d + f + h) * w) / (1.0 + 4.0 * w), 0.0, 1.0), 1.0);
+}
+)GLSL";
+
 void LogMsg(ShaderProgram::LogFn log, const char* msg) {
     if (log) log(msg);
     else std::fprintf(stderr, "%s\n", msg);
@@ -1276,34 +1782,63 @@ bool PostPrograms::Init(const GLApi& gl, ShaderProgram::LogFn log) {
                                             log);
     bright = ShaderProgram::BuildProgram(gl, kPostVertexShaderSrc, kBrightFragmentShaderSrc, log);
     blur = ShaderProgram::BuildProgram(gl, kPostVertexShaderSrc, kBlurFragmentShaderSrc, log);
-    if (composite && bright && blur) return true;
-    Destroy(gl);
-    return false;
+    if (!(composite && bright && blur)) {
+        Destroy(gl);
+        return false;
+    }
+    gtao = ShaderProgram::BuildProgram(gl, kPostVertexShaderSrc, kGtaoFragmentShaderSrc, log);
+    gtaoBlur =
+        ShaderProgram::BuildProgram(gl, kPostVertexShaderSrc, kGtaoBlurFragmentShaderSrc, log);
+    gtaoApply =
+        ShaderProgram::BuildProgram(gl, kPostVertexShaderSrc, kGtaoApplyFragmentShaderSrc, log);
+    if (!(gtao && gtaoBlur && gtaoApply)) {
+        for (GLuint* prog : {&gtao, &gtaoBlur, &gtaoApply}) {
+            if (*prog) gl.DeleteProgram(*prog);
+            *prog = 0;
+        }
+    }
+    ssrResolve =
+        ShaderProgram::BuildProgram(gl, kPostVertexShaderSrc, kSsrResolveFragmentShaderSrc, log);
+    ssrTrace =
+        ShaderProgram::BuildProgram(gl, kPostVertexShaderSrc, kSsrTraceFragmentShaderSrc, log);
+    ssrApply =
+        ShaderProgram::BuildProgram(gl, kPostVertexShaderSrc, kSsrApplyFragmentShaderSrc, log);
+    if (!(ssrResolve && ssrTrace && ssrApply)) {
+        for (GLuint* prog : {&ssrResolve, &ssrTrace, &ssrApply}) {
+            if (*prog) gl.DeleteProgram(*prog);
+            *prog = 0;
+        }
+    }
+    fxaa = ShaderProgram::BuildProgram(gl, kPostVertexShaderSrc, kFxaaFragmentShaderSrc, log);
+    cas = ShaderProgram::BuildProgram(gl, kPostVertexShaderSrc, kCasFragmentShaderSrc, log);
+    return true;
 }
 
 void PostPrograms::Destroy(const GLApi& gl) {
-    for (GLuint* prog : {&composite, &bright, &blur}) {
+    for (GLuint* prog : {&composite, &bright, &blur, &gtao, &gtaoBlur, &gtaoApply, &ssrResolve,
+                         &ssrTrace, &ssrApply, &fxaa, &cas}) {
         if (*prog) gl.DeleteProgram(*prog);
         *prog = 0;
     }
 }
 
-bool ShaderProgram::Init(const GLApi& gl, LogFn log, bool pbr, bool soft) {
+bool ShaderProgram::Init(const GLApi& gl, LogFn log, bool pbr, bool soft, bool ssr) {
     Destroy(gl);
 
     std::string fsPatched;
     const char* fsSource = kFragmentShaderSrc;
-    if (pbr || soft) {
+    if (pbr || soft || ssr) {
         const char* nl = std::strchr(kFragmentShaderSrc, '\n');
         // Skip any leading newline before #version, then find the end of the #version line.
         const char* ver = std::strstr(kFragmentShaderSrc, "#version");
         if (ver) nl = std::strchr(ver, '\n');
         if (nl) {
             const std::size_t prefixLen = static_cast<std::size_t>((nl - kFragmentShaderSrc) + 1);
-            fsPatched.reserve(std::strlen(kFragmentShaderSrc) + 64);
+            fsPatched.reserve(std::strlen(kFragmentShaderSrc) + 96);
             fsPatched.append(kFragmentShaderSrc, prefixLen);
             if (pbr) fsPatched.append("#define URGL_PBR 1\n");
             else if (soft) fsPatched.append("#define URGL_SOFT 1\n");
+            if (ssr && !soft) fsPatched.append("#define URGL_SSR 1\n");
             fsPatched.append(kFragmentShaderSrc + prefixLen);
             fsSource = fsPatched.c_str();
         }

@@ -91,15 +91,28 @@ struct FakeGLState {
     GLint lastUniform1i = -1;
     int msStorageCalls = 0;
     GLsizei lastSamples = 0;
+    int texImage2DMultisampleCalls = 0;
+    GLsizei lastTexMsSamples = 0;
     int blitCalls = 0;
     int deleteVaoCalls = 0;
     int colorTex16FCalls = 0;
     GLuint lastDrawArraysFbo = 0;
     bool failFbo = false;
+    bool failLink = false;
+    int createShaderCalls = 0;
+    std::unordered_map<GLuint, GLuint> fboColor1Tex;
+    bool ssrFeedbackLoopSeen = false;
     float lastCompositeParams[8]{};
     float firstCompositeParams[8]{};
     int compositeUniformCalls = 0;
     float lastPost1Params[4]{};
+    int drawBuffersCalls = 0;
+    GLsizei lastDrawBuffersCount = 0;
+    int readBufferCalls = 0;
+    GLenum lastReadBuffer = 0;
+    int colorMaskiCalls = 0;
+    GLboolean lastColorMask1 = GL_TRUE;
+    int clearBufferfvCalls = 0;
 };
 
 FakeGLState gFake;
@@ -116,6 +129,10 @@ GLenum FakeCheckFramebufferStatus(GLenum) {
 void FakeRenderbufferStorageMultisample(GLenum, GLsizei samples, GLenum, GLsizei, GLsizei) {
     ++gFake.msStorageCalls;
     gFake.lastSamples = samples;
+}
+void FakeTexImage2DMultisample(GLenum, GLsizei samples, GLenum, GLsizei, GLsizei, GLboolean) {
+    ++gFake.texImage2DMultisampleCalls;
+    gFake.lastTexMsSamples = samples;
 }
 void FakeBlitFramebuffer(GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLbitfield,
                          GLenum) {
@@ -218,13 +235,19 @@ void FakeTexParameteriv(GLenum target, GLenum pname, const GLint* params) {
     }
 }
 void FakeBindFramebuffer(GLenum, GLuint fbo) { gFake.boundFbo = fbo; }
-GLuint FakeCreateShader(GLenum) { return gFake.nextId++; }
+void FakeFramebufferTexture2D(GLenum, GLenum attachment, GLenum, GLuint tex, GLint) {
+    if (attachment == GL_COLOR_ATTACHMENT1) gFake.fboColor1Tex[gFake.boundFbo] = tex;
+}
+GLuint FakeCreateShader(GLenum) {
+    ++gFake.createShaderCalls;
+    return gFake.nextId++;
+}
 GLuint FakeCreateProgram() { return gFake.nextId++; }
 void FakeGetShaderiv(GLuint, GLenum pname, GLint* out) {
     *out = (pname == GL_COMPILE_STATUS) ? 1 : 0;
 }
 void FakeGetProgramiv(GLuint, GLenum pname, GLint* out) {
-    *out = (pname == GL_LINK_STATUS) ? 1 : 0;
+    *out = (pname == GL_LINK_STATUS) ? (gFake.failLink ? 0 : 1) : 0;
 }
 GLint FakeGetUniformLocation(GLuint, const GLchar*) { return 1; }
 void FakeUniform1i(GLint, GLint v) { gFake.lastUniform1i = v; }
@@ -281,6 +304,12 @@ void FakeDrawArrays(GLenum mode, GLint, GLsizei count) {
     gFake.lastDrawCount = count;
     gFake.lastDrawArraysFbo = gFake.boundFbo;
     ++gFake.drawArraysCalls;
+    auto it = gFake.fboColor1Tex.find(gFake.boundFbo);
+    if (it != gFake.fboColor1Tex.end() && it->second != 0) {
+        for (int u = 0; u < 3; ++u) {
+            if (gFake.lastBoundTex2DUnit[u] == it->second) gFake.ssrFeedbackLoopSeen = true;
+        }
+    }
 }
 void FakeDrawElements(GLenum mode, GLsizei count, GLenum, const void*) {
     gFake.lastDrawMode = mode;
@@ -311,11 +340,26 @@ void FakeBlendFuncSeparate(GLenum srcRGB, GLenum dstRGB, GLenum, GLenum) {
     gFake.lastBlendSrcRGB = srcRGB;
     gFake.lastBlendDstRGB = dstRGB;
 }
+void FakeDrawBuffers(GLsizei n, const GLenum*) {
+    ++gFake.drawBuffersCalls;
+    gFake.lastDrawBuffersCount = n;
+}
+void FakeReadBuffer(GLenum src) {
+    ++gFake.readBufferCalls;
+    gFake.lastReadBuffer = src;
+}
+void FakeColorMaski(GLuint index, GLboolean r, GLboolean, GLboolean, GLboolean) {
+    ++gFake.colorMaskiCalls;
+    if (index == 1) gFake.lastColorMask1 = r;
+}
+void FakeClearBufferfv(GLenum, GLint, const GLfloat*) { ++gFake.clearBufferfvCalls; }
 
 void* FakeProc(const char* name) {
     const auto is = [name](const char* n) { return std::strcmp(name, n) == 0; };
     if (is("glRenderbufferStorageMultisample"))
         return reinterpret_cast<void*>(&FakeRenderbufferStorageMultisample);
+    if (is("glTexImage2DMultisample"))
+        return reinterpret_cast<void*>(&FakeTexImage2DMultisample);
     if (is("glBlitFramebuffer")) return reinterpret_cast<void*>(&FakeBlitFramebuffer);
     if (is("glDeleteVertexArrays")) return reinterpret_cast<void*>(&FakeDeleteVertexArrays);
     if (is("glGetString")) return reinterpret_cast<void*>(&FakeGetString);
@@ -354,6 +398,7 @@ void* FakeProc(const char* name) {
     if (is("glStencilMask")) return reinterpret_cast<void*>(&FakeStencilMask);
     if (is("glTexParameteriv")) return reinterpret_cast<void*>(&FakeTexParameteriv);
     if (is("glBindFramebuffer")) return reinterpret_cast<void*>(&FakeBindFramebuffer);
+    if (is("glFramebufferTexture2D")) return reinterpret_cast<void*>(&FakeFramebufferTexture2D);
     if (is("glCreateShader")) return reinterpret_cast<void*>(&FakeCreateShader);
     if (is("glCreateProgram")) return reinterpret_cast<void*>(&FakeCreateProgram);
     if (is("glGetShaderiv")) return reinterpret_cast<void*>(&FakeGetShaderiv);
@@ -371,6 +416,10 @@ void* FakeProc(const char* name) {
     if (is("glEnable")) return reinterpret_cast<void*>(&FakeEnable);
     if (is("glDisable")) return reinterpret_cast<void*>(&FakeDisable);
     if (is("glBlendFuncSeparate")) return reinterpret_cast<void*>(&FakeBlendFuncSeparate);
+    if (is("glDrawBuffers")) return reinterpret_cast<void*>(&FakeDrawBuffers);
+    if (is("glReadBuffer")) return reinterpret_cast<void*>(&FakeReadBuffer);
+    if (is("glColorMaski")) return reinterpret_cast<void*>(&FakeColorMaski);
+    if (is("glClearBufferfv")) return reinterpret_cast<void*>(&FakeClearBufferfv);
     return reinterpret_cast<void*>(&Noop);
 }
 
@@ -756,10 +805,82 @@ void TestPostProcess() {
     }
     p.SetSoftParticles(false, 24.0f);
 
+    // Phase 3.4: SSR MRT ColorMaski / ClearBufferfv, StateDepth in-world sprite guard,
+    // and full shutdown cleanup with every Phase 3.4 target active.
+    {
+        p.SetMsaaSamples(4);
+        p.SetBloom(true, 0.8f, 0.5f);
+        p.SetToneMap(1, 1.0f);
+        p.SetSoftParticles(true, 24.0f);
+        p.SetGtao(true, 0.75f, 24.0f);
+        p.SetSsr(true, 1.0f);
+        p.SetFxaa(true);
+        p.SetSharpen(0.4f);
+
+        const int clearBufsBefore = gFake.clearBufferfvCalls;
+        p.BeginFrame(80, 40);
+        CHECK(gFake.clearBufferfvCalls > clearBufsBefore);
+        p.Clear(true, 0, 0, 0, 1, true, 1, false, 0);
+        CHECK(gFake.clearBufferfvCalls > clearBufsBefore + 1);
+
+        StreamLayout ssrLayout{};
+        ssrLayout.streamCount = 1;
+        ssrLayout.streams[0].vbo = 1;
+        ssrLayout.streams[0].stride = 12;
+        ssrLayout.streams[0].attribCount = 1;
+        ssrLayout.streams[0].attribs[0] = {static_cast<std::uint8_t>(VertexAttribFunc::Position),
+                                           static_cast<std::uint8_t>(VertexAttribType::Float3), 0};
+        p.BindVertexStreams(ssrLayout);
+
+        // Perspective draw at StateDepth() == 1 -> Overwrite+zWrite enables ColorMaski(1).
+        p.PushState();
+        Mat4 persp = Mat4::Identity();
+        persp.m[11] = 1.0f;
+        persp.m[15] = 0.0f;
+        p.SetTransform(TransformType::CameraToScreen, persp);
+        MaterialDesc opMat{};
+        opMat.blendMode = BlendMode::Overwrite;
+        opMat.zTest = true;
+        opMat.zWrite = true;
+        p.SetMaterial(opMat);
+        p.DrawPrimitive(PrimitiveType::TriangleList, 0, 1, 0, 2);
+        CHECK(p.ActiveProgramHandle() == p.StockSsrShaderHandle());
+        CHECK(gFake.lastColorMask1 == GL_TRUE);
+
+        // Transparent draw disables ColorMaski(1).
+        MaterialDesc trMat = opMat;
+        trMat.blendMode = BlendMode::AlphaBlend;
+        trMat.zWrite = false;
+        p.SetMaterial(trMat);
+        p.DrawPrimitive(PrimitiveType::TriangleList, 0, 1, 0, 2);
+        CHECK(gFake.lastColorMask1 == GL_FALSE);
+
+        // Invisible depth-writing portal keeps ColorMaski(1) enabled so stale gbuf is cleared.
+        MaterialDesc invMat = opMat;
+        invMat.blendMode = BlendMode::Invisible;
+        invMat.zWrite = true;
+        p.SetMaterial(invMat);
+        p.DrawPrimitive(PrimitiveType::TriangleList, 0, 1, 0, 2);
+        CHECK(gFake.lastColorMask1 == GL_TRUE);
+
+        // In-world affine sprite pushed deeper than perspective scope must NOT open UI phase early.
+        p.PushState();
+        p.SetTransform(TransformType::CameraToScreen, Mat4::Identity());
+        p.SetMaterial(opMat);
+        p.DrawPrimitive(PrimitiveType::TriangleList, 0, 1, 0, 2);
+        CHECK(!p.InUiPhase());
+        p.PopState();
+        p.PopState(); // unwind back to depth 0 <= minPerspectiveDepth (1)
+
+        // HUD affine draw at outer depth opens UI phase cleanly.
+        p.SetTransform(TransformType::CameraToScreen, Mat4::Identity());
+        p.SetMaterial(opMat);
+        p.DrawPrimitive(PrimitiveType::TriangleList, 0, 1, 0, 2);
+        CHECK(p.InUiPhase());
+        p.EndFrame();
+    }
+
     // Shutdown with everything active releases every object.
-    p.SetMsaaSamples(4);
-    p.SetBloom(true, 0.8f, 0.5f);
-    p.SetSoftParticles(true, 24.0f);
     p.BeginFrame(80, 40);
     fbos = gFake.deleteFboCalls;
     rbos = gFake.deleteRboCalls;
@@ -767,12 +888,18 @@ void TestPostProcess() {
     const int progs = gFake.deleteProgramCalls;
     const int vaos = gFake.deleteVaoCalls;
     p.Shutdown();
-    CHECK(gFake.deleteFboCalls == fbos + 9);      // scene, resolve, 2 bloom, ui, depthResolve, copy, 2 RTs
-    CHECK(gFake.deleteRboCalls == rbos + 6);      // MS color, MS depth, ui depth, copy, 2 RT depths
-    CHECK(gFake.deleteTexturesCalls == texs + 9); // resolve, 2 bloom, ui, depthResolve, 2 RTs, white, black cube
-    CHECK(gFake.deleteProgramCalls == progs + 6 && gFake.deleteVaoCalls == vaos + 2); // stock, PBR, soft, 3 post
+    // FBOs: scene, colorOnly, resolve, gbufResolve, 2 bloom, 2 gtao, ssr, ldr, ui, depthResolve,
+    // copy, 2 RTs = 15
+    CHECK(gFake.deleteFboCalls == fbos + 15);
+    // RBOs: MS color, MS depth, ui depth, copy, 2 RT depths = 6
+    CHECK(gFake.deleteRboCalls == rbos + 6);
+    // Texs: color, msaaGbuf, gbuf, 2 bloom, 2 gtao, ssr, ldr, ui, depthResolve, 2 RTs, white,
+    // black cube = 15
+    CHECK(gFake.deleteTexturesCalls == texs + 15);
+    // Programs: 5 scene (stock, stockSsr, pbr, pbrSsr, soft) + 11 post = 16
+    CHECK(gFake.deleteProgramCalls == progs + 16 && gFake.deleteVaoCalls == vaos + 2);
 
-    // Environment variables (including Phase 3.3), fallback to FBO 0 when buffers fail, and
+    // Environment variables (including Phase 3.3 & 3.4), fallback to FBO 0 when buffers fail, and
     // re-evaluation of failedConfig_ when color-grading requirement changes.
     setenv("URGL_MSAA", "4", 1);
     setenv("URGL_BLOOM", "1", 1);
@@ -780,6 +907,13 @@ void TestPostProcess() {
     setenv("URGL_EXPOSURE", "1.5", 1);
     setenv("URGL_SOFT_PARTICLES", "1", 1);
     setenv("URGL_SOFT_PARTICLE_DEPTH", "40", 1);
+    setenv("URGL_GTAO", "1", 1);
+    setenv("URGL_GTAO_STRENGTH", "1.0", 1);
+    setenv("URGL_GTAO_RADIUS", "32", 1);
+    setenv("URGL_SSR", "1", 1);
+    setenv("URGL_SSR_STRENGTH", "0.8", 1);
+    setenv("URGL_FXAA", "1", 1);
+    setenv("URGL_SHARPEN", "0.5", 1);
     UrGLBackend e(&Quiet);
     CHECK(e.Init(&FakeProc));
     unsetenv("URGL_MSAA");
@@ -788,9 +922,18 @@ void TestPostProcess() {
     unsetenv("URGL_EXPOSURE");
     unsetenv("URGL_SOFT_PARTICLES");
     unsetenv("URGL_SOFT_PARTICLE_DEPTH");
+    unsetenv("URGL_GTAO");
+    unsetenv("URGL_GTAO_STRENGTH");
+    unsetenv("URGL_GTAO_RADIUS");
+    unsetenv("URGL_SSR");
+    unsetenv("URGL_SSR_STRENGTH");
+    unsetenv("URGL_FXAA");
+    unsetenv("URGL_SHARPEN");
     int ms = gFake.msStorageCalls;
+    const int msTex = gFake.texImage2DMultisampleCalls;
     e.BeginFrame(64, 32);
-    CHECK(gFake.boundFbo != 0 && gFake.msStorageCalls == ms + 2);
+    CHECK(gFake.boundFbo != 0 && gFake.msStorageCalls == ms + 2 &&
+          gFake.texImage2DMultisampleCalls == msTex + 1 && gFake.lastTexMsSamples == 4);
     gFake.failFbo = true;
     e.SetMsaaSamples(2);
     e.BeginFrame(64, 32);
@@ -806,7 +949,51 @@ void TestPostProcess() {
     e.SetColorCorrection(0.5f, 0.5f, 1.5f);
     e.BeginFrame(64, 32);
     CHECK(gFake.boundFbo != 0);
+
+    // Non-MSAA SSR draw + apply must NEVER sample a texture attached to COLOR_ATTACHMENT1 of the
+    // currently bound draw FBO (no OpenGL 4.3 §9.3.1 feedback loop).
+    e.SetMsaaSamples(0);
+    e.SetSsr(true, 1.0f);
+    gFake.ssrFeedbackLoopSeen = false;
+    e.BeginFrame(64, 32);
+    {
+        StreamLayout ssrSl{};
+        ssrSl.streamCount = 1;
+        ssrSl.streams[0].vbo = 1;
+        ssrSl.streams[0].stride = 12;
+        ssrSl.streams[0].attribCount = 1;
+        ssrSl.streams[0].attribs[0] = {static_cast<std::uint8_t>(VertexAttribFunc::Position),
+                                       static_cast<std::uint8_t>(VertexAttribType::Float3), 0};
+        e.BindVertexStreams(ssrSl);
+        e.SetTransform(TransformType::CameraToScreen, perspProj);
+        MaterialDesc pbr{};
+        pbr.zTest = true;
+        pbr.zWrite = true;
+        pbr.hasPbrOrm = true;
+        pbr.hasPbrRm = true;
+        pbr.roughness = 0.05f;
+        pbr.metallic = 1.0f;
+        e.SetMaterial(pbr);
+        e.DrawPrimitive(PrimitiveType::TriangleList, 0, 1, 0, 2);
+        e.EndFrame();
+    }
+    CHECK(!gFake.ssrFeedbackLoopSeen);
     e.Shutdown();
+
+    // Failed post shader initialization must not be retried every frame.
+    {
+        UrGLBackend f(&Quiet);
+        CHECK(f.Init(&FakeProc));
+        f.SetBloom(true, 0.8f, 0.5f);
+        gFake.failLink = true;
+        f.BeginFrame(64, 32);
+        CHECK(gFake.boundFbo == 0);
+        const int shadersAfterFail = gFake.createShaderCalls;
+        f.BeginFrame(64, 32);
+        CHECK(gFake.createShaderCalls == shadersAfterFail);
+        gFake.failLink = false;
+        f.Shutdown();
+    }
 }
 
 } // namespace

@@ -206,6 +206,20 @@ void ParseConfigIni(std::string_view text, Config& config) {
             ParseIniBool(value, config.softParticles);
         } else if (key == "softparticledepth") {
             if (ParseFloat(value, f)) config.softParticleDepth = std::clamp(f, 1.0f, 256.0f);
+        } else if (key == "gtao") {
+            ParseIniBool(value, config.gtao);
+        } else if (key == "gtaostrength") {
+            if (ParseFloat(value, f)) config.gtaoStrength = std::clamp(f, 0.0f, 1.5f);
+        } else if (key == "gtaoradius") {
+            if (ParseFloat(value, f)) config.gtaoRadius = std::clamp(f, 1.0f, 256.0f);
+        } else if (key == "ssr") {
+            ParseIniBool(value, config.ssr);
+        } else if (key == "ssrstrength") {
+            if (ParseFloat(value, f)) config.ssrStrength = std::clamp(f, 0.0f, 1.0f);
+        } else if (key == "fxaa") {
+            ParseIniBool(value, config.fxaa);
+        } else if (key == "sharpen") {
+            if (ParseFloat(value, f)) config.sharpen = std::clamp(f, 0.0f, 1.0f);
         }
     }
 }
@@ -252,6 +266,25 @@ void ApplyConfigEnv(Config& config, EnvFn env) {
     if (const auto v = get("URGL_SOFT_PARTICLE_DEPTH"); !v.empty()) {
         float f = 0.0f;
         if (ParseFloat(v, f)) config.softParticleDepth = std::clamp(f, 1.0f, 256.0f);
+    }
+    if (const auto v = get("URGL_GTAO"); !v.empty()) config.gtao = EnvValueEnables(v);
+    if (const auto v = get("URGL_GTAO_STRENGTH"); !v.empty()) {
+        float f = 0.0f;
+        if (ParseFloat(v, f)) config.gtaoStrength = std::clamp(f, 0.0f, 1.5f);
+    }
+    if (const auto v = get("URGL_GTAO_RADIUS"); !v.empty()) {
+        float f = 0.0f;
+        if (ParseFloat(v, f)) config.gtaoRadius = std::clamp(f, 1.0f, 256.0f);
+    }
+    if (const auto v = get("URGL_SSR"); !v.empty()) config.ssr = EnvValueEnables(v);
+    if (const auto v = get("URGL_SSR_STRENGTH"); !v.empty()) {
+        float f = 0.0f;
+        if (ParseFloat(v, f)) config.ssrStrength = std::clamp(f, 0.0f, 1.0f);
+    }
+    if (const auto v = get("URGL_FXAA"); !v.empty()) config.fxaa = EnvValueEnables(v);
+    if (const auto v = get("URGL_SHARPEN"); !v.empty()) {
+        float f = 0.0f;
+        if (ParseFloat(v, f)) config.sharpen = std::clamp(f, 0.0f, 1.0f);
     }
 }
 

@@ -1545,6 +1545,597 @@ void TestPhase33SoftParticles(UrGLBackend& b) {
     b.SetSoftParticles(false, 24.0f);
 }
 
+void TestPhase34Gtao(UrGLBackend& b) {
+    const auto resetAll = [&]() {
+        b.SetMsaaSamples(0);
+        b.SetBloom(false, 0.8f, 0.5f);
+        b.SetToneMap(0, 1.0f);
+        b.SetSoftParticles(false, 24.0f);
+        b.SetGtao(false, 0.75f, 24.0f);
+        b.SetSsr(false, 1.0f);
+        b.SetFxaa(false);
+        b.SetSharpen(0.0f);
+        b.SetColorCorrection(0.5f, 0.5f, 1.0f);
+    };
+
+    const auto renderCorner = [&](bool gtaoOn, bool positiveZ, int msaa, bool aoEligible,
+                                  float baseDist) {
+        resetAll();
+        b.SetMsaaSamples(msaa);
+        b.SetGtao(gtaoOn, 1.25f, 24.0f);
+        Begin(b, 0, 0, 255); // cleared sky = pure blue
+        b.SetAoEligible(aoEligible);
+        const float sign = positiveZ ? 1.0f : -1.0f;
+        b.SetTransform(TransformType::CameraToScreen, MakePerspectiveZ(positiveZ, 1.0f, 10000.0f));
+
+        MaterialDesc wallMat = Flat(BlendMode::Overwrite);
+        wallMat.zTest = true;
+        wallMat.zWrite = true;
+        b.SetMaterial(wallMat);
+
+        // Back wall across full width, leaving top strip (y > 0.75 * baseDist) as cleared sky.
+        const float span = baseDist * 1.2f;
+        const float topY = baseDist * 0.75f;
+        DrawQuad(b, QuadDesc{-span, -span, span, topY, sign * baseDist, 0xffc0c0c0u});
+
+        // Protruding foreground step on the right half (x >= 0), 14 units closer (< R=24),
+        // creating a 90-degree recessed corner along x = 0 on the back wall.
+        const float stepDist = baseDist - 14.0f;
+        DrawQuad(b, QuadDesc{0.0f, -span, span, topY, sign * stepDist, 0xffc0c0c0u});
+
+        b.EndFrame();
+        return Read(b);
+    };
+
+    // 1. +Z and -Z projections, MSAA 0 and 4:
+    //    - Recessed corner darkens significantly
+    //    - Flat left wall stays within 2/255 of 192
+    //    - Cleared top sky stays bit-exact (0, 0, 255)
+    //    - +Z and -Z produce matching results
+    for (int msaa : {0, 4}) {
+        const Image posRef = renderCorner(false, true, msaa, true, 80.0f);
+        const Image posAo = renderCorner(true, true, msaa, true, 80.0f);
+        const Image negAo = renderCorner(true, false, msaa, true, 80.0f);
+
+        // Corner pixel just left of the step (x=29, y=32): must darken clearly.
+        CHECK(posRef.At(29, 32).r == 192);
+        CHECK(posAo.At(29, 32).r < 170);
+        CHECK(negAo.At(29, 32).r < 170);
+        CHECK(Near(posAo.At(29, 32).r, negAo.At(29, 32).r, 4));
+
+        // Flat wall far from step (x=6, y=32): must stay within 2/255 of 192.
+        CHECK(Near(posAo.At(6, 32).r, 192, 2));
+        CHECK(Near(negAo.At(6, 32).r, 192, 2));
+
+        // Cleared sky at top strip (x=32, y=2): must stay bit-exact (0, 0, 255).
+        EXPECT_PIXEL(posAo, 32, 2, 0, 0, 255, __LINE__, 0);
+        EXPECT_PIXEL(negAo, 32, 2, 0, 0, 255, __LINE__, 0);
+    }
+
+    // 2. Far wall (> 4000 view units): GTAO fades completely out -> unchanged!
+    const Image farAo = renderCorner(true, true, 0, true, 4500.0f);
+    CHECK(Near(farAo.At(29, 32).r, 192, 1));
+    CHECK(Near(farAo.At(6, 32).r, 192, 1));
+
+    // 3. UT99 skybox / child frame (SetAoEligible(false)): completely untouched!
+    const Image skyboxAo = renderCorner(true, true, 0, false, 80.0f);
+    CHECK(Near(skyboxAo.At(29, 32).r, 192, 1));
+
+    // 4. GTAO ONLY (HDR=0, Bloom=0, FXAA=0, Sharpen=0) + two UT99-style HUD batches calling
+    //    BeginUiPhase() while perspective projection stays bound -> AO applied EXACTLY ONCE.
+    {
+        const Image singleAo = renderCorner(true, true, 0, true, 80.0f);
+        resetAll();
+        b.SetGtao(true, 1.25f, 24.0f);
+        Begin(b, 0, 0, 255);
+        const Mat4 persp = MakePerspectiveZ(true, 1.0f, 10000.0f);
+        b.SetTransform(TransformType::CameraToScreen, persp);
+        MaterialDesc wallMat = Flat(BlendMode::Overwrite);
+        wallMat.zTest = true;
+        wallMat.zWrite = true;
+        b.SetMaterial(wallMat);
+        const float baseDist = 80.0f;
+        const float span = baseDist * 1.2f;
+        const float topY = baseDist * 0.75f;
+        DrawQuad(b, QuadDesc{-span, -span, span, topY, baseDist, 0xffc0c0c0u});
+        DrawQuad(b, QuadDesc{0.0f, -span, span, topY, baseDist - 14.0f, 0xffc0c0c0u});
+
+        // Two UT99-style HUD batches calling BeginUiPhase() with perspective projection active.
+        MaterialDesc hudMat = Flat(BlendMode::Overwrite);
+        hudMat.zTest = false;
+        hudMat.zWrite = false;
+        b.BeginUiPhase();
+        CHECK(b.InUiPhase());
+        b.SetMaterial(hudMat);
+        DrawQuad(b, QuadDesc{-span, topY, -span * 0.5f, span, baseDist, 0xffff8020u});
+        b.BeginUiPhase();
+        CHECK(b.InUiPhase());
+        DrawQuad(b, QuadDesc{span * 0.5f, topY, span, span, baseDist, 0xff20d060u});
+        b.EndFrame();
+        const Image twoHudAo = Read(b);
+        CHECK(twoHudAo.At(29, 32).r == singleAo.At(29, 32).r);
+        CHECK(twoHudAo.At(29, 32).r < 170);
+        EXPECT_PIXEL(twoHudAo, 4, 2, 255, 128, 32, __LINE__, 0);
+        EXPECT_PIXEL(twoHudAo, 60, 2, 32, 208, 96, __LINE__, 0);
+    }
+
+    // 5. Bilateral upsample silhouette edge: foreground corner at z=60 next to far wall at z=400
+    //    must NOT bleed a dark halo onto the far wall or sky across the depth discontinuity.
+    {
+        resetAll();
+        b.SetGtao(true, 1.25f, 24.0f);
+        Begin(b, 0, 0, 255);
+        b.SetTransform(TransformType::CameraToScreen, MakePerspectiveZ(true, 1.0f, 10000.0f));
+        MaterialDesc wallMat = Flat(BlendMode::Overwrite);
+        wallMat.zTest = true;
+        wallMat.zWrite = true;
+        b.SetMaterial(wallMat);
+        // Far uniform wall across full width (leaving top strip y > 0.75 * z as cleared sky).
+        DrawQuad(b, QuadDesc{-480.0f, -480.0f, 480.0f, 300.0f, 400.0f, 0xffc0c0c0u});
+        // Foreground corner on right half only (x >= 0): step at z=48 next to wall at z=60.
+        DrawQuad(b, QuadDesc{0.0f, -72.0f, 72.0f, 45.0f, 60.0f, 0xffc0c0c0u});
+        DrawQuad(b, QuadDesc{12.0f, -72.0f, 72.0f, 36.0f, 48.0f, 0xffc0c0c0u});
+        b.EndFrame();
+        const Image silAo = Read(b);
+        // Far wall pixel immediately left of the foreground silhouette (x=31, y=32): no dark halo!
+        CHECK(silAo.At(31, 32).r >= 184);
+        CHECK(silAo.At(30, 32).r >= 188);
+        // Cleared sky just above the foreground stays bit-exact (0, 0, 255).
+        EXPECT_PIXEL(silAo, 40, 2, 0, 0, 255, __LINE__, 0);
+    }
+
+    // 6. Sub-viewport segment (e.g. menu 3D preview): skipped cleanly by GTAO.
+    {
+        resetAll();
+        b.SetGtao(true, 1.25f, 24.0f);
+        Begin(b, 0, 0, 255);
+        b.SetViewport(8, 8, 48, 48);
+        b.SetTransform(TransformType::CameraToScreen, MakePerspectiveZ(true, 1.0f, 10000.0f));
+        MaterialDesc wallMat = Flat(BlendMode::Overwrite);
+        wallMat.zTest = true;
+        wallMat.zWrite = true;
+        b.SetMaterial(wallMat);
+        DrawQuad(b, QuadDesc{-96.0f, -96.0f, 96.0f, 60.0f, 80.0f, 0xffc0c0c0u});
+        DrawQuad(b, QuadDesc{0.0f, -96.0f, 96.0f, 60.0f, 66.0f, 0xffc0c0c0u});
+        b.EndFrame();
+        const Image subVpAo = Read(b);
+        // Corner pixel inside the 48x48 sub-viewport (centered at x=32, y=32): untouched (192).
+        CHECK(Near(subVpAo.At(29, 32).r, 192, 1));
+    }
+
+    // 7. Teleport / respawn > 2000u across frames ending in depth clear: recovers on next frame.
+    {
+        const auto renderAtEyeX = [&](float eyeX) {
+            resetAll();
+            b.SetGtao(true, 1.25f, 24.0f);
+            Begin(b, 0, 0, 255);
+            Mat4 view = Mat4::Identity();
+            view.m[12] = -eyeX;
+            b.SetTransform(TransformType::WorldToCamera, view);
+            b.SetTransform(TransformType::CameraToScreen, MakePerspectiveZ(true, 1.0f, 10000.0f));
+            MaterialDesc wallMat = Flat(BlendMode::Overwrite);
+            wallMat.zTest = true;
+            wallMat.zWrite = true;
+            b.SetMaterial(wallMat);
+            DrawQuad(b, QuadDesc{eyeX - 96.0f, -96.0f, eyeX + 96.0f, 60.0f, 80.0f, 0xffc0c0c0u});
+            DrawQuad(b, QuadDesc{eyeX, -96.0f, eyeX + 96.0f, 60.0f, 66.0f, 0xffc0c0c0u});
+            // End main world segment with a depth clear (like UT2004 before weapon viewmodel).
+            b.Clear(false, 0.0f, 0.0f, 0.0f, 1.0f, true, 1.0f, false, 0);
+            b.EndFrame();
+            return Read(b);
+        };
+        const Image preTele = renderAtEyeX(0.0f);
+        CHECK(preTele.At(29, 32).r < 170);
+        (void)renderAtEyeX(5000.0f); // teleport frame promotes frameEye_ -> lastWorldEye_
+        const Image postTele = renderAtEyeX(5000.0f);
+        CHECK(postTele.At(29, 32).r < 170);
+    }
+
+    resetAll();
+}
+
+void TestPhase34Ssr(UrGLBackend& b) {
+    const auto resetAll = [&]() {
+        b.SetMsaaSamples(0);
+        b.SetBloom(false, 0.8f, 0.5f);
+        b.SetToneMap(0, 1.0f);
+        b.SetSoftParticles(false, 24.0f);
+        b.SetGtao(false, 0.75f, 24.0f);
+        b.SetSsr(false, 1.0f);
+        b.SetFxaa(false);
+        b.SetSharpen(0.0f);
+        b.SetColorCorrection(0.5f, 0.5f, 1.0f);
+    };
+
+    // Upload a dark gray albedo for the reflective PBR floor.
+    CHECK(UploadSolid(b, 401, 32, 32, 32) != 0);
+
+    const auto renderFloorScene = [&](bool ssrOn, int msaa, bool coverRightWithStock) {
+        resetAll();
+        b.SetMsaaSamples(msaa);
+        b.SetSsr(ssrOn, 1.0f);
+        Begin(b, 0, 0, 0);
+        b.SetTransform(TransformType::CameraToScreen, MakePerspectiveZ(true, 1.0f, 1000.0f));
+        b.SetLighting(false, false, false, 0, false);
+
+        // Bright red vertical back wall at z = 80 spanning y = [-10, 100].
+        MaterialDesc wallMat = Flat(BlendMode::Overwrite);
+        wallMat.zTest = true;
+        wallMat.zWrite = true;
+        b.SetMaterial(wallMat);
+        DrawQuad(b, QuadDesc{-100.0f, -10.0f, 100.0f, 100.0f, 80.0f, kRed});
+
+        // Reflective metallic PBR floor at y = -10, z = 20..80, normal = (0, +1, 0).
+        MaterialDesc floorMat = Textured(401);
+        floorMat.zTest = true;
+        floorMat.zWrite = true;
+        floorMat.twoSided = true;
+        floorMat.hasPbrOrm = true;
+        floorMat.ormChannels = 0; // use scalar roughness/metallic cleanly
+        floorMat.hasPbrRm = true;
+        floorMat.roughness = 0.05f;
+        floorMat.metallic = 1.0f;
+        b.SetMaterial(floorMat);
+
+        auto floorVert = [](float x, float y, float z, float u, float v) {
+            return Vertex{{x, y, z}, {0.0f, 1.0f, 0.0f}, kWhite, {u, v}};
+        };
+        const Vertex f0 = floorVert(-100.0f, -10.0f, 20.0f, 0.0f, 0.0f);
+        const Vertex f1 = floorVert( 100.0f, -10.0f, 20.0f, 1.0f, 0.0f);
+        const Vertex f2 = floorVert( 100.0f, -10.0f, 80.0f, 1.0f, 1.0f);
+        const Vertex f3 = floorVert(-100.0f, -10.0f, 80.0f, 0.0f, 1.0f);
+        DrawTriangles(b, {f0, f1, f2, f0, f2, f3});
+        if (ssrOn) CHECK(b.ActiveProgramHandle() == b.PbrSsrShaderHandle());
+
+        // Optional stock dark-gray quad drawn OVER the right half of the floor:
+        // must overwrite gbuf mask to 0 and receive ZERO reflection!
+        if (coverRightWithStock) {
+            MaterialDesc stockMat = Flat(BlendMode::Overwrite);
+            stockMat.zTest = true;
+            stockMat.zWrite = true;
+            b.SetMaterial(stockMat);
+            const Vertex s0 = floorVert(  0.0f, -9.9f, 20.0f, 0.0f, 0.0f);
+            const Vertex s1 = floorVert(100.0f, -9.9f, 20.0f, 1.0f, 0.0f);
+            const Vertex s2 = floorVert(100.0f, -9.9f, 80.0f, 1.0f, 1.0f);
+            const Vertex s3 = floorVert(  0.0f, -9.9f, 80.0f, 0.0f, 1.0f);
+            DrawTriangles(b, {s0, s1, s2, s0, s2, s3});
+            if (ssrOn) CHECK(b.ActiveProgramHandle() == b.StockSsrShaderHandle());
+        }
+
+        b.EndFrame();
+        return Read(b);
+    };
+
+    for (int msaa : {0, 4}) {
+        const Image noSsr = renderFloorScene(false, msaa, false);
+        const Image withSsr = renderFloorScene(true, msaa, false);
+        // Floor pixel around (20, 44) (bottom-left half): dark gray without SSR, red-tinted with SSR.
+        CHECK(Near(noSsr.At(20, 44).r, noSsr.At(20, 44).g, 2));
+        CHECK(withSsr.At(20, 44).r > withSsr.At(20, 44).g + 40);
+
+        // Stock surface over right half (x=48, y=44) overwrites gbuf -> NO reflection!
+        const Image masked = renderFloorScene(true, msaa, true);
+        CHECK(masked.At(20, 44).r > masked.At(20, 44).g + 40);
+        CHECK(Near(masked.At(48, 44).r, masked.At(48, 44).g, 2));
+    }
+
+    // Invisible depth-writing portal over right half clears gbuf underneath -> NO reflection!
+    {
+        resetAll();
+        b.SetSsr(true, 1.0f);
+        Begin(b, 0, 0, 0);
+        b.SetTransform(TransformType::CameraToScreen, MakePerspectiveZ(true, 1.0f, 1000.0f));
+        b.SetLighting(false, false, false, 0, false);
+
+        MaterialDesc wallMat = Flat(BlendMode::Overwrite);
+        wallMat.zTest = true;
+        wallMat.zWrite = true;
+        b.SetMaterial(wallMat);
+        DrawQuad(b, QuadDesc{-100.0f, -10.0f, 100.0f, 100.0f, 80.0f, kRed});
+
+        MaterialDesc floorMat = Textured(401);
+        floorMat.zTest = true;
+        floorMat.zWrite = true;
+        floorMat.twoSided = true;
+        floorMat.hasPbrOrm = true;
+        floorMat.ormChannels = 0;
+        floorMat.hasPbrRm = true;
+        floorMat.roughness = 0.05f;
+        floorMat.metallic = 1.0f;
+        b.SetMaterial(floorMat);
+        auto floorVert = [](float x, float y, float z, float u, float v) {
+            return Vertex{{x, y, z}, {0.0f, 1.0f, 0.0f}, kWhite, {u, v}};
+        };
+        const Vertex f0 = floorVert(-100.0f, -10.0f, 20.0f, 0.0f, 0.0f);
+        const Vertex f1 = floorVert( 100.0f, -10.0f, 20.0f, 1.0f, 0.0f);
+        const Vertex f2 = floorVert( 100.0f, -10.0f, 80.0f, 1.0f, 1.0f);
+        const Vertex f3 = floorVert(-100.0f, -10.0f, 80.0f, 0.0f, 1.0f);
+        DrawTriangles(b, {f0, f1, f2, f0, f2, f3});
+
+        MaterialDesc portalMat = Flat(BlendMode::Invisible);
+        portalMat.zTest = true;
+        portalMat.zWrite = true;
+        b.SetMaterial(portalMat);
+        const Vertex p0 = floorVert(  0.0f, -9.9f, 20.0f, 0.0f, 0.0f);
+        const Vertex p1 = floorVert(100.0f, -9.9f, 20.0f, 1.0f, 0.0f);
+        const Vertex p2 = floorVert(100.0f, -9.9f, 80.0f, 1.0f, 1.0f);
+        const Vertex p3 = floorVert(  0.0f, -9.9f, 80.0f, 0.0f, 1.0f);
+        DrawTriangles(b, {p0, p1, p2, p0, p2, p3});
+
+        b.EndFrame();
+        const Image portalImg = Read(b);
+        CHECK(portalImg.At(20, 44).r > portalImg.At(20, 44).g + 40);
+        CHECK(Near(portalImg.At(48, 44).r, portalImg.At(48, 44).g, 2));
+    }
+
+    // MSAA 4x exact sample-0 G-buffer resolve: a vertical metal/stock split right through the
+    // center of pixel column x=32 (50% metal + 50% stock samples) must resolve to exact sample 0
+    // (one orientation gives full metallic reflection, the mirrored orientation discards cleanly
+    // with zero reflection — never averaging normals or masks!).
+    {
+        const auto renderSplit = [&](bool stockOnRight) {
+            resetAll();
+            b.SetMsaaSamples(4);
+            b.SetSsr(true, 1.0f);
+            Begin(b, 0, 0, 0);
+            b.SetTransform(TransformType::CameraToScreen, MakePerspectiveZ(true, 1.0f, 1000.0f));
+            b.SetLighting(false, false, false, 0, false);
+
+            MaterialDesc wallMat = Flat(BlendMode::Overwrite);
+            wallMat.zTest = true;
+            wallMat.zWrite = true;
+            b.SetMaterial(wallMat);
+            DrawQuad(b, QuadDesc{-100.0f, -10.0f, 100.0f, 100.0f, 80.0f, kRed});
+
+            MaterialDesc floorMat = Textured(401);
+            floorMat.zTest = true;
+            floorMat.zWrite = true;
+            floorMat.twoSided = true;
+            floorMat.hasPbrOrm = true;
+            floorMat.ormChannels = 0;
+            floorMat.hasPbrRm = true;
+            floorMat.roughness = 0.05f;
+            floorMat.metallic = 1.0f;
+            b.SetMaterial(floorMat);
+            auto floorVert = [](float x, float y, float z, float u, float v) {
+                return Vertex{{x, y, z}, {0.0f, 1.0f, 0.0f}, kWhite, {u, v}};
+            };
+            const Vertex f0 = floorVert(-100.0f, -10.0f, 20.0f, 0.0f, 0.0f);
+            const Vertex f1 = floorVert( 100.0f, -10.0f, 20.0f, 1.0f, 0.0f);
+            const Vertex f2 = floorVert( 100.0f, -10.0f, 80.0f, 1.0f, 1.0f);
+            const Vertex f3 = floorVert(-100.0f, -10.0f, 80.0f, 0.0f, 1.0f);
+            DrawTriangles(b, {f0, f1, f2, f0, f2, f3});
+
+            // Split along ndcX = +1.5/32.0 (exact center of pixel column x=33, directly sampled
+            // by half-res ssrTrace texel hx=16): x = k * z.
+            const float k = 1.5f / 32.0f;
+            const float xNear = k * 20.0f;
+            const float xFar = k * 80.0f;
+            MaterialDesc stockMat = Flat(BlendMode::Overwrite);
+            stockMat.zTest = true;
+            stockMat.zWrite = true;
+            stockMat.twoSided = true;
+            b.SetMaterial(stockMat);
+            const Vertex s0 = floorVert(stockOnRight ? xNear : -100.0f, -9.9f, 20.0f, 0.0f, 0.0f);
+            const Vertex s1 = floorVert(stockOnRight ? 100.0f : xNear,  -9.9f, 20.0f, 1.0f, 0.0f);
+            const Vertex s2 = floorVert(stockOnRight ? 100.0f : xFar,   -9.9f, 80.0f, 1.0f, 1.0f);
+            const Vertex s3 = floorVert(stockOnRight ? xFar : -100.0f,  -9.9f, 80.0f, 0.0f, 1.0f);
+            DrawTriangles(b, {s0, s1, s2, s0, s2, s3});
+
+            b.EndFrame();
+            return Read(b);
+        };
+
+        const Image splitRight = renderSplit(true);
+        const Image splitLeft = renderSplit(false);
+        const int diffA = static_cast<int>(splitRight.At(33, 44).r) -
+                          static_cast<int>(splitRight.At(33, 44).g);
+        const int diffB = static_cast<int>(splitLeft.At(33, 44).r) -
+                          static_cast<int>(splitLeft.At(33, 44).g);
+        // Exactly one side's sample 0 hits metal (strong red reflection) and the other hits stock
+        // (zero reflection).
+        CHECK(std::max(diffA, diffB) > 35);
+        CHECK(std::min(std::abs(diffA), std::abs(diffB)) <= 2);
+    }
+
+    resetAll();
+}
+
+void TestPhase34FxaaAndCas(UrGLBackend& b) {
+    const auto resetAll = [&]() {
+        b.SetMsaaSamples(0);
+        b.SetBloom(false, 0.8f, 0.5f);
+        b.SetToneMap(0, 1.0f);
+        b.SetSoftParticles(false, 24.0f);
+        b.SetGtao(false, 0.75f, 24.0f);
+        b.SetSsr(false, 1.0f);
+        b.SetFxaa(false);
+        b.SetSharpen(0.0f);
+        b.SetColorCorrection(0.5f, 0.5f, 1.0f);
+    };
+
+    // 1. FXAA smooths a high-contrast diagonal perspective edge.
+    const auto renderDiagonal = [&](bool fxaaOn, bool perspective) {
+        resetAll();
+        b.SetFxaa(fxaaOn);
+        Begin(b, 0, 0, 0);
+        if (perspective) {
+            b.SetTransform(TransformType::CameraToScreen, MakePerspectiveZ(true, 1.0f, 1000.0f));
+        }
+        b.SetMaterial(Flat(BlendMode::Overwrite));
+        const float s = perspective ? 50.0f : 1.0f;
+        const float z = perspective ? 50.0f : 0.0f;
+        DrawTriangles(b, {MakeVertex(-s, -s, z, kWhite, 0.0f, 0.0f),
+                          MakeVertex( s, -s, z, kWhite, 1.0f, 0.0f),
+                          MakeVertex( s,  s, z, kWhite, 1.0f, 1.0f)});
+        b.EndFrame();
+        return Read(b);
+    };
+
+    const Image diagOff = renderDiagonal(false, true);
+    const Image diagFxaa = renderDiagonal(true, true);
+    int midOff = 0, midFxaa = 0;
+    for (int y = 4; y < 60; ++y) {
+        for (int x = 4; x < 60; ++x) {
+            const int rOff = diagOff.At(x, y).r;
+            const int rOn = diagFxaa.At(x, y).r;
+            if (rOff > 10 && rOff < 245) ++midOff;
+            if (rOn > 10 && rOn < 245) ++midFxaa;
+        }
+    }
+    CHECK(midOff == 0 && midFxaa > 20);
+
+    // 2. CAS increases local contrast on a soft edge.
+    std::vector<std::uint8_t> softEdge(64 * 4 * 4);
+    for (int y = 0; y < 4; ++y) {
+        for (int x = 0; x < 64; ++x) {
+            std::uint8_t v = 60;
+            if (x == 31) v = 100;
+            else if (x == 32) v = 155;
+            else if (x > 32) v = 195;
+            const std::size_t idx = static_cast<std::size_t>(y * 64 + x) * 4u;
+            softEdge[idx + 0] = v;
+            softEdge[idx + 1] = v;
+            softEdge[idx + 2] = v;
+            softEdge[idx + 3] = 255;
+        }
+    }
+    CHECK(Upload(b, 402, 64, 4, TexFormat::RGBA8, softEdge.data(), softEdge.size()) != 0);
+    const auto renderSoftEdge = [&](float sharpen) {
+        resetAll();
+        b.SetSharpen(sharpen);
+        Begin(b, 0, 0, 0);
+        b.SetTransform(TransformType::CameraToScreen, MakePerspectiveZ(true, 1.0f, 1000.0f));
+        b.SetMaterial(Textured(402));
+        DrawQuad(b, QuadDesc{-50.0f, -50.0f, 50.0f, 50.0f, 50.0f, kWhite});
+        b.EndFrame();
+        return Read(b);
+    };
+    const Image casOff = renderSoftEdge(0.0f);
+    const Image casOn = renderSoftEdge(1.0f);
+    const int diffOff = casOff.At(32, 32).r - casOff.At(31, 32).r;
+    const int diffOn = casOn.At(32, 32).r - casOn.At(31, 32).r;
+    CHECK(diffOn > diffOff + 5);
+
+    // 3. HUD pixels drawn after BeginUiPhase() remain BIT-EXACT with BOTH FXAA and CAS enabled.
+    resetAll();
+    b.SetToneMap(1, 1.0f);
+    b.SetFxaa(true);
+    b.SetSharpen(1.0f);
+    Begin(b, 0, 0, 0);
+    b.SetTransform(TransformType::CameraToScreen, MakePerspectiveZ(true, 1.0f, 1000.0f));
+    b.SetMaterial(Flat(BlendMode::Overwrite));
+    DrawQuad(b, QuadDesc{-50.0f, -50.0f, 50.0f, 50.0f, 50.0f, kWhite});
+    CHECK(b.HasPerspectiveDraw() && !b.InUiPhase());
+
+    // Draw high-contrast HUD seam (magenta left, cyan right) right through pixel boundary x=32.
+    b.SetTransform(TransformType::CameraToScreen, Mat4::Identity());
+    b.SetMaterial(Flat(BlendMode::Overwrite));
+    DrawQuad(b, QuadDesc{-0.5f, -0.5f, 0.0f, 0.5f, 0.0f, 0xffc828b4u}); // (200, 40, 180)
+    CHECK(b.InUiPhase());
+    DrawQuad(b, QuadDesc{0.0f, -0.5f, 0.5f, 0.5f, 0.0f, 0xff1ed2dcu}); // (30, 210, 220)
+    b.EndFrame();
+    const Image hudImg = Read(b);
+    // Bit-exact RIGHT AT THE HIGH-CONTRAST SEAM (x=31 and x=32): neither blurred nor rung!
+    EXPECT_PIXEL(hudImg, 31, 32, 200, 40, 180, __LINE__, 0);
+    EXPECT_PIXEL(hudImg, 32, 32, 30, 210, 220, __LINE__, 0);
+
+    // 4. Menu-only frame (0 perspective draws) skips both FXAA and CAS cleanly.
+    resetAll();
+    b.SetFxaa(true);
+    b.SetSharpen(1.0f);
+    Begin(b, 0, 0, 0);
+    b.SetMaterial(Flat(BlendMode::Overwrite));
+    DrawTriangles(b, {MakeVertex(-1.0f, -1.0f, 0.0f, kWhite, 0.0f, 0.0f),
+                      MakeVertex( 1.0f, -1.0f, 0.0f, kWhite, 1.0f, 0.0f),
+                      MakeVertex( 1.0f,  1.0f, 0.0f, kWhite, 1.0f, 1.0f)});
+    CHECK(!b.HasPerspectiveDraw());
+    b.EndFrame();
+    const Image menuDiag = Read(b);
+    int menuMid = 0;
+    for (int y = 4; y < 60; ++y) {
+        for (int x = 4; x < 60; ++x) {
+            const int r = menuDiag.At(x, y).r;
+            if (r > 10 && r < 245) ++menuMid;
+        }
+    }
+    CHECK(menuMid == 0);
+
+    resetAll();
+}
+
+void TestPhase34CombinedStress(UrGLBackend& b) {
+    // Enable EVERY v0.3.0 feature simultaneously with MSAA 4x, draw scene + PBR + particle + HUD,
+    // resize mid-run, then toggle everything off back to the bit-exact neutral fast path.
+    b.SetMsaaSamples(4);
+    b.SetToneMap(1, 1.0f);
+    b.SetBloom(true, 0.8f, 0.5f);
+    b.SetSoftParticles(true, 24.0f);
+    b.SetGtao(true, 0.75f, 24.0f);
+    b.SetSsr(true, 1.0f);
+    b.SetFxaa(true);
+    b.SetSharpen(0.4f);
+    b.SetColorCorrection(0.5f, 0.5f, 1.0f);
+
+    CHECK(UploadSolid(b, 403, 48, 48, 48) != 0);
+
+    for (int sz : {64, 32, 64}) {
+        b.BeginFrame(sz, sz);
+        b.Clear(true, 0.0f, 0.0f, 0.5f, 1.0f, true, 1.0f, true, 0);
+        b.SetTransform(TransformType::CameraToScreen, MakePerspectiveZ(true, 1.0f, 1000.0f));
+        b.SetLighting(false, false, false, 0, false);
+
+        MaterialDesc wall = Flat(BlendMode::Overwrite);
+        wall.zTest = true;
+        wall.zWrite = true;
+        b.SetMaterial(wall);
+        DrawQuad(b, QuadDesc{-100.0f, -100.0f, 100.0f, 100.0f, 80.0f, 0xffd08040u});
+
+        MaterialDesc pbrMat = Textured(403);
+        pbrMat.zTest = true;
+        pbrMat.zWrite = true;
+        pbrMat.hasPbrOrm = true;
+        pbrMat.ormChannels = 0;
+        pbrMat.hasPbrRm = true;
+        pbrMat.roughness = 0.1f;
+        pbrMat.metallic = 1.0f;
+        b.SetMaterial(pbrMat);
+        DrawQuad(b, QuadDesc{-60.0f, -60.0f, 0.0f, 0.0f, 60.0f, kWhite});
+
+        MaterialDesc part = Flat(BlendMode::Additive);
+        part.zTest = true;
+        part.zWrite = false;
+        part.softParticle = true;
+        b.SetMaterial(part);
+        DrawQuad(b, QuadDesc{-20.0f, -20.0f, 20.0f, 20.0f, 55.0f, 0xff40ff40u});
+
+        b.SetTransform(TransformType::CameraToScreen, Mat4::Identity());
+        b.SetMaterial(Flat(BlendMode::Overwrite));
+        DrawQuad(b, QuadDesc{-0.25f, -0.25f, 0.25f, 0.25f, 0.0f, 0xff9050b0u});
+        CHECK(b.InUiPhase());
+        b.EndFrame();
+    }
+    const Image stressImg = Read(b);
+    EXPECT_PIXEL(stressImg, 32, 32, 144, 80, 176, __LINE__, 0); // HUD pixel bit-exact!
+
+    // Toggle every feature off -> neutral fast path, exact golden pixels.
+    b.SetMsaaSamples(0);
+    b.SetToneMap(0, 1.0f);
+    b.SetBloom(false, 0.8f, 0.5f);
+    b.SetSoftParticles(false, 24.0f);
+    b.SetGtao(false, 0.75f, 24.0f);
+    b.SetSsr(false, 1.0f);
+    b.SetFxaa(false);
+    b.SetSharpen(0.0f);
+    b.SetColorCorrection(0.5f, 0.5f, 1.0f);
+
+    Begin(b, 0, 0, 255);
+    DrawQuad(b, QuadDesc{-0.5f, -0.5f, 0.5f, 0.5f, 0.0f, kRed});
+    b.EndFrame();
+    EXPECT_PIXEL(Read(b), 32, 32, 255, 0, 0, __LINE__, 0);
+    EXPECT_PIXEL(Read(b), 2, 2, 0, 0, 255, __LINE__, 0);
+}
+
 } // namespace
 
 int main() {
@@ -1555,6 +2146,8 @@ int main() {
                              "URGL_SPECULAR_AA", "URGL_SKIN_SCATTER", "URGL_AMBIENT_IBL",
                              "URGL_BICUBIC_LIGHTMAPS", "URGL_TONEMAP", "URGL_EXPOSURE",
                              "URGL_SOFT_PARTICLES", "URGL_SOFT_PARTICLE_DEPTH",
+                             "URGL_GTAO", "URGL_GTAO_STRENGTH", "URGL_GTAO_RADIUS",
+                             "URGL_SSR", "URGL_SSR_STRENGTH", "URGL_FXAA", "URGL_SHARPEN",
                              "URGL_TRACE_DRAWS", "URGL_FPS_LOG"}) {
         unsetenv(name);
     }
@@ -1595,6 +2188,10 @@ int main() {
                           {"phase 3.2 shading", TestPhase32Shading},
                           {"phase 3.3 HDR and HUD", TestPhase33HdrAndHud},
                           {"phase 3.3 soft particles", TestPhase33SoftParticles},
+                          {"phase 3.4 GTAO", TestPhase34Gtao},
+                          {"phase 3.4 SSR", TestPhase34Ssr},
+                          {"phase 3.4 FXAA and CAS", TestPhase34FxaaAndCas},
+                          {"phase 3.4 combined stress", TestPhase34CombinedStress},
                           {"combiner tree", TestCombinerTree},
                           {"render target", TestRenderTarget},
                           {"post process", TestPostProcess},

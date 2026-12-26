@@ -113,7 +113,10 @@ void FakeTexSubImage2D(GLenum, GLint, GLint x, GLint y, GLsizei w, GLsizei h, GL
     }
 }
 
+void FakeTexImage2DMultisample(GLenum, GLsizei, GLenum, GLsizei, GLsizei, GLboolean) {}
 void* FakeGetProc(const char* name) {
+    if (std::strcmp(name, "glTexImage2DMultisample") == 0)
+        return reinterpret_cast<void*>(&FakeTexImage2DMultisample);
     if (std::strcmp(name, "glGetString") == 0) return reinterpret_cast<void*>(&FakeGetString);
     if (std::strcmp(name, "glGetIntegerv") == 0) return reinterpret_cast<void*>(&FakeGetIntegerv);
     if (std::strcmp(name, "glGetFloatv") == 0) return reinterpret_cast<void*>(&FakeGetFloatv);

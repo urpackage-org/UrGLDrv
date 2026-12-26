@@ -64,6 +64,7 @@ constexpr GLenum GL_VERTEX_SHADER = 0x8B31, GL_FRAGMENT_SHADER = 0x8B30,
                  GL_COMPILE_STATUS = 0x8B81, GL_LINK_STATUS = 0x8B82,
                  GL_INFO_LOG_LENGTH = 0x8B84;
 constexpr GLenum GL_TEXTURE0 = 0x84C0, GL_TEXTURE_2D = 0x0DE1, GL_TEXTURE_CUBE_MAP = 0x8513,
+                 GL_TEXTURE_2D_MULTISAMPLE = 0x9100,
                  GL_TEXTURE_CUBE_MAP_POSITIVE_X = 0x8515, GL_TEXTURE_MIN_FILTER = 0x2801,
                  GL_TEXTURE_MAG_FILTER = 0x2800, GL_TEXTURE_WRAP_S = 0x2802,
                  GL_TEXTURE_WRAP_T = 0x2803, GL_TEXTURE_WRAP_R = 0x8072,
@@ -75,14 +76,17 @@ constexpr GLenum GL_NEAREST = 0x2600, GL_LINEAR = 0x2601, GL_NEAREST_MIPMAP_NEAR
                  GL_CLAMP_TO_EDGE = 0x812F, GL_TEXTURE_LOD_BIAS = 0x8501,
                  GL_TEXTURE_MAX_ANISOTROPY = 0x84FE, GL_MAX_TEXTURE_MAX_ANISOTROPY = 0x84FF;
 constexpr GLenum GL_RED = 0x1903, GL_GREEN = 0x1904, GL_BLUE = 0x1905, GL_ALPHA = 0x1906,
-                 GL_RGB = 0x1907, GL_RGBA = 0x1908, GL_BGRA = 0x80E1,
-                 GL_R8 = 0x8229, GL_R16 = 0x822A, GL_RGB8 = 0x8051, GL_RGBA8 = 0x8058,
+                 GL_RG = 0x8227, GL_RGB = 0x1907, GL_RGBA = 0x1908, GL_BGRA = 0x80E1,
+                 GL_R8 = 0x8229, GL_R16 = 0x822A, GL_RG16F = 0x822F, GL_RGB8 = 0x8051,
+                 GL_RGBA8 = 0x8058, GL_RGB10_A2 = 0x8059,
                  GL_COMPRESSED_RGBA_S3TC_DXT1_EXT = 0x83F1,
                  GL_COMPRESSED_RGBA_S3TC_DXT3_EXT = 0x83F2,
                  GL_COMPRESSED_RGBA_S3TC_DXT5_EXT = 0x83F3;
+constexpr GLenum GL_NONE = 0, GL_COLOR = 0x1800;
 constexpr GLenum GL_FRAMEBUFFER = 0x8D40, GL_READ_FRAMEBUFFER = 0x8CA8,
                  GL_DRAW_FRAMEBUFFER = 0x8CA9, GL_RENDERBUFFER = 0x8D41,
-                 GL_COLOR_ATTACHMENT0 = 0x8CE0, GL_DEPTH_STENCIL_ATTACHMENT = 0x821A,
+                 GL_COLOR_ATTACHMENT0 = 0x8CE0, GL_COLOR_ATTACHMENT1 = 0x8CE1,
+                 GL_DEPTH_STENCIL_ATTACHMENT = 0x821A,
                  GL_DEPTH_STENCIL = 0x84F9, GL_UNSIGNED_INT_24_8 = 0x84FA,
                  GL_DEPTH24_STENCIL8 = 0x88F0, GL_FRAMEBUFFER_COMPLETE = 0x8CD5;
 constexpr GLenum GL_RGBA16F = 0x881A, GL_MAX_SAMPLES = 0x8D57;
@@ -102,7 +106,11 @@ constexpr GLenum GL_RGBA16F = 0x881A, GL_MAX_SAMPLES = 0x8D57;
     X(void, ClearDepthf, (GLfloat)) \
     X(void, ClearStencil, (GLint)) \
     X(void, Clear, (GLbitfield)) \
+    X(void, ClearBufferfv, (GLenum, GLint, const GLfloat*)) \
     X(void, ColorMask, (GLboolean, GLboolean, GLboolean, GLboolean)) \
+    X(void, ColorMaski, (GLuint, GLboolean, GLboolean, GLboolean, GLboolean)) \
+    X(void, DrawBuffers, (GLsizei, const GLenum*)) \
+    X(void, ReadBuffer, (GLenum)) \
     X(void, DepthMask, (GLboolean)) \
     X(void, StencilMask, (GLuint)) \
     X(void, DepthFunc, (GLenum)) \
@@ -160,6 +168,7 @@ constexpr GLenum GL_RGBA16F = 0x881A, GL_MAX_SAMPLES = 0x8D57;
     X(void, ActiveTexture, (GLenum)) \
     X(void, BindTexture, (GLenum, GLuint)) \
     X(void, TexImage2D, (GLenum, GLint, GLint, GLsizei, GLsizei, GLint, GLenum, GLenum, const void*)) \
+    X(void, TexImage2DMultisample, (GLenum, GLsizei, GLenum, GLsizei, GLsizei, GLboolean)) \
     X(void, TexSubImage2D, (GLenum, GLint, GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, const void*)) \
     X(void, CompressedTexImage2D, (GLenum, GLint, GLenum, GLsizei, GLsizei, GLint, GLsizei, const void*)) \
     X(void, TexParameteri, (GLenum, GLenum, GLint)) \

@@ -16,7 +16,7 @@ struct alignas(16) ViewFogUBO {
     float fogColor[4]{};
     std::int32_t viewFlags[4]{}; // x = flipY, y = fogEnabled, z = clipPlaneEnabled, w = hdrScene
     float clipPlane[4]{};        // camera-space clip plane: dot(camPos.xyz, xyz) - w >= 0
-    float upDir[4]{0.0f, 0.0f, 1.0f, 0.35f}; // xyz = world up in lighting space, w = reserved
+    float upDir[4]{0.0f, 0.0f, 1.0f, 0.35f}; // xyz = world up in lighting space, w = SSR max roughness
 };
 static_assert(offsetof(ViewFogUBO, upDir) == 208);
 static_assert(sizeof(ViewFogUBO) == 224);
@@ -87,7 +87,7 @@ public:
     static GLuint BuildProgram(const GLApi& gl, const char* vsSource, const char* fsSource,
                                LogFn log);
 
-    bool Init(const GLApi& gl, LogFn log, bool pbr = false, bool soft = false);
+    bool Init(const GLApi& gl, LogFn log, bool pbr = false, bool soft = false, bool ssr = false);
     void Destroy(const GLApi& gl);
     void Reset();
 
@@ -102,16 +102,32 @@ private:
     UberUniforms uniforms_{};
 };
 
-// Fullscreen-triangle post-process programs. Samplers use fixed bindings (0 = source,
-// 1 = bloom) and parameters live at location 0:
+// Fullscreen-triangle post-process programs. Samplers use fixed bindings and parameters live
+// at explicit locations:
 //   composite: uParams[0] = (brightness, contrast, gamma, bloomIntensity)
 //              uParams[1] = (toneMapMode, exposure, 0, 0)
 //   bright:    uParams = (threshold, linearize, 0, 0)
 //   blur:      uParams = (texelStep.x, texelStep.y, 0, 0)
+//   gtao:      uP (loc 0) = proj, uParams (loc 4) = (radius, fullW, fullH, 0)
+//   gtaoBlur:  uParams (loc 0) = (texelStep.x, texelStep.y, 0, 0)
+//   gtaoApply: uP (loc 0) = proj, uParams (loc 4) = (strength, 0, 0, 0)
+//   ssrResolve: no uniforms (reads uMsaaGbuf sample 0)
+//   ssrTrace:  uP (loc 0) = proj, uParams (loc 4) = (maxDist, maxRoughness, strength, 0)
+//   ssrApply:  no uniforms (reads uHit, uGbuf, uDepth)
+//   fxaa:      uParams (loc 0) = (1/width, 1/height, 0, 0)
+//   cas:       uParams (loc 0) = (sharpen, 0, 0, 0)
 struct PostPrograms {
     GLuint composite = 0;
     GLuint bright = 0;
     GLuint blur = 0;
+    GLuint gtao = 0;
+    GLuint gtaoBlur = 0;
+    GLuint gtaoApply = 0;
+    GLuint ssrResolve = 0;
+    GLuint ssrTrace = 0;
+    GLuint ssrApply = 0;
+    GLuint fxaa = 0;
+    GLuint cas = 0;
 
     bool Init(const GLApi& gl, ShaderProgram::LogFn log);
     void Destroy(const GLApi& gl);

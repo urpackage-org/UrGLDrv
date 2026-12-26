@@ -36,31 +36,45 @@ void TestParse() {
           c.sidecarDiffuse && !c.pom && c.pomScale > 0.034f && c.pomScale < 0.036f &&
           c.specularAA && c.skinScatter && !c.ambientIbl && c.bicubicLightmaps &&
           c.toneMap == 0 && c.exposure > 0.99f && c.exposure < 1.01f && !c.softParticles &&
-          c.softParticleDepth > 23.9f && c.softParticleDepth < 24.1f);
+          c.softParticleDepth > 23.9f && c.softParticleDepth < 24.1f && !c.gtao &&
+          c.gtaoStrength > 0.74f && c.gtaoStrength < 0.76f && c.gtaoRadius > 23.9f &&
+          c.gtaoRadius < 24.1f && !c.ssr && c.ssrStrength > 0.99f && c.ssrStrength < 1.01f &&
+          !c.fxaa && c.sharpen == 0.0f);
 
     ParseConfigIni("\xEF\xBB\xBF[Engine.Engine]\r\nMSAA=8\r\n[ urgldrv.URGLRENDERDEVICE ]\r\n"
                    "; comment\r\nMSAA = 4\r\nBloom=True\r\nUseVSync=1\r\nAnisotropy=16\r\n"
                    "SidecarPBR=false\r\nSidecarDiffuse=false\r\nPOM=true\r\nPOMScale=0.05\r\n"
                    "SpecularAA=0\r\nSkinScatter=false\r\nAmbientIBL=1\r\n"
                    "BicubicLightmaps=false\r\nToneMap=2\r\nExposure=1.75\r\n"
-                   "SoftParticles=true\r\nSoftParticleDepth=48.5\r\n[Other]\r\nMSAA=2\r\n",
+                   "SoftParticles=true\r\nSoftParticleDepth=48.5\r\n"
+                   "GTAO=true\r\nGTAOStrength=1.2\r\nGTAORadius=36.0\r\n"
+                   "SSR=1\r\nSSRStrength=0.65\r\nFXAA=true\r\nSharpen=0.45\r\n"
+                   "[Other]\r\nMSAA=2\r\n",
                    c);
     CHECK(c.msaa == 4 && c.bloom && c.vsync && c.anisotropy == 16 && !c.sidecarPbr &&
           !c.sidecarDiffuse && c.pom && c.pomScale > 0.049f && c.pomScale < 0.051f &&
           !c.specularAA && !c.skinScatter && c.ambientIbl && !c.bicubicLightmaps &&
           c.toneMap == 2 && c.exposure > 1.74f && c.exposure < 1.76f && c.softParticles &&
-          c.softParticleDepth > 48.4f && c.softParticleDepth < 48.6f);
+          c.softParticleDepth > 48.4f && c.softParticleDepth < 48.6f && c.gtao &&
+          c.gtaoStrength > 1.19f && c.gtaoStrength < 1.21f && c.gtaoRadius > 35.9f &&
+          c.gtaoRadius < 36.1f && c.ssr && c.ssrStrength > 0.64f && c.ssrStrength < 0.66f &&
+          c.fxaa && c.sharpen > 0.44f && c.sharpen < 0.46f);
 
     // Invalid values leave the current setting alone; out-of-range floats clamp to bounds.
     ParseConfigIni("[UrGLDrv.UrGLRenderDevice]\nMSAA=3\nBloom=maybe\nAnisotropy=17\n"
                    "Anisotropy=0\nAnisotropy=4x\nPOMScale=nan\nPOMScale=9.0\n"
                    "ToneMap=3\nToneMap=-1\nToneMap=aces\nExposure=nan\nExposure=20.0\n"
-                   "SoftParticles=maybe\nSoftParticleDepth=inf\nSoftParticleDepth=0.25\n",
+                   "SoftParticles=maybe\nSoftParticleDepth=inf\nSoftParticleDepth=0.25\n"
+                   "GTAO=maybe\nGTAOStrength=nan\nGTAOStrength=5.0\nGTAORadius=bad\n"
+                   "GTAORadius=999.0\nSSR=nope\nSSRStrength=inf\nSSRStrength=-2.0\n"
+                   "FXAA=maybe\nSharpen=nan\nSharpen=3.0\n",
                    c);
     CHECK(c.msaa == 4 && c.bloom && c.anisotropy == 16 && c.pomScale > 0.099f &&
           c.pomScale <= 0.1001f && c.toneMap == 2 && c.exposure > 7.99f &&
           c.exposure <= 8.001f && c.softParticles && c.softParticleDepth >= 0.999f &&
-          c.softParticleDepth <= 1.001f);
+          c.softParticleDepth <= 1.001f && c.gtao && c.gtaoStrength >= 1.499f &&
+          c.gtaoStrength <= 1.501f && c.gtaoRadius >= 255.9f && c.gtaoRadius <= 256.1f &&
+          c.ssr && c.ssrStrength == 0.0f && c.fxaa && c.sharpen >= 0.999f && c.sharpen <= 1.001f);
 
     std::string wide = "\xFF\xFE";
     for (const char ch : std::string("[UrGLDrv.UrGLRenderDevice]\r\nMSAA=8\r\n")) {
@@ -136,6 +150,30 @@ void TestEnv() {
     ApplyConfigEnv(c, &FakeEnv);
     CHECK(c.toneMap == 2 && c.exposure >= 0.099f && c.exposure <= 0.101f &&
           c.softParticleDepth >= 255.9f && c.softParticleDepth <= 256.1f);
+
+    // Phase 3.4 env overrides.
+    gEnv = {{"URGL_GTAO", "1"},          {"URGL_GTAO_STRENGTH", "1.1"},
+            {"URGL_GTAO_RADIUS", "48"},  {"URGL_SSR", "true"},
+            {"URGL_SSR_STRENGTH", "0.7"},{"URGL_FXAA", "yes"},
+            {"URGL_SHARPEN", "0.35"}};
+    ApplyConfigEnv(c, &FakeEnv);
+    CHECK(c.gtao && c.gtaoStrength > 1.09f && c.gtaoStrength < 1.11f &&
+          c.gtaoRadius > 47.9f && c.gtaoRadius < 48.1f && c.ssr &&
+          c.ssrStrength > 0.69f && c.ssrStrength < 0.71f && c.fxaa &&
+          c.sharpen > 0.34f && c.sharpen < 0.36f);
+    gEnv = {{"URGL_GTAO", "0"},           {"URGL_GTAO_STRENGTH", "-1.0"},
+            {"URGL_GTAO_RADIUS", "0.1"},  {"URGL_SSR", "off"},
+            {"URGL_SSR_STRENGTH", "9.0"}, {"URGL_FXAA", "false"},
+            {"URGL_SHARPEN", "-0.5"}};
+    ApplyConfigEnv(c, &FakeEnv);
+    CHECK(!c.gtao && c.gtaoStrength == 0.0f && c.gtaoRadius >= 0.999f && c.gtaoRadius <= 1.001f &&
+          !c.ssr && c.ssrStrength >= 0.999f && c.ssrStrength <= 1.001f && !c.fxaa &&
+          c.sharpen == 0.0f);
+    gEnv = {{"URGL_GTAO_STRENGTH", "bad"}, {"URGL_GTAO_RADIUS", "bad"},
+            {"URGL_SSR_STRENGTH", "bad"},  {"URGL_SHARPEN", "bad"}};
+    ApplyConfigEnv(c, &FakeEnv);
+    CHECK(c.gtaoStrength == 0.0f && c.gtaoRadius >= 0.999f && c.gtaoRadius <= 1.001f &&
+          c.ssrStrength >= 0.999f && c.sharpen == 0.0f);
 }
 
 void TestLoad(const fs::path& dir) {

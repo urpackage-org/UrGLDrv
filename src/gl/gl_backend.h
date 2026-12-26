@@ -84,6 +84,10 @@ public:
     void SetBloom(bool enable, float threshold, float intensity);
     void SetToneMap(int mode, float exposure); // 0 = off, 1 = ACES, 2 = AgX
     void SetSoftParticles(bool enable, float depth);
+    void SetGtao(bool enable, float strength, float radius);
+    void SetSsr(bool enable, float strength);
+    void SetFxaa(bool enable);
+    void SetSharpen(float amount);
     // Clamped to 1..16 and the driver limit; takes effect at the next Init().
     void SetAnisotropy(int level);
     void SetSidecarPbr(bool enable) { sidecarPbr_ = enable; }
@@ -187,7 +191,9 @@ public:
     int Width() const { return width_; }
     int Height() const { return height_; }
     GLuint ShaderHandle() const { return shader_.Handle(); }
+    GLuint StockSsrShaderHandle() const { return stockSsrShader_.Handle(); }
     GLuint PbrShaderHandle() const { return pbrShader_.Handle(); }
+    GLuint PbrSsrShaderHandle() const { return pbrSsrShader_.Handle(); }
     GLuint SoftShaderHandle() const { return softShader_.Handle(); }
     GLuint ActiveProgramHandle() const { return glState_.program; }
 
@@ -235,6 +241,7 @@ private:
         BlendMode blendMode = BlendMode::Overwrite;
         bool blendHdrScene = false;
         bool colorMask = true;
+        bool colorMask1 = true;
         bool stencilEnabled = false;
         StencilDesc stencil{};
         bool clipPlaneEnabled = false;
@@ -258,12 +265,16 @@ private:
         bool bloom = false;
         bool needDepthTex = false;
         bool needUi = false;
+        bool gtao = false;
+        bool ssr = false;
+        bool needLdr = false;
         bool needGrade = false;
 
         bool operator==(const SceneTargetConfig& o) const {
             return width == o.width && height == o.height && samples == o.samples &&
                    hdr == o.hdr && bloom == o.bloom && needDepthTex == o.needDepthTex &&
-                   needUi == o.needUi && needGrade == o.needGrade;
+                   needUi == o.needUi && gtao == o.gtao && ssr == o.ssr &&
+                   needLdr == o.needLdr && needGrade == o.needGrade;
         }
         bool operator!=(const SceneTargetConfig& o) const { return !(*this == o); }
     };
@@ -271,10 +282,14 @@ private:
     // Offscreen scene buffer used instead of FBO 0 when post-processing is needed.
     struct SceneTargets {
         GLuint fbo = 0;
-        GLuint colorRbo = 0;   // multisample color (MSAA only)
+        GLuint colorOnlyFbo = 0;   // COLOR_ATTACHMENT0 only (no gbuf attachment -> no feedback loop)
+        GLuint colorRbo = 0;       // multisample color (MSAA only)
+        GLuint msaaGbufTex = 0;    // multisample RGB10_A2 gbuf texture (MSAA + SSR only)
         GLuint depthRbo = 0;
-        GLuint resolveFbo = 0; // MSAA only
-        GLuint colorTex = 0;   // single-sample color that the post pass reads
+        GLuint resolveFbo = 0;     // MSAA color resolve only
+        GLuint gbufResolveFbo = 0; // MSAA single-sample gbuf resolve (MSAA + SSR only)
+        GLuint colorTex = 0;       // single-sample color that post passes read
+        GLuint gbufTex = 0;        // single-sample RGB10_A2 gbuf (SSR only)
         bool multisampled = false;
         SceneTargetConfig requested{};
         SceneTargetConfig active{};
@@ -287,14 +302,36 @@ private:
         int height = 0;
     };
 
-    // LDR UI/HUD target populated by BeginUiPhase() so HUD never gets bloomed or tone-mapped.
+    // Half-res RG16F ping-pong targets (AO + linear depth) for GTAO + bilateral blur.
+    struct GtaoTargets {
+        GLuint fbo[2]{};
+        GLuint tex[2]{};
+        int width = 0;
+        int height = 0;
+    };
+
+    // Half-res RGBA16F reflection hit target for SSR.
+    struct SsrTarget {
+        GLuint fbo = 0;
+        GLuint tex = 0;
+        int width = 0;
+        int height = 0;
+    };
+
+    // Full-res RGBA8 scratch target for HUD-protected FXAA / CAS passes.
+    struct LdrTarget {
+        GLuint fbo = 0;
+        GLuint tex = 0;
+    };
+
+    // LDR UI/HUD target populated by BeginUiPhase() so HUD never gets bloomed/tonemapped/filtered.
     struct UiTarget {
         GLuint fbo = 0;
         GLuint colorTex = 0;
         GLuint depthRbo = 0;
     };
 
-    // Resolved single-sample D24S8 depth texture read by soft particles (and Phase 3.4 GTAO/SSR).
+    // Resolved single-sample D24S8 depth texture read by soft particles, GTAO, and SSR.
     struct DepthResolveTarget {
         GLuint fbo = 0;
         GLuint tex = 0;
@@ -312,10 +349,14 @@ private:
     GLuint DefaultFramebuffer() const { return (uiPhase_ && ui_.fbo) ? ui_.fbo : scene_.fbo; }
     void PrepareSceneTargets();
     bool CreateSceneTargets(const SceneTargetConfig& cfg);
-    GLuint CreateColorTexture(int w, int h, GLenum internalFormat);
+    GLuint CreateColorTexture(int w, int h, GLenum internalFormat, bool nearest = false);
     GLuint CreateDepthTexture(int w, int h);
     void DestroySceneTargets();
     void RestoreDrawState();
+    void ClearSceneGbuf();
+    void FlushSegmentEffects(bool endingInDepthClear);
+    void RunFxaa(GLuint dstFbo, GLuint srcTex);
+    void RunCas(GLuint dstFbo, GLuint srcTex);
     void CompositeFromScene(GLuint dstFbo, bool applyGrade);
     void GradeTexture(GLuint dstFbo, GLuint srcTex);
     void CheckUiPhaseTransition();
@@ -392,22 +433,46 @@ private:
     float exposure_ = 1.0f;
     bool softParticles_ = false;
     float softParticleDepth_ = 24.0f;
+    bool gtaoEnabled_ = false;
+    float gtaoStrength_ = 0.75f;
+    float gtaoRadius_ = 24.0f;
+    bool ssrEnabled_ = false;
+    float ssrStrength_ = 1.0f;
+    bool fxaaEnabled_ = false;
+    float sharpen_ = 0.0f;
     SceneTargets scene_{};
     BloomTargets bloomTargets_{};
+    GtaoTargets gtao_{};
+    SsrTarget ssr_{};
+    LdrTarget ldr_{};
     UiTarget ui_{};
     DepthResolveTarget depthResolve_{};
     PostPrograms post_{};
     GLuint postVao_ = 0;
     bool uiPhase_ = false;
+    bool segmentFlushedForUi_ = false;
     bool hasPerspectiveDraw_ = false;
+    std::size_t minPerspectiveDepth_ = kMaxStateDepth + 1;
     bool softDepthValid_ = false;
     bool aoEligible_ = true;
+    bool segmentHasPerspective_ = false;
+    bool segmentHadAoEligible_ = false;
+    bool segmentFullViewport_ = true;
+    bool segmentHasSsrCandidate_ = false;
+    Mat4 segmentProj_ = Mat4::Identity();
+    Vec3 segmentEye_{};
+    bool hasFrameEye_ = false;
+    Vec3 frameEye_{};
+    bool hasLastWorldEye_ = false;
+    Vec3 lastWorldEye_{};
     // Last configuration that could not be created, so it is not retried every frame.
     bool sceneFailed_ = false;
     SceneTargetConfig failedConfig_{};
 
     ShaderProgram shader_;
+    ShaderProgram stockSsrShader_;
     ShaderProgram pbrShader_;
+    ShaderProgram pbrSsrShader_;
     ShaderProgram softShader_;
     GLuint vao_ = 0;
     GLuint dynVbo_[2]{};

@@ -10,11 +10,21 @@ import tempfile
 # Each entry is (vertex_shader, fragment_shader, defines_tuple).
 EXPECTED_PROGRAMS = [
     ("kVertexShaderSrc", "kFragmentShaderSrc", ()),
+    ("kVertexShaderSrc", "kFragmentShaderSrc", ("URGL_SSR",)),
     ("kVertexShaderSrc", "kFragmentShaderSrc", ("URGL_PBR",)),
+    ("kVertexShaderSrc", "kFragmentShaderSrc", ("URGL_PBR", "URGL_SSR")),
     ("kVertexShaderSrc", "kFragmentShaderSrc", ("URGL_SOFT",)),
     ("kPostVertexShaderSrc", "kCompositeFragmentShaderSrc", ()),
     ("kPostVertexShaderSrc", "kBrightFragmentShaderSrc", ()),
     ("kPostVertexShaderSrc", "kBlurFragmentShaderSrc", ()),
+    ("kPostVertexShaderSrc", "kGtaoFragmentShaderSrc", ()),
+    ("kPostVertexShaderSrc", "kGtaoBlurFragmentShaderSrc", ()),
+    ("kPostVertexShaderSrc", "kGtaoApplyFragmentShaderSrc", ()),
+    ("kPostVertexShaderSrc", "kSsrResolveFragmentShaderSrc", ()),
+    ("kPostVertexShaderSrc", "kSsrTraceFragmentShaderSrc", ()),
+    ("kPostVertexShaderSrc", "kSsrApplyFragmentShaderSrc", ()),
+    ("kPostVertexShaderSrc", "kFxaaFragmentShaderSrc", ()),
+    ("kPostVertexShaderSrc", "kCasFragmentShaderSrc", ()),
 ]
 
 
@@ -60,6 +70,19 @@ def main() -> int:
     if unused:
         print(f"FAIL: shaders not covered by EXPECTED_PROGRAMS: {', '.join(unused)}", file=sys.stderr)
         return 1
+
+    for name, code in sorted(shaders.items()):
+        lines = code.splitlines()
+        first_line = lines[0].strip() if lines else ""
+        if first_line != "#version 430 core":
+            print(
+                f"FAIL: {name} must start with '#version 430 core', got {first_line!r}",
+                file=sys.stderr,
+            )
+            return 1
+        if re.search(r"(?m)^\s*#\s*extension\b", code):
+            print(f"FAIL: {name} must not contain #extension directives", file=sys.stderr)
+            return 1
 
     failed = False
     compiled_variants = 0

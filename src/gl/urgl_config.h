@@ -25,6 +25,13 @@ struct Config {
     float exposure = 1.0f;           // 0.1..8.0 (applied when toneMap != 0)
     bool softParticles = false;      // depth-faded particle intersections
     float softParticleDepth = 24.0f; // 1.0..256.0 world/view units
+    bool gtao = false;               // depth-based GTAO contact shadows
+    float gtaoStrength = 0.75f;      // 0.0..1.5
+    float gtaoRadius = 24.0f;        // 1.0..256.0 world/view units
+    bool ssr = false;                // screen-space reflections (optional MRT gbuf)
+    float ssrStrength = 1.0f;        // 0.0..1.0
+    bool fxaa = false;               // HUD-protected FXAA
+    float sharpen = 0.0f;            // 0.0..1.0 AMD FidelityFX CAS (0 = off)
 };
 
 // Same contract as std::getenv; replaceable so tests need not touch the process environment.
