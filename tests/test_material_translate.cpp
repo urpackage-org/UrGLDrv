@@ -774,6 +774,25 @@ void TestSidecarDiffuseAlphaAndMasks(UrGLBackend& backend) {
           desc.combineNodes[0].alphaOp == AlphaOp::UseAlphaMat2 &&
           desc.combineNodes[0].arg1 == kExprStageBase + 0);
 
+    // 4h. Plain OB_Masked UShader without an Opacity map + opaque 24-bit _D preserves original
+    //     alpha in stage 1 (legacySlotMask defaults to 0xFF and must not mask empty stage 1).
+    StubMat plainMaskedShader = MakeShader(wall.Ptr());
+    WriteOffset<BYTE>(plainMaskedShader.mem, kUShaderOutputBlendingOffset, 1 /* OB_Masked */);
+    desc = TranslateMaterial(backend, sidecars, plainMaskedShader.Ptr(), nullptr, 0.0f, false);
+    CHECK(desc.mode == MaterialMode::Shader);
+    CHECK(desc.alphaTest);
+    CHECK(desc.stages[0].isValid && desc.stages[0].texCacheId >= kSidecarCacheIdBase);
+    CHECK(desc.stages[1].isValid && desc.stages[1].texCacheId == wallTex.cacheId);
+    CHECK((desc.legacySlotMask & (1u << 1)) != 0);
+
+    // 4i. UFinalBlend(FB_Brighten) reads source alpha (GL_SRC_ALPHA, GL_ONE): opaque _D must
+    //     preserve original alpha in stage 1.
+    StubMat fbBrighten = MakeFinalBlend(wall.Ptr(), 6 /* FB_Brighten */, 0x02u /* ZTest */, 0);
+    desc = TranslateMaterial(backend, sidecars, fbBrighten.Ptr(), nullptr, 0.0f, false);
+    CHECK(desc.blendMode == BlendMode::Brighten);
+    CHECK(desc.stages[0].isValid && desc.stages[0].texCacheId >= kSidecarCacheIdBase);
+    CHECK(desc.stages[1].isValid && desc.stages[1].texCacheId == wallTex.cacheId);
+
     gStubFNameNames = savedNames;
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);

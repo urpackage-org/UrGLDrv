@@ -1025,7 +1025,8 @@ void UrGLBackend::PrepareSceneTargets() {
         gtaoEnabled_ && (post_.gtao != 0 && post_.gtaoBlur != 0 && post_.gtaoApply != 0);
     const bool wantSsr = ssrEnabled_ && (stockSsrShader_.Handle() != 0) &&
                          (pbrSsrShader_.Handle() != 0) && (post_.ssrResolve != 0) &&
-                         (post_.ssrTrace != 0) && (post_.ssrApply != 0) && gl_.DrawBuffers &&
+                         (post_.ssrTrace != 0) && (post_.ssrApply != 0) &&
+                         (samples == 0 || post_.depthResolve != 0) && gl_.DrawBuffers &&
                          gl_.ReadBuffer && gl_.ColorMaski && gl_.ClearBufferfv;
     const bool wantFxaa = fxaaEnabled_ && (post_.fxaa != 0);
     const bool wantCas = (sharpen_ > 0.0f) && (post_.cas != 0);
@@ -1768,11 +1769,11 @@ void UrGLBackend::CheckUiPhaseTransition() {
                 if (!aoEligible_) {
                     segmentHasIneligible_ = true;
                 } else if (segmentHadAoEligible_) {
-                    if (std::fabs(state_.proj.m[0] - segmentProj_.m[0]) > 1e-3f ||
-                        std::fabs(state_.proj.m[5] - segmentProj_.m[5]) > 1e-3f ||
-                        std::fabs(state_.proj.m[10] - segmentProj_.m[10]) > 1e-3f ||
-                        std::fabs(state_.proj.m[14] - segmentProj_.m[14]) > 1e-3f) {
-                        segmentProjMismatch_ = true;
+                    for (int i = 0; i < 16; ++i) {
+                        if (std::fabs(state_.proj.m[i] - segmentProj_.m[i]) > 1e-3f) {
+                            segmentProjMismatch_ = true;
+                            break;
+                        }
                     }
                 }
             }

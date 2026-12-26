@@ -735,6 +735,70 @@ void TestCombinerTree(UrGLBackend& b) {
     b.SetMaterial(m);
     DrawQuad(b);
     EXPECT_PIXEL(Read(b), 32, 32, 128, 102, 128, __LINE__);
+
+    // UE2 CO_Add_With_Mask_Modulation (direct Combiner path): m1.rgb * maskVal + m2.rgb.
+    // Matches AS_Vehicles_TX.SpaceFighter_Skaarj*_C (m1 = envmap, m2 = diffuse, mask = m2.a):
+    // when mask.a == 0 (matte green pipes), m1 contributes 0 and m2 stays unattenuated.
+    Begin(b, 0, 0, 0);
+    MaterialDesc addMask = Flat();
+    addMask.mode = MaterialMode::Combiner;
+    addMask.combineOp = CombineOp::AddWithMaskMod;
+    addMask.alphaOp = AlphaOp::UseAlphaMat1;
+    addMask.stages[0].hasConstColor = true;
+    addMask.stages[0].constColor = Color4f{1.0f, 1.0f, 1.0f, 1.0f};
+    addMask.stages[1].hasConstColor = true;
+    addMask.stages[1].constColor = Color4f{0.0f, 0.6f, 0.2f, 0.0f};
+    addMask.stages[2].hasConstColor = true;
+    addMask.stages[2].constColor = Color4f{0.0f, 0.6f, 0.2f, 0.0f};
+    // Stale modulate2X on non-Multiply ops must be ignored (matches stock OpenGLDrv.so / D3D).
+    addMask.modulate2X = true;
+    b.SetMaterial(addMask);
+    DrawQuad(b);
+    EXPECT_PIXEL(Read(b), 32, 32, 0, 153, 51, __LINE__);
+
+    // CO_Add_With_Mask_Modulation with non-zero mask alpha (node expression path) + InvertMask.
+    Begin(b, 0, 0, 0);
+    MaterialDesc addMaskExpr = Flat();
+    addMaskExpr.mode = MaterialMode::Combiner;
+    addMaskExpr.extraConstColors[0] = Color4f{0.4f, 0.0f, 0.8f, 1.0f};
+    addMaskExpr.extraConstColors[1] = Color4f{0.1f, 0.2f, 0.0f, 0.25f};
+    addMaskExpr.numCombineNodes = 1;
+    addMaskExpr.combineNodes[0].op = CombineOp::AddWithMaskMod;
+    addMaskExpr.combineNodes[0].invertMask = true; // maskVal = 1 - 0.25 = 0.75
+    addMaskExpr.combineNodes[0].arg1 = kExprConstBase;
+    addMaskExpr.combineNodes[0].arg2 = kExprConstBase + 1;
+    addMaskExpr.combineNodes[0].mask = kExprConstBase + 1;
+    addMaskExpr.combinerExprRef = kExprNodeBase;
+    b.SetMaterial(addMaskExpr);
+    DrawQuad(b);
+    EXPECT_PIXEL(Read(b), 32, 32, 102, 51, 153, __LINE__);
+
+    // UE2 CO_Subtract evaluates Material2 - Material1 (verified against OpenGLDrv.so).
+    Begin(b, 0, 0, 0);
+    MaterialDesc sub = Flat();
+    sub.mode = MaterialMode::Combiner;
+    sub.combineOp = CombineOp::Subtract;
+    sub.stages[0].hasConstColor = true;
+    sub.stages[0].constColor = Color4f{0.2f, 0.4f, 0.1f, 1.0f};
+    sub.stages[1].hasConstColor = true;
+    sub.stages[1].constColor = Color4f{0.8f, 0.6f, 0.5f, 1.0f};
+    b.SetMaterial(sub);
+    DrawQuad(b);
+    EXPECT_PIXEL(Read(b), 32, 32, 153, 51, 102, __LINE__);
+
+    // Modulate2X still scales CO_Multiply.
+    Begin(b, 0, 0, 0);
+    MaterialDesc mul2x = Flat();
+    mul2x.mode = MaterialMode::Combiner;
+    mul2x.combineOp = CombineOp::Multiply;
+    mul2x.modulate2X = true;
+    mul2x.stages[0].hasConstColor = true;
+    mul2x.stages[0].constColor = Color4f{0.25f, 0.5f, 0.4f, 1.0f};
+    mul2x.stages[1].hasConstColor = true;
+    mul2x.stages[1].constColor = Color4f{0.5f, 0.5f, 0.5f, 1.0f};
+    b.SetMaterial(mul2x);
+    DrawQuad(b);
+    EXPECT_PIXEL(Read(b), 32, 32, 64, 128, 102, __LINE__);
 }
 
 void TestRenderTarget(UrGLBackend& b) {

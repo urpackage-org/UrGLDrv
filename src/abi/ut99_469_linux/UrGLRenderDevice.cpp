@@ -315,6 +315,7 @@ struct DeviceState {
     int height = 0;
     std::unordered_map<std::uint64_t, TexMeta> texMeta;
     std::unordered_set<std::uint64_t> warnedAspectIds;
+    std::unordered_set<std::uint64_t> realtimeChangedKeys;
     std::vector<UrGLVertex> vertScratch;
     std::vector<std::uint8_t> rectScratch;
     std::vector<std::vector<std::uint8_t>> mipScratch;
@@ -568,9 +569,11 @@ std::uint64_t EnsureTexture(DeviceState& s, const FTextureInfo& infoConst, DWORD
     meta.stale = false;
     s.texMeta[glKey] = meta;
     if (realtimeDirty) {
+        s.realtimeChangedKeys.insert(glKey);
         std::uint64_t sibKeys[8];
         const int numSibs = CollectSiblingKeys(info, sibKeys);
         for (int i = 0; i < numSibs; ++i) {
+            s.realtimeChangedKeys.insert(sibKeys[i]);
             if (sibKeys[i] == glKey) continue;
             auto it = s.texMeta.find(sibKeys[i]);
             if (it != s.texMeta.end()) it->second.stale = true;
@@ -689,8 +692,8 @@ void ApplySidecar(DeviceState& s, const FTextureInfo& info, std::uint64_t glKey,
 
     // High-res diffuse replacement (_D): skip realtime/procedural textures; preserve alpha.
     if (wantDiff && side->diffuseId && info.bRealtime == 0 && info.bParametric == 0 &&
-        !realtimeChanged && info.bRealtimeChanged == 0 && origStage0.isValid &&
-        !origStage0.isCubemap) {
+        !realtimeChanged && info.bRealtimeChanged == 0 &&
+        s.realtimeChangedKeys.count(glKey) == 0 && origStage0.isValid && !origStage0.isCubemap) {
         if (AspectMismatch(info.USize, info.VSize, side->diffuseWidth, side->diffuseHeight) &&
             s.warnedAspectIds.insert(origStage0.texCacheId).second) {
             char msg[192];
@@ -1074,6 +1077,7 @@ void DeviceFlush(UUrGLRenderDevice* self, UBOOL /*allowPrecache*/) {
         }
         s.texMeta.clear();
         s.warnedAspectIds.clear();
+        s.realtimeChangedKeys.clear();
         s.sidecars.Clear();
     } catch (...) {
     }
@@ -1159,6 +1163,7 @@ void DeviceLock(UUrGLRenderDevice* self, FPlane flashScale, FPlane flashFog, FPl
         s.flashFog = flashFog;
         s.flashPending = true;
         s.frameActive = true;
+        s.realtimeChangedKeys.clear();
 
         s.backend.BeginFrame(s.width, s.height);
         const bool clearColor = (renderLockFlags & LOCKR_ClearScreen) != 0;

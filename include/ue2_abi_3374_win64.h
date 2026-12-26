@@ -65,6 +65,20 @@ enum EPrimitiveType : INT {
     PT_TriangleList = 0, PT_TriangleStrip, PT_TriangleFan, PT_PointList, PT_LineList,
 };
 enum EVertexComponentType : INT { CT_Float4 = 0, CT_Float3, CT_Float2, CT_Float1, CT_Color };
+enum EVertexComponentFunction : INT {
+    FVF_Position = 0,
+    FVF_Normal = 1,
+    FVF_Diffuse = 2,
+    FVF_Specular = 3,
+    FVF_TexCoord0 = 4,
+    FVF_TexCoord1 = 5,
+    FVF_TexCoord2 = 6,
+    FVF_TexCoord3 = 7,
+    FVF_TexCoord4 = 8,
+    FVF_TexCoord5 = 9,
+    FVF_TexCoord6 = 10,
+    FVF_TexCoord7 = 11,
+};
 enum ETextureFormat : INT {
     TEXF_P8 = 0, TEXF_RGBA7, TEXF_RGB16, TEXF_DXT1, TEXF_RGB8, TEXF_RGBA8, TEXF_NODATA,
     TEXF_DXT3, TEXF_DXT5, TEXF_L8, TEXF_G16, TEXF_RRRGGGBBB,

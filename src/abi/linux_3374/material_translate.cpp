@@ -778,6 +778,7 @@ struct SidecarState {
 bool BlendModeReadsAlpha(urgl::BlendMode mode) {
     return mode == urgl::BlendMode::AlphaBlend ||
            mode == urgl::BlendMode::AlphaModulate ||
+           mode == urgl::BlendMode::Brighten ||
            mode == urgl::BlendMode::Premultiplied;
 }
 
@@ -1015,16 +1016,15 @@ void ApplySidecarDiffuse(const SidecarState& state, urgl::MaterialDesc& desc,
     if (willReplace[0] && needsAlpha && !side.diffuseHasAlpha &&
         (desc.mode == urgl::MaterialMode::Simple || desc.mode == urgl::MaterialMode::Shader) &&
         desc.diffuseExprRef < 0 && !hasExprOpacity) {
-        const bool shaderSlot1Fixed =
-            desc.mode == urgl::MaterialMode::Shader && (desc.legacySlotMask & (1u << 1)) != 0;
-        if (!shaderSlot1Fixed) {
-            if (!desc.stages[1].isValid && !desc.stages[1].hasConstColor) {
-                desc.stages[1] = origStage0;
-                if (desc.mode == urgl::MaterialMode::Shader) desc.legacySlotMask |= (1u << 1);
-            } else if (desc.mode == urgl::MaterialMode::Shader && !willReplace[1] &&
-                       SameTexStage(desc.stages[1], origStage0)) {
+        const bool isShader = desc.mode == urgl::MaterialMode::Shader;
+        if (!desc.stages[1].isValid && !desc.stages[1].hasConstColor) {
+            desc.stages[1] = origStage0;
+            if (isShader) desc.legacySlotMask |= (1u << 1);
+        } else if (isShader && (desc.legacySlotMask & (1u << 1)) == 0) {
+            // Slot 1 holds an expression leaf, not a fixed opacity map.
+            if (!willReplace[1] && SameTexStage(desc.stages[1], origStage0)) {
                 desc.legacySlotMask |= (1u << 1);
-            } else if (desc.mode == urgl::MaterialMode::Shader) {
+            } else {
                 willReplace[0] = false;
             }
         }

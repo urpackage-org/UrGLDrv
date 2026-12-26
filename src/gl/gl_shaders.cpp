@@ -376,13 +376,15 @@ vec4 combineMaterials(int op, int aop, int flags, vec4 m1, vec4 m2, vec4 msk) {
     else if (op == 1) rgb = m2.rgb;
     else if (op == 2) rgb = m1.rgb * m2.rgb;
     else if (op == 3) rgb = m1.rgb + m2.rgb;
-    else if (op == 4) rgb = m1.rgb - m2.rgb;
+    else if (op == 4) rgb = m2.rgb - m1.rgb;
     else if (op == 5) rgb = mix(m1.rgb, m2.rgb, maskVal);
-    else if (op == 6) rgb = m1.rgb + m2.rgb * maskVal;
+    else if (op == 6) rgb = m1.rgb * maskVal + m2.rgb;
     else rgb = msk.rgb;
 
-    if ((flags & 4) != 0) rgb *= 4.0;
-    else if ((flags & 2) != 0) rgb *= 2.0;
+    if (op == 2) {
+        if ((flags & 4) != 0) rgb *= 4.0;
+        else if ((flags & 2) != 0) rgb *= 2.0;
+    }
 
     float a;
     if (aop == 0) a = maskVal;
