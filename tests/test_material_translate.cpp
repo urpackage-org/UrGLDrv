@@ -189,6 +189,15 @@ StubMat MakeVertexColor() {
     return StubMat(gBaseVtbl, MT_VertexColor, gStubUVertexColorClass);
 }
 
+StubMat MakeFinalBlend(UMaterial* inner, BYTE blending, DWORD flags = 0x03u, BYTE alphaRef = 0) {
+    StubMat m(gBaseVtbl, MT_FinalBlend, gStubUFinalBlendClass);
+    WriteOffset<UMaterial*>(m.mem, kUModifierMaterialOffset, inner);
+    WriteOffset<BYTE>(m.mem, kUFinalBlendFrameBufferBlendingOffset, blending);
+    WriteOffset<DWORD>(m.mem, kUFinalBlendFlagsOffset, flags);
+    WriteOffset<BYTE>(m.mem, kUFinalBlendAlphaRefOffset, alphaRef);
+    return m;
+}
+
 StubMat MakeColorMod(UMaterial* inner, FColor c, DWORD flags = 0) {
     StubMat m(gBaseVtbl, MT_ColorModifier, gStubUColorModifierClass);
     WriteOffset<UMaterial*>(m.mem, kUModifierMaterialOffset, inner);
@@ -626,6 +635,144 @@ void TestSidecarDiffuseAlphaAndMasks(UrGLBackend& backend) {
     WriteOffset<INT>(procMat.mem, kUObjectNameOffset, 1);
     desc = TranslateMaterial(backend, sidecars, procMat.Ptr(), nullptr, 0.0f, false);
     CHECK(desc.stages[0].texCacheId == procTex.cacheId);
+
+    // 4. Add a normal map alongside _D for layered UShader / UFinalBlend / root UCombiner checks.
+    WriteTga24(dir / "Pkg" / "Wall_N.tga", 4, 4, 255, 128, 128);
+    sidecars.Clear();
+
+    // 4a. UShader with UCombiner diffuse (op=UseMat1, alphaOp=UseAlphaMat2): _D replaces stage 0
+    //     WITHOUT reloading original Wall into an extra stage.
+    StubMat diffCombNoAlpha = MakeCombiner(0, 4, wall.Ptr(), mask.Ptr());
+    StubMat shCombNoAlpha = MakeShader(diffCombNoAlpha.Ptr());
+    desc = TranslateMaterial(backend, sidecars, shCombNoAlpha.Ptr(), nullptr, 0.0f, false);
+    CHECK(desc.stages[0].texCacheId >= kSidecarCacheIdBase);
+    CHECK(desc.stages[1].isValid && desc.stages[1].texCacheId == maskTex.cacheId);
+    for (std::size_t s = 0; s < kMaxTexStages; ++s) {
+        CHECK(!(desc.stages[s].isValid && desc.stages[s].texCacheId == wallTex.cacheId));
+    }
+
+    // 4a2. OB_Masked UShader with UCombiner diffuse reading Wall alpha (op=Multiply,
+    //      alphaOp=UseAlphaMat1) + alpha-less _D: _D replaces stage 0 AND Wall's original alpha
+    //      is preserved in a free stage via a prepended RGB/alpha merge node.
+    StubMat diffCombWallAlpha = MakeCombiner(2 /* Multiply */, 3 /* UseAlphaMat1 */, wall.Ptr(), mask.Ptr());
+    StubMat shCombMasked = MakeShader(diffCombWallAlpha.Ptr());
+    WriteOffset<BYTE>(shCombMasked.mem, kUShaderOutputBlendingOffset, 1); // OB_Masked
+    desc = TranslateMaterial(backend, sidecars, shCombMasked.Ptr(), nullptr, 0.0f, false);
+    CHECK(desc.alphaTest && desc.alphaRef == 127);
+    CHECK(desc.stages[0].texCacheId >= kSidecarCacheIdBase);
+    CHECK(desc.stages[1].isValid && desc.stages[1].texCacheId == maskTex.cacheId);
+    CHECK((desc.legacySlotMask & (1u << 1)) == 0);
+    bool foundCombMaskedAlpha = false;
+    for (std::size_t s = 2; s < kMaxTexStages; ++s) {
+        if (desc.stages[s].isValid && desc.stages[s].texCacheId == wallTex.cacheId) {
+            foundCombMaskedAlpha = true;
+            break;
+        }
+    }
+    CHECK(foundCombMaskedAlpha);
+    CHECK(desc.numCombineNodes >= 2);
+    CHECK(desc.combineNodes[0].op == CombineOp::UseMat1 &&
+          desc.combineNodes[0].alphaOp == AlphaOp::UseAlphaMat2 &&
+          desc.combineNodes[0].arg1 == kExprStageBase + 0);
+
+    // 4a3. OB_Masked UShader with UCombiner diffuse using Wall as both color and alpha mask
+    //      (op=AlphaBlendWithMask, alphaOp=UseMask) + alpha-less _D: stage 0 uses _D while the
+    //      combiner's mask operand points to a preserved original Wall stage.
+    StubMat diffCombSelfMask = MakeCombiner(5 /* AlphaBlendWithMask */, 2 /* UseMask */,
+                                            wall.Ptr(), mask.Ptr(), wall.Ptr());
+    StubMat shCombSelfMask = MakeShader(diffCombSelfMask.Ptr());
+    WriteOffset<BYTE>(shCombSelfMask.mem, kUShaderOutputBlendingOffset, 1); // OB_Masked
+    desc = TranslateMaterial(backend, sidecars, shCombSelfMask.Ptr(), nullptr, 0.0f, false);
+    CHECK(desc.stages[0].texCacheId >= kSidecarCacheIdBase);
+    CHECK(desc.numCombineNodes >= 1);
+    const int maskStageIdx = desc.combineNodes[desc.numCombineNodes - 1].mask - kExprStageBase;
+    CHECK(maskStageIdx >= 1 && maskStageIdx < static_cast<int>(kMaxTexStages));
+    CHECK(desc.stages[static_cast<std::size_t>(maskStageIdx)].texCacheId == wallTex.cacheId);
+
+    // 4b. UShader with UColorModifier diffuse + OB_Masked and opaque _D: stage 0 gets _D,
+    //     legacySlotMask bit 1 stays clear (no fake opacity slot), and original alpha is preserved
+    //     in a free stage via the prepended merge node.
+    StubMat diffColorMod = MakeColorMod(wall.Ptr(), FColor{200, 200, 200, 255});
+    StubMat shColorModMasked = MakeShader(diffColorMod.Ptr());
+    WriteOffset<BYTE>(shColorModMasked.mem, kUShaderOutputBlendingOffset, 1); // OB_Masked
+    desc = TranslateMaterial(backend, sidecars, shColorModMasked.Ptr(), nullptr, 0.0f, false);
+    CHECK(desc.stages[0].texCacheId >= kSidecarCacheIdBase);
+    CHECK((desc.legacySlotMask & (1u << 1)) == 0);
+    bool foundWallAlpha = false;
+    for (std::size_t s = 1; s < kMaxTexStages; ++s) {
+        if (desc.stages[s].isValid && desc.stages[s].texCacheId == wallTex.cacheId) {
+            foundWallAlpha = true;
+            break;
+        }
+    }
+    CHECK(foundWallAlpha);
+    CHECK(desc.numCombineNodes >= 2);
+    CHECK(desc.combineNodes[0].op == CombineOp::UseMat1 &&
+          desc.combineNodes[0].alphaOp == AlphaOp::UseAlphaMat2 &&
+          desc.combineNodes[0].arg1 == kExprStageBase + 0);
+
+    // 4c. UShader with fixed diffuse + OB_Masked + specExpr (Mask) and opaque _D: slot 1 is
+    //     reserved for original Wall alpha so specExpr cannot steal it.
+    StubMat specColorMod = MakeColorMod(mask.Ptr(), FColor{180, 180, 180, 255});
+    StubMat shSpecExprMasked = MakeShader(wall.Ptr(), nullptr, specColorMod.Ptr());
+    WriteOffset<BYTE>(shSpecExprMasked.mem, kUShaderOutputBlendingOffset, 1); // OB_Masked
+    desc = TranslateMaterial(backend, sidecars, shSpecExprMasked.Ptr(), nullptr, 0.0f, false);
+    CHECK(desc.stages[0].texCacheId >= kSidecarCacheIdBase);
+    CHECK(desc.stages[1].isValid && desc.stages[1].texCacheId == wallTex.cacheId);
+    CHECK((desc.legacySlotMask & (1u << 1)) != 0);
+    bool foundMaskStage = false;
+    for (std::size_t s = 2; s < kMaxTexStages; ++s) {
+        if (desc.stages[s].isValid && desc.stages[s].texCacheId == maskTex.cacheId) {
+            foundMaskStage = true;
+            break;
+        }
+    }
+    CHECK(foundMaskStage);
+
+    // 4d. UFinalBlend(FB_AlphaBlend + AlphaTest=1) over plain UTexture with opaque _D preserves
+    //     original alpha in stage 1.
+    StubMat fb = MakeFinalBlend(wall.Ptr(), 2 /* FB_AlphaBlend */, 0x07u /* ZWrite|ZTest|AlphaTest */, 127);
+    desc = TranslateMaterial(backend, sidecars, fb.Ptr(), nullptr, 0.0f, false);
+    CHECK(desc.blendMode == BlendMode::AlphaBlend);
+    CHECK(desc.alphaTest);
+    CHECK(desc.stages[0].texCacheId >= kSidecarCacheIdBase);
+    CHECK(desc.stages[1].isValid && desc.stages[1].texCacheId == wallTex.cacheId);
+
+    // 4e. Root UCombiner fixed-stage (opaque) gets both PBR (_N) and _D.
+    StubMat rootComb = MakeCombiner(2 /* Multiply */, 3 /* UseAlphaMat1 */, wall.Ptr(), mask.Ptr());
+    desc = TranslateMaterial(backend, sidecars, rootComb.Ptr(), nullptr, 0.0f, false);
+    CHECK(desc.mode == MaterialMode::Combiner);
+    CHECK(desc.hasNormalMap && desc.normalMapCacheId >= kSidecarCacheIdBase);
+    CHECK(desc.stages[0].texCacheId >= kSidecarCacheIdBase);
+    CHECK(desc.stages[1].isValid && desc.stages[1].texCacheId == maskTex.cacheId);
+
+    // 4f. Root UCombiner wrapped in UFinalBlend(FB_AlphaBlend) with opaque _D keeps original Wall
+    //     at stage 0 so alpha is not lost.
+    StubMat fbRootComb = MakeFinalBlend(rootComb.Ptr(), 2 /* FB_AlphaBlend */, 0x03u);
+    desc = TranslateMaterial(backend, sidecars, fbRootComb.Ptr(), nullptr, 0.0f, false);
+    CHECK(desc.mode == MaterialMode::Combiner);
+    CHECK(desc.hasNormalMap && desc.normalMapCacheId >= kSidecarCacheIdBase);
+    CHECK(desc.stages[0].isValid && desc.stages[0].texCacheId == wallTex.cacheId);
+
+    // 4g. Root UCombiner expression path gets both PBR (_N) and _D with original alpha preserved.
+    StubMat rootCombExpr = MakeCombiner(2 /* Multiply */, 3 /* UseAlphaMat1 */,
+                                        diffColorMod.Ptr(), mask.Ptr());
+    desc = TranslateMaterial(backend, sidecars, rootCombExpr.Ptr(), nullptr, 0.0f, false);
+    CHECK(desc.mode == MaterialMode::Combiner);
+    CHECK(desc.combinerExprRef >= 0);
+    CHECK(desc.hasNormalMap && desc.normalMapCacheId >= kSidecarCacheIdBase);
+    CHECK(desc.stages[0].texCacheId >= kSidecarCacheIdBase);
+    bool foundCombExprAlpha = false;
+    for (std::size_t s = 1; s < kMaxTexStages; ++s) {
+        if (desc.stages[s].isValid && desc.stages[s].texCacheId == wallTex.cacheId) {
+            foundCombExprAlpha = true;
+            break;
+        }
+    }
+    CHECK(foundCombExprAlpha);
+    CHECK(desc.combineNodes[0].op == CombineOp::UseMat1 &&
+          desc.combineNodes[0].alphaOp == AlphaOp::UseAlphaMat2 &&
+          desc.combineNodes[0].arg1 == kExprStageBase + 0);
 
     gStubFNameNames = savedNames;
     std::error_code ec;

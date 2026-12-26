@@ -177,6 +177,20 @@ void TestDds() {
     five.insert(five.end(), {128, 0, 0, 0, 0, 0, 0, 0});
     five.insert(five.end(), {0x00, 0xf8, 0x00, 0xf8, 0, 0, 0, 0});
     CHECK(DecodeDDS(five.data(), five.size(), img) && Pixel(img, 3, 3, 0, 0, 255, 128));
+
+    // 8-bit DDPF_RGB (RGB332) must decode distinct R/G/B channels rather than grayscale.
+    Bytes rgb332 = DdsHeader(4, 1);
+    Put32(rgb332, 80, 0x40); // DDPF_RGB (no DDPF_LUMINANCE)
+    Put32(rgb332, 88, 8);
+    Put32(rgb332, 92, 0xE0);
+    Put32(rgb332, 96, 0x1C);
+    Put32(rgb332, 100, 0x03);
+    rgb332.insert(rgb332.end(), {0xE0, 0x1C, 0x03, 0xA9});
+    CHECK(DecodeDDS(rgb332.data(), rgb332.size(), img));
+    CHECK(Pixel(img, 0, 0, 0, 0, 255, 255));
+    CHECK(Pixel(img, 1, 0, 0, 255, 0, 255));
+    CHECK(Pixel(img, 2, 0, 255, 0, 0, 255));
+    CHECK(Pixel(img, 3, 0, 85, 72, 182, 255));
 }
 
 // Huge headers with little data must be refused before any pixel memory is allocated.
@@ -602,6 +616,54 @@ void TestZipAndDiffuseHeight(const fs::path& dir) {
     // Loose file still loads despite 00_corrupt.zip.
     const SidecarLookupResult& loose = auditStore.Resolve(32, "Pkg", "LooseOk", auditUpload);
     CHECK(loose.normalId != 0 && Pixel(auditUp[loose.normalId], 0, 0, 77, 88, 99, 255));
+
+    // 6. Release-gate regressions:
+    //    (a) Corrupt newer pack entry falls back to valid earlier pack entry.
+    //    (b) Loose [Texture] INI overrides packed [Package.Texture] INI while keeping other keys.
+    const fs::path prioRoot = dir / "PackFallbackAndIni";
+    fs::create_directories(prioRoot);
+    const Bytes validEarlyNormal = Tga(2, 1, 1, 24, 0, {44, 55, 66});
+    const Bytes badTga = {0x00, 0x00, 0x02, 0x00};
+    const std::string packPrecIni = "[Pkg.Wall]\nRoughness=0.2\nPOMScale=0.05\n";
+    const std::string loosePrecIni =
+        "[Wall]\nRoughness=0.85\n[Both]\nRoughness=0.3\n[Pkg.Both]\nRoughness=0.9\n";
+    WriteFile(prioRoot / "01_valid.zip",
+              BuildZip({{"Pkg/Fallback_N.tga", validEarlyNormal, 0, {}},
+                        {"Pkg/CrcFail_N.tga", validEarlyNormal, 0, {}},
+                        {"UrGLDrv_Materials.ini",
+                         Bytes(packPrecIni.begin(), packPrecIni.end()), 0, {}}}));
+    // Corrupt TGA payload in higher-priority pack + corrupt Deflate stream in another entry.
+    Bytes badCrcZip = BuildZip({{"Pkg/Fallback_N.tga", badTga, 0, {}},
+                                {"Pkg/CrcFail_N.tga", validEarlyNormal, 0, {}}});
+    // Flip a byte inside the CrcFail_N.tga stored payload so CRC-32 verification fails.
+    const std::string marker = "Pkg/CrcFail_N.tga";
+    for (std::size_t i = 0; i + marker.size() + 1 < badCrcZip.size(); ++i) {
+        if (std::memcmp(badCrcZip.data() + i, marker.data(), marker.size()) == 0) {
+            badCrcZip[i + marker.size() + 1] ^= 0xFFu;
+            break;
+        }
+    }
+    WriteFile(prioRoot / "02_bad.upbr", badCrcZip);
+    const fs::path prioLooseIni = prioRoot / "UrGLDrv_Materials.ini";
+    WriteFile(prioLooseIni, Bytes(loosePrecIni.begin(), loosePrecIni.end()));
+
+    SidecarStore prioStore;
+    prioStore.Configure(prioRoot, {prioLooseIni});
+    CHECK(prioStore.Active());
+    std::unordered_map<std::uint64_t, Image> prioUp;
+    const SidecarStore::UploadFn prioUpload = [&](std::uint64_t id, const std::vector<Image>& mips) {
+        prioUp[id] = mips.at(0);
+        return true;
+    };
+    const SidecarLookupResult& fb = prioStore.Resolve(40, "Pkg", "Fallback", prioUpload);
+    CHECK(fb.normalId != 0 && Pixel(prioUp[fb.normalId], 0, 0, 44, 55, 66, 255));
+    const SidecarLookupResult& crcFb = prioStore.Resolve(41, "Pkg", "CrcFail", prioUpload);
+    CHECK(crcFb.normalId != 0 && Pixel(prioUp[crcFb.normalId], 0, 0, 44, 55, 66, 255));
+    const SidecarLookupResult& wallIni = prioStore.Resolve(42, "Pkg", "Wall", prioUpload);
+    CHECK(wallIni.ini.roughness && Near(*wallIni.ini.roughness, 0.85f));
+    CHECK(wallIni.ini.pomScale && Near(*wallIni.ini.pomScale, 0.05f));
+    const SidecarLookupResult& bothIni = prioStore.Resolve(43, "Pkg", "Both", prioUpload);
+    CHECK(bothIni.ini.roughness && Near(*bothIni.ini.roughness, 0.9f));
 }
 
 } // namespace

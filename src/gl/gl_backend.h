@@ -238,6 +238,8 @@ private:
         bool polyOffsetEnabled = false;
         int zBias = 0;
         bool blendEnabled = false;
+        bool blendFuncValid = false;
+        bool blend1Disabled = false;
         BlendMode blendMode = BlendMode::Overwrite;
         bool blendHdrScene = false;
         bool colorMask = true;
@@ -285,6 +287,7 @@ private:
         GLuint colorOnlyFbo = 0;   // COLOR_ATTACHMENT0 only (no gbuf attachment -> no feedback loop)
         GLuint colorRbo = 0;       // multisample color (MSAA only)
         GLuint msaaGbufTex = 0;    // multisample RGB10_A2 gbuf texture (MSAA + SSR only)
+        GLuint depthTexMs = 0;     // multisample D24S8 depth texture (MSAA + needDepthTex)
         GLuint depthRbo = 0;
         GLuint resolveFbo = 0;     // MSAA color resolve only
         GLuint gbufResolveFbo = 0; // MSAA single-sample gbuf resolve (MSAA + SSR only)
@@ -337,6 +340,15 @@ private:
         GLuint tex = 0;
     };
 
+    // Lazily allocated scratch targets for non-destructive mid-frame ReadPixels().
+    struct ReadbackTargets {
+        GLuint hdrFbo = 0;
+        GLuint hdrTex = 0;
+        GLenum hdrFormat = 0;
+        GLuint ldrFbo = 0;
+        GLuint ldrTex = 0;
+    };
+
     static constexpr std::size_t kDynVboInitialCapacity = 8u * 1024u * 1024u;
     static constexpr std::size_t kDynIboInitialCapacity = 2u * 1024u * 1024u;
     static constexpr std::size_t kSamplerCount = 9; // 0..3 trilinear, 4 linearClamp, 5..8 nearest WW/WC/CW/CC
@@ -354,10 +366,16 @@ private:
     void DestroySceneTargets();
     void RestoreDrawState();
     void ClearSceneGbuf();
+    void ResolveSceneDepth();
+    void RunSegmentPostPasses(GLuint applyFbo, GLuint traceColorTex, bool resolveColorBeforeSsr,
+                              bool runGtao, bool runSsr, const Mat4& proj);
+    bool EnsureReadbackHdrTarget(GLenum format);
+    bool EnsureReadbackLdrTarget();
     void FlushSegmentEffects(bool endingInDepthClear);
     void RunFxaa(GLuint dstFbo, GLuint srcTex);
     void RunCas(GLuint dstFbo, GLuint srcTex);
-    void CompositeFromScene(GLuint dstFbo, bool applyGrade);
+    void CompositeFromScene(GLuint dstFbo, bool applyGrade, GLuint srcColorTex = 0,
+                            bool resolveMsaa = true);
     void GradeTexture(GLuint dstFbo, GLuint srcTex);
     void CheckUiPhaseTransition();
     bool WillUsePbr() const;
@@ -447,17 +465,25 @@ private:
     LdrTarget ldr_{};
     UiTarget ui_{};
     DepthResolveTarget depthResolve_{};
+    ReadbackTargets readback_{};
     PostPrograms post_{};
     GLuint postVao_ = 0;
     bool uiPhase_ = false;
     bool segmentFlushedForUi_ = false;
     bool hasPerspectiveDraw_ = false;
+    bool hasPerspBounds_ = false;
+    int perspMinX_ = 0;
+    int perspMinY_ = 0;
+    int perspMaxX_ = 0;
+    int perspMaxY_ = 0;
     std::size_t minPerspectiveDepth_ = kMaxStateDepth + 1;
     bool softDepthValid_ = false;
     bool aoEligible_ = true;
     bool segmentHasPerspective_ = false;
     bool segmentHadAoEligible_ = false;
     bool segmentFullViewport_ = true;
+    bool segmentHasIneligible_ = false;
+    bool segmentProjMismatch_ = false;
     bool segmentHasSsrCandidate_ = false;
     Mat4 segmentProj_ = Mat4::Identity();
     Vec3 segmentEye_{};

@@ -20,6 +20,7 @@ EXPECTED_PROGRAMS = [
     ("kPostVertexShaderSrc", "kGtaoFragmentShaderSrc", ()),
     ("kPostVertexShaderSrc", "kGtaoBlurFragmentShaderSrc", ()),
     ("kPostVertexShaderSrc", "kGtaoApplyFragmentShaderSrc", ()),
+    ("kPostVertexShaderSrc", "kDepthResolveFragmentShaderSrc", ()),
     ("kPostVertexShaderSrc", "kSsrResolveFragmentShaderSrc", ()),
     ("kPostVertexShaderSrc", "kSsrTraceFragmentShaderSrc", ()),
     ("kPostVertexShaderSrc", "kSsrApplyFragmentShaderSrc", ()),

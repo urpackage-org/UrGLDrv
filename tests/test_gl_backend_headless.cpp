@@ -1390,6 +1390,66 @@ void TestPhase33HdrAndHud(UrGLBackend& b) {
         CHECK(extreme.At(32, 32).r > 200 && extreme.At(42, 32).r > 50);
     }
 
+    // 6b. AgX (mode 2) dark-shadow toe: 0.0 stays pure black, dark shadows (0.02, 0.05) stay
+    //     strictly non-zero and preserve gradient steps under UT99-like gamma instead of crushing.
+    {
+        b.SetToneMap(2, 1.0f);
+        b.SetBloom(false, 0.8f, 0.5f);
+        b.SetColorCorrection(0.5f, 0.5f, 1.7f); // UT99-like display gamma
+        Begin(b, 0, 0, 0);
+        b.SetTransform(TransformType::CameraToScreen, MakePerspectiveZ(true, 1.0f, 1000.0f));
+        MaterialDesc m = Flat(BlendMode::Overwrite);
+        m.useVertexColor = false;
+        b.SetMaterial(m);
+        b.SetLighting(false, true, false, 0, false);
+
+        // Left strip: 0.02 (previously crushed to 0 by AgX's -0.00232 offset / minEv floor).
+        b.SetAmbientLight({0.02f, 0.02f, 0.02f, 1.0f});
+        DrawQuad(b, QuadDesc{-100.0f, -100.0f, -20.0f, 100.0f, 50.0f, kWhite});
+
+        // Middle strip: 0.05 (must be strictly brighter than 0.02, preserving shadow gradient).
+        b.SetAmbientLight({0.05f, 0.05f, 0.05f, 1.0f});
+        DrawQuad(b, QuadDesc{-20.0f, -100.0f, 20.0f, 100.0f, 50.0f, kWhite});
+
+        // Right strip stays cleared black (0.0 -> must remain 0).
+        b.EndFrame();
+        const Image agxDark = Read(b);
+        const Rgb darkLo = agxDark.At(8, 32);
+        const Rgb darkHi = agxDark.At(32, 32);
+        const Rgb pureBlack = agxDark.At(56, 32);
+        CHECK(pureBlack.r == 0 && pureBlack.g == 0 && pureBlack.b == 0);
+        CHECK(darkLo.r > 5 && darkLo.g > 5 && darkLo.b > 5);
+        CHECK(Near(darkLo.r, darkLo.g, 1) && Near(darkLo.g, darkLo.b, 1));
+        CHECK(darkHi.r > darkLo.r + 5);
+        CHECK(Near(darkHi.r, darkHi.g, 1) && Near(darkHi.g, darkHi.b, 1));
+    }
+
+    // 6c. Letterboxed perspective viewport: bright HDR explosion touching the letterbox border
+    //     must NEVER bleed bloom into the top or bottom black letterbox bars.
+    for (int mode : {0, 1}) {
+        b.SetToneMap(mode, 1.0f);
+        b.SetBloom(true, 0.5f, 1.2f);
+        b.SetColorCorrection(0.5f, 0.5f, 1.0f);
+        Begin(b, 0, 0, 0);
+        b.SetViewport(0, 16, 64, 32); // top bar y=[0..15], active y=[16..47], bottom bar y=[48..63]
+        b.SetTransform(TransformType::CameraToScreen, MakePerspectiveZ(true, 1.0f, 1000.0f));
+        MaterialDesc m = Flat(BlendMode::Overwrite);
+        m.modulateLighting2X = true;
+        m.useVertexColor = false;
+        b.SetMaterial(m);
+        b.SetAmbientLight({1.0f, 1.0f, 1.0f, 1.0f});
+        b.SetLighting(false, true, true, 0, false); // 2.0 HDR white filling the letterbox band
+        DrawQuad(b, QuadDesc{-100.0f, -100.0f, 100.0f, 100.0f, 50.0f, kWhite});
+        b.EndFrame();
+        const Image lb = Read(b);
+        // Active band is bright white; letterbox bars remain crisp pure black right up to the border.
+        CHECK(lb.At(32, 32).r > 200);
+        EXPECT_PIXEL(lb, 32, 15, 0, 0, 0, __LINE__, 0);
+        EXPECT_PIXEL(lb, 32, 8, 0, 0, 0, __LINE__, 0);
+        EXPECT_PIXEL(lb, 32, 48, 0, 0, 0, __LINE__, 0);
+        EXPECT_PIXEL(lb, 32, 56, 0, 0, 0, __LINE__, 0);
+    }
+
     // 7. Resize + toggle back to neutral fast path cleanly.
     b.BeginFrame(32, 32);
     b.EndFrame();
@@ -2136,6 +2196,363 @@ void TestPhase34CombinedStress(UrGLBackend& b) {
     EXPECT_PIXEL(Read(b), 2, 2, 0, 0, 255, __LINE__, 0);
 }
 
+void TestReleaseGateAuditFixes(UrGLBackend& b) {
+    const auto resetAll = [&]() {
+        b.SetMsaaSamples(0);
+        b.SetBloom(false, 0.8f, 0.5f);
+        b.SetToneMap(0, 1.0f);
+        b.SetSoftParticles(false, 24.0f);
+        b.SetGtao(false, 0.75f, 24.0f);
+        b.SetSsr(false, 1.0f);
+        b.SetFxaa(false);
+        b.SetSharpen(0.0f);
+        b.SetColorCorrection(0.5f, 0.5f, 1.0f);
+    };
+    const auto floorVert = [](float x, float y, float z, float u, float v) {
+        return Vertex{{x, y, z}, {0.0f, 1.0f, 0.0f}, kWhite, {u, v}};
+    };
+    CHECK(UploadSolid(b, 411, 32, 32, 32) != 0);
+
+    // H1: Blend factors from GTAO (DST_COLOR, ZERO) and SSR (ONE, ONE_MINUS_SRC_ALPHA) must not
+    // leak into a subsequent AlphaBlend draw after an intervening opaque draw.
+    for (bool withSsr : {false, true}) {
+        resetAll();
+        b.SetGtao(true, 1.0f, 24.0f);
+        b.SetSsr(withSsr, 1.0f);
+        Begin(b, 0, 0, 255);
+        b.SetTransform(TransformType::CameraToScreen, MakePerspectiveZ(true, 1.0f, 1000.0f));
+        b.SetLighting(false, false, false, 0, false);
+
+        MaterialDesc opaqueMat = Flat(BlendMode::Overwrite);
+        opaqueMat.zTest = true;
+        opaqueMat.zWrite = true;
+        b.SetMaterial(opaqueMat);
+        DrawQuad(b, QuadDesc{-100.0f, -10.0f, 100.0f, 100.0f, 80.0f, kRed});
+        if (withSsr) {
+            MaterialDesc floorMat = Textured(411);
+            floorMat.zTest = true;
+            floorMat.zWrite = true;
+            floorMat.twoSided = true;
+            floorMat.hasPbrOrm = true;
+            floorMat.ormChannels = 0;
+            floorMat.hasPbrRm = true;
+            floorMat.roughness = 0.05f;
+            floorMat.metallic = 1.0f;
+            b.SetMaterial(floorMat);
+            DrawTriangles(b, {floorVert(-100.0f, -10.0f, 20.0f, 0.0f, 0.0f),
+                              floorVert( 100.0f, -10.0f, 20.0f, 1.0f, 0.0f),
+                              floorVert( 100.0f, -10.0f, 80.0f, 1.0f, 1.0f),
+                              floorVert(-100.0f, -10.0f, 20.0f, 0.0f, 0.0f),
+                              floorVert( 100.0f, -10.0f, 80.0f, 1.0f, 1.0f),
+                              floorVert(-100.0f, -10.0f, 80.0f, 0.0f, 1.0f)});
+        }
+        MaterialDesc alphaMat = Flat(BlendMode::AlphaBlend);
+        alphaMat.zTest = true;
+        alphaMat.zWrite = false;
+        b.SetMaterial(alphaMat);
+        DrawQuad(b, QuadDesc{-10.0f, 10.0f, 10.0f, 30.0f, 50.0f, 0x8000ff00u});
+
+        // Depth clear flushes segment 1 (running GTAO and optionally SSR).
+        b.Clear(true, 0.0f, 0.0f, 1.0f, 1.0f, true, 1.0f, false, 0);
+
+        // Segment 2: opaque draw marks glState_.valid = true without changing blendMode;
+        // next AlphaBlend draw must still re-apply SRC_ALPHA, ONE_MINUS_SRC_ALPHA.
+        b.SetMaterial(opaqueMat);
+        DrawQuad(b, QuadDesc{-100.0f, -100.0f, 100.0f, 100.0f, 80.0f, 0xff0000ffu});
+        b.SetMaterial(alphaMat);
+        DrawQuad(b, QuadDesc{-100.0f, -100.0f, 100.0f, 100.0f, 40.0f, 0x80ff0000u});
+        b.EndFrame();
+        const Image h1Img = Read(b);
+        EXPECT_PIXEL(h1Img, 32, 32, 128, 0, 127, __LINE__, 2);
+    }
+
+    // M1: Depth-writing blended material (both stock and PBR) must overwrite SSR gbuf with 0
+    // while still alpha-blending attachment 0.
+    for (bool pbrBlended : {false, true}) {
+        resetAll();
+        b.SetSsr(true, 1.0f);
+        Begin(b, 0, 0, 0);
+        b.SetTransform(TransformType::CameraToScreen, MakePerspectiveZ(true, 1.0f, 1000.0f));
+        b.SetLighting(false, false, false, 0, false);
+
+        MaterialDesc wallMat = Flat(BlendMode::Overwrite);
+        wallMat.zTest = true;
+        wallMat.zWrite = true;
+        b.SetMaterial(wallMat);
+        DrawQuad(b, QuadDesc{-100.0f, -10.0f, 100.0f, 100.0f, 80.0f, kRed});
+
+        MaterialDesc floorMat = Textured(411);
+        floorMat.zTest = true;
+        floorMat.zWrite = true;
+        floorMat.twoSided = true;
+        floorMat.hasPbrOrm = true;
+        floorMat.ormChannels = 0;
+        floorMat.hasPbrRm = true;
+        floorMat.roughness = 0.05f;
+        floorMat.metallic = 1.0f;
+        b.SetMaterial(floorMat);
+        DrawTriangles(b, {floorVert(-100.0f, -10.0f, 20.0f, 0.0f, 0.0f),
+                          floorVert( 100.0f, -10.0f, 20.0f, 1.0f, 0.0f),
+                          floorVert( 100.0f, -10.0f, 80.0f, 1.0f, 1.0f),
+                          floorVert(-100.0f, -10.0f, 20.0f, 0.0f, 0.0f),
+                          floorVert( 100.0f, -10.0f, 80.0f, 1.0f, 1.0f),
+                          floorVert(-100.0f, -10.0f, 80.0f, 0.0f, 1.0f)});
+
+        MaterialDesc blendZ = pbrBlended ? floorMat : Flat(BlendMode::AlphaBlend);
+        blendZ.blendMode = BlendMode::AlphaBlend;
+        blendZ.zTest = true;
+        blendZ.zWrite = true;
+        blendZ.twoSided = true;
+        b.SetMaterial(blendZ);
+        const std::uint32_t col = pbrBlended ? 0x80202020u : 0x800000ffu;
+        const auto v = [col](float x, float y, float z, float u, float vt) {
+            return Vertex{{x, y, z}, {0.0f, 1.0f, 0.0f}, col, {u, vt}};
+        };
+        DrawTriangles(b, {v(  0.0f, -9.9f, 20.0f, 0.0f, 0.0f),
+                          v(100.0f, -9.9f, 20.0f, 1.0f, 0.0f),
+                          v(100.0f, -9.9f, 80.0f, 1.0f, 1.0f),
+                          v(  0.0f, -9.9f, 20.0f, 0.0f, 0.0f),
+                          v(100.0f, -9.9f, 80.0f, 1.0f, 1.0f),
+                          v(  0.0f, -9.9f, 80.0f, 0.0f, 1.0f)});
+        b.EndFrame();
+        const Image m1Img = Read(b);
+        CHECK(m1Img.At(20, 44).r > m1Img.At(20, 44).g + 40); // uncovered left half reflects red
+        CHECK(Near(m1Img.At(48, 44).r, m1Img.At(48, 44).g, 2)); // covered right half cleared gbuf
+        if (!pbrBlended) {
+            // Attachment 0 must still have alpha-blended blue over dark gray (32,32,32).
+            CHECK(m1Img.At(48, 44).b > 100 && m1Img.At(48, 44).b < 190);
+        }
+    }
+
+    // M2: MSAA=4 depth and SSR gbuf sample-0 resolves agree across a large depth discontinuity.
+    {
+        const auto renderMsaaSplit = [&](bool stockOnRight) {
+            resetAll();
+            b.SetMsaaSamples(4);
+            b.SetSsr(true, 1.0f);
+            Begin(b, 0, 0, 0);
+            b.SetTransform(TransformType::CameraToScreen, MakePerspectiveZ(true, 1.0f, 1000.0f));
+            b.SetLighting(false, false, false, 0, false);
+
+            MaterialDesc wallMat = Flat(BlendMode::Overwrite);
+            wallMat.zTest = true;
+            wallMat.zWrite = true;
+            b.SetMaterial(wallMat);
+            DrawQuad(b, QuadDesc{-100.0f, -10.0f, 100.0f, 100.0f, 80.0f, kRed});
+
+            MaterialDesc floorMat = Textured(411);
+            floorMat.zTest = true;
+            floorMat.zWrite = true;
+            floorMat.twoSided = true;
+            floorMat.hasPbrOrm = true;
+            floorMat.ormChannels = 0;
+            floorMat.hasPbrRm = true;
+            floorMat.roughness = 0.05f;
+            floorMat.metallic = 1.0f;
+            b.SetMaterial(floorMat);
+            DrawTriangles(b, {floorVert(-100.0f, -10.0f, 20.0f, 0.0f, 0.0f),
+                              floorVert( 100.0f, -10.0f, 20.0f, 1.0f, 0.0f),
+                              floorVert( 100.0f, -10.0f, 80.0f, 1.0f, 1.0f),
+                              floorVert(-100.0f, -10.0f, 20.0f, 0.0f, 0.0f),
+                              floorVert( 100.0f, -10.0f, 80.0f, 1.0f, 1.0f),
+                              floorVert(-100.0f, -10.0f, 80.0f, 0.0f, 1.0f)});
+
+            // Split through center of pixel column x=33 with a large depth step (y=-5.0 vs -10.0).
+            const float k = 1.5f / 32.0f;
+            const float xNear = k * 10.0f;
+            const float xFar = k * 80.0f;
+            MaterialDesc stockMat = Flat(BlendMode::Overwrite);
+            stockMat.zTest = true;
+            stockMat.zWrite = true;
+            stockMat.twoSided = true;
+            b.SetMaterial(stockMat);
+            const auto sv = [](float x, float y, float z, float u, float vt) {
+                return Vertex{{x, y, z}, {0.0f, 1.0f, 0.0f}, 0xff202020u, {u, vt}};
+            };
+            DrawTriangles(b, {sv(stockOnRight ? xNear : -100.0f, -5.0f, 10.0f, 0.0f, 0.0f),
+                              sv(stockOnRight ? 100.0f : xNear,  -5.0f, 10.0f, 1.0f, 0.0f),
+                              sv(stockOnRight ? 100.0f : xFar,   -5.0f, 80.0f, 1.0f, 1.0f),
+                              sv(stockOnRight ? xNear : -100.0f, -5.0f, 10.0f, 0.0f, 0.0f),
+                              sv(stockOnRight ? 100.0f : xFar,   -5.0f, 80.0f, 1.0f, 1.0f),
+                              sv(stockOnRight ? xFar : -100.0f,  -5.0f, 80.0f, 0.0f, 1.0f)});
+            b.EndFrame();
+            return Read(b);
+        };
+        const Image r = renderMsaaSplit(true);
+        const Image l = renderMsaaSplit(false);
+        const int diffA = static_cast<int>(r.At(33, 44).r) - static_cast<int>(r.At(33, 44).g);
+        const int diffB = static_cast<int>(l.At(33, 44).r) - static_cast<int>(l.At(33, 44).g);
+        CHECK(std::max(diffA, diffB) > 35);
+        CHECK(std::min(std::abs(diffA), std::abs(diffB)) <= 2);
+    }
+
+    // M3: Mixed eligible + ineligible depth-writing segment (and projection mismatch) skip
+    // GTAO and SSR instead of applying them across incompatible depths.
+    {
+        // Mixed eligible + ineligible GTAO corner.
+        resetAll();
+        b.SetGtao(true, 1.25f, 24.0f);
+        Begin(b, 0, 0, 255);
+        b.SetAoEligible(true);
+        b.SetTransform(TransformType::CameraToScreen, MakePerspectiveZ(true, 1.0f, 10000.0f));
+        MaterialDesc wallMat = Flat(BlendMode::Overwrite);
+        wallMat.zTest = true;
+        wallMat.zWrite = true;
+        b.SetMaterial(wallMat);
+        DrawQuad(b, QuadDesc{-96.0f, -96.0f, 96.0f, 60.0f, 80.0f, 0xffc0c0c0u});
+        DrawQuad(b, QuadDesc{0.0f, -96.0f, 96.0f, 60.0f, 66.0f, 0xffc0c0c0u});
+        b.SetAoEligible(false);
+        DrawQuad(b, QuadDesc{-96.0f, -96.0f, 96.0f, 60.0f, 120.0f, 0xffc0c0c0u});
+        b.EndFrame();
+        CHECK(Near(Read(b).At(29, 32).r, 192, 1));
+
+        // Mixed eligible + ineligible SSR scene.
+        resetAll();
+        b.SetSsr(true, 1.0f);
+        Begin(b, 0, 0, 0);
+        b.SetAoEligible(true);
+        b.SetTransform(TransformType::CameraToScreen, MakePerspectiveZ(true, 1.0f, 1000.0f));
+        b.SetLighting(false, false, false, 0, false);
+        b.SetMaterial(wallMat);
+        DrawQuad(b, QuadDesc{-100.0f, -10.0f, 100.0f, 100.0f, 80.0f, kRed});
+        MaterialDesc floorMat = Textured(411);
+        floorMat.zTest = true;
+        floorMat.zWrite = true;
+        floorMat.twoSided = true;
+        floorMat.hasPbrOrm = true;
+        floorMat.ormChannels = 0;
+        floorMat.hasPbrRm = true;
+        floorMat.roughness = 0.05f;
+        floorMat.metallic = 1.0f;
+        b.SetMaterial(floorMat);
+        DrawTriangles(b, {floorVert(-100.0f, -10.0f, 20.0f, 0.0f, 0.0f),
+                          floorVert( 100.0f, -10.0f, 20.0f, 1.0f, 0.0f),
+                          floorVert( 100.0f, -10.0f, 80.0f, 1.0f, 1.0f),
+                          floorVert(-100.0f, -10.0f, 20.0f, 0.0f, 0.0f),
+                          floorVert( 100.0f, -10.0f, 80.0f, 1.0f, 1.0f),
+                          floorVert(-100.0f, -10.0f, 80.0f, 0.0f, 1.0f)});
+        b.SetAoEligible(false);
+        b.SetMaterial(wallMat);
+        DrawQuad(b, QuadDesc{-100.0f, -100.0f, 100.0f, 100.0f, 120.0f, kRed});
+        b.EndFrame();
+        const Image m3Ssr = Read(b);
+        CHECK(Near(m3Ssr.At(20, 44).r, m3Ssr.At(20, 44).g, 2));
+
+        // Projection mismatch in same depth segment skips GTAO.
+        resetAll();
+        b.SetGtao(true, 1.25f, 24.0f);
+        Begin(b, 0, 0, 255);
+        b.SetAoEligible(true);
+        b.SetTransform(TransformType::CameraToScreen, MakePerspectiveZ(true, 1.0f, 10000.0f));
+        b.SetMaterial(wallMat);
+        DrawQuad(b, QuadDesc{-96.0f, -96.0f, 96.0f, 60.0f, 80.0f, 0xffc0c0c0u});
+        DrawQuad(b, QuadDesc{0.0f, -96.0f, 96.0f, 60.0f, 66.0f, 0xffc0c0c0u});
+        b.SetTransform(TransformType::CameraToScreen, MakePerspectiveZ(true, 10.0f, 5000.0f));
+        DrawQuad(b, QuadDesc{-96.0f, -96.0f, 96.0f, 60.0f, 120.0f, 0xffc0c0c0u});
+        b.EndFrame();
+        CHECK(Near(Read(b).At(29, 32).r, 192, 1));
+    }
+
+    // M4: Mid-frame ReadPixels() matches EndFrame() with GTAO + FXAA + CAS + grade enabled,
+    // without mutating scene targets or double-applying effects when EndFrame() runs.
+    for (int msaa : {0, 4}) {
+        const auto setupGtaoFxaaCas = [&]() {
+            resetAll();
+            b.SetMsaaSamples(msaa);
+            b.SetGtao(true, 1.25f, 24.0f);
+            b.SetFxaa(true);
+            b.SetSharpen(0.8f);
+            b.SetColorCorrection(0.55f, 0.55f, 1.1f);
+            Begin(b, 0, 0, 255);
+            b.SetTransform(TransformType::CameraToScreen, MakePerspectiveZ(true, 1.0f, 10000.0f));
+            MaterialDesc wallMat = Flat(BlendMode::Overwrite);
+            wallMat.zTest = true;
+            wallMat.zWrite = true;
+            b.SetMaterial(wallMat);
+            DrawQuad(b, QuadDesc{-96.0f, -96.0f, 96.0f, 60.0f, 80.0f, 0xffc0c0c0u});
+            DrawQuad(b, QuadDesc{0.0f, -96.0f, 96.0f, 60.0f, 66.0f, 0xffc0c0c0u});
+            DrawTriangles(b, {MakeVertex(-60.0f, -60.0f, 60.0f, kWhite, 0.0f, 0.0f),
+                              MakeVertex(-10.0f, -60.0f, 60.0f, kWhite, 1.0f, 0.0f),
+                              MakeVertex(-10.0f, -10.0f, 60.0f, kWhite, 1.0f, 1.0f)});
+        };
+        setupGtaoFxaaCas();
+        const Image mid = Read(b);
+        CHECK(!b.InUiPhase());
+        b.EndFrame();
+        const Image fin = Read(b);
+
+        setupGtaoFxaaCas();
+        b.EndFrame();
+        const Image ref = Read(b);
+
+        const int tolMid = (msaa == 0) ? 0 : 2;
+        CHECK(mid.At(29, 32).r < 190); // GTAO darkened the corner mid-frame
+        for (int y = 0; y < 64; ++y) {
+            for (int x = 0; x < 64; ++x) {
+                const auto pMid = mid.At(x, y);
+                const auto pFin = fin.At(x, y);
+                const auto pRef = ref.At(x, y);
+                CHECK(Near(pMid.r, pRef.r, tolMid) && Near(pMid.g, pRef.g, tolMid) &&
+                      Near(pMid.b, pRef.b, tolMid));
+                CHECK(pFin.r == pRef.r && pFin.g == pRef.g && pFin.b == pRef.b);
+            }
+        }
+    }
+
+    // M4 with SSR (single-sample readbackHdrFbo_ scratch path): mid-frame == EndFrame, no double apply.
+    {
+        const auto setupSsr = [&]() {
+            resetAll();
+            b.SetSsr(true, 1.0f);
+            Begin(b, 0, 0, 0);
+            b.SetTransform(TransformType::CameraToScreen, MakePerspectiveZ(true, 1.0f, 1000.0f));
+            b.SetLighting(false, false, false, 0, false);
+            MaterialDesc wallMat = Flat(BlendMode::Overwrite);
+            wallMat.zTest = true;
+            wallMat.zWrite = true;
+            b.SetMaterial(wallMat);
+            DrawQuad(b, QuadDesc{-100.0f, -10.0f, 100.0f, 100.0f, 80.0f, kRed});
+            MaterialDesc floorMat = Textured(411);
+            floorMat.zTest = true;
+            floorMat.zWrite = true;
+            floorMat.twoSided = true;
+            floorMat.hasPbrOrm = true;
+            floorMat.ormChannels = 0;
+            floorMat.hasPbrRm = true;
+            floorMat.roughness = 0.05f;
+            floorMat.metallic = 1.0f;
+            b.SetMaterial(floorMat);
+            DrawTriangles(b, {floorVert(-100.0f, -10.0f, 20.0f, 0.0f, 0.0f),
+                              floorVert( 100.0f, -10.0f, 20.0f, 1.0f, 0.0f),
+                              floorVert( 100.0f, -10.0f, 80.0f, 1.0f, 1.0f),
+                              floorVert(-100.0f, -10.0f, 20.0f, 0.0f, 0.0f),
+                              floorVert( 100.0f, -10.0f, 80.0f, 1.0f, 1.0f),
+                              floorVert(-100.0f, -10.0f, 80.0f, 0.0f, 1.0f)});
+        };
+        setupSsr();
+        const Image mid = Read(b);
+        b.EndFrame();
+        const Image fin = Read(b);
+
+        setupSsr();
+        b.EndFrame();
+        const Image ref = Read(b);
+
+        CHECK(mid.At(20, 44).r > mid.At(20, 44).g + 40);
+        for (int y = 0; y < 64; ++y) {
+            for (int x = 0; x < 64; ++x) {
+                const auto pMid = mid.At(x, y);
+                const auto pFin = fin.At(x, y);
+                const auto pRef = ref.At(x, y);
+                CHECK(pMid.r == pRef.r && pMid.g == pRef.g && pMid.b == pRef.b);
+                CHECK(pFin.r == pRef.r && pFin.g == pRef.g && pFin.b == pRef.b);
+            }
+        }
+    }
+
+    resetAll();
+}
+
 } // namespace
 
 int main() {
@@ -2192,6 +2609,7 @@ int main() {
                           {"phase 3.4 SSR", TestPhase34Ssr},
                           {"phase 3.4 FXAA and CAS", TestPhase34FxaaAndCas},
                           {"phase 3.4 combined stress", TestPhase34CombinedStress},
+                          {"release gate audit fixes", TestReleaseGateAuditFixes},
                           {"combiner tree", TestCombinerTree},
                           {"render target", TestRenderTarget},
                           {"post process", TestPostProcess},

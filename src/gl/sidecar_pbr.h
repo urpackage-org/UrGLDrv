@@ -156,6 +156,8 @@ public:
     void Clear();
 
 private:
+    static constexpr std::size_t kMaxPackCandidatesPerPath = 8;
+
     struct ZipMapEntry {
         std::size_t archiveIndex = 0;
         ZipEntryInfo entry;
@@ -184,8 +186,10 @@ private:
     std::vector<std::filesystem::path> iniFiles_;
     std::unordered_map<std::string, std::filesystem::path> files_; // loose files (highest priority)
     std::vector<std::filesystem::path> archives_;
-    std::unordered_map<std::string, ZipMapEntry> zipFiles_; // .zip/.upbr entries
-    MaterialsIni ini_;
+    // .zip/.upbr candidates per path, ordered lowest -> highest archive priority.
+    std::unordered_map<std::string, std::vector<ZipMapEntry>> zipFiles_;
+    // Per-source INI tables, ordered lowest-priority pack -> highest-priority pack -> loose files.
+    std::vector<MaterialsIni> inis_;
     std::unordered_map<std::string, SidecarLookupResult> byName_;
     std::unordered_map<std::uint64_t, CacheEntry> byCacheId_;
     std::uint64_t nextId_ = kSidecarCacheIdBase;

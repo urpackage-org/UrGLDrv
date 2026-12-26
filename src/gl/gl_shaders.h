@@ -111,6 +111,7 @@ private:
 //   gtao:      uP (loc 0) = proj, uParams (loc 4) = (radius, fullW, fullH, 0)
 //   gtaoBlur:  uParams (loc 0) = (texelStep.x, texelStep.y, 0, 0)
 //   gtaoApply: uP (loc 0) = proj, uParams (loc 4) = (strength, 0, 0, 0)
+//   depthResolve: no uniforms (reads uMsaaDepth sample 0)
 //   ssrResolve: no uniforms (reads uMsaaGbuf sample 0)
 //   ssrTrace:  uP (loc 0) = proj, uParams (loc 4) = (maxDist, maxRoughness, strength, 0)
 //   ssrApply:  no uniforms (reads uHit, uGbuf, uDepth)
@@ -123,6 +124,7 @@ struct PostPrograms {
     GLuint gtao = 0;
     GLuint gtaoBlur = 0;
     GLuint gtaoApply = 0;
+    GLuint depthResolve = 0;
     GLuint ssrResolve = 0;
     GLuint ssrTrace = 0;
     GLuint ssrApply = 0;

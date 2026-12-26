@@ -56,16 +56,18 @@ All shots below were captured live on Linux x86_64 (`AMD Radeon RX 9070 XT`, `UR
 
 ## Features
 
-### Stock UT2004 Parity
+### Stock Parity (UT2004 & UT99)
 - Full material translation: `UShader`, `UCombiner` (including nested combiner trees), `UFinalBlend`, `UTexModifier` (panners, rotators, oscillated/projected coords, envmaps), `UColorModifier`, `UOpacityModifier`, `UTexture`, `UCubemap`, `UTerrainMaterial`, `UParticleMaterial`, and `UProjectorMaterial`.
+- UT2004 renderer parity for `CT_Color` vertex streams, sequential multi-stream static mesh UVs, `OB_Translucent`/`OB_Brighten` and `bMasked` blend state, and `LE_Sunlight`, `LE_QuadraticNonIncidence`, and `LE_Negative` dynamic lighting.
 - Distance-faded `Detail` textures (`UTexture::Detail` and `UShader::Detail`), distance fog, lightmaps, dynamic lights, stencil shadows/portals, and FBO-backed `ReadPixels` screenshots.
-- Built on OpenGL 4.3+ Core with 3 `std140` uniform buffers, dirty-flagged state shadowing, double-buffered dynamic ring buffers, and 8× anisotropic filtering with `-0.5` LOD bias.
+- Built on OpenGL 4.3+ Core with 3 `std140` uniform buffers, dirty-flagged state shadowing, double-buffered dynamic ring buffers, and 8x anisotropic filtering with `-0.5` LOD bias.
 
-### Modern Rendering & Sidecar PBR
-- **Zero-cost fast path:** Stock maps with neutral color settings (`0.5 / 0.5 / 1.0`) and no sidecars skip the offscreen FBO and PBR shader branches completely.
-- **Post-processing:** Offscreen scene FBO with configurable MSAA (`0`/`2`/`4`/`8`), live UT2004 Brightness/Contrast/Gamma correction, and optional half-res separable Gaussian bloom.
-- **Sidecar `TexturesPBR/` loader (maps, terrain, meshes, vehicles, weapons & characters):** Automatically upgrades any `UTexture` across BSP world geometry, multi-layer terrain splats, static meshes, vehicles, weapons, and character packs using external `_N` (normal), `_R` (roughness), `_S` (specular/gloss fallback when `_R` is absent), `_M` (metallic), `_A` (ambient occlusion), and `_E` (emissive) maps in `.dds` or `.tga` format — without modifying original `.utx` packages.
-- **Normal mapping & PBR:** Screen-space cotangent-frame normal mapping (both via sidecar `_N` and the UT2004 `DetailScale=1.0` convention), Cook-Torrance GGX specular, normal-perturbed cubemap reflections, per-material `BareSkinMatte` lock, and alpha hair cutout.
+### Modern Rendering & Sidecar PBR (v0.3.0)
+- **Zero-cost fast path:** Stock maps with neutral color settings (`0.5 / 0.5 / 1.0`) and no sidecars or post effects skip the offscreen FBO and PBR shader branches completely.
+- **HDR pipeline & clean UI separation:** Unclamped `GL_RGBA16F` scene rendering, selectable `ACES` (`ToneMap=1`) and `AgX` (`ToneMap=2`) filmic tone mapping with `Exposure`, linear-space HDR bloom, and separate LDR UI/HUD compositing so menus, crosshairs, and text stay crisp and un-tonemapped.
+- **Depth effects, reflections & post AA:** Configurable MSAA (`0`/`2`/`4`/`8`), depth-faded `SoftParticles`, half-res depth-based `GTAO` contact shadows, PBR-gated Screen-Space Reflections (`SSR`), HUD-protected `FXAA`, AMD FidelityFX CAS sharpening (`Sharpen`), and live Brightness/Contrast/Gamma correction.
+- **Sidecar `TexturesPBR/` loader & packs:** Loads loose maps or `.zip`/`.upbr` archive packs in `TexturesPBR/` (loose files take priority) without modifying original `.utx` packages. Supports `_D` (high-res diffuse replacement preserving stock alpha masks), `_N` (normal), `_R` (roughness), `_S` (specular/gloss fallback), `_M` (metallic), `_A` (ambient occlusion), `_H` (height for POM), and `_E` (emissive) in `.dds` or `.tga` format.
+- **Material & shader upgrades:** Screen-space cotangent normal mapping, Cook-Torrance GGX specular, steep Parallax Occlusion Mapping (`POM`), geometric `SpecularAA`, `SkinScatter` wrap lighting on `BareSkinMatte` surfaces, `AmbientIBL` hemisphere fallback, 4-tap B-spline `BicubicLightmaps` (on single-chart lightmaps), normal-perturbed cubemap reflections, and alpha hair cutout.
 - **Drop-in & portable:** Static C/C++ runtime on Windows (`/MT`, no Visual C++ Redistributable required) and Linux (`-static-libstdc++ -static-libgcc`), reproducible stripped release builds, and zero network or telemetry code.
 
 ---
@@ -165,7 +167,7 @@ RenderDevice=UrGLDrv.UrGLRenderDevice
 
 ### Optional Settings (`UrGLDrv.ini` or `UT2004.ini`)
 
-To turn on MSAA, Bloom, VSync, or tweak anisotropy, add this section to `UrGLDrv.ini` (or `UT2004.ini`) right next to the driver in `System/` (`UrGLDrv.ini` takes priority):
+Add this section to `UrGLDrv.ini` (or `UT2004.ini` / `UnrealTournament.ini`) next to the driver in `System/` (`UrGLDrv.ini` takes priority). The values below show every supported key and its default:
 
 ```ini
 [UrGLDrv.UrGLRenderDevice]
@@ -177,9 +179,27 @@ Bloom=False
 UseVSync=False
 Anisotropy=8
 SidecarPBR=True
+SidecarDiffuse=True
+POM=False
+POMScale=0.035
+SpecularAA=True
+SkinScatter=True
+AmbientIBL=False
+BicubicLightmaps=True
+ToneMap=0
+Exposure=1.0
+SoftParticles=False
+SoftParticleDepth=24.0
+GTAO=False
+GTAOStrength=0.75
+GTAORadius=24.0
+SSR=False
+SSRStrength=1.0
+FXAA=False
+Sharpen=0.0
 ```
 
-*(Note: On Linux, `UrGLDrv` reads the install `System/UT2004.ini`, then `~/.ut2004/System/UT2004.ini`, and finally `UrGLDrv.ini` next to `UrGLDrv.so` — later files override earlier ones.)*
+*(Note: On Linux, `UrGLDrv` reads the install `System/UT2004.ini`, then `~/.ut2004/System/UT2004.ini`, and finally `UrGLDrv.ini` next to `UrGLDrv.so`. Later files override earlier ones.)*
 
 ### Runtime Environment Variables
 
@@ -188,28 +208,48 @@ These override the INI settings.
 | Variable | Default | Description |
 | :--- | :---: | :--- |
 | `URGL_MSAA` | `0` | MSAA sample count (`0`, `2`, `4`, `8`). |
-| `URGL_BLOOM` | `0` | Set to `1` to enable half-resolution Gaussian bloom. |
-| `URGL_VSYNC` | `0` | Set to `1` to enable vertical sync. |
-| `URGL_ANISOTROPY` | `8` | Anisotropic filtering (`1`–`16`). |
-| `URGL_SIDECAR_PBR` | `1` | Set to `0` to ignore `TexturesPBR/` and its material overrides. |
-| `URGL_FPS_LOG` | `0` | Set to `1` to log an FPS summary when the renderer shuts down. |
+| `URGL_BLOOM` | `0` | Enable half-resolution Gaussian bloom (`1`/`0`; linear HDR when `ToneMap` > 0). |
+| `URGL_VSYNC` | `0` | Enable vertical sync (`1`/`0`). |
+| `URGL_ANISOTROPY` | `8` | Anisotropic filtering (`1` to `16`). |
+| `URGL_SIDECAR_PBR` | `1` | Load `TexturesPBR/` sidecar maps and material overrides (`1`/`0`). |
+| `URGL_SIDECAR_DIFFUSE` | `1` | Enable `_D` high-resolution diffuse replacement (`1`/`0`). |
+| `URGL_POM` | `0` | Enable Parallax Occlusion Mapping from `_H` height maps (`1`/`0`). |
+| `URGL_POM_SCALE` | `0.035` | Parallax occlusion depth scale (`0.0` to `0.1`). |
+| `URGL_SPECULAR_AA` | `1` | Enable geometric specular antialiasing (`1`/`0`). |
+| `URGL_SKIN_SCATTER` | `1` | Enable wrap subsurface lighting on `BareSkinMatte` materials (`1`/`0`). |
+| `URGL_AMBIENT_IBL` | `0` | Enable hemisphere ambient IBL fallback on lit PBR surfaces without cubemaps (`1`/`0`). |
+| `URGL_BICUBIC_LIGHTMAPS` | `1` | Enable 4-tap B-spline lightmap filtering on single-chart lightmaps (`1`/`0`). |
+| `URGL_TONEMAP` | `0` | HDR tone mapping: `0` (off), `1` (ACES filmic), `2` (AgX). |
+| `URGL_EXPOSURE` | `1.0` | Linear exposure multiplier when `ToneMap` is `1` or `2` (`0.1` to `8.0`). |
+| `URGL_SOFT_PARTICLES` | `0` | Enable depth-faded soft particle intersections (`1`/`0`). |
+| `URGL_SOFT_PARTICLE_DEPTH` | `24.0` | Soft particle fade distance in world/view units (`1.0` to `256.0`). |
+| `URGL_GTAO` | `0` | Enable half-resolution depth-based GTAO contact shadows (`1`/`0`). |
+| `URGL_GTAO_STRENGTH` | `0.75` | GTAO shadow intensity (`0.0` to `1.5`). |
+| `URGL_GTAO_RADIUS` | `24.0` | GTAO sampling radius in world/view units (`1.0` to `256.0`). |
+| `URGL_SSR` | `0` | Enable half-resolution Screen-Space Reflections on low-roughness PBR surfaces (`1`/`0`). |
+| `URGL_SSR_STRENGTH` | `1.0` | SSR reflection intensity (`0.0` to `1.0`). |
+| `URGL_FXAA` | `0` | Enable HUD-protected FXAA (`1`/`0`). |
+| `URGL_SHARPEN` | `0.0` | AMD FidelityFX CAS sharpening strength (`0.0` to `1.0`; `0.0` = off). |
+| `URGL_FPS_LOG` | `0` | Log an FPS summary when the renderer shuts down (`1`/`0`). |
 | `URGL_SIDECAR_DIR` | `../TexturesPBR` | Override path to the `TexturesPBR/` sidecar directory. |
-| `URGL_GL_DEBUG` | `0` | Set to `1` to enable OpenGL `KHR_debug` error logging in `UT2004.log`. |
+| `URGL_GL_DEBUG` | `0` | Enable OpenGL `KHR_debug` error logging in the game log (`1`/`0`). |
 | `URGL_DUMP_FRAME` | `0` | Frame index to dump to disk via `ReadPixels` (pair with `URGL_DUMP_PATH`). |
 
 ---
 
 ## Sidecar `TexturesPBR/` Format
 
-Place sidecar textures in `<UT2004>/TexturesPBR/` (either flat as `<TexName>_N.dds` or organized by package as `<PackageName>/<TexName>_N.dds`):
+Place loose sidecar textures or `.zip`/`.upbr` archive packs inside `<GameDir>/TexturesPBR/` (either flat as `<TexName>_N.dds` or organized by package as `<PackageName>/<TexName>_N.dds`). Archive packs load alphabetically so later packs override earlier ones, while loose files and a loose `UrGLDrv_Materials.ini` always override packs:
 
 | Suffix | Channel / Purpose | Supported Formats |
 | :--- | :--- | :--- |
+| `_D` | High-resolution diffuse replacement (skips procedural/render-target textures; preserves stock alpha masks) | `.dds`, `.tga` |
 | `_N` | Tangent-space normal map | `.dds`, `.tga` |
 | `_R` | Roughness (packed into ORM green) | `.dds`, `.tga` |
 | `_S` | Specular / gloss, inverted into roughness when there is no `_R` | `.dds`, `.tga` |
 | `_M` | Metallic (packed into ORM blue) | `.dds`, `.tga` |
 | `_A` | Ambient occlusion (packed into ORM red) | `.dds`, `.tga` |
+| `_H` | Height map for Parallax Occlusion Mapping (packed into ORM alpha) | `.dds`, `.tga` |
 | `_E` | Emissive map | `.dds`, `.tga` |
 
 Optional per-texture material overrides can be placed in `TexturesPBR/UrGLDrv_Materials.ini` (or `System/UrGLDrv_Materials.ini`):
@@ -220,6 +260,7 @@ Roughness=0.55
 Metallic=0.0
 NormalStrength=1.0
 SpecularScale=1.0
+POMScale=0.035
 BareSkinMatte=1
 AlphaCutout=0.0
 FlipNormalY=0
@@ -236,6 +277,7 @@ UrGLDrv splits its OpenGL 4.3+ Core backend (`src/gl/`) from thin platform/versi
 - [x] **Milestone 3 — UT2004 Windows x86 (Retail v3369):** Thin Win32 ABI + WGL adapter for classic retail UT2004 installs, live-verified on AMD Radeon with 0 GL errors.
 - [x] **Milestone 4 — UT99 Linux x86_64 (OldUnreal v469f):** Clean-room UE1 v469f Linux x64 adapter with portals/mirrors (`NearClip`), `PF_Highlighted`, `UpdateTextureRect`, F9 `ReadPixels`, and baked-light `TexturesPBR/` shading, live-verified with 0 GL errors.
 - [x] **Milestone 5 — UT99 Windows (OldUnreal v469f x64/x86 + Classic Retail v436 x86):** Unified MSVC Win64/Win32 WGL adapter over shared `urgl_core`, live-verified on AMD Radeon with 0 GL errors and clean exit across both OldUnreal v469f and Classic Retail v436.
+- [ ] **v0.3.0 (Phases 3.1 to 3.4 complete, Phase 3.5 release audit):** UT2004 parity fixes, `.zip`/`.upbr` sidecar packs, `_D` diffuse replacement, `_H` POM, Specular AA, Skin Scatter, Ambient IBL, Bicubic Lightmaps, HDR `GL_RGBA16F` + ACES/AgX tone mapping, clean HUD separation, soft particles, GTAO, SSR, FXAA, and FidelityFX CAS.
 
 ---
 

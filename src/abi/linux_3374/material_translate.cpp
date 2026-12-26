@@ -768,22 +768,62 @@ int PrependRgbAlphaMergeNode(urgl::MaterialDesc& desc, int rgbStage, int alphaSt
     return urgl::kExprNodeBase;
 }
 
-// Adds sidecar maps, INI overrides and alpha cutout to a material whose diffuse is stage 0.
+struct SidecarState {
+    const urgl::SidecarLookupResult* side = nullptr;
+    ResolvedBitmap bitmap{};
+    urgl::TexStageDesc origStage0{};
+    bool wantDiff = false;
+};
+
+bool BlendModeReadsAlpha(urgl::BlendMode mode) {
+    return mode == urgl::BlendMode::AlphaBlend ||
+           mode == urgl::BlendMode::AlphaModulate ||
+           mode == urgl::BlendMode::Premultiplied;
+}
+
+bool EffectiveNeedsAlpha(const urgl::MaterialDesc& desc, const ModifierAccum& rootMod,
+                         bool iniAlphaCutout) {
+    const bool effAlphaTest = rootMod.hasFinalBlend ? rootMod.fbAlphaTest : desc.alphaTest;
+    const urgl::BlendMode effBlend =
+        (rootMod.hasFinalBlend && rootMod.fbBlending <= 7)
+            ? static_cast<urgl::BlendMode>(rootMod.fbBlending)
+            : desc.blendMode;
+    const float effCutout =
+        (rootMod.hasFinalBlend && !iniAlphaCutout) ? 0.0f : desc.alphaCutout;
+    return effAlphaTest || effCutout > 0.0f || BlendModeReadsAlpha(effBlend);
+}
+
+// High-res diffuse replacement (_D): skip render targets, cubemaps, and procedural/animated
+// subclasses (UFireTexture, UWaterTexture, UWaveTexture, UWetTexture, UIceTexture,
+// UFractalTexture, UScriptedTexture, UProceduralTexture, etc.) by requiring exact UTexture.
+bool IsPlainStaticTexture(const ResolvedBitmap& bitmap) {
+    return bitmap.baseTex &&
+           bitmap.baseTex->GetRenderTargetInterface() == nullptr &&
+           bitmap.baseTex->GetCubemapInterface() == nullptr &&
+           ObjectClassOf(bitmap.frame) == &UTextureClass &&
+           (!bitmap.head || ObjectClassOf(bitmap.head) == &UTextureClass);
+}
+
+// Adds sidecar PBR maps, INI overrides, emissive, and alpha cutout to a material whose
+// primary/diffuse texture is stage 0 (without replacing diffuse _D yet).
 // Returns true when the cutout was set by UrGLDrv_Materials.ini.
-bool ApplySidecar(urgl::UrGLBackend& backend, urgl::SidecarStore& sidecars,
-                  const ResolvedBitmap& bitmap, bool defaultCutout, bool keepBlend,
-                  urgl::MaterialDesc& desc, bool allowEmissive = true,
-                  bool hasExprOpacity = false) {
+bool ApplySidecarPbr(urgl::UrGLBackend& backend, urgl::SidecarStore& sidecars,
+                     const ResolvedBitmap& bitmap, bool defaultCutout, bool keepBlend,
+                     urgl::MaterialDesc& desc, SidecarState& outState,
+                     bool allowEmissive = true) {
+    outState = SidecarState{};
+    outState.bitmap = bitmap;
+    outState.origStage0 = desc.stages[0];
+    outState.wantDiff = backend.SidecarDiffuseEnabled();
     float cutout = defaultCutout ? 0.5f : 0.0f;
     bool iniCutout = false;
-    const urgl::TexStageDesc origStage0 = desc.stages[0];
     const bool wantPbr = backend.SidecarPbrEnabled();
-    const bool wantDiff = backend.SidecarDiffuseEnabled();
-    if (bitmap.frame && bitmap.baseTex && origStage0.isValid && !origStage0.isCubemap &&
-        (wantPbr || wantDiff) && sidecars.Active()) {
+    if (bitmap.frame && bitmap.baseTex && outState.origStage0.isValid &&
+        !outState.origStage0.isCubemap && (wantPbr || outState.wantDiff) && sidecars.Active()) {
         const urgl::SidecarLookupResult& side = LookupSidecar(
-            backend, sidecars, bitmap.frame, origStage0.texCacheId,
+            backend, sidecars, bitmap.frame, outState.origStage0.texCacheId,
             MapClamp(bitmap.baseTex->GetUClamp()), MapClamp(bitmap.baseTex->GetVClamp()));
+        outState.side = &side;
 
         if (wantPbr) {
             const urgl::MaterialOverrides& ini = side.ini;
@@ -813,7 +853,7 @@ bool ApplySidecar(urgl::UrGLBackend& backend, urgl::SidecarStore& sidecars,
             // Emissive takes the self-illumination slots only when the material leaves them free.
             if (side.emissiveId && allowEmissive && !desc.useConstantColor &&
                 !desc.stages[4].isValid && !desc.stages[4].hasConstColor) {
-                desc.stages[4] = origStage0;
+                desc.stages[4] = outState.origStage0;
                 desc.stages[4].texCacheId = side.emissiveId;
                 desc.legacySlotMask |= (1u << 4);
                 if (desc.mode != urgl::MaterialMode::Terrain) {
@@ -822,162 +862,6 @@ bool ApplySidecar(urgl::UrGLBackend& backend, urgl::SidecarStore& sidecars,
                 }
                 if (desc.mode == urgl::MaterialMode::Simple) desc.mode = urgl::MaterialMode::Shader;
             }
-        }
-
-        // High-res diffuse replacement (_D): skip render targets, cubemaps, and procedural/animated
-        // subclasses (UFireTexture, UWaterTexture, UWaveTexture, UWetTexture, UIceTexture,
-        // UFractalTexture, UScriptedTexture, UProceduralTexture, etc.) by requiring exact UTexture.
-        const bool plainStaticTexture =
-            bitmap.baseTex->GetRenderTargetInterface() == nullptr &&
-            bitmap.baseTex->GetCubemapInterface() == nullptr &&
-            ObjectClassOf(bitmap.frame) == &UTextureClass &&
-            (!bitmap.head || ObjectClassOf(bitmap.head) == &UTextureClass);
-        if (wantDiff && side.diffuseId && plainStaticTexture) {
-            if (AspectMismatch(bitmap.baseTex->GetWidth(), bitmap.baseTex->GetHeight(),
-                               side.diffuseWidth, side.diffuseHeight) &&
-                gWarnedAspectIds.insert(origStage0.texCacheId).second) {
-                std::fprintf(stderr,
-                             "UrGLDrv: _D sidecar aspect (%dx%d) differs from original (%dx%d)\n",
-                             side.diffuseWidth, side.diffuseHeight,
-                             static_cast<int>(bitmap.baseTex->GetWidth()),
-                             static_cast<int>(bitmap.baseTex->GetHeight()));
-            }
-            const bool needsAlpha =
-                desc.alphaTest || desc.alphaCutout > 0.0f || cutout > 0.0f ||
-                desc.blendMode == urgl::BlendMode::AlphaBlend ||
-                desc.blendMode == urgl::BlendMode::AlphaModulate ||
-                desc.blendMode == urgl::BlendMode::Premultiplied;
-
-            const auto isProtectedMaskSlot = [&](std::size_t s) -> bool {
-                if (desc.mode == urgl::MaterialMode::Terrain && s == 1) return true;
-                if (side.diffuseHasAlpha) return false;
-                if (desc.mode == urgl::MaterialMode::Simple && s == 1) return true;
-                if (desc.mode == urgl::MaterialMode::Shader &&
-                    (s == 1 || s == 3 || s == 5) && ((desc.legacySlotMask & (1u << s)) != 0)) {
-                    return true;
-                }
-                if (desc.mode == urgl::MaterialMode::Combiner && desc.numCombineNodes == 0) {
-                    if (s == 2 && CombineReadsMaskAlpha(desc.combineOp, desc.alphaOp)) return true;
-                    if (s == 1 && AlphaOpReadsArg2(desc.alphaOp)) return true;
-                    if (s == 0 && AlphaOpReadsArg1(desc.alphaOp)) return true;
-                }
-                return false;
-            };
-
-            std::array<bool, urgl::kMaxTexStages> willReplace{};
-            for (std::size_t s = 0; s < urgl::kMaxTexStages; ++s) {
-                if (desc.stages[s].isValid && !desc.stages[s].isCubemap &&
-                    desc.stages[s].texCacheId == origStage0.texCacheId &&
-                    !isProtectedMaskSlot(s)) {
-                    willReplace[s] = true;
-                }
-            }
-
-            // Preserve original alpha for any combiner expression operand when _D lacks alpha.
-            if (!side.diffuseHasAlpha && desc.numCombineNodes > 0) {
-                for (std::size_t s = 0; s < urgl::kMaxTexStages; ++s) {
-                    if (!willReplace[s]) continue;
-                    const std::int32_t stageRef = urgl::kExprStageBase + static_cast<std::int32_t>(s);
-                    bool readsAlphaOnly = false;
-                    bool readsBoth = false;
-                    const int nodeCount = std::clamp<int>(desc.numCombineNodes, 0,
-                                                          static_cast<int>(urgl::kMaxCombineNodes));
-                    for (int i = 0; i < nodeCount; ++i) {
-                        const urgl::CombineNode& n = desc.combineNodes[i];
-                        if (n.arg1 == stageRef && AlphaOpReadsArg1(n.alphaOp)) {
-                            if (CombineOpReadsArg1Rgb(n.op)) readsBoth = true;
-                            else readsAlphaOnly = true;
-                        }
-                        if (n.arg2 == stageRef && AlphaOpReadsArg2(n.alphaOp)) {
-                            if (CombineOpReadsArg2Rgb(n.op)) readsBoth = true;
-                            else readsAlphaOnly = true;
-                        }
-                        if (n.mask == stageRef && CombineReadsMaskAlpha(n.op, n.alphaOp)) {
-                            if (CombineOpReadsMaskRgb(n.op)) readsBoth = true;
-                            else readsAlphaOnly = true;
-                        }
-                    }
-                    if (needsAlpha &&
-                        ((desc.diffuseExprRef == stageRef && (desc.legacySlotMask & (1u << 1)) == 0) ||
-                         desc.combinerExprRef == stageRef)) {
-                        readsBoth = true;
-                    }
-                    if (!readsAlphaOnly && !readsBoth) continue;
-
-                    // Reuse an unreplaced stage holding the exact same original texture, or claim a free slot.
-                    int alphaStage = -1;
-                    for (std::size_t k = 0; k < urgl::kMaxTexStages; ++k) {
-                        if (k != s && !willReplace[k] &&
-                            SameTexStage(desc.stages[k], desc.stages[s])) {
-                            alphaStage = static_cast<int>(k);
-                            break;
-                        }
-                    }
-                    bool allocatedNew = false;
-                    if (alphaStage < 0) {
-                        for (std::size_t k = 1; k < urgl::kMaxTexStages; ++k) {
-                            if (!desc.stages[k].isValid && !desc.stages[k].hasConstColor) {
-                                alphaStage = static_cast<int>(k);
-                                allocatedNew = true;
-                                break;
-                            }
-                        }
-                    }
-                    if (alphaStage < 0 ||
-                        (readsBoth && nodeCount >= static_cast<int>(urgl::kMaxCombineNodes))) {
-                        willReplace[s] = false;
-                        continue;
-                    }
-                    if (allocatedNew) {
-                        desc.stages[static_cast<std::size_t>(alphaStage)] = desc.stages[s];
-                    }
-                    const std::int32_t alphaRef = urgl::kExprStageBase + alphaStage;
-                    int startNode = 0;
-                    std::int32_t mergeRef = urgl::kExprUnused;
-                    if (readsBoth) {
-                        mergeRef = PrependRgbAlphaMergeNode(desc, static_cast<int>(s), alphaStage);
-                        startNode = 1;
-                    }
-                    const int newCount = std::clamp<int>(desc.numCombineNodes, 0,
-                                                         static_cast<int>(urgl::kMaxCombineNodes));
-                    for (int i = startNode; i < newCount; ++i) {
-                        urgl::CombineNode& n = desc.combineNodes[i];
-                        if (n.arg1 == stageRef && AlphaOpReadsArg1(n.alphaOp)) {
-                            n.arg1 = CombineOpReadsArg1Rgb(n.op) ? mergeRef : alphaRef;
-                        }
-                        if (n.arg2 == stageRef && AlphaOpReadsArg2(n.alphaOp)) {
-                            n.arg2 = CombineOpReadsArg2Rgb(n.op) ? mergeRef : alphaRef;
-                        }
-                        if (n.mask == stageRef && CombineReadsMaskAlpha(n.op, n.alphaOp)) {
-                            n.mask = CombineOpReadsMaskRgb(n.op) ? mergeRef : alphaRef;
-                        }
-                    }
-                    if (readsBoth && needsAlpha) {
-                        if (desc.diffuseExprRef == stageRef &&
-                            (desc.legacySlotMask & (1u << 1)) == 0) {
-                            desc.diffuseExprRef = mergeRef;
-                        }
-                        if (desc.combinerExprRef == stageRef) {
-                            desc.combinerExprRef = mergeRef;
-                        }
-                    }
-                }
-            }
-
-            bool replacedAny = false;
-            for (std::size_t s = 0; s < urgl::kMaxTexStages; ++s) {
-                if (willReplace[s]) {
-                    desc.stages[s].texCacheId = side.diffuseId;
-                    replacedAny = true;
-                }
-            }
-            if (willReplace[0] && needsAlpha && !side.diffuseHasAlpha &&
-                desc.mode != urgl::MaterialMode::Terrain && desc.diffuseExprRef < 0 &&
-                !hasExprOpacity && !desc.stages[1].isValid && !desc.stages[1].hasConstColor) {
-                desc.stages[1] = origStage0;
-                if (desc.mode == urgl::MaterialMode::Shader) desc.legacySlotMask |= (1u << 1);
-            }
-            if (replacedAny) desc.noSmooth = false;
         }
     }
     if (desc.mode != urgl::MaterialMode::Terrain && cutout > 0.0f) {
@@ -990,6 +874,170 @@ bool ApplySidecar(urgl::UrGLBackend& backend, urgl::SidecarStore& sidecars,
         }
     }
     return iniCutout;
+}
+
+// Applies _D diffuse replacement and alpha preservation AFTER expression compilation finishes,
+// accounting for any outer UFinalBlend alpha/blend overrides.
+void ApplySidecarDiffuse(const SidecarState& state, urgl::MaterialDesc& desc,
+                         const ModifierAccum& rootMod, bool iniAlphaCutout,
+                         bool hasExprOpacity = false) {
+    if (!state.wantDiff || !state.side || !state.side->diffuseId || !state.bitmap.frame ||
+        !state.origStage0.isValid || state.origStage0.isCubemap ||
+        !IsPlainStaticTexture(state.bitmap)) {
+        return;
+    }
+    const urgl::SidecarLookupResult& side = *state.side;
+    const urgl::TexStageDesc& origStage0 = state.origStage0;
+    if (AspectMismatch(state.bitmap.baseTex->GetWidth(), state.bitmap.baseTex->GetHeight(),
+                       side.diffuseWidth, side.diffuseHeight) &&
+        gWarnedAspectIds.insert(origStage0.texCacheId).second) {
+        std::fprintf(stderr,
+                     "UrGLDrv: _D sidecar aspect (%dx%d) differs from original (%dx%d)\n",
+                     side.diffuseWidth, side.diffuseHeight,
+                     static_cast<int>(state.bitmap.baseTex->GetWidth()),
+                     static_cast<int>(state.bitmap.baseTex->GetHeight()));
+    }
+    const bool needsAlpha = EffectiveNeedsAlpha(desc, rootMod, iniAlphaCutout);
+    const auto isProtectedMaskSlot = [&](std::size_t s) -> bool {
+        if (desc.mode == urgl::MaterialMode::Terrain && s == 1) return true;
+        if (side.diffuseHasAlpha) return false;
+        if (desc.mode == urgl::MaterialMode::Simple && s == 1) return true;
+        if (desc.mode == urgl::MaterialMode::Shader &&
+            (s == 1 || s == 3 || s == 5) && ((desc.legacySlotMask & (1u << s)) != 0)) {
+            return true;
+        }
+        if (desc.mode == urgl::MaterialMode::Combiner && desc.numCombineNodes == 0) {
+            if (s == 2 && CombineReadsMaskAlpha(desc.combineOp, desc.alphaOp)) return true;
+            if (needsAlpha && s == 1 && AlphaOpReadsArg2(desc.alphaOp)) return true;
+            if (needsAlpha && s == 0 && AlphaOpReadsArg1(desc.alphaOp)) return true;
+        }
+        return false;
+    };
+
+    std::array<bool, urgl::kMaxTexStages> willReplace{};
+    for (std::size_t s = 0; s < urgl::kMaxTexStages; ++s) {
+        if (desc.stages[s].isValid && !desc.stages[s].isCubemap &&
+            desc.stages[s].texCacheId == origStage0.texCacheId && !isProtectedMaskSlot(s)) {
+            willReplace[s] = true;
+        }
+    }
+
+    // Preserve original alpha for any combiner expression operand when _D lacks alpha.
+    if (!side.diffuseHasAlpha &&
+        (desc.numCombineNodes > 0 || desc.diffuseExprRef >= 0 || desc.combinerExprRef >= 0)) {
+        for (std::size_t s = 0; s < urgl::kMaxTexStages; ++s) {
+            if (!willReplace[s]) continue;
+            const std::int32_t stageRef = urgl::kExprStageBase + static_cast<std::int32_t>(s);
+            bool readsAlphaOnly = false;
+            bool readsBoth = false;
+            const int nodeCount = std::clamp<int>(desc.numCombineNodes, 0,
+                                                  static_cast<int>(urgl::kMaxCombineNodes));
+            for (int i = 0; i < nodeCount; ++i) {
+                const urgl::CombineNode& n = desc.combineNodes[i];
+                if (n.arg1 == stageRef && AlphaOpReadsArg1(n.alphaOp)) {
+                    if (CombineOpReadsArg1Rgb(n.op)) readsBoth = true;
+                    else readsAlphaOnly = true;
+                }
+                if (n.arg2 == stageRef && AlphaOpReadsArg2(n.alphaOp)) {
+                    if (CombineOpReadsArg2Rgb(n.op)) readsBoth = true;
+                    else readsAlphaOnly = true;
+                }
+                if (n.mask == stageRef && CombineReadsMaskAlpha(n.op, n.alphaOp)) {
+                    if (CombineOpReadsMaskRgb(n.op)) readsBoth = true;
+                    else readsAlphaOnly = true;
+                }
+            }
+            if (needsAlpha &&
+                ((desc.diffuseExprRef == stageRef && (desc.legacySlotMask & (1u << 1)) == 0) ||
+                 desc.combinerExprRef == stageRef)) {
+                readsBoth = true;
+            }
+            if (!readsAlphaOnly && !readsBoth) continue;
+
+            // Reuse an unreplaced stage holding the exact same original texture, or claim a free slot.
+            int alphaStage = -1;
+            for (std::size_t k = 0; k < urgl::kMaxTexStages; ++k) {
+                if (k != s && !willReplace[k] && SameTexStage(desc.stages[k], desc.stages[s])) {
+                    alphaStage = static_cast<int>(k);
+                    break;
+                }
+            }
+            bool allocatedNew = false;
+            if (alphaStage < 0) {
+                for (std::size_t k = 1; k < urgl::kMaxTexStages; ++k) {
+                    if (!desc.stages[k].isValid && !desc.stages[k].hasConstColor) {
+                        alphaStage = static_cast<int>(k);
+                        allocatedNew = true;
+                        break;
+                    }
+                }
+            }
+            if (alphaStage < 0 ||
+                (readsBoth && nodeCount >= static_cast<int>(urgl::kMaxCombineNodes))) {
+                willReplace[s] = false;
+                continue;
+            }
+            if (allocatedNew) {
+                desc.stages[static_cast<std::size_t>(alphaStage)] = desc.stages[s];
+            }
+            const std::int32_t alphaRef = urgl::kExprStageBase + alphaStage;
+            int startNode = 0;
+            std::int32_t mergeRef = urgl::kExprUnused;
+            if (readsBoth) {
+                mergeRef = PrependRgbAlphaMergeNode(desc, static_cast<int>(s), alphaStage);
+                startNode = 1;
+            }
+            const int newCount = std::clamp<int>(desc.numCombineNodes, 0,
+                                                 static_cast<int>(urgl::kMaxCombineNodes));
+            for (int i = startNode; i < newCount; ++i) {
+                urgl::CombineNode& n = desc.combineNodes[i];
+                if (n.arg1 == stageRef && AlphaOpReadsArg1(n.alphaOp)) {
+                    n.arg1 = CombineOpReadsArg1Rgb(n.op) ? mergeRef : alphaRef;
+                }
+                if (n.arg2 == stageRef && AlphaOpReadsArg2(n.alphaOp)) {
+                    n.arg2 = CombineOpReadsArg2Rgb(n.op) ? mergeRef : alphaRef;
+                }
+                if (n.mask == stageRef && CombineReadsMaskAlpha(n.op, n.alphaOp)) {
+                    n.mask = CombineOpReadsMaskRgb(n.op) ? mergeRef : alphaRef;
+                }
+            }
+            if (readsBoth && needsAlpha) {
+                if (desc.diffuseExprRef == stageRef && (desc.legacySlotMask & (1u << 1)) == 0) {
+                    desc.diffuseExprRef = mergeRef;
+                }
+                if (desc.combinerExprRef == stageRef) {
+                    desc.combinerExprRef = mergeRef;
+                }
+            }
+        }
+    }
+
+    if (willReplace[0] && needsAlpha && !side.diffuseHasAlpha &&
+        (desc.mode == urgl::MaterialMode::Simple || desc.mode == urgl::MaterialMode::Shader) &&
+        desc.diffuseExprRef < 0 && !hasExprOpacity) {
+        const bool shaderSlot1Fixed =
+            desc.mode == urgl::MaterialMode::Shader && (desc.legacySlotMask & (1u << 1)) != 0;
+        if (!shaderSlot1Fixed) {
+            if (!desc.stages[1].isValid && !desc.stages[1].hasConstColor) {
+                desc.stages[1] = origStage0;
+                if (desc.mode == urgl::MaterialMode::Shader) desc.legacySlotMask |= (1u << 1);
+            } else if (desc.mode == urgl::MaterialMode::Shader && !willReplace[1] &&
+                       SameTexStage(desc.stages[1], origStage0)) {
+                desc.legacySlotMask |= (1u << 1);
+            } else if (desc.mode == urgl::MaterialMode::Shader) {
+                willReplace[0] = false;
+            }
+        }
+    }
+
+    bool replacedAny = false;
+    for (std::size_t s = 0; s < urgl::kMaxTexStages; ++s) {
+        if (willReplace[s]) {
+            desc.stages[s].texCacheId = side.diffuseId;
+            replacedAny = true;
+        }
+    }
+    if (replacedAny) desc.noSmooth = false;
 }
 
 urgl::BlendMode MapParticleBlending(INT blending) {
@@ -1508,13 +1556,22 @@ urgl::MaterialDesc TranslateMaterial(urgl::UrGLBackend& backend, urgl::SidecarSt
             desc.blendMode = urgl::BlendMode::AlphaBlend;
             desc.zWrite = false;
         }
-        // Checked before ApplySidecar, so hasNormalMap means the shader's own detail normal map.
+        // Checked before ApplySidecarPbr, so hasNormalMap means the shader's own detail normal map.
         const bool hairCutout =
             ReadOffset<UMaterial*>(base, kUShaderDetailOffset) != nullptr && desc.hasNormalMap &&
             (desc.stages[1].isValid || opacityExpr) && !rootMod.opacityOverride &&
             (outBlend == OB_Normal || outBlend == OB_Masked);
-        iniAlphaCutout = ApplySidecar(backend, sidecars, diffuse, hairCutout,
-                                      rootMod.colorModAlphaBlend, desc, !selfExpr, opacityExpr);
+        SidecarState sideState{};
+        iniAlphaCutout = ApplySidecarPbr(backend, sidecars, diffuse, hairCutout,
+                                         rootMod.colorModAlphaBlend, desc, sideState, !selfExpr);
+        // Reserve slot 1 before expression compilation when fixed diffuse needs original alpha.
+        if (!diffExpr && !opacityExpr && (specExpr || selfExpr) &&
+            !desc.stages[1].isValid && !desc.stages[1].hasConstColor &&
+            sideState.wantDiff && sideState.side && sideState.side->diffuseId &&
+            !sideState.side->diffuseHasAlpha && IsPlainStaticTexture(sideState.bitmap) &&
+            EffectiveNeedsAlpha(desc, rootMod, iniAlphaCutout)) {
+            desc.stages[1] = sideState.origStage0;
+        }
 
         // Last, so expression leaves only take stages the fixed slots left free.
         if (diffExpr || opacityExpr || specExpr || selfExpr) {
@@ -1562,6 +1619,7 @@ urgl::MaterialDesc TranslateMaterial(urgl::UrGLBackend& backend, urgl::SidecarSt
                 desc.exprUsesVertexColorRgb = true;
             }
         }
+        ApplySidecarDiffuse(sideState, desc, rootMod, iniAlphaCutout, opacityExpr);
     } else if (IsMat(base, MT_Combiner, &UCombinerClass)) {
         UMaterial* m1 = ReadOffset<UMaterial*>(base, kUCombinerMaterial1Offset);
         UMaterial* m2 = ReadOffset<UMaterial*>(base, kUCombinerMaterial2Offset);
@@ -1573,10 +1631,18 @@ urgl::MaterialDesc TranslateMaterial(urgl::UrGLBackend& backend, urgl::SidecarSt
         bool m1Const = false;
         bool m1Vert = false;
         urgl::Color4f m1Color{};
+        ResolvedBitmap diffuse{};
         const bool simple = co == 0 && ao == 3 && (flags & 0x06u) == 0;
         if (rootMod.opacityOverride || NeedsExpression(m1, timeSeconds, !simple) ||
             NeedsExpression(m2, timeSeconds, !simple) || NeedsExpression(mask, timeSeconds, !simple)) {
+            const urgl::MaterialDesc saved = desc;
             ExprCompiler expr{backend, viewport, timeSeconds, desc};
+            PrimaryLeaf primary{};
+            FindPrimaryTexture(expr, base, &rootMod, false, primary);
+            if (primary.score >= 0) {
+                desc.stages[0] = primary.stage;
+                diffuse = primary.bitmap;
+            }
             desc.combinerExprRef = CompileMaterialExpr(expr, base, &rootMod);
             if (rootMod.opacityOverride && desc.combinerExprRef >= 0) {
                 // Stage 1 may already hold Material2. Replace only the result's alpha.
@@ -1588,10 +1654,14 @@ urgl::MaterialDesc TranslateMaterial(urgl::UrGLBackend& backend, urgl::SidecarSt
                     desc.zWrite = false;
                 }
             }
+            if (desc.combinerExprRef < 0) {
+                desc = saved;
+                diffuse = ResolvedBitmap{};
+            }
         }
         if (desc.combinerExprRef < 0) {
             ResolveStage(backend, m1, viewport, timeSeconds, &rootMod, desc.stages[0], &m1Color,
-                         &m1Const, &m1Vert);
+                         &m1Const, &m1Vert, {}, &diffuse);
             ResolveStage(backend, m2, viewport, timeSeconds, &rootMod, desc.stages[1], nullptr,
                          nullptr, nullptr);
             ResolveStage(backend, mask, viewport, timeSeconds, &rootMod, desc.stages[2], nullptr,
@@ -1625,6 +1695,12 @@ urgl::MaterialDesc TranslateMaterial(urgl::UrGLBackend& backend, urgl::SidecarSt
             desc.blendMode = urgl::BlendMode::AlphaBlend;
             desc.zWrite = false;
         }
+        if (desc.mode == urgl::MaterialMode::Combiner) {
+            SidecarState sideState{};
+            iniAlphaCutout = ApplySidecarPbr(backend, sidecars, diffuse, false,
+                                             rootMod.colorModAlphaBlend, desc, sideState, false);
+            ApplySidecarDiffuse(sideState, desc, rootMod, iniAlphaCutout, false);
+        }
     } else if (IsMat(base, MT_BitmapMaterial | MT_Texture, &UBitmapMaterialClass) ||
                ClassIsA(reinterpret_cast<const UObject*>(base), &UTextureClass) ||
                ClassIsA(reinterpret_cast<const UObject*>(base), &UCubemapClass)) {
@@ -1657,8 +1733,10 @@ urgl::MaterialDesc TranslateMaterial(urgl::UrGLBackend& backend, urgl::SidecarSt
             desc.blendMode = urgl::BlendMode::AlphaBlend;
             if (!texMasked) desc.zWrite = false;
         }
-        iniAlphaCutout = ApplySidecar(backend, sidecars, diffuse, false,
-                                      rootMod.colorModAlphaBlend, desc);
+        SidecarState sideState{};
+        iniAlphaCutout = ApplySidecarPbr(backend, sidecars, diffuse, false,
+                                         rootMod.colorModAlphaBlend, desc, sideState);
+        ApplySidecarDiffuse(sideState, desc, rootMod, iniAlphaCutout, false);
     } else if (IsMat(base, MT_ConstantMaterial, &UConstantMaterialClass)) {
         desc.mode = urgl::MaterialMode::Simple;
         desc.useConstantColor = true;
@@ -1718,7 +1796,10 @@ urgl::MaterialDesc TranslateMaterial(urgl::UrGLBackend& backend, urgl::SidecarSt
             desc.twoSided = false;
             desc.useVertexColor = true;
             // Sidecar PBR (_N/_R/_S/_M/_A/_E) per terrain layer; keep alpha weight blending intact.
-            ApplySidecar(backend, sidecars, layerBitmap, false, true, desc);
+            SidecarState sideState{};
+            iniAlphaCutout = ApplySidecarPbr(backend, sidecars, layerBitmap, false, true, desc,
+                                             sideState);
+            ApplySidecarDiffuse(sideState, desc, rootMod, iniAlphaCutout, false);
         } else {
             desc.mode = urgl::MaterialMode::Simple;
             desc.useVertexColor = true;

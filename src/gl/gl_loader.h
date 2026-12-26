@@ -100,6 +100,8 @@ constexpr GLenum GL_RGBA16F = 0x881A, GL_MAX_SAMPLES = 0x8D57;
     X(GLenum, GetError, ()) \
     X(void, Enable, (GLenum)) \
     X(void, Disable, (GLenum)) \
+    X(void, Enablei, (GLenum, GLuint)) \
+    X(void, Disablei, (GLenum, GLuint)) \
     X(void, Viewport, (GLint, GLint, GLsizei, GLsizei)) \
     X(void, Scissor, (GLint, GLint, GLsizei, GLsizei)) \
     X(void, ClearColor, (GLfloat, GLfloat, GLfloat, GLfloat)) \

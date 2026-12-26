@@ -102,8 +102,8 @@ struct FakeGLState {
     int createShaderCalls = 0;
     std::unordered_map<GLuint, GLuint> fboColor1Tex;
     bool ssrFeedbackLoopSeen = false;
-    float lastCompositeParams[8]{};
-    float firstCompositeParams[8]{};
+    float lastCompositeParams[12]{};
+    float firstCompositeParams[12]{};
     int compositeUniformCalls = 0;
     float lastPost1Params[4]{};
     int drawBuffersCalls = 0;
@@ -253,7 +253,7 @@ GLint FakeGetUniformLocation(GLuint, const GLchar*) { return 1; }
 void FakeUniform1i(GLint, GLint v) { gFake.lastUniform1i = v; }
 void FakeUniform4fv(GLint, GLsizei count, const GLfloat* value) {
     if (!value) return;
-    if (count == 2) {
+    if (count == 3) {
         if (gFake.compositeUniformCalls == 0) {
             std::memcpy(gFake.firstCompositeParams, value, sizeof(gFake.firstCompositeParams));
         }
@@ -891,13 +891,13 @@ void TestPostProcess() {
     // FBOs: scene, colorOnly, resolve, gbufResolve, 2 bloom, 2 gtao, ssr, ldr, ui, depthResolve,
     // copy, 2 RTs = 15
     CHECK(gFake.deleteFboCalls == fbos + 15);
-    // RBOs: MS color, MS depth, ui depth, copy, 2 RT depths = 6
-    CHECK(gFake.deleteRboCalls == rbos + 6);
-    // Texs: color, msaaGbuf, gbuf, 2 bloom, 2 gtao, ssr, ldr, ui, depthResolve, 2 RTs, white,
-    // black cube = 15
-    CHECK(gFake.deleteTexturesCalls == texs + 15);
-    // Programs: 5 scene (stock, stockSsr, pbr, pbrSsr, soft) + 11 post = 16
-    CHECK(gFake.deleteProgramCalls == progs + 16 && gFake.deleteVaoCalls == vaos + 2);
+    // RBOs: MS color, ui depth, copy, 2 RT depths = 5 (MS depth uses depthTexMs)
+    CHECK(gFake.deleteRboCalls == rbos + 5);
+    // Texs: color, msaaGbuf, gbuf, depthTexMs, 2 bloom, 2 gtao, ssr, ldr, ui, depthResolve,
+    // 2 RTs, white, black cube = 16
+    CHECK(gFake.deleteTexturesCalls == texs + 16);
+    // Programs: 5 scene (stock, stockSsr, pbr, pbrSsr, soft) + 12 post = 17
+    CHECK(gFake.deleteProgramCalls == progs + 17 && gFake.deleteVaoCalls == vaos + 2);
 
     // Environment variables (including Phase 3.3 & 3.4), fallback to FBO 0 when buffers fail, and
     // re-evaluation of failedConfig_ when color-grading requirement changes.
@@ -932,8 +932,8 @@ void TestPostProcess() {
     int ms = gFake.msStorageCalls;
     const int msTex = gFake.texImage2DMultisampleCalls;
     e.BeginFrame(64, 32);
-    CHECK(gFake.boundFbo != 0 && gFake.msStorageCalls == ms + 2 &&
-          gFake.texImage2DMultisampleCalls == msTex + 1 && gFake.lastTexMsSamples == 4);
+    CHECK(gFake.boundFbo != 0 && gFake.msStorageCalls == ms + 1 &&
+          gFake.texImage2DMultisampleCalls == msTex + 2 && gFake.lastTexMsSamples == 4);
     gFake.failFbo = true;
     e.SetMsaaSamples(2);
     e.BeginFrame(64, 32);

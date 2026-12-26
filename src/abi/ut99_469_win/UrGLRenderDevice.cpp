@@ -587,7 +587,8 @@ bool AspectMismatch(int origW, int origH, int newW, int newH) {
 }
 
 void ApplySidecar(DeviceState& s, const FTextureInfo& info, std::uint64_t glKey,
-                  DWORD polyFlags, urgl::MaterialDesc& mat, bool clamp = false) {
+                  DWORD polyFlags, urgl::MaterialDesc& mat, bool realtimeChanged,
+                  bool clamp = false) {
     const bool wantPbr = s.backend.SidecarPbrEnabled();
     const bool wantDiff = s.backend.SidecarDiffuseEnabled();
     if (!info.Texture || !gImports.getFullName || (!wantPbr && !wantDiff) ||
@@ -621,6 +622,7 @@ void ApplySidecar(DeviceState& s, const FTextureInfo& info, std::uint64_t glKey,
             });
     }
 
+    const urgl::TexStageDesc origStage0 = mat.stages[0];
     if (wantPbr) {
         const urgl::MaterialOverrides& ini = side->ini;
         if (side->normalId) {
@@ -651,12 +653,26 @@ void ApplySidecar(DeviceState& s, const FTextureInfo& info, std::uint64_t glKey,
         } else if (polyFlags & PF_Masked) {
             mat.alphaCutout = 0.5f;
         }
+
+        // Bind _E via Shader self-illumination slots when MacroTexture (stage 2) and DetailTexture
+        // (vStageUV[4]) are absent so UE1 multi-texture stage assignments do not conflict.
+        if (side->emissiveId && (polyFlags & PF_Modulated) == 0 && origStage0.isValid &&
+            !origStage0.isCubemap && !mat.hasMacro && !mat.hasDetail &&
+            !mat.stages[4].isValid && !mat.stages[4].hasConstColor &&
+            !mat.stages[5].isValid && !mat.stages[5].hasConstColor) {
+            mat.stages[4] = origStage0;
+            mat.stages[4].texCacheId = side->emissiveId;
+            mat.stages[5] = mat.stages[4];
+            mat.legacySlotMask |= (1u << 4) | (1u << 5);
+            mat.legacySlotMask &= ~((1u << 2) | (1u << 3));
+            if (mat.mode == urgl::MaterialMode::Simple) mat.mode = urgl::MaterialMode::Shader;
+        }
     }
 
     // High-res diffuse replacement (_D): skip realtime/procedural textures; preserve alpha.
     if (wantDiff && side->diffuseId && info.bRealtime == 0 && info.bParametric == 0 &&
-        info.bRealtimeChanged == 0 && mat.stages[0].isValid && !mat.stages[0].isCubemap) {
-        const urgl::TexStageDesc origStage0 = mat.stages[0];
+        !realtimeChanged && info.bRealtimeChanged == 0 && origStage0.isValid &&
+        !origStage0.isCubemap) {
         if (AspectMismatch(info.USize, info.VSize, side->diffuseWidth, side->diffuseHeight) &&
             s.warnedAspectIds.insert(origStage0.texCacheId).second) {
             char msg[192];
@@ -1280,6 +1296,7 @@ void URGL_HOOK DeviceDrawComplexSurface(UUrGLRenderDevice* self URGL_EDX_COMMA F
         const DWORD polyFlags = surface.PolyFlags;
         if (polyFlags & PF_Invisible) return;
 
+        const bool realtimeChanged = (surface.Texture->bRealtimeChanged != 0);
         const std::uint64_t texKey = EnsureTexture(s, *surface.Texture, polyFlags, false, false);
         if (!texKey) return;
 
@@ -1410,7 +1427,7 @@ void URGL_HOOK DeviceDrawComplexSurface(UUrGLRenderDevice* self URGL_EDX_COMMA F
             mat.detailScaleV = std::isfinite(ratioV) ? ratioV : 0.0f;
             mat.stages[4].coordSource = 4;
         }
-        ApplySidecar(s, tex, texKey, polyFlags, mat);
+        ApplySidecar(s, tex, texKey, polyFlags, mat, realtimeChanged);
 
         s.backend.SetLighting(false, lmKey != 0, true, lmKey, false);
         if (lmKey != 0 && lmMinU <= lmMaxU && lmMinV <= lmMaxV) {
@@ -1432,6 +1449,7 @@ void URGL_HOOK DeviceDrawGouraudPolygon(UUrGLRenderDevice* self URGL_EDX_COMMA F
         if (!s.backend.Ready()) return;
         if (polyFlags & PF_Invisible) return;
 
+        const bool realtimeChanged = (info.bRealtimeChanged != 0);
         const std::uint64_t texKey = EnsureTexture(s, info, polyFlags, false, false);
         if (!texKey) return;
 
@@ -1491,7 +1509,7 @@ void URGL_HOOK DeviceDrawGouraudPolygon(UUrGLRenderDevice* self URGL_EDX_COMMA F
         mat.stages[0].texCacheId = texKey;
         mat.stages[0].isValid = true;
         mat.stages[0].coordSource = 0;
-        ApplySidecar(s, info, texKey, polyFlags, mat);
+        ApplySidecar(s, info, texKey, polyFlags, mat, realtimeChanged);
 
         s.backend.SetLighting(false, false, false, 0, false);
         s.backend.SetMaterial(mat);

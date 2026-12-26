@@ -634,11 +634,9 @@ vec2 pomOffset(vec2 uv, vec2 gx, vec2 gy, vec3 n, vec3 T, vec3 B) {
     return span * max(rayD - dStep * (1.0 - t), 0.0);
 }
 
-// Kaplanyan-Hill geometric roughness variance clamping against shiny-edge shimmer.
-float specAA(float r, vec3 n) {
-    vec3 dx = dFdx(n);
-    vec3 dy = dFdy(n);
-    float k = min(0.5 * (dot(dx, dx) + dot(dy, dy)), 0.18);
+// Kaplanyan-Hill roughness variance clamping from precomputed first-order derivatives.
+float specAA(float r, float varN) {
+    float k = min(0.5 * max(varN, 0.0), 0.18);
     return pow(clamp(r * r * r * r + k, 0.0, 1.0), 0.25);
 }
 
@@ -848,13 +846,17 @@ void main() {
         runCombineNodes();
         lighting = computeLighting();
     } else {
-        vec3 n = safeNormalize(vWorldNormal, vec3(0.0, 0.0, 1.0));
+        vec3 nVert = safeNormalize(vWorldNormal, vec3(0.0, 0.0, 1.0));
         // Compute all screen-space derivatives unconditionally in uniform control flow.
         vec3 dp1 = dFdx(vRelWorldPos);
         vec3 dp2 = dFdy(vRelWorldPos);
         vec2 uv0 = diffuseUV();
         vec2 uvDx = dFdx(uv0);
         vec2 uvDy = dFdy(uv0);
+        vec3 dnDx = dFdx(nVert);
+        vec3 dnDy = dFdy(nVert);
+        float normalVar = dot(dnDx, dnDx) + dot(dnDy, dnDy);
+        vec3 n = nVert;
         // Face the viewer (two-sided surfaces). Uses the geometric normal, not gl_FrontFacing,
         // which flips with mirroring and offscreen targets. A degenerate ng never flips.
         vec3 ng = cross(dp1, dp2);
@@ -878,6 +880,20 @@ void main() {
             vec3 m = textureGrad(uNormalMapTex, pbrUv, uvDx, uvDy).xyz * 2.0 - 1.0;
             if (uMatParams.w > 0.5) m.y = -m.y;
             m.xy *= uPbrParams.z;
+            if ((uCombineInfo.w & 32) != 0) {
+                vec3 m0 = safeNormalize(m, vec3(0.0, 0.0, 1.0));
+                vec3 mDx = textureGrad(uNormalMapTex, pbrUv + uvDx, uvDx, uvDy).xyz * 2.0 - 1.0;
+                vec3 mDy = textureGrad(uNormalMapTex, pbrUv + uvDy, uvDx, uvDy).xyz * 2.0 - 1.0;
+                if (uMatParams.w > 0.5) {
+                    mDx.y = -mDx.y;
+                    mDy.y = -mDy.y;
+                }
+                mDx.xy *= uPbrParams.z;
+                mDy.xy *= uPbrParams.z;
+                vec3 dmDx = safeNormalize(mDx, vec3(0.0, 0.0, 1.0)) - m0;
+                vec3 dmDy = safeNormalize(mDy, vec3(0.0, 0.0, 1.0)) - m0;
+                normalVar += dot(dmDx, dmDx) + dot(dmDy, dmDy);
+            }
             n = safeNormalize(tScaled * m.x + bScaled * m.y + n * m.z, n);
             gNormal = n;
             gPerturbReflect = true;
@@ -901,7 +917,7 @@ void main() {
             reflDamp = 0.25;
         }
         if ((uCombineInfo.w & 32) != 0) {
-            roughness = specAA(roughness, n);
+            roughness = specAA(roughness, normalVar);
         }
 #ifdef URGL_SSR
         if (blendMode == 0 && (uCombineInfo.w & 64) != 0 && uMatFlags3.w == 0 &&
@@ -1086,7 +1102,8 @@ layout(binding = 0) uniform sampler2D uScene;
 layout(binding = 1) uniform sampler2D uBloom;
 // uParams[0]: brightness, contrast, gamma, bloomIntensity
 // uParams[1]: toneMapMode (0=off, 1=ACES, 2=AgX), exposure, reserved, reserved
-layout(location = 0) uniform vec4 uParams[2];
+// uParams[2]: bloom clip rect in framebuffer pixels (minX, minY, maxX, maxY)
+layout(location = 0) uniform vec4 uParams[3];
 
 // NaN/Inf from an HDR target would smear through bloom and tone math.
 vec3 sanitizeNonNeg(vec3 c, float hi) {
@@ -1121,11 +1138,17 @@ vec3 agxToneMap(vec3 val) {
     const float minEv = -12.47393;
     const float maxEv = 4.026069;
 
-    val = agxMat * max(val, vec3(0.0));
-    val = clamp(log2(max(val, vec3(1e-10))), minEv, maxEv);
-    val = (val - minEv) / (maxEv - minEv);
-    val = clamp(agxDefaultContrastApprox(val), 0.0, 1.0);
-    return clamp(agxMatInv * val, 0.0, 1.0);
+    vec3 lin = agxMat * max(val, vec3(0.0));
+    vec3 ev = clamp(log2(max(lin, vec3(1e-10))), minEv, maxEv);
+    vec3 u = (ev - minEv) / (maxEv - minEv);
+    vec3 agx = clamp(agxDefaultContrastApprox(u), 0.0, 1.0);
+    // Smooth zero-anchored shadow toe prevents agxDefaultContrastApprox's negative
+    // constant offset and minEv floor from crushing dark sRGB shadows to pure black,
+    // while keeping AgX's exact midtone/highlight curve unchanged for lin >= 0.018.
+    vec3 toe = 0.78 * pow(max(lin, vec3(1e-10)), vec3(1.0 / 2.2));
+    toe = mix(vec3(0.0), toe, greaterThan(lin, vec3(0.0)));
+    vec3 mapped = mix(toe, agx, smoothstep(vec3(0.0008), vec3(0.018), lin));
+    return clamp(agxMatInv * mapped, 0.0, 1.0);
 }
 
 void main() {
@@ -1135,17 +1158,22 @@ void main() {
     float uBloomIntensity = clamp(uParams[0].w, 0.0, 4.0);
     int toneMode = int(uParams[1].x + 0.5);
     float exposure = max(uParams[1].y, 0.0);
+    float bloomScale = uBloomIntensity;
+    if (gl_FragCoord.x < uParams[2].x || gl_FragCoord.x > uParams[2].z ||
+        gl_FragCoord.y < uParams[2].y || gl_FragCoord.y > uParams[2].w) {
+        bloomScale = 0.0;
+    }
 
     vec3 rgb = sanitizeNonNeg(texture(uScene, vUV).rgb, 16.0);
     if (toneMode == 0) {
-        if (uBloomIntensity > 0.0) {
-            rgb += sanitizeNonNeg(texture(uBloom, vUV).rgb, 16.0) * uBloomIntensity;
+        if (bloomScale > 0.0) {
+            rgb += sanitizeNonNeg(texture(uBloom, vUV).rgb, 16.0) * bloomScale;
         }
         rgb = clamp(rgb, 0.0, 1.0);
     } else {
         vec3 lin = pow(max(rgb, vec3(0.0)), vec3(2.2));
-        if (uBloomIntensity > 0.0) {
-            lin += sanitizeNonNeg(texture(uBloom, vUV).rgb, 64.0) * uBloomIntensity;
+        if (bloomScale > 0.0) {
+            lin += sanitizeNonNeg(texture(uBloom, vUV).rgb, 64.0) * bloomScale;
         }
         vec3 x = clamp(lin * exposure, vec3(0.0), vec3(64.0));
         if (toneMode == 1) {
@@ -1497,6 +1525,20 @@ void main() {
 }
 )GLSL";
 
+// Single-sample MSAA depth resolve (sample 0, matching SSR G-buffer resolve).
+const char* kDepthResolveFragmentShaderSrc = R"GLSL(
+#version 430 core
+
+layout(location = 0) in vec2 vUV;
+layout(binding = 0) uniform sampler2DMS uMsaaDepth;
+
+void main() {
+    ivec2 top = max(textureSize(uMsaaDepth) - ivec2(1), ivec2(0));
+    ivec2 p = clamp(ivec2(gl_FragCoord.xy), ivec2(0), top);
+    gl_FragDepth = texelFetch(uMsaaDepth, p, 0).r;
+}
+)GLSL";
+
 // Single-sample MSAA G-buffer resolve (sample 0, matching depth resolve; no averaging).
 const char* kSsrResolveFragmentShaderSrc = R"GLSL(
 #version 430 core
@@ -1797,6 +1839,8 @@ bool PostPrograms::Init(const GLApi& gl, ShaderProgram::LogFn log) {
             *prog = 0;
         }
     }
+    depthResolve = ShaderProgram::BuildProgram(gl, kPostVertexShaderSrc,
+                                               kDepthResolveFragmentShaderSrc, log);
     ssrResolve =
         ShaderProgram::BuildProgram(gl, kPostVertexShaderSrc, kSsrResolveFragmentShaderSrc, log);
     ssrTrace =
@@ -1815,8 +1859,8 @@ bool PostPrograms::Init(const GLApi& gl, ShaderProgram::LogFn log) {
 }
 
 void PostPrograms::Destroy(const GLApi& gl) {
-    for (GLuint* prog : {&composite, &bright, &blur, &gtao, &gtaoBlur, &gtaoApply, &ssrResolve,
-                         &ssrTrace, &ssrApply, &fxaa, &cas}) {
+    for (GLuint* prog : {&composite, &bright, &blur, &gtao, &gtaoBlur, &gtaoApply, &depthResolve,
+                         &ssrResolve, &ssrTrace, &ssrApply, &fxaa, &cas}) {
         if (*prog) gl.DeleteProgram(*prog);
         *prog = 0;
     }

@@ -276,14 +276,18 @@ bool DecodeDDS(const std::uint8_t* data, std::size_t size, Image& out) {
         return true;
     }
 
-    if (!(pfFlags & (0x40u | 0x20000u))) return false; // RGB or luminance
+    constexpr std::uint32_t kDdpfRgb = 0x40u;
+    constexpr std::uint32_t kDdpfLuminance = 0x20000u;
+    if (!(pfFlags & (kDdpfRgb | kDdpfLuminance))) return false; // RGB or luminance
+    const bool isLuminance = ((pfFlags & kDdpfLuminance) != 0) && ((pfFlags & kDdpfRgb) == 0);
     const std::uint32_t bits = Le32(data + 88);
     if (bits != 8 && bits != 24 && bits != 32) return false;
     const std::uint32_t rMask = Le32(data + 92);
     const std::uint32_t gMask = Le32(data + 96);
     const std::uint32_t bMask = Le32(data + 100);
     const std::uint32_t aMask = (pfFlags & 0x1u) ? Le32(data + 104) : 0u; // DDPF_ALPHAPIXELS
-    if (rMask == 0 || !ValidDimensions(w, h)) return false;
+    const bool badMasks = isLuminance ? (rMask == 0) : (rMask == 0 && gMask == 0 && bMask == 0);
+    if (badMasks || !ValidDimensions(w, h)) return false;
     const std::size_t srcBytes = bits / 8;
     const std::size_t rowBytes = w * srcBytes;
     const auto flags = Le32(data + 8);
@@ -302,8 +306,8 @@ bool DecodeDDS(const std::uint8_t* data, std::size_t size, Image& out) {
             }
             std::uint8_t* dst = out.bgra.data() + (y * w + x) * 4;
             dst[2] = Masked(pixel, rMask, 0);
-            dst[1] = (bits == 8) ? dst[2] : Masked(pixel, gMask, 0);
-            dst[0] = (bits == 8) ? dst[2] : Masked(pixel, bMask, 0);
+            dst[1] = isLuminance ? dst[2] : Masked(pixel, gMask, 0);
+            dst[0] = isLuminance ? dst[2] : Masked(pixel, bMask, 0);
             dst[3] = Masked(pixel, aMask, 255);
         }
     }
@@ -1076,9 +1080,17 @@ void SidecarStore::ScanArchive(const fs::path& archivePath, std::size_t& remaini
         }
         const auto existing = zipFiles_.find(key);
         if (existing != zipFiles_.end()) {
-            existing->second = ZipMapEntry{archiveIdx, std::move(e)};
+            auto& list = existing->second;
+            if (!list.empty() && list.back().archiveIndex == archiveIdx) {
+                // Keep only the last duplicate entry within a single archive.
+                list.back().entry = std::move(e);
+            } else {
+                if (list.size() >= kMaxPackCandidatesPerPath) list.erase(list.begin());
+                list.push_back(ZipMapEntry{archiveIdx, std::move(e)});
+            }
         } else if (remainingBudget > 0) {
-            zipFiles_.emplace(std::move(key), ZipMapEntry{archiveIdx, std::move(e)});
+            zipFiles_.emplace(std::move(key),
+                              std::vector<ZipMapEntry>{ZipMapEntry{archiveIdx, std::move(e)}});
             --remainingBudget;
         } else {
             budgetExceeded = true;
@@ -1093,7 +1105,9 @@ void SidecarStore::ScanArchive(const fs::path& archivePath, std::size_t& remaini
     if (iniEntry) {
         std::vector<std::uint8_t> bytes;
         if (ReadZipEntryFromFile(archivePath, *iniEntry, kMaxIniBytes, bytes)) {
-            ini_.Parse({reinterpret_cast<const char*>(bytes.data()), bytes.size()});
+            MaterialsIni parsed;
+            parsed.Parse({reinterpret_cast<const char*>(bytes.data()), bytes.size()});
+            if (!parsed.Empty()) inis_.push_back(std::move(parsed));
         } else if (log_) {
             std::string name;
             if (!safeStr(archivePath.filename(), name)) name = "(unknown)";
@@ -1201,7 +1215,9 @@ void SidecarStore::Load() {
     for (const fs::path& ini : iniFiles_) {
         std::vector<std::uint8_t> bytes;
         if (ReadFile(ini, kMaxIniBytes, bytes)) {
-            ini_.Parse({reinterpret_cast<const char*>(bytes.data()), bytes.size()});
+            MaterialsIni parsed;
+            parsed.Parse({reinterpret_cast<const char*>(bytes.data()), bytes.size()});
+            if (!parsed.Empty()) inis_.push_back(std::move(parsed));
         }
     }
     if (log_ && truncated) {
@@ -1226,7 +1242,7 @@ bool SidecarStore::Active() {
             LogFailure("scan", e.what()); // keep whatever was listed before the failure
         }
     }
-    return !files_.empty() || !zipFiles_.empty() || !ini_.Empty();
+    return !files_.empty() || !zipFiles_.empty() || !inis_.empty();
 }
 
 void SidecarStore::Forget(std::uint64_t engineCacheId, bool lostUpload) {
@@ -1250,7 +1266,7 @@ void SidecarStore::Clear() {
     files_.clear();
     archives_.clear();
     zipFiles_.clear();
-    ini_.Clear();
+    inis_.clear();
     byName_.clear();
     byCacheId_.clear();
     loaded_ = false;
@@ -1298,45 +1314,39 @@ bool SidecarStore::LoadMap(const std::string& pkg, const std::string& tex, char 
         }
     }
     // Rank pack matches by pack order first (higher archiveIndex wins), then pkg/ before flat
-    // and .dds before .tga within the same pack.
+    // and .dds before .tga within the same pack, falling back to earlier packs on decode failure.
     struct PackCandidate {
         const ZipMapEntry* match = nullptr;
         bool isDds = false;
         int specificity = 0;
     };
-    std::array<PackCandidate, 4> candidates{};
-    std::size_t candidateCount = 0;
+    std::vector<PackCandidate> candidates;
     int specificity = 0;
     for (const std::string& prefix : {Lower(pkg) + "/", std::string()}) {
         for (const char* ext : {".dds", ".tga"}) {
             const auto it = zipFiles_.find(prefix + base + ext);
             if (it != zipFiles_.end()) {
-                candidates[candidateCount++] = {&it->second, ext[1] == 'd', specificity};
+                for (const ZipMapEntry& entry : it->second) {
+                    candidates.push_back({&entry, ext[1] == 'd', specificity});
+                }
             }
             ++specificity;
         }
     }
-    for (std::size_t i = 1; i < candidateCount; ++i) {
-        const PackCandidate cur = candidates[i];
-        std::size_t j = i;
-        while (j > 0) {
-            const PackCandidate& prev = candidates[j - 1];
-            const bool curFirst = (cur.match->archiveIndex != prev.match->archiveIndex)
-                                      ? (cur.match->archiveIndex > prev.match->archiveIndex)
-                                      : (cur.specificity < prev.specificity);
-            if (!curFirst) break;
-            candidates[j] = prev;
-            --j;
-        }
-        candidates[j] = cur;
-    }
-    for (std::size_t i = 0; i < candidateCount; ++i) {
-        const ZipMapEntry& match = *candidates[i].match;
+    std::sort(candidates.begin(), candidates.end(),
+              [](const PackCandidate& a, const PackCandidate& b) {
+                  if (a.match->archiveIndex != b.match->archiveIndex) {
+                      return a.match->archiveIndex > b.match->archiveIndex;
+                  }
+                  return a.specificity < b.specificity;
+              });
+    for (const PackCandidate& cand : candidates) {
+        const ZipMapEntry& match = *cand.match;
         std::vector<std::uint8_t> bytes;
         const fs::path& archivePath = archives_[match.archiveIndex];
         if (ReadZipEntryFromFile(archivePath, match.entry, kMaxMapBytes, bytes) &&
-            (candidates[i].isDds ? DecodeDDS(bytes.data(), bytes.size(), out)
-                                 : DecodeTGA(bytes.data(), bytes.size(), out))) {
+            (cand.isDds ? DecodeDDS(bytes.data(), bytes.size(), out)
+                        : DecodeTGA(bytes.data(), bytes.size(), out))) {
             if constexpr (sizeof(void*) == 4) DownsampleToMaxDimension(out, 2048);
             return true;
         }
@@ -1395,7 +1405,11 @@ const SidecarLookupResult& SidecarStore::Resolve(std::uint64_t engineCacheId,
                 }
 
                 if (pbrEnabled_) {
-                    result.ini = ini_.Find(pkg, tex);
+                    MaterialOverrides merged;
+                    for (const MaterialsIni& src : inis_) {
+                        merged.Merge(src.Find(pkg, tex));
+                    }
+                    result.ini = merged;
 
                     Image normal;
                     if (LoadMap(pkg, tex, 'n', normal)) {
