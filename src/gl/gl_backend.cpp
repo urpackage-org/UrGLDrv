@@ -39,6 +39,12 @@ GLTexFormatInfo MapTexFormat(TexFormat fmt) {
         return {true, true, GL_COMPRESSED_RGBA_S3TC_DXT3_EXT, 0, 0, 16, 0, false};
     case TexFormat::DXT5:
         return {true, true, GL_COMPRESSED_RGBA_S3TC_DXT5_EXT, 0, 0, 16, 0, false};
+    case TexFormat::BC4:
+        return {true, true, GL_COMPRESSED_RED_RGTC1, 0, 0, 8, 0, true};
+    case TexFormat::BC5:
+        return {true, true, GL_COMPRESSED_RG_RGTC2, 0, 0, 16, 0, false};
+    case TexFormat::BC7:
+        return {true, true, GL_COMPRESSED_RGBA_BPTC_UNORM, 0, 0, 16, 0, false};
     default:
         return {};
     }
@@ -323,7 +329,7 @@ void UrGLBackend::ApplyConfig(const Config& config) {
 }
 
 bool UrGLBackend::HasGLExtension(const char* name) const {
-    if (!name) return false;
+    if (!name || !gl_.GetStringi) return false;
     GLint numExt = 0;
     gl_.GetIntegerv(GL_NUM_EXTENSIONS, &numExt);
     if (numExt <= 0) return false;
@@ -451,6 +457,7 @@ bool UrGLBackend::InitPipelineObjects() {
     GLint major = 0, minor = 0;
     gl_.GetIntegerv(GL_MAJOR_VERSION, &major);
     gl_.GetIntegerv(GL_MINOR_VERSION, &minor);
+    hasS3tc_ = HasGLExtension("GL_EXT_texture_compression_s3tc");
     float maxAniso = 0.0f;
     if (major > 4 || (major == 4 && minor >= 6) ||
         HasGLExtension("GL_ARB_texture_filter_anisotropic") ||
@@ -558,6 +565,7 @@ void UrGLBackend::DestroyPipelineObjects() {
     dynVboIndex_ = 0;
     dynVboCapacity_ = 0;
     dynVboOffset_ = 0;
+    hasS3tc_ = false;
     lastDynVboOffset_ = 0;
     dynVboLegacyPending_ = false;
     dynIboIndex_ = 0;
@@ -2803,13 +2811,15 @@ GLuint UrGLBackend::UploadCubemap(const TextureUploadDesc& desc) {
 }
 
 GLuint UrGLBackend::LookupTextureInfo(std::uint64_t cacheId, bool* outIsCubemap,
-                                      int* outSamplerIdx) const {
+                                      int* outSamplerIdx, TexFormat* outFormat) const {
     if (outIsCubemap) *outIsCubemap = false;
     if (outSamplerIdx) *outSamplerIdx = 4;
+    if (outFormat) *outFormat = TexFormat::RGBA8;
     if (!cacheId) return 0;
     auto tit = texCache_.find(cacheId);
     if (tit != texCache_.end() && tit->second.handle) {
         if (outIsCubemap) *outIsCubemap = tit->second.isCubemap;
+        if (outFormat) *outFormat = tit->second.format;
         if (outSamplerIdx) {
             if (tit->second.isCubemap) {
                 *outSamplerIdx = 3; // Clamp/Clamp/Clamp with -0.5 bias & aniso
@@ -3413,11 +3423,12 @@ void UrGLBackend::BindTexturesAndUniforms(bool hasColor, bool hasUV1) {
 
     // Detail and normal map (2D only); a missing texture leaves the feature switched off.
     const auto bindExtra = [this, &setActiveUnit](bool wanted, std::uint64_t cacheId,
-                                                  std::uint32_t unit) -> std::int32_t {
+                                                  std::uint32_t unit,
+                                                  TexFormat* outFormat = nullptr) -> std::int32_t {
         if (!wanted || !cacheId) return 0;
         bool isCube = false;
         int samplerIdx = 4;
-        const GLuint tex = LookupTextureInfo(cacheId, &isCube, &samplerIdx);
+        const GLuint tex = LookupTextureInfo(cacheId, &isCube, &samplerIdx, outFormat);
         if (!tex || isCube) return 0;
         if (glState_.boundTex2D[unit] != tex) {
             setActiveUnit(unit);
@@ -3432,8 +3443,12 @@ void UrGLBackend::BindTexturesAndUniforms(bool hasColor, bool hasUV1) {
         return 1;
     };
     const std::int32_t hasDetail = bindExtra(mat.hasDetail, mat.detailCacheId, kDetailTexUnit);
-    const std::int32_t hasNormalMap =
-        bindExtra(mat.hasNormalMap, mat.normalMapCacheId, kNormalMapTexUnit);
+    TexFormat normalFmt = TexFormat::RGBA8;
+    std::int32_t hasNormalMap =
+        bindExtra(mat.hasNormalMap, mat.normalMapCacheId, kNormalMapTexUnit, &normalFmt);
+    if (hasNormalMap && normalFmt == TexFormat::BC5) {
+        hasNormalMap = 2; // 2-channel RG normal map: reconstruct Z in shader
+    }
     std::int32_t pbrBits = 0;
     if (mat.hasPbrOrm) {
         pbrBits = 8;

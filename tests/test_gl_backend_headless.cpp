@@ -2617,6 +2617,93 @@ void TestReleaseGateAuditFixes(UrGLBackend& b) {
     resetAll();
 }
 
+void WriteBits128Gl(std::uint8_t blk[16], int bitPos, int count, std::uint32_t val) {
+    for (int i = 0; i < count; ++i) {
+        const int p = bitPos + i;
+        if ((val >> i) & 1u) blk[p >> 3] |= static_cast<std::uint8_t>(1u << (p & 7));
+        else blk[p >> 3] &= static_cast<std::uint8_t>(~(1u << (p & 7)));
+    }
+}
+
+void MakeBc7Mode6Solid(std::uint8_t blk[16], std::uint8_t r, std::uint8_t g, std::uint8_t b,
+                       std::uint8_t a) {
+    std::memset(blk, 0, 16);
+    WriteBits128Gl(blk, 0, 7, 0x40u);
+    WriteBits128Gl(blk, 7, 7, r >> 1);
+    WriteBits128Gl(blk, 14, 7, r >> 1);
+    WriteBits128Gl(blk, 21, 7, g >> 1);
+    WriteBits128Gl(blk, 28, 7, g >> 1);
+    WriteBits128Gl(blk, 35, 7, b >> 1);
+    WriteBits128Gl(blk, 42, 7, b >> 1);
+    WriteBits128Gl(blk, 49, 7, a >> 1);
+    WriteBits128Gl(blk, 56, 7, a >> 1);
+    WriteBits128Gl(blk, 63, 1, a & 1u);
+    WriteBits128Gl(blk, 64, 1, a & 1u);
+}
+
+void TestCompressedSidecars(UrGLBackend& b) {
+    UploadPbrTextures(b);
+    const auto uploadComp = [&b](std::uint64_t id, TexFormat fmt, const void* data,
+                                 std::size_t size) {
+        TextureUploadDesc d;
+        d.cacheId = id;
+        d.revision = 1;
+        d.width = 4;
+        d.height = 4;
+        d.numMips = 1;
+        d.format = fmt;
+        d.mips[0][0] = {data, size, 4, 4};
+        return b.UploadTexture2D(d);
+    };
+
+    const std::uint8_t bc4Block[8] = {180, 180, 0, 0, 0, 0, 0, 0};
+    const std::uint8_t bc5Flat[16] = {128, 128, 0, 0, 0, 0, 0, 0, 128, 128, 0, 0, 0, 0, 0, 0};
+    const std::uint8_t bc5Tilt[16] = {245, 245, 0, 0, 0, 0, 0, 0, 128, 128, 0, 0, 0, 0, 0, 0};
+    std::uint8_t bc7Albedo[16]{};
+    MakeBc7Mode6Solid(bc7Albedo, 200, 200, 200, 255);
+    std::uint8_t bc7Orm[16]{};
+    MakeBc7Mode6Solid(bc7Orm, 255, 64, 0, 255);
+
+    constexpr std::uint64_t kBc4Id = 9001;
+    constexpr std::uint64_t kBc5FlatId = 9002;
+    constexpr std::uint64_t kBc5TiltId = 9003;
+    constexpr std::uint64_t kBc7AlbedoId = 9004;
+    constexpr std::uint64_t kBc7OrmId = 9005;
+    CHECK(uploadComp(kBc4Id, TexFormat::BC4, bc4Block, sizeof(bc4Block)) != 0);
+    CHECK(uploadComp(kBc5FlatId, TexFormat::BC5, bc5Flat, sizeof(bc5Flat)) != 0);
+    CHECK(uploadComp(kBc5TiltId, TexFormat::BC5, bc5Tilt, sizeof(bc5Tilt)) != 0);
+    CHECK(uploadComp(kBc7AlbedoId, TexFormat::BC7, bc7Albedo, sizeof(bc7Albedo)) != 0);
+    CHECK(uploadComp(kBc7OrmId, TexFormat::BC7, bc7Orm, sizeof(bc7Orm)) != 0);
+
+    const auto renderLit = [&b](std::uint64_t albedoId, std::uint64_t normalId,
+                                std::uint64_t ormId, float specScale) {
+        Begin(b, 0, 0, 0);
+        b.SetLighting(true, false, false, 0, false);
+        LightDesc light;
+        light.enabled = true;
+        light.directional = true;
+        light.direction = Vec3{0.0f, 0.0f, 1.0f};
+        light.color = Vec3{0.6f, 0.6f, 0.6f};
+        b.SetLight(0, light);
+        MaterialDesc m = Pbr(albedoId, normalId, ormId);
+        m.specularScale = specScale;
+        b.SetMaterial(m);
+        DrawLit(b, kWhite);
+        return Read(b).At(32, 32).g;
+    };
+
+    // BC5 flat normal must match RGBA8 flat normal (proves Z = +1.0 reconstruction, not -1.0!).
+    const int rgbaFlat = renderLit(kAlbedo, kFlatN, kOrmSmooth, 0.0f);
+    const int bc5FlatLum = renderLit(kAlbedo, kBc5FlatId, kOrmSmooth, 0.0f);
+    const int bc5TiltLum = renderLit(kAlbedo, kBc5TiltId, kOrmSmooth, 0.0f);
+    const int bc7Glossy = renderLit(kBc7AlbedoId, kBc5FlatId, kBc7OrmId, 1.0f);
+    std::printf("Compressed PBR green: rgbaFlat=%d bc5Flat=%d bc5Tilt=%d bc7Glossy=%d\n", rgbaFlat,
+                bc5FlatLum, bc5TiltLum, bc7Glossy);
+    CHECK(Near(bc5FlatLum, rgbaFlat, 3));
+    CHECK(bc5FlatLum - bc5TiltLum >= 15);
+    CHECK(bc7Glossy > bc5FlatLum + 30);
+}
+
 } // namespace
 
 int main() {
@@ -2674,6 +2761,7 @@ int main() {
                           {"phase 3.4 FXAA and CAS", TestPhase34FxaaAndCas},
                           {"phase 3.4 combined stress", TestPhase34CombinedStress},
                           {"release gate audit fixes", TestReleaseGateAuditFixes},
+                          {"compressed sidecars and BC5 normal", TestCompressedSidecars},
                           {"combiner tree", TestCombinerTree},
                           {"render target", TestRenderTarget},
                           {"post process", TestPostProcess},

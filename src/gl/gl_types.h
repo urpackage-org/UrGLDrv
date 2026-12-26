@@ -148,6 +148,9 @@ enum class TexFormat : std::int32_t {
     L8 = 9,
     G16 = 10,
     RRRGGGBBB = 11,
+    BC4 = 12,
+    BC5 = 13,
+    BC7 = 14,
 };
 
 enum class TexClamp : std::int32_t {

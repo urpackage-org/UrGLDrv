@@ -39,7 +39,7 @@ void CheckDecode(bool ok, const urgl::Image& img) {
 
 extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size) {
     if (size == 0) return 0;
-    const unsigned which = data[0] % 5u;
+    const unsigned which = data[0] % 6u;
     const std::uint8_t* body = data + 1;
     const std::size_t length = size - 1;
     const std::string_view text(reinterpret_cast<const char*>(body), length);
@@ -58,6 +58,15 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
         break;
     }
     case 2: {
+        urgl::SidecarTextureData comp;
+        if (urgl::ParseCompressedDDS(body, length, comp)) {
+            Require(!comp.mips.empty() && comp.mips.size() <= 16u);
+            Require(comp.mips[0].width > 0 && comp.mips[0].width <= urgl::kMaxSidecarDimension);
+            Require(comp.mips[0].height > 0 && comp.mips[0].height <= urgl::kMaxSidecarDimension);
+        }
+        break;
+    }
+    case 3: {
         urgl::MaterialsIni ini;
         ini.Parse(text);
         const urgl::MaterialOverrides found = ini.Find("Pkg", "Skin");
@@ -68,7 +77,7 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
         Require(InRange(found.alphaCutout, 1.0f));
         break;
     }
-    case 3: {
+    case 4: {
         urgl::Config config;
         urgl::ParseConfigIni(text, config);
         Require(config.msaa == 0 || config.msaa == 2 || config.msaa == 4 || config.msaa == 8);

@@ -583,23 +583,37 @@ std::uint64_t EnsureTexture(DeviceState& s, const FTextureInfo& infoConst, DWORD
     return glKey;
 }
 
+urgl::TexFormat MapSidecarFormat(urgl::SidecarPixelFormat fmt) {
+    switch (fmt) {
+    case urgl::SidecarPixelFormat::DXT1: return urgl::TexFormat::DXT1;
+    case urgl::SidecarPixelFormat::DXT3: return urgl::TexFormat::DXT3;
+    case urgl::SidecarPixelFormat::DXT5: return urgl::TexFormat::DXT5;
+    case urgl::SidecarPixelFormat::BC4: return urgl::TexFormat::BC4;
+    case urgl::SidecarPixelFormat::BC5: return urgl::TexFormat::BC5;
+    case urgl::SidecarPixelFormat::BC7: return urgl::TexFormat::BC7;
+    case urgl::SidecarPixelFormat::BGRA8:
+    default:
+        return urgl::TexFormat::RGBA8;
+    }
+}
+
 bool UploadSidecarTexture(urgl::UrGLBackend& backend, std::uint64_t cacheId,
-                          const std::vector<urgl::Image>& mips, urgl::TexClamp uClamp,
+                          const urgl::SidecarTextureData& tex, urgl::TexClamp uClamp,
                           urgl::TexClamp vClamp) {
-    if (mips.empty()) return false;
+    if (tex.mips.empty()) return false;
     urgl::TextureUploadDesc desc{};
     desc.cacheId = cacheId;
     desc.revision = 1;
-    desc.width = mips[0].width;
-    desc.height = mips[0].height;
+    desc.width = tex.mips[0].width;
+    desc.height = tex.mips[0].height;
     desc.numMips = static_cast<std::int32_t>(
-        std::min<std::size_t>(mips.size(), urgl::kMaxTexMips));
-    desc.format = urgl::TexFormat::RGBA8;
+        std::min<std::size_t>(tex.mips.size(), urgl::kMaxTexMips));
+    desc.format = MapSidecarFormat(tex.format);
     desc.uClamp = uClamp;
     desc.vClamp = vClamp;
     for (std::int32_t m = 0; m < desc.numMips; ++m) {
-        const urgl::Image& img = mips[static_cast<std::size_t>(m)];
-        desc.mips[0][m] = {img.bgra.data(), img.bgra.size(), img.width, img.height};
+        const urgl::SidecarMip& mip = tex.mips[static_cast<std::size_t>(m)];
+        desc.mips[0][m] = {mip.bytes.data(), mip.bytes.size(), mip.width, mip.height};
     }
     return backend.UploadTexture2D(desc) != 0;
 }
@@ -636,10 +650,11 @@ void ApplySidecar(DeviceState& s, const FTextureInfo& info, std::uint64_t glKey,
         std::string pkg;
         std::string tex;
         if (full) urgl::ParseUTextureFullName(WideToUtf8(full).c_str(), pkg, tex);
+        s.sidecars.SetS3tcUploadEnabled(s.backend.SupportsS3tc());
         side = &s.sidecars.Resolve(
             glKey, pkg, tex,
-            [&s, clampMode](std::uint64_t id, const std::vector<urgl::Image>& mips) {
-                return UploadSidecarTexture(s.backend, id, mips, clampMode, clampMode);
+            [&s, clampMode](std::uint64_t id, const urgl::SidecarTextureData& data) {
+                return UploadSidecarTexture(s.backend, id, data, clampMode, clampMode);
             });
     }
 

@@ -50,8 +50,9 @@ FakeGLState gFake;
 
 void Noop() {}
 const GLubyte* FakeGetString(GLenum) { return reinterpret_cast<const GLubyte*>("fake"); }
+const GLubyte* FakeGetStringi(GLenum, GLuint) { return nullptr; }
 void FakeGetIntegerv(GLenum name, GLint* out) {
-    *out = (name == GL_MAJOR_VERSION) ? 4 : (name == GL_MAX_SAMPLES) ? 8 : 6;
+    *out = (name == GL_MAJOR_VERSION) ? 4 : (name == GL_MAX_SAMPLES) ? 8 : (name == GL_NUM_EXTENSIONS) ? 0 : 6;
 }
 void FakeGetFloatv(GLenum, GLfloat* out) { *out = 0.0f; }
 GLuint FakeCreateId() { return gFake.nextId++; }
@@ -118,6 +119,7 @@ void* FakeGetProc(const char* name) {
     if (std::strcmp(name, "glTexImage2DMultisample") == 0)
         return reinterpret_cast<void*>(&FakeTexImage2DMultisample);
     if (std::strcmp(name, "glGetString") == 0) return reinterpret_cast<void*>(&FakeGetString);
+    if (std::strcmp(name, "glGetStringi") == 0) return reinterpret_cast<void*>(&FakeGetStringi);
     if (std::strcmp(name, "glGetIntegerv") == 0) return reinterpret_cast<void*>(&FakeGetIntegerv);
     if (std::strcmp(name, "glGetFloatv") == 0) return reinterpret_cast<void*>(&FakeGetFloatv);
     if (std::strcmp(name, "glCreateShader") == 0 || std::strcmp(name, "glCreateProgram") == 0)

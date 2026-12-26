@@ -22,6 +22,29 @@ struct Image {
     std::vector<std::uint8_t> bgra;
 };
 
+enum class SidecarPixelFormat : std::uint8_t {
+    BGRA8 = 0, // uncompressed 8-bit B, G, R, A (TexFormat::RGBA8)
+    DXT1 = 1,
+    DXT3 = 2,
+    DXT5 = 3,
+    BC4 = 4,
+    BC5 = 5,
+    BC7 = 6,
+};
+
+struct SidecarMip {
+    int width = 0;
+    int height = 0;
+    std::vector<std::uint8_t> bytes;
+};
+
+struct SidecarTextureData {
+    SidecarPixelFormat format = SidecarPixelFormat::BGRA8;
+    std::vector<SidecarMip> mips;
+    bool hasAlpha = false;
+    bool allZeroAlpha = false;
+};
+
 #if defined(_WIN32) && !defined(_WIN64)
 // Keep 32-bit process address space safe from 8K RGBA+mip allocations (~341 MB each).
 constexpr int kMaxSidecarDimension = 4096;
@@ -31,8 +54,10 @@ constexpr int kMaxSidecarDimension = 8192;
 
 // Uncompressed or RLE TGA: 24-bit, 32-bit or 8-bit grayscale.
 bool DecodeTGA(const std::uint8_t* data, std::size_t size, Image& out);
-// Top mip of a DDS file: DXT1/DXT3/DXT5 or uncompressed 32/24/8-bit (no DX10 header).
+// Top mip of a DDS file: DXT1/DXT3/DXT5/BC4/BC5 (legacy or DX10) or uncompressed 32/24/8-bit.
 bool DecodeDDS(const std::uint8_t* data, std::size_t size, Image& out);
+// Compressed 2D DDS (DXT1/DXT3/DXT5/BC4/BC5/BC7, legacy FourCC or DX10) with full mip chain.
+bool ParseCompressedDDS(const std::uint8_t* data, std::size_t size, SidecarTextureData& out);
 
 // Bits for the ORM channels that came from a real map.
 constexpr std::uint8_t kOrmHasAo = 1;
@@ -132,8 +157,8 @@ constexpr std::uint64_t kSidecarCacheIdBase = 0xF5DC000000000000ull;
 class SidecarStore {
 public:
     using LogFn = void (*)(const char*);
-    // Receives a mip chain; returns false if the texture could not be created.
-    using UploadFn = std::function<bool(std::uint64_t cacheId, const std::vector<Image>& mips)>;
+    // Receives a mip chain (BGRA8 or GPU block-compressed); returns false on upload failure.
+    using UploadFn = std::function<bool(std::uint64_t cacheId, const SidecarTextureData& tex)>;
 
     explicit SidecarStore(LogFn log = nullptr) : log_(log) {}
 
@@ -144,6 +169,7 @@ public:
     void SetPbrEnabled(bool enable) { pbrEnabled_ = enable; }
     void SetDiffuseEnabled(bool enable) { diffuseEnabled_ = enable; }
     void SetHeightEnabled(bool enable) { heightEnabled_ = enable; }
+    void SetS3tcUploadEnabled(bool enable) { s3tcUploadEnabled_ = enable; }
 
     // False when there are no sidecar files, pack entries, or INI overrides at all.
     bool Active();
@@ -166,9 +192,17 @@ private:
     void ConfigureFromEnvironment();
     void Load();
     void ScanArchive(const std::filesystem::path& archivePath, std::size_t& remainingBudget);
-    bool HasMap(const std::string& pkg, const std::string& tex, char suffix) const;
-    bool LoadMap(const std::string& pkg, const std::string& tex, char suffix, Image& out) const;
+    bool HasMap(const std::string& pkg, const std::string& tex, std::string_view suffix) const;
+    std::size_t MapRank(const std::string& pkg, const std::string& tex,
+                        std::string_view suffix) const;
+    bool LoadMap(const std::string& pkg, const std::string& tex, std::string_view suffix,
+                 Image& out, std::size_t* outLoadedRank = nullptr) const;
+    bool LoadGpuTexture(const std::string& pkg, const std::string& tex, std::string_view suffix,
+                        std::uint8_t allowedCompressedMask, bool forceOpaqueZeroAlpha,
+                        bool emissiveMode, SidecarTextureData& out,
+                        std::size_t* outLoadedRank = nullptr) const;
     std::uint64_t Upload(Image image, const UploadFn& upload);
+    std::uint64_t UploadTexture(const SidecarTextureData& tex, const UploadFn& upload);
     void LogFailure(const char* what, const char* error) const;
 
     struct CacheEntry {
@@ -182,6 +216,7 @@ private:
     bool pbrEnabled_ = true;
     bool diffuseEnabled_ = true;
     bool heightEnabled_ = true;
+    bool s3tcUploadEnabled_ = true;
     std::filesystem::path root_;
     std::vector<std::filesystem::path> iniFiles_;
     std::unordered_map<std::string, std::filesystem::path> files_; // loose files (highest priority)

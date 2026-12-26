@@ -599,22 +599,36 @@ void ApplyShaderOutputBlending(std::uint8_t outputBlending, bool hasOpacity,
     }
 }
 
+urgl::TexFormat MapSidecarFormat(urgl::SidecarPixelFormat fmt) {
+    switch (fmt) {
+    case urgl::SidecarPixelFormat::DXT1: return urgl::TexFormat::DXT1;
+    case urgl::SidecarPixelFormat::DXT3: return urgl::TexFormat::DXT3;
+    case urgl::SidecarPixelFormat::DXT5: return urgl::TexFormat::DXT5;
+    case urgl::SidecarPixelFormat::BC4: return urgl::TexFormat::BC4;
+    case urgl::SidecarPixelFormat::BC5: return urgl::TexFormat::BC5;
+    case urgl::SidecarPixelFormat::BC7: return urgl::TexFormat::BC7;
+    case urgl::SidecarPixelFormat::BGRA8:
+    default:
+        return urgl::TexFormat::RGBA8;
+    }
+}
+
 bool UploadSidecar(urgl::UrGLBackend& backend, std::uint64_t cacheId,
-                   const std::vector<urgl::Image>& mips, urgl::TexClamp uClamp,
+                   const urgl::SidecarTextureData& tex, urgl::TexClamp uClamp,
                    urgl::TexClamp vClamp) {
-    if (mips.empty()) return false;
+    if (tex.mips.empty()) return false;
     urgl::TextureUploadDesc desc{};
     desc.cacheId = cacheId;
     desc.uClamp = uClamp; // the backend picks the sampler from these
     desc.vClamp = vClamp;
     desc.revision = 1;
-    desc.width = mips[0].width;
-    desc.height = mips[0].height;
-    desc.format = urgl::TexFormat::RGBA8;
-    desc.numMips = static_cast<std::int32_t>(std::min(mips.size(), urgl::kMaxTexMips));
+    desc.width = tex.mips[0].width;
+    desc.height = tex.mips[0].height;
+    desc.format = MapSidecarFormat(tex.format);
+    desc.numMips = static_cast<std::int32_t>(std::min(tex.mips.size(), urgl::kMaxTexMips));
     for (std::int32_t m = 0; m < desc.numMips; ++m) {
-        const urgl::Image& img = mips[static_cast<std::size_t>(m)];
-        desc.mips[0][m] = {img.bgra.data(), img.bgra.size(), img.width, img.height};
+        const urgl::SidecarMip& mip = tex.mips[static_cast<std::size_t>(m)];
+        desc.mips[0][m] = {mip.bytes.data(), mip.bytes.size(), mip.width, mip.height};
     }
     return backend.UploadTexture2D(desc) != 0;
 }
@@ -695,10 +709,11 @@ const urgl::SidecarLookupResult& LookupSidecar(urgl::UrGLBackend& backend,
         std::string pkg;
         std::string tex;
         ReadObjectPackageAndName(diffuseTex, pkg, tex); // failure leaves a cached miss
+        sidecars.SetS3tcUploadEnabled(backend.SupportsS3tc());
         return sidecars.Resolve(
             cacheId, pkg, tex,
-            [&backend, uClamp, vClamp](std::uint64_t id, const std::vector<urgl::Image>& mips) {
-                return UploadSidecar(backend, id, mips, uClamp, vClamp);
+            [&backend, uClamp, vClamp](std::uint64_t id, const urgl::SidecarTextureData& data) {
+                return UploadSidecar(backend, id, data, uClamp, vClamp);
             });
     } catch (const std::exception&) {
         // Building the name failed: an empty name resolves to a cached miss.

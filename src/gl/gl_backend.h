@@ -94,6 +94,7 @@ public:
     bool SidecarPbrEnabled() const { return sidecarPbr_; }
     void SetSidecarDiffuse(bool enable) { sidecarDiffuse_ = enable; }
     bool SidecarDiffuseEnabled() const { return sidecarDiffuse_; }
+    bool SupportsS3tc() const { return hasS3tc_; }
     void SetPom(bool enable, float scale);
     void SetSpecularAA(bool enable);
     void SetSkinScatter(bool enable);
@@ -383,7 +384,8 @@ private:
     void PrepareSoftDepth();
     void DestroyRenderTarget(RenderTargetEntry& rt);
     void ForgetTextureHandle(GLuint handle);
-    GLuint LookupTextureInfo(std::uint64_t cacheId, bool* outIsCubemap, int* outSamplerIdx) const;
+    GLuint LookupTextureInfo(std::uint64_t cacheId, bool* outIsCubemap, int* outSamplerIdx,
+                             TexFormat* outFormat = nullptr) const;
     void ApplyActiveFramebuffer();
     void ApplyViewport();
     void ApplyRenderState();
@@ -488,6 +490,7 @@ private:
     Mat4 segmentProj_ = Mat4::Identity();
     Vec3 segmentEye_{};
     bool hasFrameEye_ = false;
+    bool hasS3tc_ = false;
     Vec3 frameEye_{};
     bool hasLastWorldEye_ = false;
     Vec3 lastWorldEye_{};

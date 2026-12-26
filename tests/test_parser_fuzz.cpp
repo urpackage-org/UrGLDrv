@@ -303,9 +303,14 @@ void TestDdsMalformed() {
         CHECK(Rejects(DecodeDDS, DdsFourCC(over, 4, cc, (over + 3u) / 4u * 16u)));
     }
 
-    for (const char* cc : {"DX10", "DXT2", "DXT4", "ATI2", "dxt1", "\0\0\0\0"}) {
+    for (const char* cc : {"DX10", "DXT2", "DXT4", "BC6H", "dxt1", "\0\0\0\0"}) {
         CHECK(Rejects(DecodeDDS, DdsFourCC(4, 4, cc, 64)));
     }
+    // ATI1 (BC4) and ATI2 (BC5) are supported by DecodeDDS; 1 byte short must fail.
+    CHECK(Accepts(DecodeDDS, DdsFourCC(5, 5, "ATI1", 32)));
+    CHECK(Rejects(DecodeDDS, DdsFourCC(5, 5, "ATI1", 31)));
+    CHECK(Accepts(DecodeDDS, DdsFourCC(5, 5, "ATI2", 64)));
+    CHECK(Rejects(DecodeDDS, DdsFourCC(5, 5, "ATI2", 63)));
 
     // 5x5 is 2x2 blocks: one byte short must fail.
     for (const char* cc : {"DXT1", "DXT3", "DXT5"}) {
@@ -622,10 +627,14 @@ void TestStoreCorrupt() {
     CHECK(store.Active());
 
     int uploads = 0;
-    const SidecarStore::UploadFn upload = [&](std::uint64_t, const std::vector<Image>& mips) {
+    const SidecarStore::UploadFn upload = [&](std::uint64_t, const SidecarTextureData& tex) {
         ++uploads;
-        CHECK(!mips.empty());
-        for (const Image& mip : mips) CHECK(ImageSound(mip));
+        CHECK(!tex.mips.empty());
+        if (tex.format == SidecarPixelFormat::BGRA8) {
+            for (const SidecarMip& mip : tex.mips) {
+                CHECK(ImageSound(Image{mip.width, mip.height, mip.bytes}));
+            }
+        }
         return true;
     };
 
@@ -648,7 +657,7 @@ void TestStoreCorrupt() {
 
     // Refused uploads must not leave ids behind.
     store.Clear();
-    const SidecarStore::UploadFn refuse = [](std::uint64_t, const std::vector<Image>&) {
+    const SidecarStore::UploadFn refuse = [](std::uint64_t, const SidecarTextureData&) {
         return false;
     };
     CHECK(!store.Resolve(8, "Pkg", "Mix", refuse).normalId);
@@ -843,9 +852,19 @@ void TestMutations() {
     Append(grayRle, {0x03, 1, 2, 3, 4});
     tga.push_back(grayRle);
 
+    Bytes dx10Bc7(148 + 16, 0);
+    std::memcpy(dx10Bc7.data(), "DDS ", 4);
+    Put32(dx10Bc7, 4, 124); Put32(dx10Bc7, 12, 4); Put32(dx10Bc7, 16, 4);
+    Put32(dx10Bc7, 76, 32); Put32(dx10Bc7, 80, 4); std::memcpy(dx10Bc7.data() + 84, "DX10", 4);
+    Put32(dx10Bc7, 128, 98); Put32(dx10Bc7, 132, 3); Put32(dx10Bc7, 140, 1);
+    dx10Bc7[148] = 0x40; // valid BC7 mode 6 block
+    Bytes dx10Bc5 = dx10Bc7;
+    Put32(dx10Bc5, 128, 83);
     const std::vector<Bytes> dds = {
         DdsFourCC(8, 8, "DXT1", 32), DdsFourCC(5, 5, "DXT3", 64), DdsFourCC(4, 4, "DXT5", 16),
-        DdsRaw(4, 4, 8, 16),         DdsRaw(3, 3, 24, 27),        DdsRaw(2, 2, 32, 16)};
+        DdsFourCC(4, 4, "ATI1", 8),  DdsFourCC(4, 4, "ATI2", 16), dx10Bc7,
+        dx10Bc5,                     DdsRaw(4, 4, 8, 16),         DdsRaw(3, 3, 24, 27),
+        DdsRaw(2, 2, 32, 16)};
 
     const std::string section(kSection);
     const std::vector<Bytes> config = {
@@ -893,8 +912,8 @@ void TestMutations() {
     }
     const std::vector<Bytes> zips = {zipSeed};
     const std::vector<std::size_t> tgaFields = {0, 1, 2, 5, 7, 12, 14, 16, 17};
-    const std::vector<std::size_t> ddsFields = {4,  8,  12, 16, 20,  76,  80,
-                                                84, 88, 92, 96, 100, 104, 112};
+    const std::vector<std::size_t> ddsFields = {4,  8,  12, 16, 20,  28,  76,  80,
+                                                84, 88, 92, 96, 100, 104, 112, 128, 132, 136, 140};
     const std::vector<std::size_t> textFields = {0, 1, 2, 3, 8, 16, 27};
     const std::vector<std::size_t> zipFields = {0, 8, 10, 18, 22, 26, 28, 45, 55, 65, 85, 105};
 
@@ -908,7 +927,14 @@ void TestMutations() {
         const int before = failures;
         Image img;
         if (Decode(DecodeTGA, Mutate(rng, tga, tgaFields), img)) ++tgaDecoded;
-        if (Decode(DecodeDDS, Mutate(rng, dds, ddsFields), img)) ++ddsDecoded;
+        const Bytes ddsMut = Mutate(rng, dds, ddsFields);
+        if (Decode(DecodeDDS, ddsMut, img)) ++ddsDecoded;
+        SidecarTextureData comp;
+        if (ParseCompressedDDS(ddsMut.data(), ddsMut.size(), comp)) {
+            CHECK(!comp.mips.empty() && comp.mips.size() <= 16);
+            CHECK(comp.mips[0].width > 0 && comp.mips[0].width <= kMaxSidecarDimension);
+            CHECK(comp.mips[0].height > 0 && comp.mips[0].height <= kMaxSidecarDimension);
+        }
         ParseConfig(View(Mutate(rng, config, textFields)));
         ParseMaterial(View(Mutate(rng, materials, textFields)));
         Bytes infOut;

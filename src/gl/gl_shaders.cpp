@@ -568,6 +568,14 @@ vec2 diffuseUV() {
     return coord.xy;
 }
 
+vec3 decodeNormalSample(vec3 s) {
+    vec3 m = s * 2.0 - 1.0;
+    if (uMatFlags3.y == 2) {
+        m.z = sqrt(max(1.0 - dot(m.xy, m.xy), 0.0));
+    }
+    return m;
+}
+
 // Tangent frame from screen-space derivatives of unshifted UV; false when degenerate.
 bool cotangentFrame(vec3 n, vec3 dp1, vec3 dp2, vec2 duv1, vec2 duv2,
                     out vec3 tScaled, out vec3 bScaled,
@@ -879,13 +887,15 @@ void main() {
         }
         vec2 pbrUv = uv0 + gPomDelta;
         if (uMatFlags3.y != 0 && hasFrame) {
-            vec3 m = textureGrad(uNormalMapTex, pbrUv, uvDx, uvDy).xyz * 2.0 - 1.0;
+            vec3 m = decodeNormalSample(textureGrad(uNormalMapTex, pbrUv, uvDx, uvDy).xyz);
             if (uMatParams.w > 0.5) m.y = -m.y;
             m.xy *= uPbrParams.z;
             if ((uCombineInfo.w & 32) != 0) {
                 vec3 m0 = safeNormalize(m, vec3(0.0, 0.0, 1.0));
-                vec3 mDx = textureGrad(uNormalMapTex, pbrUv + uvDx, uvDx, uvDy).xyz * 2.0 - 1.0;
-                vec3 mDy = textureGrad(uNormalMapTex, pbrUv + uvDy, uvDx, uvDy).xyz * 2.0 - 1.0;
+                vec3 mDx = decodeNormalSample(
+                    textureGrad(uNormalMapTex, pbrUv + uvDx, uvDx, uvDy).xyz);
+                vec3 mDy = decodeNormalSample(
+                    textureGrad(uNormalMapTex, pbrUv + uvDy, uvDx, uvDy).xyz);
                 if (uMatParams.w > 0.5) {
                     mDx.y = -mDx.y;
                     mDy.y = -mDy.y;

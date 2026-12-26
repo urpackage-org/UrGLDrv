@@ -281,17 +281,19 @@ void TestStore(const fs::path& dir) {
     CHECK(store.Active());
 
     int uploads = 0;
-    std::vector<Image> firstUpload;
-    const SidecarStore::UploadFn upload = [&](std::uint64_t id, const std::vector<Image>& mips) {
+    SidecarTextureData firstUpload;
+    const SidecarStore::UploadFn upload = [&](std::uint64_t id, const SidecarTextureData& tex) {
         CHECK(id >= kSidecarCacheIdBase);
-        if (uploads++ == 0) firstUpload = mips;
+        if (uploads++ == 0) firstUpload = tex;
         return true;
     };
     CHECK(store.Find(1) == nullptr);
     const SidecarLookupResult& hit = store.Resolve(1, "PKG", "Skin", upload);
     CHECK(hit.normalId && hit.ormId && hit.emissiveId && hit.ormChannels == kOrmHasRoughness);
     CHECK(uploads == 3);
-    CHECK(!firstUpload.empty() && Pixel(firstUpload[0], 0, 0, 1, 1, 1, 255)); // package wins
+    CHECK(firstUpload.format == SidecarPixelFormat::BGRA8 && !firstUpload.mips.empty());
+    Image firstImg{firstUpload.mips[0].width, firstUpload.mips[0].height, firstUpload.mips[0].bytes};
+    CHECK(Pixel(firstImg, 0, 0, 1, 1, 1, 255)); // package wins
     store.Resolve(2, "Pkg", "Skin", upload); // another cache id, same texture: no reload
     CHECK(uploads == 3 && store.Find(2) != nullptr);
 
@@ -312,7 +314,7 @@ void TestStore(const fs::path& dir) {
 
     // A throwing load stays inside the store and is remembered as a miss.
     store.Clear();
-    const SidecarStore::UploadFn failing = [](std::uint64_t, const std::vector<Image>&) -> bool {
+    const SidecarStore::UploadFn failing = [](std::uint64_t, const SidecarTextureData&) -> bool {
         throw std::bad_alloc();
     };
     CHECK(!store.Resolve(5, "Pkg", "Skin", failing).normalId && store.Find(5) != nullptr);
@@ -340,8 +342,8 @@ void TestSpecular(const fs::path& dir) {
     SidecarStore store;
     store.Configure(root, {});
     Image orm;
-    const SidecarStore::UploadFn upload = [&](std::uint64_t, const std::vector<Image>& mips) {
-        orm = mips.at(0);
+    const SidecarStore::UploadFn upload = [&](std::uint64_t, const SidecarTextureData& tex) {
+        orm = Image{tex.mips.at(0).width, tex.mips.at(0).height, tex.mips.at(0).bytes};
         return true;
     };
     CHECK(store.Resolve(1, "Pkg", "Gloss", upload).ormChannels == kOrmHasRoughness);
@@ -527,8 +529,8 @@ void TestZipAndDiffuseHeight(const fs::path& dir) {
     CHECK(store.Active());
 
     std::unordered_map<std::uint64_t, Image> uploaded;
-    const SidecarStore::UploadFn upload = [&](std::uint64_t id, const std::vector<Image>& mips) {
-        uploaded[id] = mips.at(0);
+    const SidecarStore::UploadFn upload = [&](std::uint64_t id, const SidecarTextureData& tex) {
+        uploaded[id] = Image{tex.mips.at(0).width, tex.mips.at(0).height, tex.mips.at(0).bytes};
         return true;
     };
 
@@ -596,8 +598,8 @@ void TestZipAndDiffuseHeight(const fs::path& dir) {
     auditStore.Configure(auditRoot, {});
     CHECK(auditStore.Active());
     std::unordered_map<std::uint64_t, Image> auditUp;
-    const SidecarStore::UploadFn auditUpload = [&](std::uint64_t id, const std::vector<Image>& mips) {
-        auditUp[id] = mips.at(0);
+    const SidecarStore::UploadFn auditUpload = [&](std::uint64_t id, const SidecarTextureData& tex) {
+        auditUp[id] = Image{tex.mips.at(0).width, tex.mips.at(0).height, tex.mips.at(0).bytes};
         return true;
     };
     const SidecarLookupResult& hero = auditStore.Resolve(30, "Pkg", "Hero", auditUpload);
@@ -651,8 +653,8 @@ void TestZipAndDiffuseHeight(const fs::path& dir) {
     prioStore.Configure(prioRoot, {prioLooseIni});
     CHECK(prioStore.Active());
     std::unordered_map<std::uint64_t, Image> prioUp;
-    const SidecarStore::UploadFn prioUpload = [&](std::uint64_t id, const std::vector<Image>& mips) {
-        prioUp[id] = mips.at(0);
+    const SidecarStore::UploadFn prioUpload = [&](std::uint64_t id, const SidecarTextureData& tex) {
+        prioUp[id] = Image{tex.mips.at(0).width, tex.mips.at(0).height, tex.mips.at(0).bytes};
         return true;
     };
     const SidecarLookupResult& fb = prioStore.Resolve(40, "Pkg", "Fallback", prioUpload);
@@ -664,6 +666,457 @@ void TestZipAndDiffuseHeight(const fs::path& dir) {
     CHECK(wallIni.ini.pomScale && Near(*wallIni.ini.pomScale, 0.05f));
     const SidecarLookupResult& bothIni = prioStore.Resolve(43, "Pkg", "Both", prioUpload);
     CHECK(bothIni.ini.roughness && Near(*bothIni.ini.roughness, 0.9f));
+}
+
+void WriteBits128(std::uint8_t blk[16], int bitPos, int count, std::uint32_t val) {
+    for (int i = 0; i < count; ++i) {
+        const int p = bitPos + i;
+        if ((val >> i) & 1u) blk[p >> 3] |= static_cast<std::uint8_t>(1u << (p & 7));
+        else blk[p >> 3] &= static_cast<std::uint8_t>(~(1u << (p & 7)));
+    }
+}
+
+Bytes Bc4SolidBlock(std::uint8_t v) { return Bytes{v, v, 0, 0, 0, 0, 0, 0}; }
+
+Bytes Bc5SolidBlock(std::uint8_t x, std::uint8_t y) {
+    return Bytes{x, x, 0, 0, 0, 0, 0, 0, y, y, 0, 0, 0, 0, 0, 0};
+}
+
+Bytes Bc7Mode6SolidBlock(std::uint8_t r, std::uint8_t g, std::uint8_t b, std::uint8_t a) {
+    std::uint8_t blk[16]{};
+    WriteBits128(blk, 0, 7, 0x40u); // mode 6
+    WriteBits128(blk, 7, 7, r >> 1);
+    WriteBits128(blk, 14, 7, r >> 1);
+    WriteBits128(blk, 21, 7, g >> 1);
+    WriteBits128(blk, 28, 7, g >> 1);
+    WriteBits128(blk, 35, 7, b >> 1);
+    WriteBits128(blk, 42, 7, b >> 1);
+    WriteBits128(blk, 49, 7, a >> 1);
+    WriteBits128(blk, 56, 7, a >> 1);
+    WriteBits128(blk, 63, 1, a & 1u);
+    WriteBits128(blk, 64, 1, a & 1u);
+    return Bytes(blk, blk + 16);
+}
+
+std::uint32_t Le32_test(const Bytes& b, std::size_t at) {
+    return static_cast<std::uint32_t>(b[at]) | (static_cast<std::uint32_t>(b[at + 1]) << 8) |
+           (static_cast<std::uint32_t>(b[at + 2]) << 16) |
+           (static_cast<std::uint32_t>(b[at + 3]) << 24);
+}
+
+Bytes DdsFourCC(int w, int h, const char* cc, std::uint32_t mipCount, const Bytes& payload) {
+    Bytes out = DdsHeader(w, h);
+    if (mipCount > 1) {
+        Put32(out, 8, Le32_test(out, 8) | 0x20000u);
+        Put32(out, 28, mipCount);
+    }
+    Put32(out, 80, 0x4u);
+    std::memcpy(out.data() + 84, cc, 4);
+    out.insert(out.end(), payload.begin(), payload.end());
+    return out;
+}
+
+Bytes DdsDx10(int w, int h, std::uint32_t dxgi, std::uint32_t mipCount, const Bytes& payload,
+              std::uint32_t dim = 3u, std::uint32_t misc = 0u, std::uint32_t arraySize = 1u) {
+    Bytes out = DdsHeader(w, h);
+    if (mipCount > 1) {
+        Put32(out, 8, Le32_test(out, 8) | 0x20000u);
+        Put32(out, 28, mipCount);
+    }
+    Put32(out, 80, 0x4u);
+    std::memcpy(out.data() + 84, "DX10", 4);
+    const std::size_t dx10At = out.size();
+    out.resize(dx10At + 20, 0);
+    Put32(out, dx10At + 0, dxgi);
+    Put32(out, dx10At + 4, dim);
+    Put32(out, dx10At + 8, misc);
+    Put32(out, dx10At + 12, arraySize);
+    out.insert(out.end(), payload.begin(), payload.end());
+    return out;
+}
+
+void TestCompressedAndPackedOrm(const fs::path& dir) {
+    // 1. ParseCompressedDDS: legacy FourCC + DX10 + full mip chains + rejection cases.
+    {
+        Bytes bc5Mips;
+        // 8x8 (4 blocks) + 4x4 (1) + 2x2 (1) + 1x1 (1) = 7 blocks
+        for (int i = 0; i < 7; ++i) {
+            const Bytes blk = Bc5SolidBlock(128, 128);
+            bc5Mips.insert(bc5Mips.end(), blk.begin(), blk.end());
+        }
+        const Bytes ati2 = DdsFourCC(8, 8, "ATI2", 4, bc5Mips);
+        SidecarTextureData parsed;
+        CHECK(ParseCompressedDDS(ati2.data(), ati2.size(), parsed));
+        CHECK(parsed.format == SidecarPixelFormat::BC5 && parsed.mips.size() == 4);
+        CHECK(parsed.mips[0].width == 8 && parsed.mips[3].width == 1);
+        CHECK(!parsed.hasAlpha && !parsed.allZeroAlpha);
+
+        // Truncated mip 0 fails; truncated mip 2 stops cleanly at 2 mips.
+        CHECK(!ParseCompressedDDS(ati2.data(), 128 + 32, parsed));
+        const std::size_t twoMipsSize = 128 + 5 * 16;
+        CHECK(ParseCompressedDDS(ati2.data(), twoMipsSize + 4, parsed));
+        CHECK(parsed.mips.size() == 2);
+
+        // DX10 BC4, BC5, BC7 (UNORM + SRGB), and invalid resourceDimension/cubemap/arraySize.
+        const Bytes bc4Dx10 = DdsDx10(4, 4, 80u, 1, Bc4SolidBlock(200));
+        CHECK(ParseCompressedDDS(bc4Dx10.data(), bc4Dx10.size(), parsed) &&
+              parsed.format == SidecarPixelFormat::BC4);
+        const Bytes bc7Srgb = DdsDx10(4, 4, 99u, 1, Bc7Mode6SolidBlock(200, 150, 100, 255));
+        CHECK(ParseCompressedDDS(bc7Srgb.data(), bc7Srgb.size(), parsed) &&
+              parsed.format == SidecarPixelFormat::BC7 && !parsed.hasAlpha && !parsed.allZeroAlpha);
+
+        const Bytes badDim = DdsDx10(4, 4, 98u, 1, Bc7Mode6SolidBlock(1, 2, 3, 255), 4u, 0u, 1u);
+        const Bytes badCube = DdsDx10(4, 4, 98u, 1, Bc7Mode6SolidBlock(1, 2, 3, 255), 3u, 4u, 1u);
+        const Bytes badArr = DdsDx10(4, 4, 98u, 1, Bc7Mode6SolidBlock(1, 2, 3, 255), 3u, 0u, 2u);
+        CHECK(!ParseCompressedDDS(badDim.data(), badDim.size(), parsed));
+        CHECK(!ParseCompressedDDS(badCube.data(), badCube.size(), parsed));
+        CHECK(!ParseCompressedDDS(badArr.data(), badArr.size(), parsed));
+
+        // Reserved BC7 mode 0x00 is rejected.
+        const Bytes badBc7 = DdsDx10(4, 4, 98u, 1, Bytes(16, 0));
+        CHECK(!ParseCompressedDDS(badBc7.data(), badBc7.size(), parsed));
+    }
+
+    // 2. Exact BC7 alpha detection across modes 0..7 and rotation bits.
+    {
+        SidecarTextureData parsed;
+        // Modes 0..3: always opaque.
+        for (int mode = 0; mode <= 3; ++mode) {
+            Bytes blk(16, 0);
+            blk[0] = static_cast<std::uint8_t>(1u << mode);
+            const Bytes dds = DdsDx10(4, 4, 98u, 1, blk);
+            CHECK(ParseCompressedDDS(dds.data(), dds.size(), parsed) && !parsed.hasAlpha);
+        }
+        // Mode 4 rot=0 opaque vs alpha, rot=1 opaque vs alpha.
+        {
+            std::uint8_t b[16]{};
+            WriteBits128(b, 0, 5, 0x10u);
+            WriteBits128(b, 38, 6, 63u);
+            WriteBits128(b, 44, 6, 63u);
+            Bytes dds = DdsDx10(4, 4, 98u, 1, Bytes(b, b + 16));
+            CHECK(ParseCompressedDDS(dds.data(), dds.size(), parsed) && !parsed.hasAlpha);
+            // Unused A1=10 with all selectors=0 still decodes to 255 (opaque); selecting A1 triggers alpha.
+            WriteBits128(b, 44, 6, 10u);
+            dds = DdsDx10(4, 4, 98u, 1, Bytes(b, b + 16));
+            CHECK(ParseCompressedDDS(dds.data(), dds.size(), parsed) && !parsed.hasAlpha);
+            WriteBits128(b, 83, 3, 7u); // texel 1 uses 3-bit alpha index 7 -> A1=10
+            dds = DdsDx10(4, 4, 98u, 1, Bytes(b, b + 16));
+            CHECK(ParseCompressedDDS(dds.data(), dds.size(), parsed) && parsed.hasAlpha &&
+                  !parsed.allZeroAlpha);
+
+            std::memset(b, 0, 16);
+            WriteBits128(b, 0, 5, 0x10u);
+            WriteBits128(b, 5, 2, 1u); // swap R with A
+            WriteBits128(b, 8, 5, 31u);
+            WriteBits128(b, 13, 5, 31u);
+            dds = DdsDx10(4, 4, 98u, 1, Bytes(b, b + 16));
+            CHECK(ParseCompressedDDS(dds.data(), dds.size(), parsed) && !parsed.hasAlpha);
+            WriteBits128(b, 13, 5, 5u);
+            WriteBits128(b, 51, 2, 3u); // texel 1 uses 2-bit color index 3 -> R1=5 (swapped to A)
+            dds = DdsDx10(4, 4, 98u, 1, Bytes(b, b + 16));
+            CHECK(ParseCompressedDDS(dds.data(), dds.size(), parsed) && parsed.hasAlpha);
+        }
+        // Mode 5 rot=0 and rot=2 opaque vs alpha.
+        {
+            std::uint8_t b[16]{};
+            WriteBits128(b, 0, 6, 0x20u);
+            WriteBits128(b, 50, 8, 255u);
+            WriteBits128(b, 58, 8, 255u);
+            Bytes dds = DdsDx10(4, 4, 98u, 1, Bytes(b, b + 16));
+            CHECK(ParseCompressedDDS(dds.data(), dds.size(), parsed) && !parsed.hasAlpha);
+            WriteBits128(b, 58, 8, 120u);
+            WriteBits128(b, 98, 2, 3u); // texel 1 alpha index 3 -> A1=120
+            dds = DdsDx10(4, 4, 98u, 1, Bytes(b, b + 16));
+            CHECK(ParseCompressedDDS(dds.data(), dds.size(), parsed) && parsed.hasAlpha);
+
+            std::memset(b, 0, 16);
+            WriteBits128(b, 0, 6, 0x20u);
+            WriteBits128(b, 6, 2, 2u); // swap G with A
+            WriteBits128(b, 22, 7, 127u);
+            WriteBits128(b, 29, 7, 127u);
+            dds = DdsDx10(4, 4, 98u, 1, Bytes(b, b + 16));
+            CHECK(ParseCompressedDDS(dds.data(), dds.size(), parsed) && !parsed.hasAlpha);
+            WriteBits128(b, 29, 7, 40u);
+            WriteBits128(b, 67, 2, 3u); // texel 1 color index 3 -> G1=40 (swapped to A)
+            dds = DdsDx10(4, 4, 98u, 1, Bytes(b, b + 16));
+            CHECK(ParseCompressedDDS(dds.data(), dds.size(), parsed) && parsed.hasAlpha);
+        }
+        // Mode 6 opaque, semi-transparent, all-zero alpha.
+        {
+            const Bytes dOpaque = DdsDx10(4, 4, 98u, 1, Bc7Mode6SolidBlock(100, 120, 140, 255));
+            const Bytes dSemi = DdsDx10(4, 4, 98u, 1, Bc7Mode6SolidBlock(100, 120, 140, 128));
+            const Bytes dZero = DdsDx10(4, 4, 98u, 1, Bc7Mode6SolidBlock(100, 120, 140, 0));
+            CHECK(ParseCompressedDDS(dOpaque.data(), dOpaque.size(), parsed) && !parsed.hasAlpha &&
+                  !parsed.allZeroAlpha);
+            CHECK(ParseCompressedDDS(dSemi.data(), dSemi.size(), parsed) && parsed.hasAlpha &&
+                  !parsed.allZeroAlpha);
+            CHECK(ParseCompressedDDS(dZero.data(), dZero.size(), parsed) && parsed.hasAlpha &&
+                  parsed.allZeroAlpha);
+        }
+        // Mode 7 opaque vs alpha.
+        {
+            std::uint8_t b[16]{};
+            WriteBits128(b, 0, 8, 0x80u);
+            for (int s = 0; s < 4; ++s) {
+                WriteBits128(b, 74 + s * 5, 5, 31u);
+                WriteBits128(b, 94 + s, 1, 1u);
+            }
+            Bytes dds = DdsDx10(4, 4, 98u, 1, Bytes(b, b + 16));
+            CHECK(ParseCompressedDDS(dds.data(), dds.size(), parsed) && !parsed.hasAlpha);
+            WriteBits128(b, 74 + 10, 5, 12u);
+            dds = DdsDx10(4, 4, 98u, 1, Bytes(b, b + 16));
+            CHECK(ParseCompressedDDS(dds.data(), dds.size(), parsed) && parsed.hasAlpha);
+        }
+    }
+
+    // 3. CPU DecodeDDS for BC4 & BC5 (legacy + DX10).
+    {
+        Image img;
+        const Bytes bc4 = DdsFourCC(4, 4, "ATI1", 1, Bc4SolidBlock(180));
+        CHECK(DecodeDDS(bc4.data(), bc4.size(), img) && Pixel(img, 0, 0, 180, 180, 180, 255));
+        const Bytes bc5 = DdsDx10(4, 4, 83u, 1, Bc5SolidBlock(128, 128));
+        CHECK(DecodeDDS(bc5.data(), bc5.size(), img));
+        // Flat normal (128, 128) -> Z ~= 255
+        CHECK(img.bgra[2] == 128 && img.bgra[1] == 128 && img.bgra[0] >= 254 &&
+              img.bgra[3] == 255);
+    }
+
+    // 4. SidecarStore: direct GPU BC5/BC7 upload, _ORM / _ORMH precedence, _E rules, S3TC fallback.
+    const fs::path root = dir / "CompressedPBR";
+    fs::create_directories(root / "Pkg");
+
+    const Bytes bc7DiffOpaque = DdsDx10(4, 4, 98u, 1, Bc7Mode6SolidBlock(200, 100, 50, 255));
+    const Bytes bc7DiffAlpha = DdsDx10(4, 4, 98u, 1, Bc7Mode6SolidBlock(200, 100, 50, 128));
+    const Bytes bc7DiffZeroA = DdsDx10(4, 4, 98u, 1, Bc7Mode6SolidBlock(200, 100, 50, 0));
+    const Bytes bc5Norm = DdsDx10(4, 4, 83u, 1, Bc5SolidBlock(128, 128));
+    const Bytes bc4BadNorm = DdsDx10(4, 4, 80u, 1, Bc4SolidBlock(128));
+    const Bytes bc7OrmOpaque = DdsDx10(4, 4, 98u, 1, Bc7Mode6SolidBlock(220, 100, 240, 255));
+    const Bytes bc7OrmAlpha = DdsDx10(4, 4, 98u, 1, Bc7Mode6SolidBlock(220, 100, 240, 96));
+    const Bytes bc7EmissAlpha = DdsDx10(4, 4, 98u, 1, Bc7Mode6SolidBlock(255, 180, 20, 200));
+    const Bytes bc7EmissOpaque = DdsDx10(4, 4, 98u, 1, Bc7Mode6SolidBlock(255, 180, 20, 255));
+    // Opaque DXT1 block: red (0xF800) > blue (0x001F), all indices 0.
+    const Bytes dxt1Opaque = DdsFourCC(4, 4, "DXT1", 1, Bytes{0x00, 0xF8, 0x1F, 0x00, 0, 0, 0, 0});
+    // DXT5 block with all-zero alpha: a0=0, a1=0, all indices=0.
+    const Bytes dxt5ZeroA =
+        DdsFourCC(4, 4, "DXT5", 1, Bytes{0, 0, 0, 0, 0, 0, 0, 0, 0x00, 0xF8, 0x1F, 0x00, 0, 0, 0, 0});
+
+    // Pack 01: valid compressed PBR set + fallback ORM.
+    WriteFile(root / "01_base.upbr",
+              BuildZip({{"Pkg/Armor_D.dds", bc7DiffOpaque, 8, {}},
+                        {"Pkg/Armor_N.dds", bc5Norm, 8, {}},
+                        {"Pkg/Armor_ORM.dds", bc7OrmOpaque, 8, {}},
+                        {"Pkg/Armor_E.dds", bc7EmissAlpha, 8, {}},
+                        {"Pkg/Wall_ORMH.dds", bc7OrmAlpha, 8, {}},
+                        {"Pkg/Wall_D.dds", bc7DiffAlpha, 8, {}},
+                        {"Pkg/OpaqueE_E.dds", bc7EmissOpaque, 8, {}},
+                        {"Pkg/DxtE_E.dds", dxt1Opaque, 8, {}},
+                        {"Pkg/ZeroDxt5_D.dds", dxt5ZeroA, 8, {}},
+                        {"Pkg/ZeroBc7_D.dds", bc7DiffZeroA, 8, {}},
+                        {"Pkg/BadFmt_N.dds", bc4BadNorm, 8, {}},
+                        {"Pkg/BadFmt_D.dds", bc5Norm, 8, {}},
+                        {"Pkg/FbOrm_ORM.dds", bc7OrmOpaque, 8, {}},
+                        {"Pkg/LooseOverride_ORM.dds", bc7OrmOpaque, 8, {}}}));
+    // Pack 02: corrupt FbOrm_ORM.dds must fall back to pack 01's valid BC7 ORM!
+    WriteFile(root / "02_corrupt.upbr",
+              BuildZip({{"Pkg/FbOrm_ORM.dds", Bytes{0x44, 0x44, 0x53, 0x20, 0x00}, 0, {}}}));
+    // Loose _R overrides pack _ORM for LooseOverride; loose opaque _ORM.tga + BC4 _H merges height!
+    WriteFile(root / "Pkg" / "LooseOverride_R.dds", DdsFourCC(4, 4, "ATI1", 1, Bc4SolidBlock(90)));
+    WriteFile(root / "Pkg" / "MergeH_ORM.tga", Tga(2, 2, 2, 24, 0x20,
+                                                   {20, 100, 210, 20, 100, 210,
+                                                    20, 100, 210, 20, 100, 210}));
+    WriteFile(root / "Pkg" / "MergeH_H.dds", DdsFourCC(4, 4, "ATI1", 1, Bc4SolidBlock(77)));
+
+    SidecarStore store;
+    store.Configure(root, {});
+    std::unordered_map<std::uint64_t, SidecarTextureData> ups;
+    const SidecarStore::UploadFn upFn = [&](std::uint64_t id, const SidecarTextureData& tex) {
+        ups[id] = tex;
+        return true;
+    };
+
+    // Armor: BC7 opaque _D, BC5 _N, BC7 opaque _ORM (no height), BC7 alpha _E — all direct GPU!
+    const SidecarLookupResult& armor = store.Resolve(100, "Pkg", "Armor", upFn);
+    CHECK(armor.diffuseId && !armor.diffuseHasAlpha &&
+          ups[armor.diffuseId].format == SidecarPixelFormat::BC7);
+    CHECK(armor.normalId && ups[armor.normalId].format == SidecarPixelFormat::BC5);
+    CHECK(armor.ormId && ups[armor.ormId].format == SidecarPixelFormat::BC7);
+    CHECK(armor.ormChannels == (kOrmHasAo | kOrmHasRoughness | kOrmHasMetallic));
+    CHECK(armor.emissiveId && ups[armor.emissiveId].format == SidecarPixelFormat::BC7);
+
+    // Wall: BC7 alpha _D + BC7 _ORMH (includes height).
+    const SidecarLookupResult& wall = store.Resolve(101, "Pkg", "Wall", upFn);
+    CHECK(wall.diffuseId && wall.diffuseHasAlpha &&
+          ups[wall.diffuseId].format == SidecarPixelFormat::BC7);
+    CHECK(wall.ormId && ups[wall.ormId].format == SidecarPixelFormat::BC7);
+    CHECK(wall.ormChannels == (kOrmHasAo | kOrmHasRoughness | kOrmHasMetallic | kOrmHasHeight));
+
+    // Opaque BC7 _E skipped cleanly; opaque DXT1 _E falls back to BGRA8 with synthesized alpha.
+    CHECK(store.Resolve(102, "Pkg", "OpaqueE", upFn).emissiveId == 0);
+    const SidecarLookupResult& dxtE = store.Resolve(103, "Pkg", "DxtE", upFn);
+    CHECK(dxtE.emissiveId && ups[dxtE.emissiveId].format == SidecarPixelFormat::BGRA8);
+    CHECK(ups[dxtE.emissiveId].mips[0].bytes[3] == 255); // max(R=255,G=0,B=0)
+
+    // All-zero alpha DXT5 _D falls back to BGRA8 alpha=255; all-zero BC7 _D sets hasAlpha=false.
+    const SidecarLookupResult& z5 = store.Resolve(104, "Pkg", "ZeroDxt5", upFn);
+    CHECK(z5.diffuseId && !z5.diffuseHasAlpha &&
+          ups[z5.diffuseId].format == SidecarPixelFormat::BGRA8);
+    CHECK(ups[z5.diffuseId].mips[0].bytes[3] == 255);
+    const SidecarLookupResult& z7 = store.Resolve(105, "Pkg", "ZeroBc7", upFn);
+    CHECK(z7.diffuseId && !z7.diffuseHasAlpha &&
+          ups[z7.diffuseId].format == SidecarPixelFormat::BC7);
+
+    // Disallowed formats (BC4 as _N, BC5 as _D) are rejected.
+    const SidecarLookupResult& badFmt = store.Resolve(106, "Pkg", "BadFmt", upFn);
+    CHECK(!badFmt.normalId && !badFmt.diffuseId);
+
+    // Corrupt higher-priority pack _ORM falls back to lower-priority pack's BC7 _ORM.
+    const SidecarLookupResult& fbOrm = store.Resolve(107, "Pkg", "FbOrm", upFn);
+    CHECK(fbOrm.ormId && ups[fbOrm.ormId].format == SidecarPixelFormat::BC7);
+
+    // Loose BC4 _R beats packed _ORM; MergeH merges loose opaque _ORM.tga + BC4 _H.dds.
+    const SidecarLookupResult& looseR = store.Resolve(108, "Pkg", "LooseOverride", upFn);
+    CHECK(looseR.ormId && looseR.ormChannels == kOrmHasRoughness &&
+          ups[looseR.ormId].format == SidecarPixelFormat::BGRA8);
+    CHECK(ups[looseR.ormId].mips[0].bytes[1] == 90);
+    const SidecarLookupResult& mergeH = store.Resolve(109, "Pkg", "MergeH", upFn);
+    CHECK(mergeH.ormId &&
+          mergeH.ormChannels == (kOrmHasAo | kOrmHasRoughness | kOrmHasMetallic | kOrmHasHeight));
+    CHECK(ups[mergeH.ormId].mips[0].bytes[3] == 77);
+
+    // SetS3tcUploadEnabled(false): multi-mip DXT1 _D falls back to BGRA8 while BC5/BC7 stay
+    // compressed; single-mip DXT1 _D always synthesizes mips via BGRA8 even with S3TC enabled.
+    Bytes dxt1MultiPayload;
+    for (int i = 0; i < 3; ++i) {
+        dxt1MultiPayload.insert(dxt1MultiPayload.end(),
+                                {0x00, 0xF8, 0x1F, 0x00, 0, 0, 0, 0});
+    }
+    const Bytes dxt1Multi = DdsFourCC(4, 4, "DXT1", 3, dxt1MultiPayload);
+    WriteFile(root / "Pkg" / "S3tcSingle_D.dds", dxt1Opaque);
+    WriteFile(root / "Pkg" / "S3tcMulti_D.dds", dxt1Multi);
+    store.Clear();
+    store.SetS3tcUploadEnabled(true);
+    const SidecarLookupResult& singleDxt = store.Resolve(110, "Pkg", "S3tcSingle", upFn);
+    CHECK(singleDxt.diffuseId && ups[singleDxt.diffuseId].format == SidecarPixelFormat::BGRA8 &&
+          ups[singleDxt.diffuseId].mips.size() == 3);
+    const SidecarLookupResult& multiDxt = store.Resolve(111, "Pkg", "S3tcMulti", upFn);
+    CHECK(multiDxt.diffuseId && ups[multiDxt.diffuseId].format == SidecarPixelFormat::DXT1 &&
+          ups[multiDxt.diffuseId].mips.size() == 3);
+
+    store.Clear();
+    store.SetS3tcUploadEnabled(false);
+    const SidecarLookupResult& noS3tc = store.Resolve(112, "Pkg", "S3tcMulti", upFn);
+    CHECK(noS3tc.diffuseId && ups[noS3tc.diffuseId].format == SidecarPixelFormat::BGRA8);
+    const SidecarLookupResult& keepBc = store.Resolve(113, "Pkg", "Armor", upFn);
+    CHECK(keepBc.normalId && ups[keepBc.normalId].format == SidecarPixelFormat::BC5);
+    CHECK(keepBc.diffuseId && ups[keepBc.diffuseId].format == SidecarPixelFormat::BC7);
+
+    // 5. Cross-family audit regressions:
+    //    (a) All-zero-alpha BC7 _E is skipped; DXT5 _E always computes alpha=max(R,G,B).
+    //    (b) All-zero-alpha BC7 _ORM does NOT enable kOrmHasHeight.
+    //    (c) Loose _H + pack BC7 _ORM keeps the BC7 _ORM (never downgrades to older pack TGA).
+    //    (d) Broken loose _R falls back to pack _ORM.
+    //    (e) Corrupt pack-3 _ORM yields to pack-2 _R instead of falling back to pack-1 _ORM.
+    const fs::path regRoot = dir / "AuditReg";
+    fs::create_directories(regRoot / "Pkg");
+    const Bytes oldTgaOrm = Tga(2, 2, 2, 24, 0x20, {10, 20, 30, 10, 20, 30, 10, 20, 30, 10, 20, 30});
+    const Bytes bc7OrmZeroA = DdsDx10(4, 4, 98u, 1, Bc7Mode6SolidBlock(220, 100, 240, 0));
+    const Bytes bc7EmissZeroA = DdsDx10(4, 4, 98u, 1, Bc7Mode6SolidBlock(255, 180, 20, 0));
+    WriteFile(regRoot / "01_old.upbr",
+              BuildZip({{"Pkg/KeepBc7_ORM.tga", oldTgaOrm, 0, {}},
+                        {"Pkg/RankGap_ORM.dds", bc7OrmOpaque, 0, {}},
+                        {"Pkg/ZeroOrm_ORM.dds", bc7OrmZeroA, 0, {}},
+                        {"Pkg/ZeroE_E.dds", bc7EmissZeroA, 0, {}},
+                        {"Pkg/Dxt5E_E.dds", dxt5ZeroA, 0, {}},
+                        {"Pkg/BrokenR_ORM.dds", bc7OrmOpaque, 0, {}}}));
+    WriteFile(regRoot / "02_mid.upbr",
+              BuildZip({{"Pkg/KeepBc7_ORM.dds", bc7OrmOpaque, 0, {}},
+                        {"Pkg/RankGap_R.dds", DdsFourCC(4, 4, "ATI1", 1, Bc4SolidBlock(66)), 0, {}}}));
+    WriteFile(regRoot / "03_bad.upbr",
+              BuildZip({{"Pkg/RankGap_ORM.dds", Bytes{0x44, 0x44, 0x53, 0x20}, 0, {}}}));
+    WriteFile(regRoot / "Pkg" / "KeepBc7_H.dds", DdsFourCC(4, 4, "ATI1", 1, Bc4SolidBlock(99)));
+    WriteFile(regRoot / "Pkg" / "BrokenR_R.dds", Bytes{0x00, 0x01, 0x02});
+
+    SidecarStore regStore;
+    regStore.Configure(regRoot, {});
+    std::unordered_map<std::uint64_t, SidecarTextureData> regUps;
+    const SidecarStore::UploadFn regUpFn = [&](std::uint64_t id, const SidecarTextureData& tex) {
+        regUps[id] = tex;
+        return true;
+    };
+    const SidecarLookupResult& zeroE = regStore.Resolve(200, "Pkg", "ZeroE", regUpFn);
+    CHECK(zeroE.emissiveId == 0);
+    const SidecarLookupResult& dxt5E = regStore.Resolve(201, "Pkg", "Dxt5E", regUpFn);
+    CHECK(dxt5E.emissiveId && regUps[dxt5E.emissiveId].format == SidecarPixelFormat::BGRA8 &&
+          regUps[dxt5E.emissiveId].mips[0].bytes[3] == 255);
+    const SidecarLookupResult& zeroOrm = regStore.Resolve(202, "Pkg", "ZeroOrm", regUpFn);
+    CHECK(zeroOrm.ormId && zeroOrm.ormChannels == (kOrmHasAo | kOrmHasRoughness | kOrmHasMetallic));
+    const SidecarLookupResult& keepBc7 = regStore.Resolve(203, "Pkg", "KeepBc7", regUpFn);
+    CHECK(keepBc7.ormId && regUps[keepBc7.ormId].format == SidecarPixelFormat::BC7);
+    const SidecarLookupResult& brokenR = regStore.Resolve(204, "Pkg", "BrokenR", regUpFn);
+    CHECK(brokenR.ormId && regUps[brokenR.ormId].format == SidecarPixelFormat::BC7);
+    const SidecarLookupResult& rankGap = regStore.Resolve(205, "Pkg", "RankGap", regUpFn);
+    CHECK(rankGap.ormId && rankGap.ormChannels == kOrmHasRoughness &&
+          regUps[rankGap.ormId].format == SidecarPixelFormat::BGRA8 &&
+          regUps[rankGap.ormId].mips[0].bytes[1] == 66);
+
+    // 6. Codex audit regressions:
+    //    (a) BC7 mode 6 with A0=0, A1=255 and all selectors = 0 is detected as allZeroAlpha!
+    //    (b) Corrupt rank-3 _ORMH does NOT fall back to rank-1 _ORMH over valid rank-2 _ORM.
+    //    (c) Corrupt loose _H does NOT merge an older pack's _H into a newer _ORM.
+    //    (d) Broken loose _R + older pack _A yields to newer pack _ORM.
+    {
+        std::uint8_t blk[16]{};
+        WriteBits128(blk, 0, 7, 0x40u); // mode 6
+        WriteBits128(blk, 49, 7, 0u);   // A0 = 0
+        WriteBits128(blk, 56, 7, 127u); // A1 = 255 (unused because all selectors = 0)
+        WriteBits128(blk, 63, 1, 0u);
+        WriteBits128(blk, 64, 1, 1u);
+        const Bytes unusedEpDds = DdsDx10(4, 4, 98u, 1, Bytes(blk, blk + 16));
+        SidecarTextureData parsed;
+        CHECK(ParseCompressedDDS(unusedEpDds.data(), unusedEpDds.size(), parsed));
+        CHECK(parsed.hasAlpha && parsed.allZeroAlpha);
+
+        // Flip texel 1 selector to 15 (A1=255) -> no longer allZeroAlpha!
+        WriteBits128(blk, 68, 4, 15u);
+        const Bytes usedEpDds = DdsDx10(4, 4, 98u, 1, Bytes(blk, blk + 16));
+        CHECK(ParseCompressedDDS(usedEpDds.data(), usedEpDds.size(), parsed));
+        CHECK(parsed.hasAlpha && !parsed.allZeroAlpha);
+    }
+
+    const fs::path cxRoot = dir / "CodexReg";
+    fs::create_directories(cxRoot / "Pkg");
+    const Bytes oldH = DdsFourCC(4, 4, "ATI1", 1, Bc4SolidBlock(55));
+    const Bytes oldA = DdsFourCC(4, 4, "ATI1", 1, Bc4SolidBlock(44));
+    const Bytes midOrmTga = Tga(2, 2, 2, 24, 0x20, {11, 22, 33, 11, 22, 33, 11, 22, 33, 11, 22, 33});
+    WriteFile(cxRoot / "01_old.upbr",
+              BuildZip({{"Pkg/OrmhInv_ORMH.dds", bc7OrmAlpha, 0, {}},
+                        {"Pkg/StaleH_H.dds", oldH, 0, {}},
+                        {"Pkg/OldSplit_A.dds", oldA, 0, {}}}));
+    WriteFile(cxRoot / "02_mid.upbr",
+              BuildZip({{"Pkg/OrmhInv_ORM.dds", bc7OrmOpaque, 0, {}},
+                        {"Pkg/StaleH_ORM.tga", midOrmTga, 0, {}},
+                        {"Pkg/OldSplit_ORM.dds", bc7OrmOpaque, 0, {}}}));
+    WriteFile(cxRoot / "03_bad.upbr",
+              BuildZip({{"Pkg/OrmhInv_ORMH.dds", Bytes{0x44, 0x44, 0x53, 0x20}, 0, {}}}));
+    WriteFile(cxRoot / "Pkg" / "StaleH_H.dds", Bytes{0x44, 0x44, 0x53, 0x20});
+    WriteFile(cxRoot / "Pkg" / "OldSplit_R.dds", Bytes{0x44, 0x44, 0x53, 0x20});
+
+    SidecarStore cxStore;
+    cxStore.Configure(cxRoot, {});
+    std::unordered_map<std::uint64_t, SidecarTextureData> cxUps;
+    const SidecarStore::UploadFn cxUpFn = [&](std::uint64_t id, const SidecarTextureData& tex) {
+        cxUps[id] = tex;
+        return true;
+    };
+    // Rank-2 valid _ORM (no height) beats rank-1 fallback _ORMH when rank-3 _ORMH is corrupt.
+    const SidecarLookupResult& inv = cxStore.Resolve(300, "Pkg", "OrmhInv", cxUpFn);
+    CHECK(inv.ormId && inv.ormChannels == (kOrmHasAo | kOrmHasRoughness | kOrmHasMetallic));
+    // Corrupt loose _H does NOT merge pack-1's stale _H into pack-2's _ORM.
+    const SidecarLookupResult& staleH = cxStore.Resolve(301, "Pkg", "StaleH", cxUpFn);
+    CHECK(staleH.ormId && staleH.ormChannels == (kOrmHasAo | kOrmHasRoughness | kOrmHasMetallic));
+    // Corrupt loose _R + pack-1 _A yields to pack-2 BC7 _ORM.
+    const SidecarLookupResult& oldSplit = cxStore.Resolve(302, "Pkg", "OldSplit", cxUpFn);
+    CHECK(oldSplit.ormId && cxUps[oldSplit.ormId].format == SidecarPixelFormat::BC7);
 }
 
 } // namespace
@@ -684,6 +1137,7 @@ int main() {
     TestStore(dir);
     TestSpecular(dir);
     TestZipAndDiffuseHeight(dir);
+    TestCompressedAndPackedOrm(dir);
     std::error_code ec;
     fs::remove_all(dir, ec);
 

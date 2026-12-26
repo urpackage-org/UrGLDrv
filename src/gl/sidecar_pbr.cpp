@@ -112,7 +112,7 @@ void DecodeDxt3Alpha(const std::uint8_t* src, std::uint8_t (&texels)[16][4]) {
     }
 }
 
-void DecodeDxt5Alpha(const std::uint8_t* src, std::uint8_t (&texels)[16][4]) {
+void DecodeBc4Channel(const std::uint8_t* src, std::uint8_t (&out)[16]) {
     int pal[8]{src[0], src[1]};
     if (pal[0] > pal[1]) {
         for (int i = 1; i < 7; ++i) pal[i + 1] = ((7 - i) * pal[0] + i * pal[1]) / 7;
@@ -124,8 +124,424 @@ void DecodeDxt5Alpha(const std::uint8_t* src, std::uint8_t (&texels)[16][4]) {
     std::uint64_t bits = 0;
     for (int i = 0; i < 6; ++i) bits |= static_cast<std::uint64_t>(src[2 + i]) << (8 * i);
     for (int i = 0; i < 16; ++i) {
-        texels[i][3] = static_cast<std::uint8_t>(pal[(bits >> (3 * i)) & 7u]);
+        out[i] = static_cast<std::uint8_t>(pal[(bits >> (3 * i)) & 7u]);
     }
+}
+
+void DecodeDxt5Alpha(const std::uint8_t* src, std::uint8_t (&texels)[16][4]) {
+    std::uint8_t alphas[16]{};
+    DecodeBc4Channel(src, alphas);
+    for (int i = 0; i < 16; ++i) texels[i][3] = alphas[i];
+}
+
+void DecodeBc4Block(const std::uint8_t* src, std::uint8_t (&texels)[16][4]) {
+    std::uint8_t vals[16]{};
+    DecodeBc4Channel(src, vals);
+    for (int i = 0; i < 16; ++i) {
+        texels[i][0] = vals[i];
+        texels[i][1] = vals[i];
+        texels[i][2] = vals[i];
+        texels[i][3] = 255;
+    }
+}
+
+void DecodeBc5Block(const std::uint8_t* src, std::uint8_t (&texels)[16][4]) {
+    std::uint8_t rx[16]{};
+    std::uint8_t gy[16]{};
+    DecodeBc4Channel(src, rx);
+    DecodeBc4Channel(src + 8, gy);
+    for (int i = 0; i < 16; ++i) {
+        const float nx = (static_cast<float>(rx[i]) / 255.0f) * 2.0f - 1.0f;
+        const float ny = (static_cast<float>(gy[i]) / 255.0f) * 2.0f - 1.0f;
+        const float nz = std::sqrt(std::max(0.0f, 1.0f - nx * nx - ny * ny));
+        const int bz = static_cast<int>(std::lround((nz * 0.5f + 0.5f) * 255.0f));
+        texels[i][0] = static_cast<std::uint8_t>(std::clamp(bz, 0, 255)); // B = Z
+        texels[i][1] = gy[i];                                             // G = Y
+        texels[i][2] = rx[i];                                             // R = X
+        texels[i][3] = 255;
+    }
+}
+
+constexpr std::uint8_t FormatBit(SidecarPixelFormat fmt) {
+    return static_cast<std::uint8_t>(1u << static_cast<unsigned>(fmt));
+}
+
+constexpr std::size_t BlockBytesForFormat(SidecarPixelFormat fmt) {
+    switch (fmt) {
+    case SidecarPixelFormat::DXT1:
+    case SidecarPixelFormat::BC4:
+        return 8;
+    case SidecarPixelFormat::DXT3:
+    case SidecarPixelFormat::DXT5:
+    case SidecarPixelFormat::BC5:
+    case SidecarPixelFormat::BC7:
+        return 16;
+    default:
+        return 0;
+    }
+}
+
+constexpr bool IsS3tcFormat(SidecarPixelFormat fmt) {
+    return fmt == SidecarPixelFormat::DXT1 || fmt == SidecarPixelFormat::DXT3 ||
+           fmt == SidecarPixelFormat::DXT5;
+}
+
+std::uint32_t ReadBits128(const std::uint8_t* block, int bitPos, int count) {
+    std::uint32_t val = 0;
+    for (int i = 0; i < count; ++i) {
+        const int p = bitPos + i;
+        const std::uint32_t b = (block[p >> 3] >> (p & 7)) & 1u;
+        val |= b << i;
+    }
+    return val;
+}
+
+struct CompressedDdsHeader {
+    SidecarPixelFormat format = SidecarPixelFormat::BGRA8;
+    std::size_t blockBytes = 0;
+    std::uint32_t width = 0;
+    std::uint32_t height = 0;
+    std::size_t mipCount = 1;
+    std::size_t dataOffset = 128;
+};
+
+bool ParseCompressedDdsHeader(const std::uint8_t* data, std::size_t size,
+                              CompressedDdsHeader& out) {
+    if (!data || size < 128 || std::memcmp(data, "DDS ", 4) != 0) return false;
+    if (Le32(data + 4) != 124 || Le32(data + 76) != 32) return false;
+    if (Le32(data + 112) & (0x200u | 0x200000u)) return false; // cubemap or volume
+    const std::uint32_t pfFlags = Le32(data + 80);
+    if (!(pfFlags & 0x4u)) return false; // DDPF_FOURCC required
+
+    const std::uint32_t h = Le32(data + 12);
+    const std::uint32_t w = Le32(data + 16);
+    if (!ValidDimensions(w, h)) return false;
+
+    const std::uint8_t* cc = data + 84;
+    SidecarPixelFormat fmt = SidecarPixelFormat::BGRA8;
+    std::size_t dataOffset = 128;
+
+    if (std::memcmp(cc, "DX10", 4) == 0) {
+        if (size < 148) return false;
+        const std::uint32_t dxgi = Le32(data + 128);
+        const std::uint32_t dim = Le32(data + 132);
+        const std::uint32_t misc = Le32(data + 136);
+        const std::uint32_t arraySize = Le32(data + 140);
+        if (dim != 3u || (misc & 0x4u) != 0u || arraySize != 1u) return false; // 2D non-cube single
+        switch (dxgi) {
+        case 71u:
+        case 72u:
+            fmt = SidecarPixelFormat::DXT1;
+            break;
+        case 74u:
+        case 75u:
+            fmt = SidecarPixelFormat::DXT3;
+            break;
+        case 77u:
+        case 78u:
+            fmt = SidecarPixelFormat::DXT5;
+            break;
+        case 80u:
+            fmt = SidecarPixelFormat::BC4;
+            break;
+        case 83u:
+            fmt = SidecarPixelFormat::BC5;
+            break;
+        case 98u:
+        case 99u:
+            fmt = SidecarPixelFormat::BC7;
+            break;
+        default:
+            return false;
+        }
+        dataOffset = 148;
+    } else if (std::memcmp(cc, "DXT1", 4) == 0) {
+        fmt = SidecarPixelFormat::DXT1;
+    } else if (std::memcmp(cc, "DXT3", 4) == 0) {
+        fmt = SidecarPixelFormat::DXT3;
+    } else if (std::memcmp(cc, "DXT5", 4) == 0) {
+        fmt = SidecarPixelFormat::DXT5;
+    } else if (std::memcmp(cc, "ATI1", 4) == 0 || std::memcmp(cc, "BC4U", 4) == 0) {
+        fmt = SidecarPixelFormat::BC4;
+    } else if (std::memcmp(cc, "ATI2", 4) == 0 || std::memcmp(cc, "BC5U", 4) == 0) {
+        fmt = SidecarPixelFormat::BC5;
+    } else {
+        return false;
+    }
+
+    const std::size_t blockBytes = BlockBytesForFormat(fmt);
+    if (blockBytes == 0) return false;
+
+    const std::uint32_t flags = Le32(data + 8);
+    const std::uint32_t mipDecl = (flags & 0x20000u) ? Le32(data + 28) : 1u;
+    const std::size_t mipCount = std::min<std::size_t>(mipDecl ? mipDecl : 1u, 16u);
+
+    out = CompressedDdsHeader{fmt, blockBytes, w, h, mipCount, dataOffset};
+    return true;
+}
+
+bool ComputeCompressedMipBytes(std::uint32_t w, std::uint32_t h, std::size_t blockBytes,
+                               std::size_t& outBytes) {
+    if (w == 0 || h == 0 || blockBytes == 0) return false;
+    const std::size_t bw = (static_cast<std::size_t>(w) + 3u) / 4u;
+    const std::size_t bh = (static_cast<std::size_t>(h) + 3u) / 4u;
+    const std::size_t maxSz = static_cast<std::size_t>(-1);
+    if (bw > maxSz / bh) return false;
+    const std::size_t blocks = bw * bh;
+    if (blocks > maxSz / blockBytes) return false;
+    outBytes = blocks * blockBytes;
+    return true;
+}
+
+// Hardware-verified Khronos BPTC (BC7) 2-subset partition masks and subset-1 anchor indices.
+constexpr std::uint16_t kBc7Part2[64] = {
+    0xCCCCu, 0x8888u, 0xEEEEu, 0xECC8u, 0xC880u, 0xFEECu, 0xFEC8u, 0xEC80u, 0xC800u, 0xFFECu,
+    0xFE80u, 0xE800u, 0xFFE8u, 0xFF00u, 0xFFF0u, 0xF000u, 0xF710u, 0x008Eu, 0x7100u, 0x08CEu,
+    0x008Cu, 0x7310u, 0x3100u, 0x8CCEu, 0x088Cu, 0x3110u, 0x6666u, 0x366Cu, 0x17E8u, 0x0FF0u,
+    0x718Eu, 0x399Cu, 0xAAAAu, 0xF0F0u, 0x5A5Au, 0x33CCu, 0x3C3Cu, 0x55AAu, 0x9696u, 0xA55Au,
+    0x73CEu, 0x13C8u, 0x324Cu, 0x3BDCu, 0x6996u, 0xC33Cu, 0x9966u, 0x0660u, 0x0272u, 0x04E4u,
+    0x4E40u, 0x2720u, 0xC936u, 0x936Cu, 0x39C6u, 0x639Cu, 0x9336u, 0x9CC6u, 0x817Eu, 0xE718u,
+    0xCCF0u, 0x0FCCu, 0x7744u, 0xEE22u};
+constexpr std::uint8_t kBc7Anchor2[64] = {
+    15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 2,  8,  2,  2,  8,
+    8,  15, 2,  8,  2,  2,  8,  8,  2,  2,  15, 15, 6,  8,  2,  8,  15, 15, 2,  8,  2,  2,
+    2,  15, 15, 6,  6,  2,  6,  8,  15, 15, 2,  2,  15, 15, 15, 15, 15, 2,  2,  15};
+constexpr std::uint32_t kBc7Weights2[4] = {0, 21, 43, 64};
+constexpr std::uint32_t kBc7Weights3[8] = {0, 9, 18, 27, 37, 46, 55, 64};
+constexpr std::uint32_t kBc7Weights4[16] = {0,  4,  9,  13, 17, 21, 26, 30,
+                                            34, 38, 43, 47, 51, 55, 60, 64};
+
+std::uint32_t Bc7Interp(std::uint32_t e0, std::uint32_t e1, std::uint32_t w) {
+    return ((64u - w) * e0 + w * e1 + 32u) >> 6;
+}
+
+// Decodes exact 8-bit alpha for all 16 texels of one BC7 block (modes 0..7).
+// Returns false only if the block uses reserved invalid mode 0x00.
+bool DecodeBc7BlockAlpha(const std::uint8_t* blk, std::uint8_t (&alphas)[16]) {
+    const std::uint8_t mByte = blk[0];
+    if (mByte == 0u) return false;
+    if (mByte & 0x0Fu) {
+        std::memset(alphas, 255, 16);
+        return true;
+    }
+    if (mByte & 0x10u) {
+        // Mode 4: 1 subset, rot[5..6], idxMode[7], 5b RGB, 6b A; 2b idx @ 50, 3b idx @ 81.
+        const std::uint32_t rot = ReadBits128(blk, 5, 2);
+        const std::uint32_t idxMode = ReadBits128(blk, 7, 1);
+        std::uint32_t e0 = 0, e1 = 0;
+        if (rot == 0u) {
+            const std::uint32_t a0 = ReadBits128(blk, 38, 6);
+            const std::uint32_t a1 = ReadBits128(blk, 44, 6);
+            e0 = (a0 << 2) | (a0 >> 4);
+            e1 = (a1 << 2) | (a1 >> 4);
+        } else {
+            const int base = 8 + static_cast<int>(rot - 1u) * 10;
+            const std::uint32_t c0 = ReadBits128(blk, base, 5);
+            const std::uint32_t c1 = ReadBits128(blk, base + 5, 5);
+            e0 = (c0 << 3) | (c0 >> 2);
+            e1 = (c1 << 3) | (c1 >> 2);
+        }
+        // Alpha channel uses secondary (3-bit) indices when rot==0 && idxMode==0, or when
+        // rot!=0 && idxMode==1 (color channel swapped into alpha uses color's 3-bit indices).
+        const bool use3Bit = (rot == 0u) ? (idxMode == 0u) : (idxMode == 1u);
+        int bitPos = use3Bit ? 81 : 50;
+        const int idxBits = use3Bit ? 3 : 2;
+        for (int i = 0; i < 16; ++i) {
+            const int nb = (i == 0) ? (idxBits - 1) : idxBits;
+            const std::uint32_t idx = ReadBits128(blk, bitPos, nb);
+            bitPos += nb;
+            const std::uint32_t w = use3Bit ? kBc7Weights3[idx] : kBc7Weights2[idx];
+            alphas[i] = static_cast<std::uint8_t>(Bc7Interp(e0, e1, w));
+        }
+        return true;
+    }
+    if (mByte & 0x20u) {
+        // Mode 5: 1 subset, rot[6..7], 7b RGB, 8b A; color 2b idx @ 66, alpha 2b idx @ 97.
+        const std::uint32_t rot = ReadBits128(blk, 6, 2);
+        std::uint32_t e0 = 0, e1 = 0;
+        if (rot == 0u) {
+            e0 = ReadBits128(blk, 50, 8);
+            e1 = ReadBits128(blk, 58, 8);
+        } else {
+            const int base = 8 + static_cast<int>(rot - 1u) * 14;
+            const std::uint32_t c0 = ReadBits128(blk, base, 7);
+            const std::uint32_t c1 = ReadBits128(blk, base + 7, 7);
+            e0 = (c0 << 1) | (c0 >> 6);
+            e1 = (c1 << 1) | (c1 >> 6);
+        }
+        int bitPos = (rot == 0u) ? 97 : 66;
+        for (int i = 0; i < 16; ++i) {
+            const int nb = (i == 0) ? 1 : 2;
+            const std::uint32_t idx = ReadBits128(blk, bitPos, nb);
+            bitPos += nb;
+            alphas[i] = static_cast<std::uint8_t>(Bc7Interp(e0, e1, kBc7Weights2[idx]));
+        }
+        return true;
+    }
+    if (mByte & 0x40u) {
+        // Mode 6: 1 subset, 7b RGBA + 2 p-bits; 4b idx @ 65.
+        const std::uint32_t e0 = (ReadBits128(blk, 49, 7) << 1) | ReadBits128(blk, 63, 1);
+        const std::uint32_t e1 = (ReadBits128(blk, 56, 7) << 1) | ReadBits128(blk, 64, 1);
+        int bitPos = 65;
+        for (int i = 0; i < 16; ++i) {
+            const int nb = (i == 0) ? 3 : 4;
+            const std::uint32_t idx = ReadBits128(blk, bitPos, nb);
+            bitPos += nb;
+            alphas[i] = static_cast<std::uint8_t>(Bc7Interp(e0, e1, kBc7Weights4[idx]));
+        }
+        return true;
+    }
+    // Mode 7 (bit 7): 2 subsets, part[8..13], 5b RGBA + 4 p-bits; 2b idx @ 98.
+    const std::uint32_t part = ReadBits128(blk, 8, 6);
+    const std::uint16_t mask = kBc7Part2[part];
+    const int anchor1 = kBc7Anchor2[part];
+    std::uint32_t ep[4]{};
+    for (int s = 0; s < 4; ++s) {
+        const std::uint32_t a6 =
+            (ReadBits128(blk, 74 + s * 5, 5) << 1) | ReadBits128(blk, 94 + s, 1);
+        ep[s] = (a6 << 2) | (a6 >> 4);
+    }
+    int bitPos = 98;
+    for (int i = 0; i < 16; ++i) {
+        const int nb = (i == 0 || i == anchor1) ? 1 : 2;
+        const std::uint32_t idx = ReadBits128(blk, bitPos, nb);
+        bitPos += nb;
+        const int subset = (mask >> i) & 1;
+        alphas[i] =
+            static_cast<std::uint8_t>(Bc7Interp(ep[subset * 2], ep[subset * 2 + 1], kBc7Weights2[idx]));
+    }
+    return true;
+}
+
+// Inspects compressed mip-0 blocks for alpha without allocating a decoded RGBA image.
+// Returns false only if a BC7 block has invalid reserved mode 0x00.
+bool InspectCompressedAlpha(SidecarPixelFormat fmt, const std::uint8_t* data, std::uint32_t w,
+                            std::uint32_t h, bool& outHasAlpha, bool& outAllZeroAlpha) {
+    outHasAlpha = false;
+    outAllZeroAlpha = false;
+    if (fmt == SidecarPixelFormat::BC4 || fmt == SidecarPixelFormat::BC5) return true;
+
+    const std::size_t bw = (static_cast<std::size_t>(w) + 3u) / 4u;
+    const std::size_t bh = (static_cast<std::size_t>(h) + 3u) / 4u;
+    bool anyLtMax = false;
+    bool anyGt0 = false;
+
+    if (fmt == SidecarPixelFormat::DXT1) {
+        for (std::size_t by = 0; by < bh; ++by) {
+            for (std::size_t bx = 0; bx < bw; ++bx) {
+                const std::uint8_t* blk = data + (by * bw + bx) * 8u;
+                const bool punch = Le16(blk) <= Le16(blk + 2);
+                const std::uint32_t bits = Le32(blk + 4);
+                for (std::size_t y = 0; y < 4 && by * 4 + y < h; ++y) {
+                    for (std::size_t x = 0; x < 4 && bx * 4 + x < w; ++x) {
+                        const std::size_t idx = y * 4 + x;
+                        const bool transparent = punch && (((bits >> (2 * idx)) & 3u) == 3u);
+                        if (transparent) anyLtMax = true;
+                        else anyGt0 = true;
+                    }
+                }
+                if (anyLtMax && anyGt0) {
+                    outHasAlpha = true;
+                    outAllZeroAlpha = false;
+                    return true;
+                }
+            }
+        }
+    } else if (fmt == SidecarPixelFormat::DXT3) {
+        for (std::size_t by = 0; by < bh; ++by) {
+            for (std::size_t bx = 0; bx < bw; ++bx) {
+                const std::uint8_t* blk = data + (by * bw + bx) * 16u;
+                for (std::size_t y = 0; y < 4 && by * 4 + y < h; ++y) {
+                    for (std::size_t x = 0; x < 4 && bx * 4 + x < w; ++x) {
+                        const std::size_t idx = y * 4 + x;
+                        const unsigned nib = (blk[idx / 2] >> ((idx & 1u) * 4u)) & 15u;
+                        if (nib < 15u) anyLtMax = true;
+                        if (nib > 0u) anyGt0 = true;
+                    }
+                }
+                if (anyLtMax && anyGt0) {
+                    outHasAlpha = true;
+                    outAllZeroAlpha = false;
+                    return true;
+                }
+            }
+        }
+    } else if (fmt == SidecarPixelFormat::DXT5) {
+        for (std::size_t by = 0; by < bh; ++by) {
+            for (std::size_t bx = 0; bx < bw; ++bx) {
+                const std::uint8_t* blk = data + (by * bw + bx) * 16u;
+                std::uint8_t alphas[16]{};
+                DecodeBc4Channel(blk, alphas);
+                for (std::size_t y = 0; y < 4 && by * 4 + y < h; ++y) {
+                    for (std::size_t x = 0; x < 4 && bx * 4 + x < w; ++x) {
+                        const std::uint8_t a = alphas[y * 4 + x];
+                        if (a < 255u) anyLtMax = true;
+                        if (a > 0u) anyGt0 = true;
+                    }
+                }
+                if (anyLtMax && anyGt0) {
+                    outHasAlpha = true;
+                    outAllZeroAlpha = false;
+                    return true;
+                }
+            }
+        }
+    } else if (fmt == SidecarPixelFormat::BC7) {
+        for (std::size_t by = 0; by < bh; ++by) {
+            for (std::size_t bx = 0; bx < bw; ++bx) {
+                const std::uint8_t* blk = data + (by * bw + bx) * 16u;
+                std::uint8_t alphas[16]{};
+                if (!DecodeBc7BlockAlpha(blk, alphas)) return false;
+                for (std::size_t y = 0; y < 4 && by * 4 + y < h; ++y) {
+                    for (std::size_t x = 0; x < 4 && bx * 4 + x < w; ++x) {
+                        const std::uint8_t a = alphas[y * 4 + x];
+                        if (a < 255u) anyLtMax = true;
+                        if (a > 0u) anyGt0 = true;
+                    }
+                }
+            }
+        }
+    }
+
+    outHasAlpha = anyLtMax;
+    outAllZeroAlpha = anyLtMax && !anyGt0;
+    return true;
+}
+
+SidecarTextureData ImageToTextureData(Image image, bool forceOpaqueZeroAlpha, bool emissiveAlpha) {
+    SidecarTextureData out;
+    out.format = SidecarPixelFormat::BGRA8;
+    if (emissiveAlpha) {
+        // The self-illumination mask reads alpha: black texels leave lighting alone.
+        for (std::size_t i = 0; i + 3 < image.bgra.size(); i += 4) {
+            image.bgra[i + 3] =
+                std::max({image.bgra[i], image.bgra[i + 1], image.bgra[i + 2]});
+        }
+    }
+    bool anyAlphaLt255 = false;
+    bool anyAlphaGt0 = false;
+    for (std::size_t i = 3; i < image.bgra.size(); i += 4) {
+        const std::uint8_t a = image.bgra[i];
+        if (a < 255u) anyAlphaLt255 = true;
+        if (a > 0u) anyAlphaGt0 = true;
+        if (anyAlphaLt255 && anyAlphaGt0) break;
+    }
+    if (forceOpaqueZeroAlpha && anyAlphaLt255 && !anyAlphaGt0) {
+        // 32-bit opaque TGA/DDS exported with all-zero alpha: treat as opaque.
+        for (std::size_t i = 3; i < image.bgra.size(); i += 4) {
+            image.bgra[i] = 255u;
+        }
+        anyAlphaLt255 = false;
+    }
+    out.hasAlpha = anyAlphaLt255;
+    out.allZeroAlpha = anyAlphaLt255 && !anyAlphaGt0;
+
+    std::vector<Image> chain = BuildMipChain(std::move(image));
+    out.mips.reserve(chain.size());
+    for (Image& mip : chain) {
+        out.mips.push_back(SidecarMip{mip.width, mip.height, std::move(mip.bgra)});
+    }
+    return out;
 }
 
 // Extracts one masked channel scaled to 0..255.
@@ -237,6 +653,56 @@ bool DecodeTGA(const std::uint8_t* data, std::size_t size, Image& out) {
     return true;
 }
 
+bool ParseCompressedDDS(const std::uint8_t* data, std::size_t size, SidecarTextureData& out) {
+    CompressedDdsHeader hdr;
+    if (!ParseCompressedDdsHeader(data, size, hdr)) return false;
+
+    SidecarTextureData parsed;
+    parsed.format = hdr.format;
+    parsed.mips.reserve(hdr.mipCount);
+
+    std::size_t offset = hdr.dataOffset;
+    for (std::size_t m = 0; m < hdr.mipCount; ++m) {
+        const std::uint32_t mw = std::max<std::uint32_t>(1u, hdr.width >> m);
+        const std::uint32_t mh = std::max<std::uint32_t>(1u, hdr.height >> m);
+        std::size_t mipBytes = 0;
+        if (!ComputeCompressedMipBytes(mw, mh, hdr.blockBytes, mipBytes)) {
+            if (m == 0) return false;
+            break;
+        }
+        if (offset > size || mipBytes > size - offset) {
+            if (m == 0) return false;
+            break;
+        }
+        SidecarMip mip;
+        mip.width = static_cast<int>(mw);
+        mip.height = static_cast<int>(mh);
+        mip.bytes.assign(data + offset, data + offset + mipBytes);
+        parsed.mips.push_back(std::move(mip));
+        offset += mipBytes;
+        if (mw == 1u && mh == 1u) break;
+    }
+    if (parsed.mips.empty()) return false;
+
+    if constexpr (sizeof(void*) == 4) {
+        while (parsed.mips.size() > 1 &&
+               (parsed.mips[0].width > 2048 || parsed.mips[0].height > 2048)) {
+            parsed.mips.erase(parsed.mips.begin());
+        }
+    }
+
+    const SidecarMip& top = parsed.mips[0];
+    if (!InspectCompressedAlpha(parsed.format, top.bytes.data(),
+                                static_cast<std::uint32_t>(top.width),
+                                static_cast<std::uint32_t>(top.height), parsed.hasAlpha,
+                                parsed.allZeroAlpha)) {
+        return false;
+    }
+
+    out = std::move(parsed);
+    return true;
+}
+
 bool DecodeDDS(const std::uint8_t* data, std::size_t size, Image& out) {
     if (!data || size < 128 || std::memcmp(data, "DDS ", 4) != 0) return false;
     if (Le32(data + 4) != 124 || Le32(data + 76) != 32) return false;
@@ -244,37 +710,52 @@ bool DecodeDDS(const std::uint8_t* data, std::size_t size, Image& out) {
     const std::uint32_t w = Le32(data + 16);
     if (Le32(data + 112) & (0x200u | 0x200000u)) return false; // cubemap or volume
     const std::uint32_t pfFlags = Le32(data + 80);
-    const std::uint8_t* pixels = data + 128;
-    const std::size_t available = size - 128;
 
     if (pfFlags & 0x4u) { // DDPF_FOURCC
-        const std::uint8_t* cc = data + 84;
-        const bool dxt1 = std::memcmp(cc, "DXT1", 4) == 0;
-        const bool dxt3 = std::memcmp(cc, "DXT3", 4) == 0;
-        const bool dxt5 = std::memcmp(cc, "DXT5", 4) == 0;
-        if (!dxt1 && !dxt3 && !dxt5) return false;
-        if (!ValidDimensions(w, h)) return false;
-        const std::size_t blockBytes = dxt1 ? 8 : 16;
-        const std::size_t bw = (w + 3) / 4;
-        const std::size_t bh = (h + 3) / 4;
-        if (bw * bh * blockBytes > available || !Allocate(out, w, h)) return false;
+        CompressedDdsHeader hdr;
+        if (!ParseCompressedDdsHeader(data, size, hdr)) return false;
+        if (hdr.format == SidecarPixelFormat::BC7) return false; // BC7 uploads directly to GPU
+        std::size_t mipBytes = 0;
+        if (!ComputeCompressedMipBytes(hdr.width, hdr.height, hdr.blockBytes, mipBytes) ||
+            hdr.dataOffset > size || mipBytes > size - hdr.dataOffset) {
+            return false;
+        }
+        Image decoded;
+        if (!Allocate(decoded, hdr.width, hdr.height)) return false;
+        const std::uint8_t* pixels = data + hdr.dataOffset;
+        const std::size_t bw = (static_cast<std::size_t>(hdr.width) + 3u) / 4u;
+        const std::size_t bh = (static_cast<std::size_t>(hdr.height) + 3u) / 4u;
         for (std::size_t by = 0; by < bh; ++by) {
             for (std::size_t bx = 0; bx < bw; ++bx) {
-                const std::uint8_t* block = pixels + (by * bw + bx) * blockBytes;
+                const std::uint8_t* block = pixels + (by * bw + bx) * hdr.blockBytes;
                 std::uint8_t texels[16][4];
-                DecodeColorBlock(dxt1 ? block : block + 8, dxt1, texels);
-                if (dxt3) DecodeDxt3Alpha(block, texels);
-                if (dxt5) DecodeDxt5Alpha(block, texels);
-                for (std::size_t y = 0; y < 4 && by * 4 + y < h; ++y) {
-                    for (std::size_t x = 0; x < 4 && bx * 4 + x < w; ++x) {
-                        std::memcpy(out.bgra.data() + ((by * 4 + y) * w + bx * 4 + x) * 4,
-                                    texels[y * 4 + x], 4);
+                if (hdr.format == SidecarPixelFormat::BC4) {
+                    DecodeBc4Block(block, texels);
+                } else if (hdr.format == SidecarPixelFormat::BC5) {
+                    DecodeBc5Block(block, texels);
+                } else {
+                    const bool dxt1 = hdr.format == SidecarPixelFormat::DXT1;
+                    const bool dxt3 = hdr.format == SidecarPixelFormat::DXT3;
+                    const bool dxt5 = hdr.format == SidecarPixelFormat::DXT5;
+                    DecodeColorBlock(dxt1 ? block : block + 8, dxt1, texels);
+                    if (dxt3) DecodeDxt3Alpha(block, texels);
+                    if (dxt5) DecodeDxt5Alpha(block, texels);
+                }
+                for (std::size_t y = 0; y < 4 && by * 4 + y < hdr.height; ++y) {
+                    for (std::size_t x = 0; x < 4 && bx * 4 + x < hdr.width; ++x) {
+                        std::memcpy(
+                            decoded.bgra.data() + ((by * 4 + y) * hdr.width + bx * 4 + x) * 4,
+                            texels[y * 4 + x], 4);
                     }
                 }
             }
         }
+        out = std::move(decoded);
         return true;
     }
+
+    const std::uint8_t* pixels = data + 128;
+    const std::size_t available = size - 128;
 
     constexpr std::uint32_t kDdpfRgb = 0x40u;
     constexpr std::uint32_t kDdpfLuminance = 0x20000u;
@@ -1277,20 +1758,35 @@ const SidecarLookupResult* SidecarStore::Find(std::uint64_t engineCacheId) const
     return it == byCacheId_.end() ? nullptr : &it->second.result;
 }
 
-bool SidecarStore::HasMap(const std::string& pkg, const std::string& tex, char suffix) const {
-    const std::string base = Lower(tex) + "_" + Lower(std::string_view(&suffix, 1));
+bool SidecarStore::HasMap(const std::string& pkg, const std::string& tex,
+                          std::string_view suffix) const {
+    return MapRank(pkg, tex, suffix) > 0;
+}
+
+std::size_t SidecarStore::MapRank(const std::string& pkg, const std::string& tex,
+                                  std::string_view suffix) const {
+    const std::string base = Lower(tex) + "_" + Lower(suffix);
+    const std::size_t looseRank = archives_.size() + 1;
+    std::size_t best = 0;
     for (const std::string& prefix : {Lower(pkg) + "/", std::string()}) {
         for (const char* ext : {".dds", ".tga"}) {
             const std::string key = prefix + base + ext;
-            if (files_.count(key) || zipFiles_.count(key)) return true;
+            if (files_.count(key)) return looseRank;
+            if (const auto it = zipFiles_.find(key); it != zipFiles_.end()) {
+                for (const ZipMapEntry& entry : it->second) {
+                    best = std::max(best, entry.archiveIndex + 1);
+                }
+            }
         }
     }
-    return false;
+    return best;
 }
 
-bool SidecarStore::LoadMap(const std::string& pkg, const std::string& tex, char suffix,
-                           Image& out) const {
-    const std::string base = Lower(tex) + "_" + Lower(std::string_view(&suffix, 1));
+bool SidecarStore::LoadMap(const std::string& pkg, const std::string& tex, std::string_view suffix,
+                           Image& out, std::size_t* outLoadedRank) const {
+    if (outLoadedRank) *outLoadedRank = 0;
+    const std::string base = Lower(tex) + "_" + Lower(suffix);
+    const std::size_t looseRank = archives_.size() + 1;
     // Loose files always take priority over .zip / .upbr packs.
     for (const std::string& prefix : {Lower(pkg) + "/", std::string()}) {
         for (const char* ext : {".dds", ".tga"}) {
@@ -1301,6 +1797,7 @@ bool SidecarStore::LoadMap(const std::string& pkg, const std::string& tex, char 
                 (ext[1] == 'd' ? DecodeDDS(bytes.data(), bytes.size(), out)
                                : DecodeTGA(bytes.data(), bytes.size(), out))) {
                 if constexpr (sizeof(void*) == 4) DownsampleToMaxDimension(out, 2048);
+                if (outLoadedRank) *outLoadedRank = looseRank;
                 return true;
             }
             if (log_) {
@@ -1348,6 +1845,148 @@ bool SidecarStore::LoadMap(const std::string& pkg, const std::string& tex, char 
             (cand.isDds ? DecodeDDS(bytes.data(), bytes.size(), out)
                         : DecodeTGA(bytes.data(), bytes.size(), out))) {
             if constexpr (sizeof(void*) == 4) DownsampleToMaxDimension(out, 2048);
+            if (outLoadedRank) *outLoadedRank = match.archiveIndex + 1;
+            return true;
+        }
+        if (log_) {
+            char msg[512];
+            std::snprintf(msg, sizeof(msg), "UrGLDrv: cannot load pack sidecar %.400s",
+                          match.entry.name.c_str());
+            log_(msg);
+        }
+    }
+    return false;
+}
+
+bool SidecarStore::LoadGpuTexture(const std::string& pkg, const std::string& tex,
+                                  std::string_view suffix, std::uint8_t allowedCompressedMask,
+                                  bool forceOpaqueZeroAlpha, bool emissiveMode,
+                                  SidecarTextureData& out, std::size_t* outLoadedRank) const {
+    if (outLoadedRank) *outLoadedRank = 0;
+    const std::string base = Lower(tex) + "_" + Lower(suffix);
+    const std::size_t looseRank = archives_.size() + 1;
+    const auto tryDecode = [&](const std::vector<std::uint8_t>& bytes, bool isDds,
+                               const char* label) -> bool {
+        if (isDds) {
+            SidecarTextureData comp;
+            if (ParseCompressedDDS(bytes.data(), bytes.size(), comp)) {
+                const bool allowed = (allowedCompressedMask & FormatBit(comp.format)) != 0;
+                const bool isS3tc = IsS3tcFormat(comp.format);
+                if (!allowed) {
+                    if (log_) {
+                        char msg[512];
+                        std::snprintf(msg, sizeof(msg),
+                                      "UrGLDrv: compressed format not supported for %.400s", label);
+                        log_(msg);
+                    }
+                    return false;
+                }
+                if (emissiveMode && (isS3tc || !comp.hasAlpha || comp.allZeroAlpha)) {
+                    if (!isS3tc) {
+                        if (log_) {
+                            char msg[512];
+                            std::snprintf(
+                                msg, sizeof(msg),
+                                "UrGLDrv: BC7 _E sidecar requires non-empty alpha mask; skipping "
+                                "%.340s",
+                                label);
+                            log_(msg);
+                        }
+                        return false;
+                    }
+                    // DXT _E always uses CPU DecodeDDS so alpha = max(R, G, B) stays backwards
+                    // compatible with existing packs.
+                } else if (isS3tc && comp.mips.size() == 1 &&
+                           (comp.mips[0].width > 1 || comp.mips[0].height > 1)) {
+                    // Single-mip DXT falls through to CPU DecodeDDS + BuildMipChain to avoid
+                    // shimmering at distance; multi-mip DXT uploads directly compressed.
+                } else if (forceOpaqueZeroAlpha && comp.allZeroAlpha &&
+                           (comp.format == SidecarPixelFormat::DXT3 ||
+                            comp.format == SidecarPixelFormat::DXT5)) {
+                    // All-zero alpha DXT3/DXT5 diffuse falls through to CPU DecodeDDS -> alpha=255.
+                } else if (!isS3tc || s3tcUploadEnabled_) {
+                    if (forceOpaqueZeroAlpha && comp.allZeroAlpha &&
+                        comp.format == SidecarPixelFormat::BC7) {
+                        comp.hasAlpha = false;
+                    }
+                    out = std::move(comp);
+                    return true;
+                }
+                // Fall through to CPU DecodeDDS for S3TC fallback / single-mip DXT / DXT _E /
+                // zero-alpha DXT3/5.
+                Image decoded;
+                if (!DecodeDDS(bytes.data(), bytes.size(), decoded)) return false;
+                if constexpr (sizeof(void*) == 4) DownsampleToMaxDimension(decoded, 2048);
+                out = ImageToTextureData(std::move(decoded), forceOpaqueZeroAlpha, emissiveMode);
+                return true;
+            }
+            Image decoded;
+            if (!DecodeDDS(bytes.data(), bytes.size(), decoded)) return false;
+            if constexpr (sizeof(void*) == 4) DownsampleToMaxDimension(decoded, 2048);
+            out = ImageToTextureData(std::move(decoded), forceOpaqueZeroAlpha, emissiveMode);
+            return true;
+        }
+        Image decoded;
+        if (!DecodeTGA(bytes.data(), bytes.size(), decoded)) return false;
+        if constexpr (sizeof(void*) == 4) DownsampleToMaxDimension(decoded, 2048);
+        out = ImageToTextureData(std::move(decoded), forceOpaqueZeroAlpha, emissiveMode);
+        return true;
+    };
+
+    // Loose files always take priority over .zip / .upbr packs.
+    for (const std::string& prefix : {Lower(pkg) + "/", std::string()}) {
+        for (const char* ext : {".dds", ".tga"}) {
+            const auto it = files_.find(prefix + base + ext);
+            if (it == files_.end()) continue;
+            std::string name;
+            if (!safeStr(it->second.filename(), name)) name = "(unknown)";
+            std::vector<std::uint8_t> bytes;
+            if (ReadFile(it->second, kMaxMapBytes, bytes) &&
+                tryDecode(bytes, ext[1] == 'd', name.c_str())) {
+                if (outLoadedRank) *outLoadedRank = looseRank;
+                return true;
+            }
+            if (log_) {
+                char msg[512];
+                std::snprintf(msg, sizeof(msg), "UrGLDrv: cannot load sidecar %.400s",
+                              name.c_str());
+                log_(msg);
+            }
+        }
+    }
+
+    struct PackCandidate {
+        const ZipMapEntry* match = nullptr;
+        bool isDds = false;
+        int specificity = 0;
+    };
+    std::vector<PackCandidate> candidates;
+    int specificity = 0;
+    for (const std::string& prefix : {Lower(pkg) + "/", std::string()}) {
+        for (const char* ext : {".dds", ".tga"}) {
+            const auto it = zipFiles_.find(prefix + base + ext);
+            if (it != zipFiles_.end()) {
+                for (const ZipMapEntry& entry : it->second) {
+                    candidates.push_back({&entry, ext[1] == 'd', specificity});
+                }
+            }
+            ++specificity;
+        }
+    }
+    std::sort(candidates.begin(), candidates.end(),
+              [](const PackCandidate& a, const PackCandidate& b) {
+                  if (a.match->archiveIndex != b.match->archiveIndex) {
+                      return a.match->archiveIndex > b.match->archiveIndex;
+                  }
+                  return a.specificity < b.specificity;
+              });
+    for (const PackCandidate& cand : candidates) {
+        const ZipMapEntry& match = *cand.match;
+        std::vector<std::uint8_t> bytes;
+        const fs::path& archivePath = archives_[match.archiveIndex];
+        if (ReadZipEntryFromFile(archivePath, match.entry, kMaxMapBytes, bytes) &&
+            tryDecode(bytes, cand.isDds, match.entry.name.c_str())) {
+            if (outLoadedRank) *outLoadedRank = match.archiveIndex + 1;
             return true;
         }
         if (log_) {
@@ -1361,8 +2000,13 @@ bool SidecarStore::LoadMap(const std::string& pkg, const std::string& tex, char 
 }
 
 std::uint64_t SidecarStore::Upload(Image image, const UploadFn& upload) {
+    return UploadTexture(ImageToTextureData(std::move(image), false, false), upload);
+}
+
+std::uint64_t SidecarStore::UploadTexture(const SidecarTextureData& tex, const UploadFn& upload) {
+    if (tex.mips.empty()) return 0;
     const std::uint64_t id = nextId_++;
-    return upload(id, BuildMipChain(std::move(image))) ? id : 0;
+    return upload(id, tex) ? id : 0;
 }
 
 const SidecarLookupResult& SidecarStore::Resolve(std::uint64_t engineCacheId,
@@ -1374,33 +2018,36 @@ const SidecarLookupResult& SidecarStore::Resolve(std::uint64_t engineCacheId,
     try {
         if (!loaded_) Load();
 
+        constexpr std::uint8_t kDiffuseFormats =
+            FormatBit(SidecarPixelFormat::DXT1) | FormatBit(SidecarPixelFormat::DXT3) |
+            FormatBit(SidecarPixelFormat::DXT5) | FormatBit(SidecarPixelFormat::BC4) |
+            FormatBit(SidecarPixelFormat::BC7);
+        constexpr std::uint8_t kNormalFormats =
+            FormatBit(SidecarPixelFormat::DXT1) | FormatBit(SidecarPixelFormat::DXT3) |
+            FormatBit(SidecarPixelFormat::DXT5) | FormatBit(SidecarPixelFormat::BC5) |
+            FormatBit(SidecarPixelFormat::BC7);
+        constexpr std::uint8_t kOrmFormats =
+            FormatBit(SidecarPixelFormat::DXT1) | FormatBit(SidecarPixelFormat::DXT3) |
+            FormatBit(SidecarPixelFormat::DXT5) | FormatBit(SidecarPixelFormat::BC7);
+        constexpr std::uint8_t kEmissiveFormats =
+            FormatBit(SidecarPixelFormat::DXT1) | FormatBit(SidecarPixelFormat::DXT3) |
+            FormatBit(SidecarPixelFormat::DXT5) | FormatBit(SidecarPixelFormat::BC7);
+
         const std::string key = Lower(pkg + "." + tex);
         auto named = byName_.find(key);
         if (named == byName_.end()) {
             SidecarLookupResult result;
             if (!tex.empty()) {
                 if (diffuseEnabled_) {
-                    Image diffuse;
-                    if (LoadMap(pkg, tex, 'd', diffuse)) {
-                        bool anyAlphaLt255 = false;
-                        bool anyAlphaGt0 = false;
-                        for (std::size_t i = 3; i < diffuse.bgra.size(); i += 4) {
-                            const std::uint8_t a = diffuse.bgra[i];
-                            if (a < 255) anyAlphaLt255 = true;
-                            if (a > 0) anyAlphaGt0 = true;
-                            if (anyAlphaLt255 && anyAlphaGt0) break;
-                        }
-                        if (anyAlphaLt255 && !anyAlphaGt0) {
-                            // 32-bit opaque TGA/DDS exported with all-zero alpha: treat as opaque.
-                            for (std::size_t i = 3; i < diffuse.bgra.size(); i += 4) {
-                                diffuse.bgra[i] = 255;
-                            }
-                            anyAlphaLt255 = false;
-                        }
-                        result.diffuseWidth = diffuse.width;
-                        result.diffuseHeight = diffuse.height;
-                        result.diffuseHasAlpha = anyAlphaLt255;
-                        result.diffuseId = Upload(std::move(diffuse), upload);
+                    SidecarTextureData diffuse;
+                    if (LoadGpuTexture(pkg, tex, "d", kDiffuseFormats,
+                                       /*forceOpaqueZeroAlpha=*/true, /*emissiveMode=*/false,
+                                       diffuse) &&
+                        !diffuse.mips.empty()) {
+                        result.diffuseWidth = diffuse.mips[0].width;
+                        result.diffuseHeight = diffuse.mips[0].height;
+                        result.diffuseHasAlpha = diffuse.hasAlpha;
+                        result.diffuseId = UploadTexture(diffuse, upload);
                     }
                 }
 
@@ -1411,44 +2058,170 @@ const SidecarLookupResult& SidecarStore::Resolve(std::uint64_t engineCacheId,
                     }
                     result.ini = merged;
 
-                    Image normal;
-                    if (LoadMap(pkg, tex, 'n', normal)) {
-                        result.normalId = Upload(std::move(normal), upload);
+                    SidecarTextureData normal;
+                    if (LoadGpuTexture(pkg, tex, "n", kNormalFormats,
+                                       /*forceOpaqueZeroAlpha=*/false, /*emissiveMode=*/false,
+                                       normal)) {
+                        result.normalId = UploadTexture(normal, upload);
                     }
 
-                    Image ao, rough, metal, height, orm;
-                    const bool hasAo = LoadMap(pkg, tex, 'a', ao);
-                    bool hasRough = LoadMap(pkg, tex, 'r', rough);
-                    // Specular / gloss maps stand in only when there is no _R file at all.
-                    if (!HasMap(pkg, tex, 'r') && LoadMap(pkg, tex, 's', rough)) {
-                        for (std::size_t i = 0; i + 3 < rough.bgra.size(); i += 4) {
-                            const int b = rough.bgra[i + 0];
-                            const int g = rough.bgra[i + 1];
-                            const int r = rough.bgra[i + 2];
-                            const int lum = (r * 77 + g * 150 + b * 29 + 128) >> 8;
-                            rough.bgra[i + 2] = static_cast<std::uint8_t>(255 - lum);
+                    const std::size_t ormhRank = MapRank(pkg, tex, "ormh");
+                    const std::size_t ormRank = MapRank(pkg, tex, "orm");
+                    const std::size_t packedRank = std::max(ormhRank, ormRank);
+                    const std::size_t hRank = heightEnabled_ ? MapRank(pkg, tex, "h") : 0;
+                    // Do not let a loose _H alone suppress a packed _ORM; _H merges below when
+                    // possible, while _A/_R/_S/_M overrides at a higher rank win cleanly.
+                    const std::size_t splitRank = std::max({MapRank(pkg, tex, "a"),
+                                                            MapRank(pkg, tex, "r"),
+                                                            MapRank(pkg, tex, "s"),
+                                                            MapRank(pkg, tex, "m")});
+
+                    const auto tryLoadPackedOrm = [&](std::size_t minRank) -> bool {
+                        SidecarTextureData ormTex;
+                        bool loadedOrmH = false;
+                        std::size_t loadedRank = 0;
+                        // Load the highest actually-decodable rank across _ORMH and _ORM,
+                        // preferring _ORMH on ties so corrupt top-rank _ORMH cannot jump ahead
+                        // of a higher-ranked valid _ORM.
+                        SidecarTextureData ormhCand;
+                        std::size_t ormhLoadedRank = 0;
+                        const bool hasOrmH =
+                            ormhRank >= minRank && ormhRank > 0 &&
+                            LoadGpuTexture(pkg, tex, "ormh", kOrmFormats, false, false, ormhCand,
+                                           &ormhLoadedRank) &&
+                            ormhLoadedRank >= minRank;
+
+                        SidecarTextureData ormCand;
+                        std::size_t ormLoadedRank = 0;
+                        const bool needOrm =
+                            ormRank >= minRank && ormRank > 0 && (!hasOrmH || ormRank > ormhLoadedRank);
+                        const bool hasOrm =
+                            needOrm &&
+                            LoadGpuTexture(pkg, tex, "orm", kOrmFormats, false, false, ormCand,
+                                           &ormLoadedRank) &&
+                            ormLoadedRank >= minRank;
+
+                        if (hasOrmH && (!hasOrm || ormhLoadedRank >= ormLoadedRank)) {
+                            ormTex = std::move(ormhCand);
+                            loadedOrmH = true;
+                            loadedRank = ormhLoadedRank;
+                        } else if (hasOrm) {
+                            ormTex = std::move(ormCand);
+                            loadedOrmH = false;
+                            loadedRank = ormLoadedRank;
+                        } else {
+                            return false;
                         }
-                        hasRough = true;
-                    }
-                    const bool hasMetal = LoadMap(pkg, tex, 'm', metal);
-                    const bool hasHeight = heightEnabled_ && LoadMap(pkg, tex, 'h', height);
-                    const std::uint8_t channels =
-                        PackORM(hasAo ? &ao : nullptr, hasRough ? &rough : nullptr,
-                                hasMetal ? &metal : nullptr, orm,
-                                hasHeight ? &height : nullptr);
-                    if (channels) {
-                        result.ormId = Upload(std::move(orm), upload);
+
+                        const bool alphaIsHeight = ormTex.hasAlpha && !ormTex.allZeroAlpha;
+                        bool ormHasHeight = heightEnabled_ && (loadedOrmH || alphaIsHeight);
+                        // If opaque/empty-alpha _ORM coexists with _H at the same or higher actual
+                        // loaded rank, merge height only when _ORM is CPU-decodable at loadedRank
+                        // (never downgrade a BC7 _ORM or pull in an older fallback _H).
+                        if (heightEnabled_ && !loadedOrmH && !alphaIsHeight &&
+                            hRank >= loadedRank && ormTex.format != SidecarPixelFormat::BC7) {
+                            Image ormImg;
+                            Image hImg;
+                            std::size_t cpuOrmRank = 0;
+                            std::size_t cpuHRank = 0;
+                            if (LoadMap(pkg, tex, "orm", ormImg, &cpuOrmRank) &&
+                                cpuOrmRank == loadedRank &&
+                                LoadMap(pkg, tex, "h", hImg, &cpuHRank) &&
+                                cpuHRank >= loadedRank) {
+                                const int tw = std::max(ormImg.width, hImg.width);
+                                const int th = std::max(ormImg.height, hImg.height);
+                                Image combined;
+                                if (Allocate(combined, static_cast<std::uint32_t>(tw),
+                                             static_cast<std::uint32_t>(th))) {
+                                    for (int y = 0; y < th; ++y) {
+                                        const int oy = static_cast<int>(
+                                            static_cast<std::int64_t>(y) * ormImg.height / th);
+                                        const int hy = static_cast<int>(
+                                            static_cast<std::int64_t>(y) * hImg.height / th);
+                                        for (int x = 0; x < tw; ++x) {
+                                            const int ox = static_cast<int>(
+                                                static_cast<std::int64_t>(x) * ormImg.width / tw);
+                                            const int hx = static_cast<int>(
+                                                static_cast<std::int64_t>(x) * hImg.width / tw);
+                                            const std::uint8_t* os =
+                                                ormImg.bgra.data() +
+                                                (static_cast<std::size_t>(oy) * ormImg.width + ox) *
+                                                    4u;
+                                            const std::uint8_t* hs =
+                                                hImg.bgra.data() +
+                                                (static_cast<std::size_t>(hy) * hImg.width + hx) *
+                                                    4u;
+                                            std::uint8_t* dst =
+                                                combined.bgra.data() +
+                                                (static_cast<std::size_t>(y) * tw + x) * 4u;
+                                            dst[0] = os[0];
+                                            dst[1] = os[1];
+                                            dst[2] = os[2];
+                                            dst[3] = hs[2]; // red channel of _H
+                                        }
+                                    }
+                                    ormTex = ImageToTextureData(std::move(combined), false, false);
+                                    ormHasHeight = true;
+                                }
+                            }
+                        }
+                        const std::uint8_t channels =
+                            kOrmHasAo | kOrmHasRoughness | kOrmHasMetallic |
+                            (ormHasHeight ? kOrmHasHeight : static_cast<std::uint8_t>(0));
+                        result.ormId = UploadTexture(ormTex, upload);
                         if (result.ormId) result.ormChannels = channels;
+                        return result.ormId != 0;
+                    };
+
+                    bool packedLoaded = false;
+                    if (packedRank > 0 && packedRank >= splitRank) {
+                        packedLoaded = tryLoadPackedOrm(splitRank);
                     }
 
-                    Image emissive;
-                    if (LoadMap(pkg, tex, 'e', emissive)) {
-                        // The self-illumination mask reads alpha: black texels leave lighting alone.
-                        for (std::size_t i = 0; i + 3 < emissive.bgra.size(); i += 4) {
-                            emissive.bgra[i + 3] = std::max(
-                                {emissive.bgra[i], emissive.bgra[i + 1], emissive.bgra[i + 2]});
+                    if (!packedLoaded) {
+                        Image ao, rough, metal, height, orm;
+                        std::size_t aoLoadedRank = 0, roughLoadedRank = 0, metalLoadedRank = 0;
+                        const bool hasAo = LoadMap(pkg, tex, "a", ao, &aoLoadedRank);
+                        bool hasRough = LoadMap(pkg, tex, "r", rough, &roughLoadedRank);
+                        // Specular / gloss maps stand in only when there is no _R file at all.
+                        if (!HasMap(pkg, tex, "r") &&
+                            LoadMap(pkg, tex, "s", rough, &roughLoadedRank)) {
+                            for (std::size_t i = 0; i + 3 < rough.bgra.size(); i += 4) {
+                                const int b = rough.bgra[i + 0];
+                                const int g = rough.bgra[i + 1];
+                                const int r = rough.bgra[i + 2];
+                                const int lum = (r * 77 + g * 150 + b * 29 + 128) >> 8;
+                                rough.bgra[i + 2] = static_cast<std::uint8_t>(255 - lum);
+                            }
+                            hasRough = true;
                         }
-                        result.emissiveId = Upload(std::move(emissive), upload);
+                        const bool hasMetal = LoadMap(pkg, tex, "m", metal, &metalLoadedRank);
+                        const std::size_t actualSplitRank =
+                            std::max({aoLoadedRank, roughLoadedRank, metalLoadedRank});
+                        // If higher-priority split files failed to decode and a valid packed
+                        // _ORM/_ORMH sits above every actually-decoded split map, prefer packed.
+                        if (packedRank > actualSplitRank &&
+                            tryLoadPackedOrm(actualSplitRank + 1)) {
+                            packedLoaded = true;
+                        }
+                        if (!packedLoaded) {
+                            const bool hasHeight = heightEnabled_ && LoadMap(pkg, tex, "h", height);
+                            const std::uint8_t channels =
+                                PackORM(hasAo ? &ao : nullptr, hasRough ? &rough : nullptr,
+                                        hasMetal ? &metal : nullptr, orm,
+                                        hasHeight ? &height : nullptr);
+                            if (channels) {
+                                result.ormId = Upload(std::move(orm), upload);
+                                if (result.ormId) result.ormChannels = channels;
+                            }
+                        }
+                    }
+
+                    SidecarTextureData emissive;
+                    if (LoadGpuTexture(pkg, tex, "e", kEmissiveFormats,
+                                       /*forceOpaqueZeroAlpha=*/false, /*emissiveMode=*/true,
+                                       emissive)) {
+                        result.emissiveId = UploadTexture(emissive, upload);
                     }
                 }
             }

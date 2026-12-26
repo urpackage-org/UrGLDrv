@@ -60,8 +60,9 @@ GLuint gNextGlId = 1;
 
 void Noop() {}
 const GLubyte* FakeGetString(GLenum) { return reinterpret_cast<const GLubyte*>("fake"); }
+const GLubyte* FakeGetStringi(GLenum, GLuint) { return nullptr; }
 void FakeGetIntegerv(GLenum name, GLint* out) {
-    *out = (name == GL_MAJOR_VERSION) ? 4 : (name == GL_MAX_SAMPLES) ? 8 : 6;
+    *out = (name == GL_MAJOR_VERSION) ? 4 : (name == GL_MAX_SAMPLES) ? 8 : (name == GL_NUM_EXTENSIONS) ? 0 : 6;
 }
 void FakeGetFloatv(GLenum, GLfloat* out) { *out = 0.0f; }
 GLenum FakeCheckFramebufferStatus(GLenum) { return GL_FRAMEBUFFER_COMPLETE; }
@@ -81,6 +82,7 @@ GLint FakeGetUniformLocation(GLuint, const GLchar*) { return 1; }
 void* FakeProc(const char* name) {
     const auto is = [name](const char* n) { return std::strcmp(name, n) == 0; };
     if (is("glGetString")) return reinterpret_cast<void*>(&FakeGetString);
+    if (is("glGetStringi")) return reinterpret_cast<void*>(&FakeGetStringi);
     if (is("glGetIntegerv")) return reinterpret_cast<void*>(&FakeGetIntegerv);
     if (is("glGetFloatv")) return reinterpret_cast<void*>(&FakeGetFloatv);
     if (is("glCheckFramebufferStatus")) return reinterpret_cast<void*>(&FakeCheckFramebufferStatus);

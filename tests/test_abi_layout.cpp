@@ -119,8 +119,9 @@ FakeGLState gFake;
 
 void Noop() {}
 const GLubyte* FakeGetString(GLenum) { return reinterpret_cast<const GLubyte*>("fake"); }
+const GLubyte* FakeGetStringi(GLenum, GLuint) { return nullptr; }
 void FakeGetIntegerv(GLenum name, GLint* out) {
-    *out = name == GL_MAJOR_VERSION ? 4 : name == GL_MAX_SAMPLES ? 8 : 6;
+    *out = name == GL_MAJOR_VERSION ? 4 : name == GL_MAX_SAMPLES ? 8 : name == GL_NUM_EXTENSIONS ? 0 : 6;
 }
 void FakeGetFloatv(GLenum, GLfloat* out) { *out = 0.0f; }
 GLenum FakeCheckFramebufferStatus(GLenum) {
@@ -363,6 +364,7 @@ void* FakeProc(const char* name) {
     if (is("glBlitFramebuffer")) return reinterpret_cast<void*>(&FakeBlitFramebuffer);
     if (is("glDeleteVertexArrays")) return reinterpret_cast<void*>(&FakeDeleteVertexArrays);
     if (is("glGetString")) return reinterpret_cast<void*>(&FakeGetString);
+    if (is("glGetStringi")) return reinterpret_cast<void*>(&FakeGetStringi);
     if (is("glGetIntegerv")) return reinterpret_cast<void*>(&FakeGetIntegerv);
     if (is("glGetFloatv")) return reinterpret_cast<void*>(&FakeGetFloatv);
     if (is("glCheckFramebufferStatus"))

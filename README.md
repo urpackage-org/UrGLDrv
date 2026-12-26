@@ -1,6 +1,6 @@
 # UrGLDrv
 
-[![Release v0.3.0](https://img.shields.io/badge/release-v0.3.0-FFB61C?style=flat-square&labelColor=111111)](https://github.com/urpackage-org/UrGLDrv/releases)
+[![Release v0.3.1](https://img.shields.io/badge/release-v0.3.1-FFB61C?style=flat-square&labelColor=111111)](https://github.com/urpackage-org/UrGLDrv/releases)
 [![Bug Audit CI](https://github.com/urpackage-org/UrGLDrv/actions/workflows/bug-audit-ci.yml/badge.svg)](https://github.com/urpackage-org/UrGLDrv/actions/workflows/bug-audit-ci.yml)
 ![OpenGL 4.3+ Core](https://img.shields.io/badge/OpenGL-4.3%2B%20Core-26D9B8?style=flat-square&labelColor=111111)
 ![Games: UT2004 & UT99](https://img.shields.io/badge/games-UT2004%20%26%20UT99-3A7BD5?style=flat-square&labelColor=111111)
@@ -10,7 +10,7 @@ An open-source OpenGL 4.3+ Core render device (`UrGLDrv.UrGLRenderDevice`) for U
 
 UrGLDrv drops in next to stock `OpenGLDrv` with zero external libraries and zero vendor-specific GL extensions. It keeps stock visual parity across maps and mods while adding optional modern rendering: split stock and PBR shaders, drop-in `.zip` and `.upbr` PBR texture packs, Parallax Occlusion Mapping, `GL_RGBA16F` HDR with ACES/AgX tone mapping and clean HUD separation, soft particles, GTAO contact shadows, screen-space reflections, FXAA, and AMD FidelityFX CAS sharpening. Original `.utx` and `.u` packages stay untouched, so online checksums remain valid.
 
-> **Status (v0.3.0):**
+> **Status (v0.3.1):**
 > - UT2004: live-verified with 0 GL errors across all 3 targets: Linux x86_64 (OldUnreal v3374), Windows x86_64 (OldUnreal v3374), and Windows x86 (Retail / Steam v3369).
 > - UT99: live-verified with 0 GL errors across all 4 targets: OldUnreal v469f (Linux x86_64, Windows x86_64, Windows x86) and Classic Retail v436 (Windows x86), including UWindow menus, WarpZone portals, mirrors, F9 screenshots, and `TexturesPBR/` baked-light PBR.
 > - GPU support: requires OpenGL 4.3+ Core (AMD GCN+, NVIDIA GTX 400+, Intel Haswell HD 4200+ / Iris Xe / Arc). Uses standard OpenGL with zero vendor extensions and Khronos `glslangValidator`-verified GLSL 430 Core shaders (19 stages, 17 linked programs). Live-tested on AMD GPUs (Linux and Windows) and Mesa `llvmpipe`; NVIDIA and Intel feedback is welcome.
@@ -59,10 +59,10 @@ All shots below were captured live on Linux x86_64 (`AMD Radeon RX 9070 XT`, `UR
 - Distance-faded `Detail` textures (`UTexture::Detail` and `UShader::Detail`), distance fog, lightmaps, dynamic lights, stencil shadows and portals, WarpZone clip planes, and FBO-backed `ReadPixels` screenshots.
 - OpenGL 4.3+ Core pipeline with 3 `std140` uniform buffers, dirty-flagged state shadowing, double-buffered dynamic ring buffers, and configurable anisotropic filtering (8x default with `-0.5` LOD bias).
 
-### Modern rendering and sidecar PBR (v0.3.0)
+### Modern rendering and sidecar PBR (v0.3.0+)
 
 - Split stock vs PBR shaders: stock geometry runs on a lean stock program, and neutral settings (`0.5 / 0.5 / 1.0` with post-processing off) bypass offscreen FBOs entirely.
-- Drop-in `.zip` and `.upbr` PBR texture packs: self-contained archive loader (built-in RFC 1951 Inflate + IEEE CRC-32, zero external dependencies) scans `TexturesPBR/` for `.zip`/`.upbr` packs with per-archive `UrGLDrv_Materials.ini`. Packs load alphabetically so later packs override earlier ones, while loose files and loose `UrGLDrv_Materials.ini` always override packs.
+- Drop-in `.zip` and `.upbr` PBR texture packs with GPU compression: self-contained archive loader (built-in RFC 1951 Inflate + IEEE CRC-32, zero external dependencies) scans `TexturesPBR/` for `.zip`/`.upbr` packs with per-archive `UrGLDrv_Materials.ini`, single-file `_ORM`/`_ORMH` maps, and direct GPU compressed DDS upload (`BC4`/`BC5`/`BC7` and multi-mip `DXT1`/`DXT3`/`DXT5` with full mip chains and BC5 normal Z-reconstruction). Packs load alphabetically so later packs override earlier ones, while loose files and loose `UrGLDrv_Materials.ini` always override packs.
 - Surface and lighting upgrades: screen-space cotangent normal mapping, Cook-Torrance GGX specular, steep Parallax Occlusion Mapping (`POM`, `POMScale`), Kaplanyan-Hill geometric specular antialiasing (`SpecularAA`), soft skin wrap lighting on `BareSkinMatte=1` materials (`SkinScatter`), hemisphere ambient IBL fallback (`AmbientIBL`), 4-tap cubic B-spline lightmap filtering on single-chart lightmaps (`BicubicLightmaps`), normal-perturbed cubemap reflections, and alpha hair cutout.
 - True `GL_RGBA16F` HDR and clean HUD separation: unclamped 3D scene rendering, linear-space half-res Gaussian bloom (`Bloom`), selectable ACES (`ToneMap=1`) and AgX (`ToneMap=2`) filmic tone mapping with `Exposure`, and a separate LDR UI/HUD phase so menus, crosshairs, and HUD text never get bloomed, tone-mapped, or blurred.
 - Depth effects, reflections, and post-process AA: configurable MSAA (`0`/`2`/`4`/`8`), depth-faded `SoftParticles` (`SoftParticleDepth`), half-res depth-based `GTAO` contact shadows (`GTAOStrength`, `GTAORadius`), half-res Screen-Space Reflections on low-roughness PBR surfaces (`SSR`, `SSRStrength`), HUD-protected `FXAA`, AMD FidelityFX CAS sharpening (`Sharpen`), and live Brightness/Contrast/Gamma grading.
@@ -167,7 +167,7 @@ Settings live under `[UrGLDrv.UrGLRenderDevice]` in `UrGLDrv.ini` (or `UT2004.in
 4. `~/.ut2004/System/UrGLDrv.ini` (Linux only)
 5. `URGL_*` environment variables
 
-### Recommended v0.3.0 Modern Visuals preset
+### Recommended Modern Visuals preset
 
 Copy this into `System/UrGLDrv.ini` for a balanced modern look with HDR tone mapping, clean HUD separation, soft particles, contact shadows, and subtle sharpening:
 
@@ -250,14 +250,18 @@ Packs load in alphabetical order so later packs override earlier ones. Each pack
 
 | Suffix | Channel / Purpose | Supported Formats |
 | :--- | :--- | :--- |
-| `_D` | High-resolution diffuse replacement (skips procedural/render-target textures; preserves stock alpha/mask) | `.dds`, `.tga` |
-| `_N` | Tangent-space normal map | `.dds`, `.tga` |
-| `_A` | Ambient occlusion (packed into ORM red) | `.dds`, `.tga` |
-| `_R` | Roughness (packed into ORM green) | `.dds`, `.tga` |
-| `_M` | Metallic (packed into ORM blue) | `.dds`, `.tga` |
-| `_S` | Specular / gloss, inverted into roughness only when no `_R` map exists | `.dds`, `.tga` |
-| `_H` | Height map for Parallax Occlusion Mapping (packed into ORM alpha) | `.dds`, `.tga` |
-| `_E` | Emissive map (self-illumination mask derived from RGB peak) | `.dds`, `.tga` |
+| `_D` | High-resolution diffuse replacement (skips procedural/render-target textures; preserves stock alpha/mask) | `.dds` (DXT1/3/5, BC4, BC7, raw), `.tga` |
+| `_N` | Tangent-space normal map (BC5 2-channel RG reconstructs Z in shader) | `.dds` (BC5, BC7, DXT1/3/5, raw), `.tga` |
+| `_ORM` | Single-file packed AO (R), Roughness (G), Metallic (B), optional Height (A) | `.dds` (BC7, DXT1/3/5, raw), `.tga` |
+| `_ORMH` | Single-file packed AO (R), Roughness (G), Metallic (B), Height (A) | `.dds` (BC7, DXT1/3/5, raw), `.tga` |
+| `_A` | Ambient occlusion (packed into ORM red) | `.dds` (BC4, DXT1/3/5, raw), `.tga` |
+| `_R` | Roughness (packed into ORM green) | `.dds` (BC4, DXT1/3/5, raw), `.tga` |
+| `_M` | Metallic (packed into ORM blue) | `.dds` (BC4, DXT1/3/5, raw), `.tga` |
+| `_S` | Specular / gloss, inverted into roughness only when no `_R` map exists | `.dds` (BC4, DXT1/3/5, raw), `.tga` |
+| `_H` | Height map for Parallax Occlusion Mapping (packed into ORM alpha) | `.dds` (BC4, DXT1/3/5, raw), `.tga` |
+| `_E` | Emissive map (BC7 uses alpha mask; DXT/TGA derive mask from RGB peak) | `.dds` (BC7, DXT1/3/5, raw), `.tga` |
+
+Compressed DDS files (`BC4`/`BC5`/`BC7` and multi-mip `DXT1`/`DXT3`/`DXT5`, legacy FourCC or `DX10` extended headers) upload directly to the GPU with their full mip chain, cutting `.upbr` archive sizes by 80–97% and GPU VRAM usage by 4x–8x. Use `python3 scripts/pack_upbr.py <TexturesPBR_dir> -o <pack.upbr>` to convert a loose PBR folder into a compressed `.upbr` pack with BC5 normals and packed `_ORM`/`_ORMH` maps.
 
 Optional per-texture overrides go in `TexturesPBR/UrGLDrv_Materials.ini` (or `System/UrGLDrv_Materials.ini`), keyed by `[TexName]` or `[Package.TexName]`:
 
@@ -283,6 +287,7 @@ UrGLDrv separates its platform-independent OpenGL 4.3+ Core backend (`src/gl/`) 
 - [x] Milestone 4, UT99 Linux x86_64 (OldUnreal v469f): clean-room UE1 v469f Linux x64 adapter with portals/mirrors (`NearClip`), `PF_Highlighted`, `UpdateTextureRect`, F9 `ReadPixels`, and baked-light `TexturesPBR/` shading, live-verified with 0 GL errors.
 - [x] Milestone 5, UT99 Windows (OldUnreal v469f x64/x86 + Classic Retail v436 x86): unified MSVC Win64/Win32 WGL adapter over shared `urgl_core`, live-verified on AMD Radeon with 0 GL errors and clean exit across OldUnreal v469f and Classic Retail v436.
 - [x] v0.3.0: UT2004 parity fixes, split stock/PBR shaders, `.zip`/`.upbr` sidecar packs, `_D` diffuse replacement, `_H` POM, Kaplanyan-Hill Specular AA, Skin Scatter, Ambient IBL, Bicubic Lightmaps, `GL_RGBA16F` HDR + linear bloom + ACES/AgX tone mapping, clean HUD separation, soft particles, GTAO, SSR, FXAA, FidelityFX CAS, and full release audit.
+- [x] v0.3.1: Direct GPU compressed DDS upload (`BC4`/`BC5`/`BC7` and multi-mip `DXT1`/`DXT3`/`DXT5`, legacy FourCC + `DX10` extended headers + full mip chains), BC5 2-channel normal Z-reconstruction, exact Khronos BC7 per-texel alpha inspection, single-file `_ORM`/`_ORMH` sidecar maps, and `scripts/pack_upbr.py` packer.
 
 ## License
 
