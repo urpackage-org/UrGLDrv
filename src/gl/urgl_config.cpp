@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <charconv>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -48,6 +49,17 @@ bool ParseInt(std::string_view s, int& out) {
     int value = 0;
     const auto res = std::from_chars(s.data(), s.data() + s.size(), value);
     if (res.ec != std::errc{} || res.ptr != s.data() + s.size()) return false;
+    out = value;
+    return true;
+}
+
+bool ParseFloat(std::string_view s, float& out) {
+    if (!s.empty() && s.front() == '+') s.remove_prefix(1);
+    float value = 0.0f;
+    const auto res = std::from_chars(s.data(), s.data() + s.size(), value);
+    if (res.ec != std::errc{} || res.ptr != s.data() + s.size() || !std::isfinite(value)) {
+        return false;
+    }
     out = value;
     return true;
 }
@@ -161,6 +173,7 @@ void ParseConfigIni(std::string_view text, Config& config) {
         const std::string key = Lower(Trim(line.substr(0, eq)));
         const std::string_view value = Trim(line.substr(eq + 1));
         int n = 0;
+        float f = 0.0f;
         if (key == "msaa") {
             if (ParseInt(value, n) && (n == 0 || n == 2 || n == 4 || n == 8)) config.msaa = n;
         } else if (key == "anisotropy") {
@@ -171,6 +184,20 @@ void ParseConfigIni(std::string_view text, Config& config) {
             ParseIniBool(value, config.vsync);
         } else if (key == "sidecarpbr") {
             ParseIniBool(value, config.sidecarPbr);
+        } else if (key == "sidecardiffuse") {
+            ParseIniBool(value, config.sidecarDiffuse);
+        } else if (key == "pom") {
+            ParseIniBool(value, config.pom);
+        } else if (key == "pomscale") {
+            if (ParseFloat(value, f)) config.pomScale = std::clamp(f, 0.0f, 0.1f);
+        } else if (key == "specularaa") {
+            ParseIniBool(value, config.specularAA);
+        } else if (key == "skinscatter") {
+            ParseIniBool(value, config.skinScatter);
+        } else if (key == "ambientibl") {
+            ParseIniBool(value, config.ambientIbl);
+        } else if (key == "bicubiclightmaps") {
+            ParseIniBool(value, config.bicubicLightmaps);
         }
     }
 }
@@ -191,6 +218,19 @@ void ApplyConfigEnv(Config& config, EnvFn env) {
         if (ParseInt(v, n)) config.anisotropy = std::clamp(n, 1, 16);
     }
     if (const auto v = get("URGL_SIDECAR_PBR"); !v.empty()) config.sidecarPbr = EnvValueEnables(v);
+    if (const auto v = get("URGL_SIDECAR_DIFFUSE"); !v.empty())
+        config.sidecarDiffuse = EnvValueEnables(v);
+    if (const auto v = get("URGL_POM"); !v.empty()) config.pom = EnvValueEnables(v);
+    if (const auto v = get("URGL_POM_SCALE"); !v.empty()) {
+        float f = 0.0f;
+        if (ParseFloat(v, f)) config.pomScale = std::clamp(f, 0.0f, 0.1f);
+    }
+    if (const auto v = get("URGL_SPECULAR_AA"); !v.empty()) config.specularAA = EnvValueEnables(v);
+    if (const auto v = get("URGL_SKIN_SCATTER"); !v.empty())
+        config.skinScatter = EnvValueEnables(v);
+    if (const auto v = get("URGL_AMBIENT_IBL"); !v.empty()) config.ambientIbl = EnvValueEnables(v);
+    if (const auto v = get("URGL_BICUBIC_LIGHTMAPS"); !v.empty())
+        config.bicubicLightmaps = EnvValueEnables(v);
 }
 
 Config LoadConfig(const std::vector<fs::path>& iniFiles, EnvFn env) {

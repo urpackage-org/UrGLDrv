@@ -1,6 +1,7 @@
 #include "sidecar_pbr.h"
 
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <cmath>
 #include <cstdio>
@@ -309,8 +310,9 @@ bool DecodeDDS(const std::uint8_t* data, std::size_t size, Image& out) {
     return true;
 }
 
-std::uint8_t PackORM(const Image* ao, const Image* roughness, const Image* metallic, Image& out) {
-    const Image* sources[3] = {ao, roughness, metallic};
+std::uint8_t PackORM(const Image* ao, const Image* roughness, const Image* metallic, Image& out,
+                     const Image* height) {
+    const Image* sources[4] = {ao, roughness, metallic, height};
     int w = 0;
     int h = 0;
     for (const Image* s : sources) {
@@ -320,11 +322,10 @@ std::uint8_t PackORM(const Image* ao, const Image* roughness, const Image* metal
     }
     if (!Allocate(out, static_cast<std::uint32_t>(w), static_cast<std::uint32_t>(h))) return 0;
 
-    constexpr std::uint8_t kDefaults[3] = {255, 140, 0};
-    constexpr int kDstOffset[3] = {2, 1, 0}; // R, G, B within BGRA
+    constexpr std::uint8_t kDefaults[4] = {255, 140, 0, 255};
+    constexpr int kDstOffset[4] = {2, 1, 0, 3}; // R, G, B, A within BGRA
     std::uint8_t channels = 0;
-    for (std::size_t i = 3; i < out.bgra.size(); i += 4) out.bgra[i] = 255;
-    for (int c = 0; c < 3; ++c) {
+    for (int c = 0; c < 4; ++c) {
         const Image* s = sources[c];
         if (s) channels = static_cast<std::uint8_t>(channels | (1u << c));
         for (int y = 0; y < h; ++y) {
@@ -342,35 +343,537 @@ std::uint8_t PackORM(const Image* ao, const Image* roughness, const Image* metal
     return channels;
 }
 
+static Image DownsampleHalf(const Image& src) {
+    Image dst;
+    dst.width = std::max(1, src.width / 2);
+    dst.height = std::max(1, src.height / 2);
+    dst.bgra.resize(static_cast<std::size_t>(dst.width) * dst.height * 4u);
+    for (int y = 0; y < dst.height; ++y) {
+        const int y0 = std::min(y * 2, src.height - 1);
+        const int y1 = std::min(y * 2 + 1, src.height - 1);
+        for (int x = 0; x < dst.width; ++x) {
+            const int x0 = std::min(x * 2, src.width - 1);
+            const int x1 = std::min(x * 2 + 1, src.width - 1);
+            const auto at = [&src](int px, int py, int c) -> unsigned {
+                return src.bgra[(static_cast<std::size_t>(py) * src.width + px) * 4 + c];
+            };
+            for (int c = 0; c < 4; ++c) {
+                const unsigned sum = at(x0, y0, c) + at(x1, y0, c) + at(x0, y1, c) +
+                                     at(x1, y1, c);
+                dst.bgra[(static_cast<std::size_t>(y) * dst.width + x) * 4 + c] =
+                    static_cast<std::uint8_t>((sum + 2) / 4);
+            }
+        }
+    }
+    return dst;
+}
+
+void DownsampleToMaxDimension(Image& img, int maxDim) {
+    if (maxDim <= 0 || img.width <= 0 || img.height <= 0) return;
+    while (img.width > maxDim || img.height > maxDim) {
+        img = DownsampleHalf(img);
+    }
+}
+
 std::vector<Image> BuildMipChain(Image base) {
     std::vector<Image> mips;
     mips.push_back(std::move(base));
     while (mips.back().width > 1 || mips.back().height > 1) {
-        const Image& src = mips.back();
-        Image dst;
-        dst.width = std::max(1, src.width / 2);
-        dst.height = std::max(1, src.height / 2);
-        dst.bgra.resize(static_cast<std::size_t>(dst.width) * dst.height * 4u);
-        for (int y = 0; y < dst.height; ++y) {
-            const int y0 = std::min(y * 2, src.height - 1);
-            const int y1 = std::min(y * 2 + 1, src.height - 1);
-            for (int x = 0; x < dst.width; ++x) {
-                const int x0 = std::min(x * 2, src.width - 1);
-                const int x1 = std::min(x * 2 + 1, src.width - 1);
-                const auto at = [&src](int px, int py, int c) -> unsigned {
-                    return src.bgra[(static_cast<std::size_t>(py) * src.width + px) * 4 + c];
-                };
-                for (int c = 0; c < 4; ++c) {
-                    const unsigned sum = at(x0, y0, c) + at(x1, y0, c) + at(x0, y1, c) +
-                                         at(x1, y1, c);
-                    dst.bgra[(static_cast<std::size_t>(y) * dst.width + x) * 4 + c] =
-                        static_cast<std::uint8_t>((sum + 2) / 4);
-                }
-            }
-        }
-        mips.push_back(std::move(dst));
+        mips.push_back(DownsampleHalf(mips.back()));
     }
     return mips;
+}
+
+// --- CRC-32, RFC 1951 Inflate, and ZIP Central Directory reader -------------
+
+std::uint32_t Crc32(const std::uint8_t* data, std::size_t size) {
+    static const std::array<std::uint32_t, 256> table = [] {
+        std::array<std::uint32_t, 256> t{};
+        for (std::uint32_t i = 0; i < 256; ++i) {
+            std::uint32_t c = i;
+            for (int k = 0; k < 8; ++k) {
+                c = (c & 1u) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
+            }
+            t[i] = c;
+        }
+        return t;
+    }();
+    std::uint32_t crc = 0xFFFFFFFFu;
+    if (!data) return 0;
+    for (std::size_t i = 0; i < size; ++i) {
+        crc = table[(crc ^ data[i]) & 0xFFu] ^ (crc >> 8);
+    }
+    return crc ^ 0xFFFFFFFFu;
+}
+
+namespace {
+
+struct BitReader {
+    const std::uint8_t* data = nullptr;
+    std::size_t size = 0;
+    std::size_t pos = 0;
+    std::uint64_t bits = 0;
+    int count = 0;
+
+    bool ReadBits(int n, std::uint32_t& out) {
+        while (count < n) {
+            if (pos >= size) return false;
+            bits |= static_cast<std::uint64_t>(data[pos++]) << count;
+            count += 8;
+        }
+        out = static_cast<std::uint32_t>(bits & ((1ull << n) - 1ull));
+        bits >>= n;
+        count -= n;
+        return true;
+    }
+
+    void AlignByte() {
+        const int drop = count & 7;
+        bits >>= drop;
+        count -= drop;
+    }
+
+    bool ReadByte(std::uint8_t& out) {
+        if (count >= 8) {
+            out = static_cast<std::uint8_t>(bits & 0xFFu);
+            bits >>= 8;
+            count -= 8;
+            return true;
+        }
+        if (pos >= size) return false;
+        out = data[pos++];
+        return true;
+    }
+
+    bool ReadLe16(std::uint16_t& out) {
+        std::uint8_t lo = 0, hi = 0;
+        if (!ReadByte(lo) || !ReadByte(hi)) return false;
+        out = static_cast<std::uint16_t>(lo | (static_cast<std::uint16_t>(hi) << 8));
+        return true;
+    }
+};
+
+struct HuffTable {
+    static constexpr int kMaxBits = 15;
+    static constexpr int kMaxSyms = 288;
+    int maxBits = 0;
+    std::array<int, kMaxBits + 1> count{};
+    std::array<std::uint16_t, kMaxSyms> symbols{};
+
+    bool Build(const std::uint8_t* lengths, int numSyms, bool allowEmpty,
+               bool allowSingleCode = false) {
+        if (numSyms <= 0 || numSyms > kMaxSyms) return false;
+        count.fill(0);
+        maxBits = 0;
+        for (int i = 0; i < numSyms; ++i) {
+            const int len = lengths[i];
+            if (len > kMaxBits) return false;
+            if (len > 0) {
+                ++count[len];
+                if (len > maxBits) maxBits = len;
+            }
+        }
+        if (maxBits == 0) return allowEmpty;
+
+        int left = 1;
+        for (int len = 1; len <= maxBits; ++len) {
+            left = (left << 1) - count[len];
+            if (left < 0) return false; // oversubscribed code lengths
+        }
+        if (left > 0 && !(allowSingleCode && maxBits == 1 && count[1] == 1)) {
+            return false; // incomplete code table
+        }
+
+        std::array<int, kMaxBits + 1> offs{};
+        int total = 0;
+        for (int len = 1; len <= kMaxBits; ++len) {
+            offs[len] = total;
+            total += count[len];
+        }
+        for (int sym = 0; sym < numSyms; ++sym) {
+            const int len = lengths[sym];
+            if (len > 0) symbols[offs[len]++] = static_cast<std::uint16_t>(sym);
+        }
+        return true;
+    }
+
+    bool Decode(BitReader& br, int& sym) const {
+        if (maxBits == 0) return false;
+        int code = 0;
+        int first = 0;
+        int index = 0;
+        for (int len = 1; len <= maxBits; ++len) {
+            std::uint32_t bit = 0;
+            if (!br.ReadBits(1, bit)) return false;
+            code |= static_cast<int>(bit);
+            const int cnt = count[len];
+            if (code - cnt < first) {
+                sym = symbols[index + (code - first)];
+                return true;
+            }
+            index += cnt;
+            first = (first + cnt) << 1;
+            code <<= 1;
+        }
+        return false;
+    }
+};
+
+constexpr std::size_t kMaxZipEntries = 16384;
+constexpr std::size_t kMaxZipCentralDirBytes = 16u * 1024u * 1024u;
+constexpr std::size_t kMaxZipNameBytes = 512;
+
+bool ValidateZipEntryPath(std::string_view raw, std::string& outNorm, bool& outIsDir) {
+    outNorm.clear();
+    outIsDir = false;
+    if (raw.empty() || raw.size() > kMaxZipNameBytes) return false;
+    std::string norm;
+    norm.reserve(raw.size());
+    for (char c : raw) {
+        const unsigned char uc = static_cast<unsigned char>(c);
+        if (uc < 0x20u || uc == 0x7Fu || c == ':') return false;
+        norm.push_back(c == '\\' ? '/' : c);
+    }
+    if (norm.front() == '/') return false;
+    if (norm.back() == '/') {
+        outIsDir = true;
+        norm.pop_back();
+        if (norm.empty()) return false;
+    }
+    std::size_t start = 0;
+    while (start <= norm.size()) {
+        const std::size_t slash = norm.find('/', start);
+        const std::string_view seg =
+            (slash == std::string::npos) ? std::string_view(norm).substr(start)
+                                         : std::string_view(norm).substr(start, slash - start);
+        if (seg.empty() || seg == "." || seg == "..") return false;
+        if (slash == std::string::npos) break;
+        start = slash + 1;
+    }
+    outNorm = std::move(norm);
+    return true;
+}
+
+bool ParseCentralDirBuffer(const std::uint8_t* cd, std::size_t cdSize, std::uint16_t totalEntries,
+                           std::uint64_t fileLimit, std::vector<ZipEntryInfo>& out) {
+    out.clear();
+    if (totalEntries > kMaxZipEntries) return false;
+    out.reserve(std::min<std::size_t>(totalEntries, 256));
+    std::size_t pos = 0;
+    for (std::uint16_t i = 0; i < totalEntries; ++i) {
+        if (pos + 46 > cdSize) return false;
+        const std::uint8_t* h = cd + pos;
+        if (Le32(h) != 0x02014B50u) return false;
+        const std::uint16_t flags = Le16(h + 8);
+        const std::uint16_t method = Le16(h + 10);
+        const std::uint32_t crc = Le32(h + 16);
+        const std::uint32_t compSize = Le32(h + 20);
+        const std::uint32_t uncompSize = Le32(h + 24);
+        const std::uint16_t nameLen = Le16(h + 28);
+        const std::uint16_t extraLen = Le16(h + 30);
+        const std::uint16_t commentLen = Le16(h + 32);
+        const std::uint32_t localOff = Le32(h + 42);
+        const std::size_t entrySize =
+            46u + static_cast<std::size_t>(nameLen) + extraLen + commentLen;
+        if (entrySize > cdSize - pos) return false;
+
+        const std::string_view rawName(reinterpret_cast<const char*>(h + 46), nameLen);
+        pos += entrySize;
+
+        // Skip encrypted entries or unsupported ZIP64 sentinels safely.
+        if ((flags & 1u) != 0) continue;
+        if (compSize == 0xFFFFFFFFu || uncompSize == 0xFFFFFFFFu || localOff == 0xFFFFFFFFu) {
+            continue;
+        }
+        if (static_cast<std::uint64_t>(localOff) + 30u > fileLimit) continue;
+
+        std::string norm;
+        bool isDir = false;
+        if (!ValidateZipEntryPath(rawName, norm, isDir)) continue;
+        if (isDir) continue;
+        if (method != 0 && method != 8) continue;
+
+        ZipEntryInfo info;
+        info.name = std::move(norm);
+        info.method = method;
+        info.crc32 = crc;
+        info.compSize = compSize;
+        info.uncompSize = uncompSize;
+        info.localHeaderOffset = localOff;
+        out.push_back(std::move(info));
+    }
+    return true;
+}
+
+bool LocateEocd(const std::uint8_t* tail, std::size_t tailSize, std::uint64_t totalFileSize,
+                std::uint16_t& outEntries, std::uint32_t& outCdSize, std::uint32_t& outCdOffset) {
+    if (!tail || tailSize < 22 || totalFileSize < 22) return false;
+    const std::uint64_t tailBase = totalFileSize - tailSize;
+    for (std::size_t i = tailSize - 22 + 1; i-- > 0;) {
+        if (Le32(tail + i) != 0x06054B50u) continue;
+        const std::uint16_t commentLen = Le16(tail + i + 20);
+        if (tailBase + i + 22u + commentLen != totalFileSize) continue;
+        const std::uint16_t diskNum = Le16(tail + i + 4);
+        const std::uint16_t cdDisk = Le16(tail + i + 6);
+        const std::uint16_t diskEntries = Le16(tail + i + 8);
+        const std::uint16_t totalEntries = Le16(tail + i + 10);
+        const std::uint32_t cdSize = Le32(tail + i + 12);
+        const std::uint32_t cdOffset = Le32(tail + i + 16);
+        if (diskNum != 0 || cdDisk != 0 || diskEntries != totalEntries) return false;
+        if (totalEntries == 0xFFFFu || cdSize == 0xFFFFFFFFu || cdOffset == 0xFFFFFFFFu) {
+            return false; // ZIP64 not supported
+        }
+        const std::uint64_t eocdOffset = tailBase + i;
+        if (cdSize > kMaxZipCentralDirBytes || cdOffset > eocdOffset ||
+            cdSize > eocdOffset - cdOffset) {
+            return false;
+        }
+        outEntries = totalEntries;
+        outCdSize = cdSize;
+        outCdOffset = cdOffset;
+        return true;
+    }
+    return false;
+}
+
+bool ReadZipEntryFromFile(const fs::path& archivePath, const ZipEntryInfo& entry,
+                          std::size_t maxOutBytes, std::vector<std::uint8_t>& out) {
+    out.clear();
+    if (entry.method != 0 && entry.method != 8) return false;
+    if (entry.uncompSize > maxOutBytes) return false;
+    if (entry.method == 0 && entry.compSize != entry.uncompSize) return false;
+    if (entry.compSize > maxOutBytes + 65536u) return false;
+
+    std::error_code ec;
+    const fs::file_status st = fs::symlink_status(archivePath, ec);
+    if (ec || fs::is_symlink(st) || !fs::is_regular_file(st)) return false;
+    const std::uintmax_t fileSize = fs::file_size(archivePath, ec);
+    if (ec || entry.localHeaderOffset > fileSize || 30u > fileSize - entry.localHeaderOffset) {
+        return false;
+    }
+
+    std::ifstream in(archivePath, std::ios::binary);
+    if (!in) return false;
+    in.seekg(static_cast<std::streamoff>(entry.localHeaderOffset), std::ios::beg);
+    std::uint8_t lfh[30]{};
+    in.read(reinterpret_cast<char*>(lfh), sizeof(lfh));
+    if (in.gcount() != sizeof(lfh) || Le32(lfh) != 0x04034B50u) return false;
+    const std::uint64_t headerExtra =
+        30u + static_cast<std::uint64_t>(Le16(lfh + 26)) + static_cast<std::uint64_t>(Le16(lfh + 28));
+    if (headerExtra > fileSize - entry.localHeaderOffset) return false;
+    const std::uint64_t dataOffset = entry.localHeaderOffset + headerExtra;
+    if (entry.compSize > fileSize - dataOffset) return false;
+
+    in.seekg(static_cast<std::streamoff>(dataOffset), std::ios::beg);
+    std::vector<std::uint8_t> comp(entry.compSize);
+    if (entry.compSize > 0) {
+        in.read(reinterpret_cast<char*>(comp.data()), static_cast<std::streamsize>(comp.size()));
+        if (in.gcount() != static_cast<std::streamsize>(comp.size())) return false;
+    }
+    if (entry.method == 0) {
+        out = std::move(comp);
+    } else {
+        if (!InflateRaw(comp.data(), comp.size(), entry.uncompSize, out)) return false;
+        if (out.size() != entry.uncompSize) return false;
+    }
+    return Crc32(out.data(), out.size()) == entry.crc32;
+}
+
+} // namespace
+
+bool InflateRaw(const std::uint8_t* src, std::size_t srcSize, std::size_t maxOutBytes,
+                std::vector<std::uint8_t>& out) {
+    out.clear();
+    if (!src && srcSize > 0) return false;
+    if (maxOutBytes > 0) {
+        const std::size_t capLimit = static_cast<std::size_t>(kMaxMapBytes);
+        const std::size_t scaledSrc =
+            (srcSize <= capLimit / 8u) ? (srcSize * 8u) : capLimit;
+        const std::size_t reserveBytes =
+            std::min<std::size_t>(maxOutBytes, std::min<std::size_t>(capLimit,
+                                                                     std::max<std::size_t>(scaledSrc, 64u * 1024u)));
+        out.reserve(reserveBytes);
+    }
+
+    static constexpr int kLenBase[29] = {3,  4,  5,  6,  7,  8,  9,  10, 11,  13,
+                                         15, 17, 19, 23, 27, 31, 35, 43, 51,  59,
+                                         67, 83, 99, 115, 131, 163, 195, 227, 258};
+    static constexpr int kLenExtra[29] = {0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2,
+                                          2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0};
+    static constexpr int kDistBase[30] = {1,    2,    3,    4,    5,    7,    9,    13,
+                                          17,   25,   33,   49,   65,   97,   129,  193,
+                                          257,  385,  513,  769,  1025, 1537, 2049, 3073,
+                                          4097, 6145, 8193, 12289, 16385, 24577};
+    static constexpr int kDistExtra[30] = {0, 0, 0, 0, 1, 1, 2, 2,  3,  3,  4,  4,  5,  5,  6,
+                                           6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13};
+    static constexpr int kCodeOrder[19] = {16, 17, 18, 0, 8,  7, 9,  6, 10, 5,
+                                           11, 4,  12, 3, 13, 2, 14, 1, 15};
+
+    BitReader br{src, srcSize};
+    bool finalBlock = false;
+    while (!finalBlock) {
+        std::uint32_t bfinal = 0, btype = 0;
+        if (!br.ReadBits(1, bfinal) || !br.ReadBits(2, btype)) return false;
+        finalBlock = (bfinal != 0);
+
+        if (btype == 0) {
+            br.AlignByte();
+            std::uint16_t len = 0, nlen = 0;
+            if (!br.ReadLe16(len) || !br.ReadLe16(nlen)) return false;
+            if (static_cast<std::uint16_t>(len ^ 0xFFFFu) != nlen) return false;
+            if (len > maxOutBytes - out.size()) return false;
+            const std::size_t base = out.size();
+            out.resize(base + len);
+            for (std::uint16_t i = 0; i < len; ++i) {
+                if (!br.ReadByte(out[base + i])) return false;
+            }
+            continue;
+        }
+        if (btype == 3) return false;
+
+        HuffTable litTable;
+        HuffTable distTable;
+        if (btype == 1) {
+            std::uint8_t litLen[288];
+            for (int i = 0; i <= 143; ++i) litLen[i] = 8;
+            for (int i = 144; i <= 255; ++i) litLen[i] = 9;
+            for (int i = 256; i <= 279; ++i) litLen[i] = 7;
+            for (int i = 280; i <= 287; ++i) litLen[i] = 8;
+            std::uint8_t distLen[32];
+            for (int i = 0; i < 32; ++i) distLen[i] = 5;
+            if (!litTable.Build(litLen, 288, false) || !distTable.Build(distLen, 32, false)) {
+                return false;
+            }
+        } else {
+            std::uint32_t hlitBits = 0, hdistBits = 0, hclenBits = 0;
+            if (!br.ReadBits(5, hlitBits) || !br.ReadBits(5, hdistBits) ||
+                !br.ReadBits(4, hclenBits)) {
+                return false;
+            }
+            const int hlit = static_cast<int>(hlitBits) + 257;
+            const int hdist = static_cast<int>(hdistBits) + 1;
+            const int hclen = static_cast<int>(hclenBits) + 4;
+            if (hlit > 286 || hdist > 30) return false;
+
+            std::uint8_t codeLengths[19]{};
+            for (int i = 0; i < hclen; ++i) {
+                std::uint32_t v = 0;
+                if (!br.ReadBits(3, v)) return false;
+                codeLengths[kCodeOrder[i]] = static_cast<std::uint8_t>(v);
+            }
+            HuffTable codeTable;
+            if (!codeTable.Build(codeLengths, 19, false)) return false;
+
+            std::uint8_t lens[286 + 30]{};
+            const int total = hlit + hdist;
+            int idx = 0;
+            while (idx < total) {
+                int sym = 0;
+                if (!codeTable.Decode(br, sym)) return false;
+                if (sym < 16) {
+                    lens[idx++] = static_cast<std::uint8_t>(sym);
+                } else {
+                    std::uint32_t extra = 0;
+                    int rep = 0;
+                    std::uint8_t val = 0;
+                    if (sym == 16) {
+                        if (idx == 0 || !br.ReadBits(2, extra)) return false;
+                        rep = static_cast<int>(extra) + 3;
+                        val = lens[idx - 1];
+                    } else if (sym == 17) {
+                        if (!br.ReadBits(3, extra)) return false;
+                        rep = static_cast<int>(extra) + 3;
+                    } else if (sym == 18) {
+                        if (!br.ReadBits(7, extra)) return false;
+                        rep = static_cast<int>(extra) + 11;
+                    } else {
+                        return false;
+                    }
+                    if (rep > total - idx) return false;
+                    for (int r = 0; r < rep; ++r) lens[idx++] = val;
+                }
+            }
+            if (lens[256] == 0) return false; // EOB symbol must be present
+            if (!litTable.Build(lens, hlit, false, true) ||
+                !distTable.Build(lens + hlit, hdist, true, true)) {
+                return false;
+            }
+        }
+
+        for (;;) {
+            int sym = 0;
+            if (!litTable.Decode(br, sym)) return false;
+            if (sym < 256) {
+                if (out.size() >= maxOutBytes) return false;
+                out.push_back(static_cast<std::uint8_t>(sym));
+            } else if (sym == 256) {
+                break;
+            } else if (sym <= 285) {
+                const int lenIdx = sym - 257;
+                std::uint32_t extra = 0;
+                if (kLenExtra[lenIdx] > 0 && !br.ReadBits(kLenExtra[lenIdx], extra)) return false;
+                const std::size_t length = static_cast<std::size_t>(kLenBase[lenIdx]) + extra;
+
+                int distSym = 0;
+                if (!distTable.Decode(br, distSym) || distSym >= 30) return false;
+                std::uint32_t distExtra = 0;
+                if (kDistExtra[distSym] > 0 && !br.ReadBits(kDistExtra[distSym], distExtra)) {
+                    return false;
+                }
+                const std::size_t dist = static_cast<std::size_t>(kDistBase[distSym]) + distExtra;
+                if (dist == 0 || dist > out.size() || length > maxOutBytes - out.size()) {
+                    return false;
+                }
+                const std::size_t start = out.size();
+                out.resize(start + length);
+                for (std::size_t i = 0; i < length; ++i) {
+                    out[start + i] = out[start + i - dist];
+                }
+            } else {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+bool ParseZipCentralDirectory(const std::uint8_t* data, std::size_t size,
+                              std::vector<ZipEntryInfo>& out) {
+    out.clear();
+    if (!data || size < 22) return false;
+    const std::size_t tailSize = std::min<std::size_t>(size, 65557u);
+    std::uint16_t entries = 0;
+    std::uint32_t cdSize = 0;
+    std::uint32_t cdOffset = 0;
+    if (!LocateEocd(data + (size - tailSize), tailSize, size, entries, cdSize, cdOffset)) {
+        return false;
+    }
+    return ParseCentralDirBuffer(data + cdOffset, cdSize, entries, size, out);
+}
+
+bool ExtractZipEntryFromMemory(const std::uint8_t* zipData, std::size_t zipSize,
+                               const ZipEntryInfo& entry, std::size_t maxOutBytes,
+                               std::vector<std::uint8_t>& out) {
+    out.clear();
+    if (!zipData || (entry.method != 0 && entry.method != 8)) return false;
+    if (entry.uncompSize > maxOutBytes) return false;
+    if (entry.method == 0 && entry.compSize != entry.uncompSize) return false;
+    if (entry.localHeaderOffset > zipSize || 30u > zipSize - entry.localHeaderOffset) return false;
+    const std::uint8_t* lfh = zipData + entry.localHeaderOffset;
+    if (Le32(lfh) != 0x04034B50u) return false;
+    const std::uint64_t headerExtra =
+        30u + static_cast<std::uint64_t>(Le16(lfh + 26)) + static_cast<std::uint64_t>(Le16(lfh + 28));
+    if (headerExtra > zipSize - entry.localHeaderOffset) return false;
+    const std::uint64_t dataOff = entry.localHeaderOffset + headerExtra;
+    if (entry.compSize > zipSize - dataOff) return false;
+    const std::uint8_t* payload = zipData + dataOff;
+    if (entry.method == 0) {
+        out.assign(payload, payload + entry.compSize);
+    } else {
+        if (!InflateRaw(payload, entry.compSize, entry.uncompSize, out)) return false;
+        if (out.size() != entry.uncompSize) return false;
+    }
+    return Crc32(out.data(), out.size()) == entry.crc32;
 }
 
 bool ParseUTextureFullName(const char* fullName, std::string& outPkg, std::string& outTex) {
@@ -398,6 +901,7 @@ void MaterialOverrides::Merge(const MaterialOverrides& o) {
     if (o.normalStrength) normalStrength = o.normalStrength;
     if (o.specularScale) specularScale = o.specularScale;
     if (o.alphaCutout) alphaCutout = o.alphaCutout;
+    if (o.pomScale) pomScale = o.pomScale;
     if (o.bareSkinMatte) bareSkinMatte = o.bareSkinMatte;
     if (o.flipNormalY) flipNormalY = o.flipNormalY;
 }
@@ -439,6 +943,7 @@ void MaterialsIni::Parse(std::string_view text) {
         else if (key == "normalstrength") number(one.normalStrength, 0.0f, 8.0f);
         else if (key == "specularscale") number(one.specularScale, 0.0f, 16.0f);
         else if (key == "alphacutout") number(one.alphaCutout, 0.0f, 1.0f);
+        else if (key == "pomscale") number(one.pomScale, 0.0f, 0.1f);
         else if (key == "bareskinmatte" && ParseBool(value, b)) one.bareSkinMatte = b;
         else if (key == "flipnormaly" && ParseBool(value, b)) one.flipNormalY = b;
         else continue;
@@ -500,6 +1005,103 @@ static bool safeStr(const fs::path& p, std::string& out) {
     }
 }
 
+void SidecarStore::ScanArchive(const fs::path& archivePath, std::size_t& remainingBudget) {
+    std::error_code ec;
+    const fs::file_status st = fs::symlink_status(archivePath, ec);
+    if (ec || fs::is_symlink(st) || !fs::is_regular_file(st)) return;
+    const std::uintmax_t fileSize = fs::file_size(archivePath, ec);
+    if (ec || fileSize < 22) return;
+
+    std::ifstream in(archivePath, std::ios::binary);
+    if (!in) return;
+
+    const std::size_t tailSize = static_cast<std::size_t>(std::min<std::uintmax_t>(fileSize, 65557u));
+    std::vector<std::uint8_t> tail(tailSize);
+    in.seekg(static_cast<std::streamoff>(fileSize - tailSize), std::ios::beg);
+    in.read(reinterpret_cast<char*>(tail.data()), static_cast<std::streamsize>(tailSize));
+    if (in.gcount() != static_cast<std::streamsize>(tailSize)) return;
+
+    std::uint16_t totalEntries = 0;
+    std::uint32_t cdSize = 0;
+    std::uint32_t cdOffset = 0;
+    if (!LocateEocd(tail.data(), tail.size(), fileSize, totalEntries, cdSize, cdOffset)) {
+        if (log_) {
+            std::string name;
+            if (!safeStr(archivePath.filename(), name)) name = "(unknown)";
+            LogFailure(name.c_str(), "invalid ZIP/UPBR archive");
+        }
+        return;
+    }
+
+    std::vector<std::uint8_t> cd(cdSize);
+    if (cdSize > 0) {
+        in.seekg(static_cast<std::streamoff>(cdOffset), std::ios::beg);
+        in.read(reinterpret_cast<char*>(cd.data()), static_cast<std::streamsize>(cdSize));
+        if (in.gcount() != static_cast<std::streamsize>(cdSize)) return;
+    }
+
+    std::vector<ZipEntryInfo> entries;
+    if (!ParseCentralDirBuffer(cd.data(), cd.size(), totalEntries, fileSize, entries)) {
+        if (log_) {
+            std::string name;
+            if (!safeStr(archivePath.filename(), name)) name = "(unknown)";
+            LogFailure(name.c_str(), "ZIP/UPBR central directory invalid or exceeds entry limit");
+        }
+        return;
+    }
+
+    const std::size_t archiveIdx = archives_.size();
+    archives_.push_back(archivePath);
+
+    std::optional<ZipEntryInfo> iniEntry;
+    bool budgetExceeded = false;
+    for (ZipEntryInfo& e : entries) {
+        std::string key = Lower(e.name);
+        if (key.rfind("texturespbr/", 0) == 0) key.erase(0, 12);
+        if (key.empty()) continue;
+
+        if (key == "urgldrv_materials.ini") {
+            iniEntry = std::move(e);
+            continue;
+        }
+        const std::size_t dot = key.rfind('.');
+        if (dot == std::string::npos) continue;
+        const std::string_view ext = std::string_view(key).substr(dot);
+        if (ext != ".dds" && ext != ".tga") continue;
+
+        // Allow flat "tex_n.dds" or one package folder "pkg/tex_n.dds".
+        const std::size_t firstSlash = key.find('/');
+        if (firstSlash != std::string::npos && key.find('/', firstSlash + 1) != std::string::npos) {
+            continue;
+        }
+        const auto existing = zipFiles_.find(key);
+        if (existing != zipFiles_.end()) {
+            existing->second = ZipMapEntry{archiveIdx, std::move(e)};
+        } else if (remainingBudget > 0) {
+            zipFiles_.emplace(std::move(key), ZipMapEntry{archiveIdx, std::move(e)});
+            --remainingBudget;
+        } else {
+            budgetExceeded = true;
+        }
+    }
+    if (budgetExceeded && log_) {
+        std::string name;
+        if (!safeStr(archivePath.filename(), name)) name = "(unknown)";
+        LogFailure(name.c_str(), "pack sidecar entries exceeded 8192 limit; remainder ignored");
+    }
+
+    if (iniEntry) {
+        std::vector<std::uint8_t> bytes;
+        if (ReadZipEntryFromFile(archivePath, *iniEntry, kMaxIniBytes, bytes)) {
+            ini_.Parse({reinterpret_cast<const char*>(bytes.data()), bytes.size()});
+        } else if (log_) {
+            std::string name;
+            if (!safeStr(archivePath.filename(), name)) name = "(unknown)";
+            LogFailure(name.c_str(), "cannot read UrGLDrv_Materials.ini (corrupt or > 1 MB)");
+        }
+    }
+}
+
 void SidecarStore::Load() {
     if (!configured_) ConfigureFromEnvironment();
     loaded_ = true;
@@ -510,12 +1112,24 @@ void SidecarStore::Load() {
         const std::string ext = Lower(raw);
         return ext == ".dds" || ext == ".tga";
     };
+    const auto isArchive = [&](const fs::path& p) {
+        std::string raw;
+        if (!safeStr(p.extension(), raw)) return false;
+        const std::string ext = Lower(raw);
+        return ext == ".zip" || ext == ".upbr";
+    };
     struct DiscoveredFile {
         std::string key;
         std::string sortPath;
         fs::path path;
     };
+    struct DiscoveredArchive {
+        std::string lowerName;
+        std::string sortPath;
+        fs::path path;
+    };
     std::vector<DiscoveredFile> discovered;
+    std::vector<DiscoveredArchive> archivePaths;
     std::error_code ec;
     for (fs::directory_iterator it(root_, ec), end; !ec && it != end; it.increment(ec)) {
         std::error_code entryEc;
@@ -540,14 +1154,38 @@ void SidecarStore::Load() {
                 discovered.push_back({name + "/" + Lower(rawSub), std::move(sortPath),
                                       sub->path()});
             }
-        } else if (fs::is_regular_file(st) && isMap(it->path())) {
-            std::string sortPath;
-            if (!safeStr(it->path(), sortPath)) continue;
-            discovered.push_back({name, std::move(sortPath), it->path()});
+        } else if (fs::is_regular_file(st)) {
+            if (isArchive(it->path())) {
+                std::string sortPath;
+                if (!safeStr(it->path(), sortPath)) continue;
+                archivePaths.push_back({name, std::move(sortPath), it->path()});
+            } else if (isMap(it->path())) {
+                std::string sortPath;
+                if (!safeStr(it->path(), sortPath)) continue;
+                discovered.push_back({name, std::move(sortPath), it->path()});
+            }
         }
     }
 
-    // Sort before capping so discovery never depends on filesystem directory order.
+    // Scan .zip / .upbr packs alphabetically first so later packs override earlier ones
+    // and loose files + loose UrGLDrv_Materials.ini override all packs.
+    std::sort(archivePaths.begin(), archivePaths.end(),
+              [](const DiscoveredArchive& a, const DiscoveredArchive& b) {
+                  if (a.lowerName != b.lowerName) return a.lowerName < b.lowerName;
+                  return a.sortPath < b.sortPath;
+              });
+    std::size_t archiveBudget = kMaxScanEntries;
+    for (const DiscoveredArchive& entry : archivePaths) {
+        try {
+            ScanArchive(entry.path, archiveBudget);
+        } catch (const fs::filesystem_error& e) {
+            LogFailure(entry.lowerName.c_str(), e.code().message().c_str());
+        } catch (const std::exception& e) {
+            LogFailure(entry.lowerName.c_str(), e.what());
+        }
+    }
+
+    // Sort loose files before capping so discovery never depends on filesystem directory order.
     std::sort(discovered.begin(), discovered.end(),
               [](const DiscoveredFile& a, const DiscoveredFile& b) {
                   if (a.key != b.key) return a.key < b.key;
@@ -559,6 +1197,7 @@ void SidecarStore::Load() {
         files_.emplace(std::move(discovered[i].key), std::move(discovered[i].path));
     }
 
+    // Loose INI files always override INIs embedded inside .zip / .upbr packs.
     for (const fs::path& ini : iniFiles_) {
         std::vector<std::uint8_t> bytes;
         if (ReadFile(ini, kMaxIniBytes, bytes)) {
@@ -568,9 +1207,11 @@ void SidecarStore::Load() {
     if (log_ && truncated) {
         log_("UrGLDrv: TexturesPBR/ has more than 8192 entries; the rest are ignored");
     }
-    if (log_ && !files_.empty()) {
+    if (log_ && (!files_.empty() || !zipFiles_.empty())) {
         char msg[256];
-        std::snprintf(msg, sizeof(msg), "UrGLDrv: %zu sidecar PBR textures found", files_.size());
+        std::snprintf(msg, sizeof(msg),
+                      "UrGLDrv: %zu loose + %zu pack sidecar PBR textures found (%zu pack(s))",
+                      files_.size(), zipFiles_.size(), archives_.size());
         log_(msg);
     }
 }
@@ -585,7 +1226,7 @@ bool SidecarStore::Active() {
             LogFailure("scan", e.what()); // keep whatever was listed before the failure
         }
     }
-    return !files_.empty() || !ini_.Empty();
+    return !files_.empty() || !zipFiles_.empty() || !ini_.Empty();
 }
 
 void SidecarStore::Forget(std::uint64_t engineCacheId, bool lostUpload) {
@@ -596,8 +1237,8 @@ void SidecarStore::Forget(std::uint64_t engineCacheId, bool lostUpload) {
         const auto& lost = it->second.result;
         if (const auto named = byName_.find(it->second.nameKey); named != byName_.end()) {
             const auto& entry = named->second;
-            if (entry.normalId == lost.normalId && entry.ormId == lost.ormId &&
-                entry.emissiveId == lost.emissiveId) {
+            if (entry.diffuseId == lost.diffuseId && entry.normalId == lost.normalId &&
+                entry.ormId == lost.ormId && entry.emissiveId == lost.emissiveId) {
                 byName_.erase(named);
             }
         }
@@ -607,6 +1248,8 @@ void SidecarStore::Forget(std::uint64_t engineCacheId, bool lostUpload) {
 
 void SidecarStore::Clear() {
     files_.clear();
+    archives_.clear();
+    zipFiles_.clear();
     ini_.Clear();
     byName_.clear();
     byCacheId_.clear();
@@ -622,7 +1265,8 @@ bool SidecarStore::HasMap(const std::string& pkg, const std::string& tex, char s
     const std::string base = Lower(tex) + "_" + Lower(std::string_view(&suffix, 1));
     for (const std::string& prefix : {Lower(pkg) + "/", std::string()}) {
         for (const char* ext : {".dds", ".tga"}) {
-            if (files_.count(prefix + base + ext)) return true;
+            const std::string key = prefix + base + ext;
+            if (files_.count(key) || zipFiles_.count(key)) return true;
         }
     }
     return false;
@@ -631,6 +1275,7 @@ bool SidecarStore::HasMap(const std::string& pkg, const std::string& tex, char s
 bool SidecarStore::LoadMap(const std::string& pkg, const std::string& tex, char suffix,
                            Image& out) const {
     const std::string base = Lower(tex) + "_" + Lower(std::string_view(&suffix, 1));
+    // Loose files always take priority over .zip / .upbr packs.
     for (const std::string& prefix : {Lower(pkg) + "/", std::string()}) {
         for (const char* ext : {".dds", ".tga"}) {
             const auto it = files_.find(prefix + base + ext);
@@ -639,6 +1284,7 @@ bool SidecarStore::LoadMap(const std::string& pkg, const std::string& tex, char 
             if (ReadFile(it->second, kMaxMapBytes, bytes) &&
                 (ext[1] == 'd' ? DecodeDDS(bytes.data(), bytes.size(), out)
                                : DecodeTGA(bytes.data(), bytes.size(), out))) {
+                if constexpr (sizeof(void*) == 4) DownsampleToMaxDimension(out, 2048);
                 return true;
             }
             if (log_) {
@@ -649,6 +1295,56 @@ bool SidecarStore::LoadMap(const std::string& pkg, const std::string& tex, char 
                               name.c_str());
                 log_(msg);
             }
+        }
+    }
+    // Rank pack matches by pack order first (higher archiveIndex wins), then pkg/ before flat
+    // and .dds before .tga within the same pack.
+    struct PackCandidate {
+        const ZipMapEntry* match = nullptr;
+        bool isDds = false;
+        int specificity = 0;
+    };
+    std::array<PackCandidate, 4> candidates{};
+    std::size_t candidateCount = 0;
+    int specificity = 0;
+    for (const std::string& prefix : {Lower(pkg) + "/", std::string()}) {
+        for (const char* ext : {".dds", ".tga"}) {
+            const auto it = zipFiles_.find(prefix + base + ext);
+            if (it != zipFiles_.end()) {
+                candidates[candidateCount++] = {&it->second, ext[1] == 'd', specificity};
+            }
+            ++specificity;
+        }
+    }
+    for (std::size_t i = 1; i < candidateCount; ++i) {
+        const PackCandidate cur = candidates[i];
+        std::size_t j = i;
+        while (j > 0) {
+            const PackCandidate& prev = candidates[j - 1];
+            const bool curFirst = (cur.match->archiveIndex != prev.match->archiveIndex)
+                                      ? (cur.match->archiveIndex > prev.match->archiveIndex)
+                                      : (cur.specificity < prev.specificity);
+            if (!curFirst) break;
+            candidates[j] = prev;
+            --j;
+        }
+        candidates[j] = cur;
+    }
+    for (std::size_t i = 0; i < candidateCount; ++i) {
+        const ZipMapEntry& match = *candidates[i].match;
+        std::vector<std::uint8_t> bytes;
+        const fs::path& archivePath = archives_[match.archiveIndex];
+        if (ReadZipEntryFromFile(archivePath, match.entry, kMaxMapBytes, bytes) &&
+            (candidates[i].isDds ? DecodeDDS(bytes.data(), bytes.size(), out)
+                                 : DecodeTGA(bytes.data(), bytes.size(), out))) {
+            if constexpr (sizeof(void*) == 4) DownsampleToMaxDimension(out, 2048);
+            return true;
+        }
+        if (log_) {
+            char msg[512];
+            std::snprintf(msg, sizeof(msg), "UrGLDrv: cannot load pack sidecar %.400s",
+                          match.entry.name.c_str());
+            log_(msg);
         }
     }
     return false;
@@ -673,44 +1369,73 @@ const SidecarLookupResult& SidecarStore::Resolve(std::uint64_t engineCacheId,
         if (named == byName_.end()) {
             SidecarLookupResult result;
             if (!tex.empty()) {
-                result.ini = ini_.Find(pkg, tex);
-
-                Image normal;
-                if (LoadMap(pkg, tex, 'n', normal)) {
-                    result.normalId = Upload(std::move(normal), upload);
-                }
-
-                Image ao, rough, metal, orm;
-                const bool hasAo = LoadMap(pkg, tex, 'a', ao);
-                bool hasRough = LoadMap(pkg, tex, 'r', rough);
-                // Specular / gloss maps stand in only when there is no _R file at all.
-                if (!HasMap(pkg, tex, 'r') && LoadMap(pkg, tex, 's', rough)) {
-                    for (std::size_t i = 0; i + 3 < rough.bgra.size(); i += 4) {
-                        const int b = rough.bgra[i + 0];
-                        const int g = rough.bgra[i + 1];
-                        const int r = rough.bgra[i + 2];
-                        const int lum = (r * 77 + g * 150 + b * 29 + 128) >> 8;
-                        rough.bgra[i + 2] = static_cast<std::uint8_t>(255 - lum);
+                if (diffuseEnabled_) {
+                    Image diffuse;
+                    if (LoadMap(pkg, tex, 'd', diffuse)) {
+                        bool anyAlphaLt255 = false;
+                        bool anyAlphaGt0 = false;
+                        for (std::size_t i = 3; i < diffuse.bgra.size(); i += 4) {
+                            const std::uint8_t a = diffuse.bgra[i];
+                            if (a < 255) anyAlphaLt255 = true;
+                            if (a > 0) anyAlphaGt0 = true;
+                            if (anyAlphaLt255 && anyAlphaGt0) break;
+                        }
+                        if (anyAlphaLt255 && !anyAlphaGt0) {
+                            // 32-bit opaque TGA/DDS exported with all-zero alpha: treat as opaque.
+                            for (std::size_t i = 3; i < diffuse.bgra.size(); i += 4) {
+                                diffuse.bgra[i] = 255;
+                            }
+                            anyAlphaLt255 = false;
+                        }
+                        result.diffuseWidth = diffuse.width;
+                        result.diffuseHeight = diffuse.height;
+                        result.diffuseHasAlpha = anyAlphaLt255;
+                        result.diffuseId = Upload(std::move(diffuse), upload);
                     }
-                    hasRough = true;
-                }
-                const bool hasMetal = LoadMap(pkg, tex, 'm', metal);
-                const std::uint8_t channels =
-                    PackORM(hasAo ? &ao : nullptr, hasRough ? &rough : nullptr,
-                            hasMetal ? &metal : nullptr, orm);
-                if (channels) {
-                    result.ormId = Upload(std::move(orm), upload);
-                    if (result.ormId) result.ormChannels = channels;
                 }
 
-                Image emissive;
-                if (LoadMap(pkg, tex, 'e', emissive)) {
-                    // The self-illumination mask reads alpha: black texels leave lighting alone.
-                    for (std::size_t i = 0; i + 3 < emissive.bgra.size(); i += 4) {
-                        emissive.bgra[i + 3] = std::max(
-                            {emissive.bgra[i], emissive.bgra[i + 1], emissive.bgra[i + 2]});
+                if (pbrEnabled_) {
+                    result.ini = ini_.Find(pkg, tex);
+
+                    Image normal;
+                    if (LoadMap(pkg, tex, 'n', normal)) {
+                        result.normalId = Upload(std::move(normal), upload);
                     }
-                    result.emissiveId = Upload(std::move(emissive), upload);
+
+                    Image ao, rough, metal, height, orm;
+                    const bool hasAo = LoadMap(pkg, tex, 'a', ao);
+                    bool hasRough = LoadMap(pkg, tex, 'r', rough);
+                    // Specular / gloss maps stand in only when there is no _R file at all.
+                    if (!HasMap(pkg, tex, 'r') && LoadMap(pkg, tex, 's', rough)) {
+                        for (std::size_t i = 0; i + 3 < rough.bgra.size(); i += 4) {
+                            const int b = rough.bgra[i + 0];
+                            const int g = rough.bgra[i + 1];
+                            const int r = rough.bgra[i + 2];
+                            const int lum = (r * 77 + g * 150 + b * 29 + 128) >> 8;
+                            rough.bgra[i + 2] = static_cast<std::uint8_t>(255 - lum);
+                        }
+                        hasRough = true;
+                    }
+                    const bool hasMetal = LoadMap(pkg, tex, 'm', metal);
+                    const bool hasHeight = heightEnabled_ && LoadMap(pkg, tex, 'h', height);
+                    const std::uint8_t channels =
+                        PackORM(hasAo ? &ao : nullptr, hasRough ? &rough : nullptr,
+                                hasMetal ? &metal : nullptr, orm,
+                                hasHeight ? &height : nullptr);
+                    if (channels) {
+                        result.ormId = Upload(std::move(orm), upload);
+                        if (result.ormId) result.ormChannels = channels;
+                    }
+
+                    Image emissive;
+                    if (LoadMap(pkg, tex, 'e', emissive)) {
+                        // The self-illumination mask reads alpha: black texels leave lighting alone.
+                        for (std::size_t i = 0; i + 3 < emissive.bgra.size(); i += 4) {
+                            emissive.bgra[i + 3] = std::max(
+                                {emissive.bgra[i], emissive.bgra[i + 1], emissive.bgra[i + 2]});
+                        }
+                        result.emissiveId = Upload(std::move(emissive), upload);
+                    }
                 }
             }
             named = byName_.emplace(key, result).first;

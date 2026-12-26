@@ -32,19 +32,26 @@ const char* FakeEnv(const char* name) {
 
 void TestParse() {
     Config c;
-    CHECK(c.msaa == 0 && !c.bloom && !c.vsync && c.anisotropy == 8 && c.sidecarPbr);
+    CHECK(c.msaa == 0 && !c.bloom && !c.vsync && c.anisotropy == 8 && c.sidecarPbr &&
+          c.sidecarDiffuse && !c.pom && c.pomScale > 0.034f && c.pomScale < 0.036f &&
+          c.specularAA && c.skinScatter && !c.ambientIbl && c.bicubicLightmaps);
 
     ParseConfigIni("\xEF\xBB\xBF[Engine.Engine]\r\nMSAA=8\r\n[ urgldrv.URGLRENDERDEVICE ]\r\n"
                    "; comment\r\nMSAA = 4\r\nBloom=True\r\nUseVSync=1\r\nAnisotropy=16\r\n"
-                   "SidecarPBR=false\r\n[Other]\r\nMSAA=2\r\n",
+                   "SidecarPBR=false\r\nSidecarDiffuse=false\r\nPOM=true\r\nPOMScale=0.05\r\n"
+                   "SpecularAA=0\r\nSkinScatter=false\r\nAmbientIBL=1\r\n"
+                   "BicubicLightmaps=false\r\n[Other]\r\nMSAA=2\r\n",
                    c);
-    CHECK(c.msaa == 4 && c.bloom && c.vsync && c.anisotropy == 16 && !c.sidecarPbr);
+    CHECK(c.msaa == 4 && c.bloom && c.vsync && c.anisotropy == 16 && !c.sidecarPbr &&
+          !c.sidecarDiffuse && c.pom && c.pomScale > 0.049f && c.pomScale < 0.051f &&
+          !c.specularAA && !c.skinScatter && c.ambientIbl && !c.bicubicLightmaps);
 
-    // Invalid values leave the current setting alone.
+    // Invalid values leave the current setting alone; out-of-range POMScale clamps to [0, 0.1].
     ParseConfigIni("[UrGLDrv.UrGLRenderDevice]\nMSAA=3\nBloom=maybe\nAnisotropy=17\n"
-                   "Anisotropy=0\nAnisotropy=4x\n",
+                   "Anisotropy=0\nAnisotropy=4x\nPOMScale=nan\nPOMScale=9.0\n",
                    c);
-    CHECK(c.msaa == 4 && c.bloom && c.anisotropy == 16);
+    CHECK(c.msaa == 4 && c.bloom && c.anisotropy == 16 && c.pomScale > 0.099f &&
+          c.pomScale <= 0.1001f);
 
     std::string wide = "\xFF\xFE";
     for (const char ch : std::string("[UrGLDrv.UrGLRenderDevice]\r\nMSAA=8\r\n")) {
@@ -90,6 +97,20 @@ void TestEnv() {
     gEnv = {{"URGL_BLOOM", ""}, {"URGL_ANISOTROPY", "junk"}};
     ApplyConfigEnv(c, &FakeEnv);
     CHECK(!c.bloom && c.anisotropy == 16);
+
+    // Phase 3.2 env overrides.
+    gEnv = {{"URGL_SIDECAR_DIFFUSE", "0"}, {"URGL_POM", "1"}, {"URGL_POM_SCALE", "0.08"},
+            {"URGL_SPECULAR_AA", "false"}, {"URGL_SKIN_SCATTER", "off"},
+            {"URGL_AMBIENT_IBL", "yes"},   {"URGL_BICUBIC_LIGHTMAPS", "0"}};
+    ApplyConfigEnv(c, &FakeEnv);
+    CHECK(!c.sidecarDiffuse && c.pom && c.pomScale > 0.079f && c.pomScale < 0.081f &&
+          !c.specularAA && !c.skinScatter && c.ambientIbl && !c.bicubicLightmaps);
+    gEnv = {{"URGL_POM_SCALE", "-5.0"}};
+    ApplyConfigEnv(c, &FakeEnv);
+    CHECK(c.pomScale == 0.0f);
+    gEnv = {{"URGL_POM_SCALE", "notanumber"}};
+    ApplyConfigEnv(c, &FakeEnv);
+    CHECK(c.pomScale == 0.0f);
 }
 
 void TestLoad(const fs::path& dir) {

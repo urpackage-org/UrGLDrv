@@ -152,13 +152,17 @@ bool Accepts(DecodeFn decode, const Bytes& input) {
 
 bool ConfigSound(const Config& c) {
     return (c.msaa == 0 || c.msaa == 2 || c.msaa == 4 || c.msaa == 8) && c.anisotropy >= 1 &&
-           c.anisotropy <= 16;
+           c.anisotropy <= 16 && std::isfinite(c.pomScale) && c.pomScale >= 0.0f &&
+           c.pomScale <= 0.1f;
 }
 
 bool IsDefault(const Config& c) {
     const Config d;
     return c.msaa == d.msaa && c.bloom == d.bloom && c.vsync == d.vsync &&
-           c.anisotropy == d.anisotropy && c.sidecarPbr == d.sidecarPbr;
+           c.anisotropy == d.anisotropy && c.sidecarPbr == d.sidecarPbr &&
+           c.sidecarDiffuse == d.sidecarDiffuse && c.pom == d.pom && c.pomScale == d.pomScale &&
+           c.specularAA == d.specularAA && c.skinScatter == d.skinScatter &&
+           c.ambientIbl == d.ambientIbl && c.bicubicLightmaps == d.bicubicLightmaps;
 }
 
 bool InRange(const std::optional<float>& v, float hi) {
@@ -168,7 +172,7 @@ bool InRange(const std::optional<float>& v, float hi) {
 bool OverridesSound(const MaterialOverrides& m) {
     return InRange(m.roughness, 1.0f) && InRange(m.metallic, 1.0f) &&
            InRange(m.normalStrength, 8.0f) && InRange(m.specularScale, 16.0f) &&
-           InRange(m.alphaCutout, 1.0f);
+           InRange(m.alphaCutout, 1.0f) && InRange(m.pomScale, 0.1f);
 }
 
 // --- TGA ---------------------------------------------------------------------
@@ -717,6 +721,110 @@ Bytes Mutate(XorShift64& rng, const std::vector<Bytes>& seeds,
     return b;
 }
 
+void TestZipAndDeflateMalformed() {
+    Bytes out;
+    std::vector<ZipEntryInfo> entries;
+    CHECK(!ParseZipCentralDirectory(nullptr, 0, entries));
+    CHECK(!ParseZipCentralDirectory(Bytes(21, 0).data(), 21, entries));
+    CHECK(!InflateRaw(nullptr, 1, 64, out));
+
+    // Invalid BTYPE = 3, truncated stored block, mismatched NLEN.
+    CHECK(!InflateRaw(Bytes{0x07}.data(), 1, 64, out));
+    CHECK(!InflateRaw(Bytes{0x01, 0x04, 0x00, 0xFB, 0xFF, 0x41}.data(), 6, 64, out));
+    CHECK(!InflateRaw(Bytes{0x01, 0x01, 0x00, 0x00, 0x00, 0x41}.data(), 6, 64, out));
+
+    // Zip bomb: fixed Huffman repeating 1 byte 256 times (zlib wbits=-15), capped strictly at 32 bytes.
+    const Bytes bomb = {0x73, 0x74, 0x1C, 0xD9, 0x00, 0x00};
+    CHECK(InflateRaw(bomb.data(), bomb.size(), 512, out) && out.size() == 256);
+    CHECK(!InflateRaw(bomb.data(), bomb.size(), 32, out));
+
+    // Corrupt dynamic Huffman header (HLIT/HDIST truncated or invalid code lengths).
+    CHECK(!InflateRaw(Bytes{0x05, 0xFF, 0xFF}.data(), 3, 64, out));
+
+    // Incomplete code-length Huffman tree in dynamic block: bfinal=1, btype=2, hlit=0 (257),
+    // hdist=0 (1), hclen=0 (4 code-len entries: 16,17,18,0). Giving lengths {1,0,0,0} has left=1
+    // (incomplete) which RFC 1951 / zlib rejects for the code-length alphabet.
+    // Bits LSB-first: 1 (bfinal) | 10 (btype=2) | 00000 (hlit) | 00000 (hdist) | 0000 (hclen)
+    //                 | 001 (len[16]=1) | 000 | 000 | 000 = 0x05, 0x00, 0x02, 0x00.
+    CHECK(!InflateRaw(Bytes{0x05, 0x00, 0x02, 0x00}.data(), 4, 64, out));
+
+    // Oversubscribed code-length Huffman tree: len[16]=1, len[17]=1, len[18]=1 (3 codes of len 1).
+    // Bits LSB-first: 101 | 00000 | 00000 | 0000 | 001 | 001 | 001 | 000 = 0x05, 0x00, 0x92, 0x00.
+    CHECK(!InflateRaw(Bytes{0x05, 0x00, 0x92, 0x00}.data(), 4, 64, out));
+
+    // Truncated ZIP EOCD / bogus central dir offset & size.
+    Bytes badZip(40, 0);
+    Put32(badZip, 18, 0x06054B50u); // EOCD at 18 -> 22 bytes total
+    Put16(badZip, 18 + 8, 1);
+    Put16(badZip, 18 + 10, 1);
+    Put32(badZip, 18 + 12, 999); // cdSize > eocdOffset
+    Put32(badZip, 18 + 16, 0);
+    CHECK(!ParseZipCentralDirectory(badZip.data(), badZip.size(), entries));
+
+    // Valid minimal ZIP seed for mutation fuzzing below.
+    Bytes goodZip;
+    const std::string name = "Pkg/Tex_N.tga";
+    const Bytes payload = {1, 2, 3, 4};
+    const std::uint32_t crc = Crc32(payload.data(), payload.size());
+    const auto push16 = [&](std::uint16_t v) {
+        goodZip.push_back(static_cast<std::uint8_t>(v & 0xFFu));
+        goodZip.push_back(static_cast<std::uint8_t>((v >> 8) & 0xFFu));
+    };
+    const auto push32 = [&](std::uint32_t v) {
+        for (int i = 0; i < 4; ++i) goodZip.push_back(static_cast<std::uint8_t>((v >> (8 * i)) & 0xFFu));
+    };
+    push32(0x04034B50u);
+    push16(20);
+    push16(0);
+    push16(0);
+    push16(0);
+    push16(0);
+    push32(crc);
+    push32(static_cast<std::uint32_t>(payload.size()));
+    push32(static_cast<std::uint32_t>(payload.size()));
+    push16(static_cast<std::uint16_t>(name.size()));
+    push16(0);
+    goodZip.insert(goodZip.end(), name.begin(), name.end());
+    goodZip.insert(goodZip.end(), payload.begin(), payload.end());
+    const std::uint32_t cdOff = static_cast<std::uint32_t>(goodZip.size());
+    push32(0x02014B50u);
+    push16(20);
+    push16(20);
+    push16(0);
+    push16(0);
+    push16(0);
+    push16(0);
+    push32(crc);
+    push32(static_cast<std::uint32_t>(payload.size()));
+    push32(static_cast<std::uint32_t>(payload.size()));
+    push16(static_cast<std::uint16_t>(name.size()));
+    push16(0);
+    push16(0);
+    push16(0);
+    push16(0);
+    push32(0);
+    push32(0);
+    goodZip.insert(goodZip.end(), name.begin(), name.end());
+    const std::uint32_t cdSize = static_cast<std::uint32_t>(goodZip.size()) - cdOff;
+    push32(0x06054B50u);
+    push16(0);
+    push16(0);
+    push16(1);
+    push16(1);
+    push32(cdSize);
+    push32(cdOff);
+    push16(0);
+
+    CHECK(ParseZipCentralDirectory(goodZip.data(), goodZip.size(), entries) && entries.size() == 1);
+    CHECK(ExtractZipEntryFromMemory(goodZip.data(), goodZip.size(), entries[0], 64, out) &&
+          out == payload);
+    // Every prefix of goodZip must fail cleanly without OOB reads.
+    for (std::size_t n = 0; n < goodZip.size(); ++n) {
+        std::vector<ZipEntryInfo> e;
+        CHECK(!ParseZipCentralDirectory(goodZip.data(), n, e));
+    }
+}
+
 void TestMutations() {
     std::vector<Bytes> tga;
     for (const int bpp : {24, 32}) {
@@ -751,10 +859,44 @@ void TestMutations() {
                 "flipnormaly=0\n"),
         ToBytes(Utf16Le("[Skin]\nroughness=1e2\n"))};
 
+    const std::vector<Bytes> deflates = {
+        {0x01, 0x04, 0x00, 0xFB, 0xFF, 0x41, 0x42, 0x43, 0x44},
+        {0xCB, 0x48, 0xCD, 0xC9, 0xC9, 0x57, 0xC8, 0x00, 0x91, 0x00},
+        {0x73, 0x74, 0x1C, 0xD9, 0x00, 0x00},
+        {0x05, 0xC1, 0x01, 0x01, 0x03, 0x41, 0x0C, 0x04, 0x21, 0xAD, 0xCC, 0xE6, 0xBE, 0xFE, 0x1D,
+         0x14, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xAA, 0xAA, 0xAA, 0xAA,
+         0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xB6, 0x6D, 0xDB, 0xB6, 0x6D, 0xDB, 0xB6, 0xED, 0xEE,
+         0xEE, 0xEE, 0xEE, 0xEE, 0xBD, 0xF7, 0xDE, 0xF7, 0x7D, 0xBF, 0xDF, 0x1F}};
+    Bytes zipSeed;
+    {
+        const std::string zn = "Pkg/A_N.tga";
+        const Bytes zp = {1, 2, 3, 4};
+        const std::uint32_t zc = Crc32(zp.data(), zp.size());
+        const auto p16 = [&](std::uint16_t v) {
+            zipSeed.push_back(static_cast<std::uint8_t>(v & 0xFFu));
+            zipSeed.push_back(static_cast<std::uint8_t>((v >> 8) & 0xFFu));
+        };
+        const auto p32 = [&](std::uint32_t v) {
+            for (int k = 0; k < 4; ++k) zipSeed.push_back(static_cast<std::uint8_t>(v >> (8 * k)));
+        };
+        p32(0x04034B50u); p16(20); p16(0); p16(0); p16(0); p16(0);
+        p32(zc); p32(4); p32(4); p16(static_cast<std::uint16_t>(zn.size())); p16(0);
+        zipSeed.insert(zipSeed.end(), zn.begin(), zn.end());
+        zipSeed.insert(zipSeed.end(), zp.begin(), zp.end());
+        const std::uint32_t cdo = static_cast<std::uint32_t>(zipSeed.size());
+        p32(0x02014B50u); p16(20); p16(20); p16(0); p16(0); p16(0); p16(0);
+        p32(zc); p32(4); p32(4); p16(static_cast<std::uint16_t>(zn.size()));
+        p16(0); p16(0); p16(0); p16(0); p32(0); p32(0);
+        zipSeed.insert(zipSeed.end(), zn.begin(), zn.end());
+        const std::uint32_t cds = static_cast<std::uint32_t>(zipSeed.size()) - cdo;
+        p32(0x06054B50u); p16(0); p16(0); p16(1); p16(1); p32(cds); p32(cdo); p16(0);
+    }
+    const std::vector<Bytes> zips = {zipSeed};
     const std::vector<std::size_t> tgaFields = {0, 1, 2, 5, 7, 12, 14, 16, 17};
     const std::vector<std::size_t> ddsFields = {4,  8,  12, 16, 20,  76,  80,
                                                 84, 88, 92, 96, 100, 104, 112};
     const std::vector<std::size_t> textFields = {0, 1, 2, 3, 8, 16, 27};
+    const std::vector<std::size_t> zipFields = {0, 8, 10, 18, 22, 26, 28, 45, 55, 65, 85, 105};
 
     constexpr std::uint64_t kSeed = 0x9E3779B97F4A7C15ull;
     constexpr int kRounds = 2000; // per format
@@ -769,6 +911,19 @@ void TestMutations() {
         if (Decode(DecodeDDS, Mutate(rng, dds, ddsFields), img)) ++ddsDecoded;
         ParseConfig(View(Mutate(rng, config, textFields)));
         ParseMaterial(View(Mutate(rng, materials, textFields)));
+        Bytes infOut;
+        const Bytes defMut = Mutate(rng, deflates, textFields);
+        if (InflateRaw(defMut.data(), defMut.size(), 1024, infOut)) {
+            CHECK(infOut.size() <= 1024);
+        }
+        std::vector<ZipEntryInfo> zEntries;
+        const Bytes zipMut = Mutate(rng, zips, zipFields);
+        if (ParseZipCentralDirectory(zipMut.data(), zipMut.size(), zEntries)) {
+            for (const ZipEntryInfo& ze : zEntries) {
+                CHECK(ze.name.find("..") == std::string::npos);
+                ExtractZipEntryFromMemory(zipMut.data(), zipMut.size(), ze, 1024, infOut);
+            }
+        }
         if (failures != before) {
             std::printf("mutation seed 0x%llx, iteration %d\n",
                         static_cast<unsigned long long>(kSeed), i);
@@ -791,6 +946,7 @@ int main() {
         TestConfigEnvMalformed();
         TestMaterialsIniMalformed();
         TestStoreCorrupt();
+        TestZipAndDeflateMalformed();
         TestMutations();
     } catch (const std::exception& e) {
         std::printf("FAIL: unexpected exception: %s\n", e.what());

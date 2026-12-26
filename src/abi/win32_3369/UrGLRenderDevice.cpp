@@ -140,8 +140,10 @@ public:
                 urgl_linux::CacheBaseTexture(B, LightmapTexture);
             if (ref.valid && !ref.isCubemap) lmCacheId = ref.cacheId;
         }
+        // UE2 packs multiple BSP surface lightmaps into shared 512x512 atlases without per-chart
+        // UV bounds, so disable 4-tap bicubic filtering on UT2004 lightmaps to avoid atlas bleed.
         B.SetLighting(UseDynamic != 0, UseStatic != 0, Modulate2X != 0, lmCacheId,
-                      LightingOnly != 0);
+                      LightingOnly != 0, false);
     }
     void SetLight(INT LightIndex, FDynamicLight* Light, FLOAT Scale) override {
         urgl::LightDesc desc{};
@@ -351,7 +353,12 @@ private:
 
 // --- device -----------------------------------------------------------------
 struct DeviceState {
-    DeviceState() { backend.ApplyConfig(config); }
+    DeviceState() {
+        backend.ApplyConfig(config);
+        sidecars.SetPbrEnabled(config.sidecarPbr);
+        sidecars.SetDiffuseEnabled(config.sidecarDiffuse);
+        sidecars.SetHeightEnabled(config.pom);
+    }
 
     urgl::Config config = urgl::LoadConfig();
     urgl::UrGLBackend backend{&Log};

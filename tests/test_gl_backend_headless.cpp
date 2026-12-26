@@ -908,13 +908,278 @@ void TestStateAndResources(UrGLBackend& b) {
     EXPECT_PIXEL(Read(b), 32, 32, 255, 255, 255, __LINE__);
 }
 
+void TestPhase32Shading(UrGLBackend& b) {
+    // 1. Split Stock vs PBR shader programs both compile/link and switch cleanly per draw.
+    CHECK(b.ShaderHandle() != 0 && b.PbrShaderHandle() != 0 &&
+          b.ShaderHandle() != b.PbrShaderHandle());
+    Begin(b, 0, 0, 0);
+    b.SetMaterial(Flat());
+    DrawQuad(b);
+    CHECK(b.ActiveProgramHandle() == b.ShaderHandle());
+
+    UploadPbrTextures(b);
+    Begin(b, 0, 0, 0);
+    b.SetMaterial(Pbr(kAlbedo, kFlatN, kOrmSmooth));
+    DrawLit(b, kWhite);
+    CHECK(b.ActiveProgramHandle() == b.PbrShaderHandle());
+
+    Begin(b, 0, 0, 0);
+    b.SetMaterial(Flat());
+    DrawQuad(b);
+    CHECK(b.ActiveProgramHandle() == b.ShaderHandle());
+
+    // 2. _D diffuse replacement stays on Stock shader and preserves alpha in stage 1.
+    const std::uint8_t hiResGreen[16] = {0, 220, 0, 255, 0, 220, 0, 255,
+                                         0, 220, 0, 255, 0, 220, 0, 255};
+    const std::uint8_t origAlphaMask[16] = {0, 0, 255, 255, 0, 0, 255, 0,
+                                            0, 0, 255, 255, 0, 0, 255, 0};
+    CHECK(Upload(b, 300, 2, 2, TexFormat::RGBA8, hiResGreen, sizeof(hiResGreen)) != 0);
+    CHECK(Upload(b, 301, 2, 2, TexFormat::RGBA8, origAlphaMask, sizeof(origAlphaMask)) != 0);
+    Begin(b, 0, 0, 200);
+    MaterialDesc diffMat = Textured(300);
+    diffMat.stages[1].isValid = true;
+    diffMat.stages[1].texCacheId = 301;
+    diffMat.alphaTest = true;
+    diffMat.alphaRef = 127;
+    b.SetMaterial(diffMat);
+    DrawQuad(b);
+    CHECK(b.ActiveProgramHandle() == b.ShaderHandle());
+    const Image diffImg = Read(b);
+    EXPECT_PIXEL(diffImg, 16, 32, 0, 220, 0, __LINE__);
+    EXPECT_PIXEL(diffImg, 48, 32, 0, 0, 200, __LINE__);
+
+    // 3. POM height displacement: height=255 matches no-height bit-for-bit; height=0 shifts UV.
+    const std::uint8_t splitRedBlue[16] = {0, 0, 255, 255, 255, 0, 0, 255,
+                                           0, 0, 255, 255, 255, 0, 0, 255};
+    const std::uint8_t ormHeight255[16] = {0, 140, 255, 255, 0, 140, 255, 255,
+                                           0, 140, 255, 255, 0, 140, 255, 255};
+    const std::uint8_t ormHeight0[16] = {0, 140, 255, 0, 0, 140, 255, 0,
+                                         0, 140, 255, 0, 0, 140, 255, 0};
+    CHECK(Upload(b, 302, 2, 2, TexFormat::RGBA8, splitRedBlue, sizeof(splitRedBlue)) != 0);
+    CHECK(Upload(b, 303, 2, 2, TexFormat::RGBA8, ormHeight255, sizeof(ormHeight255)) != 0);
+    CHECK(Upload(b, 304, 2, 2, TexFormat::RGBA8, ormHeight0, sizeof(ormHeight0)) != 0);
+    const auto drawPom = [&](std::uint64_t ormId, std::uint8_t channels, bool pomOn) {
+        b.SetPom(pomOn, 0.08f);
+        Begin(b, 0, 0, 0);
+        // Place camera at world (+0.8, 0, -0.5) while quad spans [-1, +1] (seam at x = 0),
+        // giving a strong grazing tangent view angle right across the red/blue seam.
+        Mat4 view = Mat4::Identity();
+        view.m[12] = -0.8f;
+        view.m[14] = 0.5f;
+        b.SetTransform(TransformType::WorldToCamera, view);
+        MaterialDesc m = Pbr(302, kFlatN, ormId);
+        m.noSmooth = true;
+        m.ormChannels = channels;
+        b.SetMaterial(m);
+        DrawQuad(b);
+        return Read(b);
+    };
+    const Image pomOff = drawPom(303, 7, false);
+    const Image pomFlat255 = drawPom(303, 7 | 8, true);
+    CHECK(pomOff.bgra == pomFlat255.bgra); // height 255 matches no-height identically
+    const Image pomDeep0 = drawPom(304, 7 | 8, true);
+    // At the seam around x=30 (just left of the red/blue border), POM shifts UV into the right half.
+    int pomDiffCount = 0;
+    for (int x = 0; x < 64; ++x) {
+        const Rgb a = pomFlat255.At(x, 32);
+        const Rgb c = pomDeep0.At(x, 32);
+        if (std::abs(a.r - c.r) > 30 || std::abs(a.b - c.b) > 30) ++pomDiffCount;
+    }
+    CHECK(pomDiffCount > 0);
+    b.SetPom(false, 0.035f);
+
+    // 4. Specular AA: flat normal unchanged; high-frequency alternating peak/tilted normals
+    //    reduce harsh specular sparkle when SpecularAA is enabled.
+    std::vector<std::uint8_t> checkerN(64 * 64 * 4);
+    for (int y = 0; y < 64; ++y) {
+        for (int x = 0; x < 64; ++x) {
+            const bool odd = ((x + y) & 1) != 0;
+            const std::size_t off = static_cast<std::size_t>(y * 64 + x) * 4;
+            checkerN[off + 0] = odd ? 255 : 210; // B = Z
+            checkerN[off + 1] = 128;             // G = Y
+            checkerN[off + 2] = odd ? 128 : 230; // R = X: alternates peak highlight vs tilted
+            checkerN[off + 3] = 255;
+        }
+    }
+    CHECK(Upload(b, 305, 64, 64, TexFormat::RGBA8, checkerN.data(), checkerN.size()) != 0);
+    const auto renderSpecAA = [&](std::uint64_t normalId, bool aaOn) {
+        b.SetSpecularAA(aaOn);
+        Begin(b, 0, 0, 0);
+        b.SetLighting(true, false, false, 0, false);
+        LightDesc light;
+        light.enabled = true;
+        light.directional = true;
+        light.direction = Vec3{0.0f, 0.0f, 1.0f};
+        light.color = Vec3{0.8f, 0.8f, 0.8f};
+        b.SetLight(0, light);
+        MaterialDesc m = Pbr(kAlbedo, normalId, kOrmSmooth);
+        m.roughness = 0.2f;
+        m.metallic = 1.0f;
+        m.ormChannels = 0; // use scalar glossy metal so specular sparkle is prominent
+        b.SetMaterial(m);
+        DrawLit(b, kWhite);
+        return Read(b);
+    };
+    const Image flatAaOff = renderSpecAA(kFlatN, false);
+    const Image flatAaOn = renderSpecAA(kFlatN, true);
+    CHECK(flatAaOff.bgra == flatAaOn.bgra); // flat surface bit-exact
+    const Image bumpAaOff = renderSpecAA(305, false);
+    const Image bumpAaOn = renderSpecAA(305, true);
+    // At center-adjacent peak pixel (33, 32) where N == H == (0,0,-1), Specular AA clamps
+    // the grazing-adjacent normal variance and damps the blinding GGX specular spike.
+    CHECK(bumpAaOff.At(33, 32).g > 200);
+    CHECK(bumpAaOn.At(33, 32).g + 40 < bumpAaOff.At(33, 32).g);
+    b.SetSpecularAA(true);
+
+    // 5. Soft Skin Wrap Lighting: terminator light (dot(n, ldir) = -0.15) wraps warm on skin only.
+    const auto renderTerminator = [&](bool bareSkin, bool scatter) {
+        b.SetSkinScatter(scatter);
+        Begin(b, 0, 0, 0);
+        b.SetLighting(true, false, false, 0, false);
+        LightDesc light;
+        light.enabled = true;
+        light.directional = true;
+        // Normal is (0,0,-1); ldir = -direction. Setting direction=(0.988, 0, -0.15) gives
+        // ldir=(-0.988, 0, +0.15) -> dot(n, ldir) = -0.15 (inside shadow terminator!).
+        light.direction = Vec3{0.988f, 0.0f, -0.15f};
+        light.color = Vec3{1.0f, 1.0f, 1.0f};
+        b.SetLight(0, light);
+        MaterialDesc m = Pbr(kAlbedo, kFlatN, kOrmRough);
+        m.bareSkinMatte = bareSkin;
+        b.SetMaterial(m);
+        DrawLit(b, kWhite);
+        return Read(b).At(32, 32);
+    };
+    const Rgb nonSkinTerm = renderTerminator(false, true);
+    const Rgb skinNoScatter = renderTerminator(true, false);
+    const Rgb skinWrapped = renderTerminator(true, true);
+    CHECK(nonSkinTerm.r == 0 && nonSkinTerm.g == 0 && nonSkinTerm.b == 0);
+    CHECK(skinNoScatter.r == 0 && skinNoScatter.g == 0 && skinNoScatter.b == 0);
+    CHECK(skinWrapped.r > skinWrapped.g && skinWrapped.g > skinWrapped.b && skinWrapped.b > 0);
+    b.SetSkinScatter(true);
+
+    // 6. Ambient Hemisphere IBL fallback: sky vs ground tint on glossy metallic PBR; normal-only
+    //    and unlit surfaces unchanged.
+    const auto renderIbl = [&](bool iblOn, Vec3 up, bool hasRm, bool lit = true, bool unlitFlag = false) {
+        b.SetAmbientIbl(iblOn);
+        Begin(b, 0, 0, 0);
+        b.SetUpVector(up);
+        b.SetLighting(lit, false, false, 0, false);
+        b.SetAmbientLight({0.25f, 0.25f, 0.25f, 1.0f});
+        MaterialDesc m = Pbr(kAlbedo, kFlatN, kOrmSmooth);
+        m.ormChannels = 0; // use scalar roughness/metallic cleanly
+        m.hasPbrRm = hasRm;
+        m.unlit = unlitFlag;
+        m.roughness = 0.1f;
+        m.metallic = 1.0f;
+        b.SetMaterial(m);
+        DrawLit(b, kWhite);
+        return Read(b).At(32, 32);
+    };
+    const Rgb iblOff = renderIbl(false, {0.0f, 0.0f, -1.0f}, true);
+    const Rgb iblSky = renderIbl(true, {0.0f, 0.0f, -1.0f}, true);   // reflect(-V,n)=(0,0,-1) == up -> sky
+    const Rgb iblGround = renderIbl(true, {0.0f, 0.0f, 1.0f}, true); // opposite up -> ground
+    CHECK(iblSky.b > iblOff.b + 10);
+    CHECK(iblSky.b > iblGround.b + 5); // sky reflection is brighter/cooler than ground
+    const Rgb normOnlyOff = renderIbl(false, {0.0f, 0.0f, -1.0f}, false);
+    const Rgb normOnlyOn = renderIbl(true, {0.0f, 0.0f, -1.0f}, false);
+    CHECK(normOnlyOff.r == normOnlyOn.r && normOnlyOff.g == normOnlyOn.g &&
+          normOnlyOff.b == normOnlyOn.b);
+    // Unlit draw (no lights enabled, or mat.unlit=true) must suppress Ambient IBL completely.
+    const Rgb unlitIblOff = renderIbl(false, {0.0f, 0.0f, -1.0f}, true, false, false);
+    const Rgb unlitIblOn = renderIbl(true, {0.0f, 0.0f, -1.0f}, true, false, false);
+    CHECK(unlitIblOff.r == unlitIblOn.r && unlitIblOff.g == unlitIblOn.g &&
+          unlitIblOff.b == unlitIblOn.b);
+    const Rgb flagUnlitOff = renderIbl(false, {0.0f, 0.0f, -1.0f}, true, true, true);
+    const Rgb flagUnlitOn = renderIbl(true, {0.0f, 0.0f, -1.0f}, true, true, true);
+    CHECK(flagUnlitOff.r == flagUnlitOn.r && flagUnlitOff.g == flagUnlitOn.g &&
+          flagUnlitOff.b == flagUnlitOn.b);
+    b.SetAmbientIbl(false);
+
+    // 7. 4-Tap Bicubic Lightmap Filtering: smooth C1 difference vs bilinear, zero ringing,
+    //    strict chart-bounds clamping (zero atlas bleed), and allowBicubic=false fallback.
+    const std::uint8_t lmChecker[16] = {0, 0, 0, 255, 255, 255, 255, 255,
+                                        255, 255, 255, 255, 0, 0, 0, 255};
+    CHECK(Upload(b, 306, 2, 2, TexFormat::RGBA8, lmChecker, sizeof(lmChecker)) != 0);
+    const auto renderLm = [&](bool bicubic, bool allowBicubic = true, bool clampBounds = false) {
+        b.SetBicubicLightmaps(bicubic);
+        Begin(b, 0, 0, 0);
+        b.SetLighting(false, true, false, 306, false, allowBicubic);
+        if (clampBounds) b.SetLightmapBounds(0.25f, 0.25f, 0.25f, 0.25f);
+        b.SetMaterial(Flat());
+        QuadDesc q;
+        q.u0 = q.u1 = 0.25f;
+        q.v0 = q.v1 = 0.25f; // exact center of top-left black texel: bilinear=0, B-spline blends neighbors!
+        DrawQuad(b, q);
+        return Read(b).At(32, 32).r;
+    };
+    const int lmLinear = renderLm(false);
+    const int lmBicubic = renderLm(true);
+    const int lmClamped = renderLm(true, true, true);
+    const int lmAtlasedOff = renderLm(true, false, false);
+    CHECK(lmLinear == 0 && lmBicubic > 20 && lmBicubic < 160);
+    CHECK(lmClamped == 0);    // chart bounds prevent bleeding from adjacent white texels
+    CHECK(lmAtlasedOff == 0); // allowBicubic=false disables bicubic cleanly
+
+    // 8. POM with degenerate rank-one UV (u0 == u1): cotangentFrame rejects cleanly without NaN/crash.
+    b.SetPom(true, 0.08f);
+    Begin(b, 0, 0, 0);
+    MaterialDesc degPom = Pbr(302, kFlatN, 304);
+    degPom.ormChannels = 7 | 8;
+    b.SetMaterial(degPom);
+    QuadDesc degQ;
+    degQ.u0 = degQ.u1 = 0.25f; // rank-one UV: du/dx = du/dy = 0
+    degQ.v0 = 0.0f;
+    degQ.v1 = 1.0f;
+    DrawQuad(b, degQ);
+    const Rgb degPx = Read(b).At(32, 32);
+    CHECK(degPx.r > 200 && degPx.b < 30); // left (red) half renders cleanly with zero NaN corruption
+    b.SetPom(false, 0.035f);
+
+    // 9. UT99 explicit detail UV (detailUsesTexCoord=true) shifts proportionally with POM.
+    const std::uint8_t detHalf[16] = {
+        0, 0, 0, 255, 255, 255, 255, 255,
+        0, 0, 0, 255, 255, 255, 255, 255,
+    };
+    CHECK(Upload(b, 307, 2, 2, TexFormat::RGBA8, detHalf, sizeof(detHalf)) != 0);
+    const auto drawUt99DetailPom = [&](bool pomOn) {
+        b.SetPom(pomOn, 0.08f);
+        Begin(b, 0, 0, 0);
+        Mat4 view = Mat4::Identity();
+        view.m[12] = -0.8f;
+        view.m[14] = 0.5f;
+        b.SetTransform(TransformType::WorldToCamera, view);
+        MaterialDesc m = Pbr(kAlbedo, kFlatN, 304);
+        m.ormChannels = 7 | 8;
+        m.hasDetail = true;
+        m.detailCacheId = 307;
+        m.detailUsesTexCoord = true;
+        m.detailScale = 1.0f;
+        m.detailScaleV = 1.0f;
+        m.stages[4].coordSource = 0; // stage 4 reads same UV0 as diffuse
+        b.SetMaterial(m);
+        DrawQuad(b);
+        return Read(b);
+    };
+    const Image detPomOff = drawUt99DetailPom(false);
+    const Image detPomOn = drawUt99DetailPom(true);
+    int detDiffCount = 0;
+    for (int x = 0; x < 64; ++x) {
+        if (std::abs(detPomOff.At(x, 32).g - detPomOn.At(x, 32).g) > 30) ++detDiffCount;
+    }
+    CHECK(detDiffCount > 0);
+    b.SetPom(false, 0.035f);
+}
+
 } // namespace
 
 int main() {
     setenv("URGL_GL_DEBUG", "1", 1);
     // Keep the caller's player settings from changing golden pixels.
     for (const char* name : {"URGL_MSAA", "URGL_BLOOM", "URGL_ANISOTROPY", "URGL_SIDECAR_PBR",
-                             "URGL_FPS_LOG"}) {
+                             "URGL_SIDECAR_DIFFUSE", "URGL_POM", "URGL_POM_SCALE",
+                             "URGL_SPECULAR_AA", "URGL_SKIN_SCATTER", "URGL_AMBIENT_IBL",
+                             "URGL_BICUBIC_LIGHTMAPS", "URGL_FPS_LOG"}) {
         unsetenv(name);
     }
 
@@ -951,6 +1216,7 @@ int main() {
                           {"textures", TestTextures},
                           {"dynamic PBR", TestDynamicPbr},
                           {"baked PBR", TestBakedPbr},
+                          {"phase 3.2 shading", TestPhase32Shading},
                           {"combiner tree", TestCombinerTree},
                           {"render target", TestRenderTarget},
                           {"post process", TestPostProcess},

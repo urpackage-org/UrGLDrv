@@ -14,6 +14,13 @@ struct Config {
     bool vsync = false;
     int anisotropy = 8; // 1..16
     bool sidecarPbr = true;
+    bool sidecarDiffuse = true;
+    bool pom = false;
+    float pomScale = 0.035f; // 0..0.1
+    bool specularAA = true;
+    bool skinScatter = true;
+    bool ambientIbl = false;
+    bool bicubicLightmaps = true;
 };
 
 // Same contract as std::getenv; replaceable so tests need not touch the process environment.

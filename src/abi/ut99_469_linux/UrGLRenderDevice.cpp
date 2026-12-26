@@ -19,6 +19,7 @@
 #include <limits>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "../../../include/ue1_abi_469_linux.h"
@@ -295,6 +296,9 @@ struct DeviceState {
         config = LoadUt99Config(libDir, ec ? fs::path{} : cwd);
         backend.ApplyConfig(config);
         ConfigureUt99Sidecars(sidecars, libDir, ec ? fs::path{} : cwd);
+        sidecars.SetPbrEnabled(config.sidecarPbr);
+        sidecars.SetDiffuseEnabled(config.sidecarDiffuse);
+        sidecars.SetHeightEnabled(config.pom);
     }
 
     urgl::Config config{};
@@ -310,6 +314,7 @@ struct DeviceState {
     int width = 0;
     int height = 0;
     std::unordered_map<std::uint64_t, TexMeta> texMeta;
+    std::unordered_set<std::uint64_t> warnedAspectIds;
     std::vector<UrGLVertex> vertScratch;
     std::vector<std::uint8_t> rectScratch;
     std::vector<std::vector<std::uint8_t>> mipScratch;
@@ -576,7 +581,8 @@ std::uint64_t EnsureTexture(DeviceState& s, const FTextureInfo& infoConst, DWORD
 }
 
 bool UploadSidecarTexture(urgl::UrGLBackend& backend, std::uint64_t cacheId,
-                          const std::vector<urgl::Image>& mips) {
+                          const std::vector<urgl::Image>& mips, urgl::TexClamp uClamp,
+                          urgl::TexClamp vClamp) {
     if (mips.empty()) return false;
     urgl::TextureUploadDesc desc{};
     desc.cacheId = cacheId;
@@ -586,8 +592,8 @@ bool UploadSidecarTexture(urgl::UrGLBackend& backend, std::uint64_t cacheId,
     desc.numMips = static_cast<std::int32_t>(
         std::min<std::size_t>(mips.size(), urgl::kMaxTexMips));
     desc.format = urgl::TexFormat::RGBA8;
-    desc.uClamp = urgl::TexClamp::Wrap;
-    desc.vClamp = urgl::TexClamp::Wrap;
+    desc.uClamp = uClamp;
+    desc.vClamp = vClamp;
     for (std::int32_t m = 0; m < desc.numMips; ++m) {
         const urgl::Image& img = mips[static_cast<std::size_t>(m)];
         desc.mips[0][m] = {img.bgra.data(), img.bgra.size(), img.width, img.height};
@@ -595,16 +601,27 @@ bool UploadSidecarTexture(urgl::UrGLBackend& backend, std::uint64_t cacheId,
     return backend.UploadTexture2D(desc) != 0;
 }
 
-void ApplySidecar(DeviceState& s, const FTextureInfo& info, std::uint64_t glKey,
-                  DWORD polyFlags, urgl::MaterialDesc& mat) {
-    if (!info.Texture || !s.backend.SidecarPbrEnabled() || !s.sidecars.Active()) return;
+bool AspectMismatch(int origW, int origH, int newW, int newH) {
+    if (origW <= 0 || origH <= 0 || newW <= 0 || newH <= 0) return false;
+    const double a0 = static_cast<double>(origW) / static_cast<double>(origH);
+    const double a1 = static_cast<double>(newW) / static_cast<double>(newH);
+    return std::fabs(a0 - a1) / std::max(a0, 1e-6) > 0.01;
+}
 
+void ApplySidecar(DeviceState& s, const FTextureInfo& info, std::uint64_t glKey,
+                  DWORD polyFlags, urgl::MaterialDesc& mat, bool clamp = false) {
+    const bool wantPbr = s.backend.SidecarPbrEnabled();
+    const bool wantDiff = s.backend.SidecarDiffuseEnabled();
+    if (!info.Texture || (!wantPbr && !wantDiff) || !s.sidecars.Active()) return;
+
+    const urgl::TexClamp clampMode = clamp ? urgl::TexClamp::Clamp : urgl::TexClamp::Wrap;
     const urgl::SidecarLookupResult* side = s.sidecars.Find(glKey);
     if (side) {
         const auto lost = [&s](std::uint64_t id) {
             return id != 0 && !s.backend.ResourceCached(id);
         };
-        if (lost(side->normalId) || lost(side->ormId) || lost(side->emissiveId)) {
+        if (lost(side->diffuseId) || lost(side->normalId) || lost(side->ormId) ||
+            lost(side->emissiveId)) {
             s.sidecars.Forget(glKey, true);
             side = nullptr;
         }
@@ -617,35 +634,68 @@ void ApplySidecar(DeviceState& s, const FTextureInfo& info, std::uint64_t glKey,
         if (full) urgl::ParseUTextureFullName(WideToUtf8(full).c_str(), pkg, tex);
         side = &s.sidecars.Resolve(
             glKey, pkg, tex,
-            [&s](std::uint64_t id, const std::vector<urgl::Image>& mips) {
-                return UploadSidecarTexture(s.backend, id, mips);
+            [&s, clampMode](std::uint64_t id, const std::vector<urgl::Image>& mips) {
+                return UploadSidecarTexture(s.backend, id, mips, clampMode, clampMode);
             });
     }
 
-    const urgl::MaterialOverrides& ini = side->ini;
-    if (side->normalId) {
-        mat.hasNormalMap = true;
-        mat.normalMapCacheId = side->normalId;
+    if (wantPbr) {
+        const urgl::MaterialOverrides& ini = side->ini;
+        if (side->normalId) {
+            mat.hasNormalMap = true;
+            mat.normalMapCacheId = side->normalId;
+        }
+        if (side->ormId) {
+            mat.hasPbrOrm = true;
+            mat.pbrOrmCacheId = side->ormId;
+            mat.ormChannels = side->ormChannels;
+        } else if (ini.RequestsPbr()) {
+            mat.hasPbrOrm = true;
+            mat.ormChannels = 0;
+        }
+        if ((side->ormChannels & (urgl::kOrmHasRoughness | urgl::kOrmHasMetallic)) != 0 ||
+            ini.HasPbrRmOverride()) {
+            mat.hasPbrRm = true;
+        }
+        if (ini.roughness) mat.roughness = *ini.roughness;
+        if (ini.metallic) mat.metallic = *ini.metallic;
+        if (ini.normalStrength) mat.normalStrength = *ini.normalStrength;
+        if (ini.specularScale) mat.specularScale = *ini.specularScale;
+        if (ini.pomScale) mat.pomScale = *ini.pomScale;
+        if (ini.bareSkinMatte) mat.bareSkinMatte = *ini.bareSkinMatte;
+        if (ini.flipNormalY) mat.flipNormalY = *ini.flipNormalY;
+        if (ini.alphaCutout) {
+            mat.alphaCutout = *ini.alphaCutout;
+        } else if (polyFlags & PF_Masked) {
+            mat.alphaCutout = 0.5f;
+        }
     }
-    if (side->ormId) {
-        mat.hasPbrOrm = true;
-        mat.pbrOrmCacheId = side->ormId;
-        mat.ormChannels = side->ormChannels;
-    } else if (ini.RequestsPbr()) {
-        mat.hasPbrOrm = true;
-        mat.ormChannels = 0;
+
+    // High-res diffuse replacement (_D): skip realtime/procedural textures; preserve alpha.
+    if (wantDiff && side->diffuseId && info.bRealtime == 0 && info.bParametric == 0 &&
+        info.bRealtimeChanged == 0 && mat.stages[0].isValid && !mat.stages[0].isCubemap) {
+        const urgl::TexStageDesc origStage0 = mat.stages[0];
+        if (AspectMismatch(info.USize, info.VSize, side->diffuseWidth, side->diffuseHeight) &&
+            s.warnedAspectIds.insert(origStage0.texCacheId).second) {
+            char msg[192];
+            std::snprintf(msg, sizeof(msg),
+                          "UrGLDrv: _D sidecar aspect (%dx%d) differs from original (%dx%d)",
+                          side->diffuseWidth, side->diffuseHeight, info.USize, info.VSize);
+            Log(msg);
+        }
+        const bool needsAlpha =
+            mat.alphaTest || mat.alphaCutout > 0.0f ||
+            mat.blendMode == urgl::BlendMode::AlphaBlend ||
+            mat.blendMode == urgl::BlendMode::AlphaModulate ||
+            mat.blendMode == urgl::BlendMode::Premultiplied;
+        mat.stages[0].texCacheId = side->diffuseId;
+        if (needsAlpha && !side->diffuseHasAlpha && !mat.stages[1].isValid &&
+            !mat.stages[1].hasConstColor) {
+            mat.stages[1] = origStage0;
+        }
+        mat.noSmooth = false;
     }
-    if (ini.roughness) mat.roughness = *ini.roughness;
-    if (ini.metallic) mat.metallic = *ini.metallic;
-    if (ini.normalStrength) mat.normalStrength = *ini.normalStrength;
-    if (ini.specularScale) mat.specularScale = *ini.specularScale;
-    if (ini.bareSkinMatte) mat.bareSkinMatte = *ini.bareSkinMatte;
-    if (ini.flipNormalY) mat.flipNormalY = *ini.flipNormalY;
-    if (ini.alphaCutout) {
-        mat.alphaCutout = *ini.alphaCutout;
-    } else if (polyFlags & PF_Masked) {
-        mat.alphaCutout = 0.5f;
-    }
+
     mat.ue1BakedPbr = ((polyFlags & (PF_Modulated | PF_Unlit)) == 0) &&
                       (mat.hasNormalMap || mat.hasPbrOrm);
 }
@@ -667,6 +717,7 @@ void ConfigureBlendFromPolyFlags(DWORD polyFlags, urgl::MaterialDesc& mat) {
         mat.alphaTest = true;
         mat.alphaRef = 127;
     }
+    mat.unlit = (polyFlags & PF_Unlit) != 0;
     mat.noSmooth = (polyFlags & PF_NoSmooth) != 0;
     mat.twoSided = true;
 }
@@ -1006,6 +1057,7 @@ void DeviceFlush(UUrGLRenderDevice* self, UBOOL /*allowPrecache*/) {
             DestroyContext(s);
         }
         s.texMeta.clear();
+        s.warnedAspectIds.clear();
         s.sidecars.Clear();
     } catch (...) {
     }
@@ -1043,6 +1095,15 @@ void DeviceSetSceneNode(UUrGLRenderDevice* self, FSceneNode* frame) {
         s.backend.SetTransform(urgl::TransformType::LocalToWorld, urgl::Mat4::Identity());
         s.backend.SetTransform(urgl::TransformType::WorldToCamera, urgl::Mat4::Identity());
         s.backend.SetTransform(urgl::TransformType::CameraToScreen, proj);
+        const float ux = frame->Coords.XAxis.Z;
+        const float uy = frame->Coords.YAxis.Z;
+        const float uz = frame->Coords.ZAxis.Z;
+        if (std::isfinite(ux) && std::isfinite(uy) && std::isfinite(uz) &&
+            (ux * ux + uy * uy + uz * uz) > 1e-6f) {
+            s.backend.SetUpVector({ux, uy, uz});
+        } else {
+            s.backend.SetUpVector({0.0f, -1.0f, 0.0f});
+        }
         s.backend.State().cullMode = static_cast<int>(urgl::CullMode::None);
         s.backend.State().zBias = 0;
         s.backend.SetGlobalColor({1.0f, 1.0f, 1.0f, 1.0f});
@@ -1233,6 +1294,10 @@ void DeviceDrawComplexSurface(UUrGLRenderDevice* self, FSceneNode* frame, FSurfa
         const float invDetV =
             detKey ? SafeInvScale(surface.DetailTexture->VScale, surface.DetailTexture->VSize) : 0.0f;
 
+        float lmMinU = std::numeric_limits<float>::infinity();
+        float lmMinV = std::numeric_limits<float>::infinity();
+        float lmMaxU = -std::numeric_limits<float>::infinity();
+        float lmMaxV = -std::numeric_limits<float>::infinity();
         const auto makeVert = [&](const FTransform* pt) -> UrGLVertex {
             UrGLVertex v{};
             v.pos[0] = pt->Point.X;
@@ -1253,6 +1318,12 @@ void DeviceDrawComplexSurface(UUrGLRenderDevice* self, FSceneNode* frame, FSurfa
                 const FTextureInfo& lm = *surface.LightMap;
                 v.uv1[0] = (u - lm.Pan.X + 0.5f * lm.UScale) * invLmU;
                 v.uv1[1] = (vv - lm.Pan.Y + 0.5f * lm.VScale) * invLmV;
+                if (std::isfinite(v.uv1[0]) && std::isfinite(v.uv1[1])) {
+                    lmMinU = std::min(lmMinU, v.uv1[0]);
+                    lmMinV = std::min(lmMinV, v.uv1[1]);
+                    lmMaxU = std::max(lmMaxU, v.uv1[0]);
+                    lmMaxV = std::max(lmMaxV, v.uv1[1]);
+                }
             }
             if (macroKey) {
                 const FTextureInfo& macro = *surface.MacroTexture;
@@ -1313,11 +1384,18 @@ void DeviceDrawComplexSurface(UUrGLRenderDevice* self, FSceneNode* frame, FSurfa
             mat.hasDetail = true;
             mat.detailCacheId = detKey;
             mat.detailUsesTexCoord = true;
+            const float ratioU = (invDiffU != 0.0f) ? (invDetU / invDiffU) : 0.0f;
+            const float ratioV = (invDiffV != 0.0f) ? (invDetV / invDiffV) : 0.0f;
+            mat.detailScale = std::isfinite(ratioU) ? ratioU : 0.0f;
+            mat.detailScaleV = std::isfinite(ratioV) ? ratioV : 0.0f;
             mat.stages[4].coordSource = 4;
         }
         ApplySidecar(s, tex, texKey, polyFlags, mat);
 
         s.backend.SetLighting(false, lmKey != 0, true, lmKey, false);
+        if (lmKey != 0 && lmMinU <= lmMaxU && lmMinV <= lmMaxV) {
+            s.backend.SetLightmapBounds(lmMinU, lmMinV, lmMaxU, lmMaxV);
+        }
         s.backend.SetMaterial(mat);
         EmitDynamicAndDraw(s, urgl::PrimitiveType::TriangleList,
                            static_cast<std::int32_t>(s.vertScratch.size() / 3));

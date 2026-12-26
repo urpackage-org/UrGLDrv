@@ -37,12 +37,15 @@ struct RenderState {
     bool useStaticLighting = false;
     bool modulateLighting2X = false;
     bool lightingOnly = false;
+    bool allowBicubicLightmap = true;
     std::uint64_t lightmapCacheId = 0;
+    float lightmapBounds[4]{0.0f, 0.0f, 1.0f, 1.0f};
     std::array<LightDesc, kMaxLights> lights{};
 
     FogDesc fog{};
     bool clipPlaneEnabled = false;
     float clipPlane[4]{0.0f, 0.0f, 0.0f, 0.0f};
+    Vec3 upDir{0.0f, 0.0f, 1.0f};
     StencilDesc stencil{};
     MaterialDesc material{};
 
@@ -81,7 +84,14 @@ public:
     void SetAnisotropy(int level);
     void SetSidecarPbr(bool enable) { sidecarPbr_ = enable; }
     bool SidecarPbrEnabled() const { return sidecarPbr_; }
-    // MSAA, bloom, anisotropy and sidecar PBR. VSync belongs to the platform adapter.
+    void SetSidecarDiffuse(bool enable) { sidecarDiffuse_ = enable; }
+    bool SidecarDiffuseEnabled() const { return sidecarDiffuse_; }
+    void SetPom(bool enable, float scale);
+    void SetSpecularAA(bool enable);
+    void SetSkinScatter(bool enable);
+    void SetAmbientIbl(bool enable);
+    void SetBicubicLightmaps(bool enable);
+    // MSAA, bloom, anisotropy, sidecar PBR/diffuse, and shading toggles. VSync belongs to the adapter.
     void ApplyConfig(const Config& config);
 
     void Resize(int w, int h);
@@ -105,10 +115,13 @@ public:
     void SetGlobalColor(const Color4f& color);
     void SetAmbientLight(const Color4f& color);
     void SetLighting(bool useDynamic, bool useStatic, bool modulate2X,
-                     std::uint64_t lightmapCacheId, bool lightingOnly);
+                     std::uint64_t lightmapCacheId, bool lightingOnly,
+                     bool allowBicubic = true);
+    void SetLightmapBounds(float minU, float minV, float maxU, float maxV);
     void SetLight(int index, const LightDesc& light);
     void SetFog(const FogDesc& fog);
     void SetClipPlane(bool enabled, float x, float y, float z, float w);
+    void SetUpVector(const Vec3& up);
     void SetStencil(const StencilDesc& stencil);
     void SetMaterial(const MaterialDesc& material);
     void BindVertexStreams(const StreamLayout& layout);
@@ -162,6 +175,8 @@ public:
     int Width() const { return width_; }
     int Height() const { return height_; }
     GLuint ShaderHandle() const { return shader_.Handle(); }
+    GLuint PbrShaderHandle() const { return pbrShader_.Handle(); }
+    GLuint ActiveProgramHandle() const { return glState_.program; }
 
 private:
     struct BufferEntry {
@@ -292,6 +307,13 @@ private:
 
     int anisotropy_ = 8;
     bool sidecarPbr_ = true;
+    bool sidecarDiffuse_ = true;
+    bool pomEnabled_ = false;
+    float pomScale_ = 0.035f;
+    bool specularAA_ = true;
+    bool skinScatter_ = true;
+    bool ambientIbl_ = false;
+    bool bicubicLightmaps_ = true;
     bool configApplied_ = false;
 
     GLApi gl_;
@@ -317,6 +339,7 @@ private:
     bool failedHdr_ = false;
 
     ShaderProgram shader_;
+    ShaderProgram pbrShader_;
     GLuint vao_ = 0;
     GLuint dynVbo_[2]{};
     int dynVboIndex_ = 0;

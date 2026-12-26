@@ -38,13 +38,41 @@ bool DecodeDDS(const std::uint8_t* data, std::size_t size, Image& out);
 constexpr std::uint8_t kOrmHasAo = 1;
 constexpr std::uint8_t kOrmHasRoughness = 2;
 constexpr std::uint8_t kOrmHasMetallic = 4;
+constexpr std::uint8_t kOrmHasHeight = 8;
 
-// R = AO (255 if absent), G = roughness (140), B = metallic (0). Each source is read from its
-// red channel and nearest-resampled to the largest input size. Returns the channel bits.
-std::uint8_t PackORM(const Image* ao, const Image* roughness, const Image* metallic, Image& out);
+// R = AO (255 if absent), G = roughness (140), B = metallic (0), A = height (255 if absent).
+// Each source is read from its red channel and nearest-resampled to the largest input size.
+// Returns the channel bits.
+std::uint8_t PackORM(const Image* ao, const Image* roughness, const Image* metallic, Image& out,
+                     const Image* height = nullptr);
 
 // Box-filtered chain down to 1x1; element 0 is the input.
 std::vector<Image> BuildMipChain(Image base);
+
+// Box-filters an image down by halves until both dimensions are <= maxDim.
+void DownsampleToMaxDimension(Image& img, int maxDim);
+
+// Self-contained CRC-32 (IEEE 802.3), RFC 1951 raw inflate, and ZIP central directory reader
+// (Store method 0 and Deflate method 8) used for .zip / .upbr PBR packs.
+std::uint32_t Crc32(const std::uint8_t* data, std::size_t size);
+bool InflateRaw(const std::uint8_t* src, std::size_t srcSize, std::size_t maxOutBytes,
+                std::vector<std::uint8_t>& out);
+
+struct ZipEntryInfo {
+    std::string name; // validated, normalized ('/' separators, no path traversal)
+    std::uint16_t method = 0;
+    std::uint32_t crc32 = 0;
+    std::uint32_t compSize = 0;
+    std::uint32_t uncompSize = 0;
+    std::uint64_t localHeaderOffset = 0;
+};
+
+// Parses a ZIP archive in memory (EOCD + Central Directory). Rejects path traversal and NULs.
+bool ParseZipCentralDirectory(const std::uint8_t* data, std::size_t size,
+                              std::vector<ZipEntryInfo>& out);
+bool ExtractZipEntryFromMemory(const std::uint8_t* zipData, std::size_t zipSize,
+                               const ZipEntryInfo& entry, std::size_t maxOutBytes,
+                               std::vector<std::uint8_t>& out);
 
 // "Texture Pkg.Grp.Name" or "Texture Pkg.Name" -> ("Pkg", "Name").
 bool ParseUTextureFullName(const char* fullName, std::string& outPkg, std::string& outTex);
@@ -55,6 +83,7 @@ struct MaterialOverrides {
     std::optional<float> normalStrength;
     std::optional<float> specularScale;
     std::optional<float> alphaCutout;
+    std::optional<float> pomScale;
     std::optional<bool> bareSkinMatte;
     std::optional<bool> flipNormalY;
 
@@ -62,6 +91,10 @@ struct MaterialOverrides {
     // True when any key that only matters to PBR shading is set.
     bool RequestsPbr() const {
         return roughness || metallic || specularScale || bareSkinMatte.value_or(false);
+    }
+    // True when roughness, metallic or specularScale was explicitly configured.
+    bool HasPbrRmOverride() const {
+        return roughness || metallic || specularScale;
     }
 };
 
@@ -79,6 +112,10 @@ private:
 };
 
 struct SidecarLookupResult {
+    std::uint64_t diffuseId = 0;
+    bool diffuseHasAlpha = false;
+    int diffuseWidth = 0;
+    int diffuseHeight = 0;
     std::uint64_t normalId = 0; // texture cache ids handed to the upload callback; 0 = none
     std::uint64_t ormId = 0;
     std::uint64_t emissiveId = 0;
@@ -89,8 +126,9 @@ struct SidecarLookupResult {
 // Ids for sidecar textures. Engine cache ids never reach this range.
 constexpr std::uint64_t kSidecarCacheIdBase = 0xF5DC000000000000ull;
 
-// Lookup cache. The sidecar folder is listed once (and again only after Clear()), so
-// looking a texture up does no filesystem I/O unless a matching file has to be loaded.
+// Lookup cache. The sidecar folder (and any .zip/.upbr packs inside it) is indexed once
+// (and again only after Clear()), so looking a texture up does no filesystem I/O unless a
+// matching file has to be loaded.
 class SidecarStore {
 public:
     using LogFn = void (*)(const char*);
@@ -102,7 +140,12 @@ public:
     // Overrides the default search locations. INI files are read in order.
     void Configure(std::filesystem::path root, std::vector<std::filesystem::path> iniFiles);
 
-    // False when there are no sidecar files and no INI overrides at all.
+    // Feature gates applied during Resolve(). Call before the first Resolve() or call Clear().
+    void SetPbrEnabled(bool enable) { pbrEnabled_ = enable; }
+    void SetDiffuseEnabled(bool enable) { diffuseEnabled_ = enable; }
+    void SetHeightEnabled(bool enable) { heightEnabled_ = enable; }
+
+    // False when there are no sidecar files, pack entries, or INI overrides at all.
     bool Active();
 
     const SidecarLookupResult* Find(std::uint64_t engineCacheId) const;
@@ -113,8 +156,14 @@ public:
     void Clear();
 
 private:
+    struct ZipMapEntry {
+        std::size_t archiveIndex = 0;
+        ZipEntryInfo entry;
+    };
+
     void ConfigureFromEnvironment();
     void Load();
+    void ScanArchive(const std::filesystem::path& archivePath, std::size_t& remainingBudget);
     bool HasMap(const std::string& pkg, const std::string& tex, char suffix) const;
     bool LoadMap(const std::string& pkg, const std::string& tex, char suffix, Image& out) const;
     std::uint64_t Upload(Image image, const UploadFn& upload);
@@ -128,9 +177,14 @@ private:
     LogFn log_;
     bool configured_ = false;
     bool loaded_ = false;
+    bool pbrEnabled_ = true;
+    bool diffuseEnabled_ = true;
+    bool heightEnabled_ = true;
     std::filesystem::path root_;
     std::vector<std::filesystem::path> iniFiles_;
-    std::unordered_map<std::string, std::filesystem::path> files_; // lowercase relative name
+    std::unordered_map<std::string, std::filesystem::path> files_; // loose files (highest priority)
+    std::vector<std::filesystem::path> archives_;
+    std::unordered_map<std::string, ZipMapEntry> zipFiles_; // .zip/.upbr entries
     MaterialsIni ini_;
     std::unordered_map<std::string, SidecarLookupResult> byName_;
     std::unordered_map<std::uint64_t, CacheEntry> byCacheId_;

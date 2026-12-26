@@ -379,7 +379,8 @@ static_assert(offsetof(ViewFogUBO, fogParams) == 144);
 static_assert(offsetof(ViewFogUBO, fogColor) == 160);
 static_assert(offsetof(ViewFogUBO, viewFlags) == 176);
 static_assert(offsetof(ViewFogUBO, clipPlane) == 192);
-static_assert(sizeof(ViewFogUBO) == 208);
+static_assert(offsetof(ViewFogUBO, upDir) == 208);
+static_assert(sizeof(ViewFogUBO) == 224);
 
 // ObjectLightBlock std140 layout: mat4 = 64 bytes, vec4/ivec4 = 16 bytes.
 static_assert(alignof(ObjectLightUBO) == 16);
@@ -393,7 +394,8 @@ static_assert(offsetof(ObjectLightUBO, lightDir) == 256);
 static_assert(offsetof(ObjectLightUBO, lightColor) == 384);
 static_assert(offsetof(ObjectLightUBO, lightEnabled) == 512);
 static_assert(offsetof(ObjectLightUBO, lightDirectional) == 544);
-static_assert(sizeof(ObjectLightUBO) == 576);
+static_assert(offsetof(ObjectLightUBO, lightmapBounds) == 576);
+static_assert(sizeof(ObjectLightUBO) == 592);
 
 // MaterialBlock std140 layout: mat4 = 64 bytes, vec4/ivec4 = 16 bytes.
 static_assert(kMaxTexStages == 6);
@@ -418,7 +420,8 @@ static_assert(offsetof(MaterialUBO, combineArgs) == 896);
 static_assert(offsetof(MaterialUBO, extraConstColors) == 1024);
 static_assert(offsetof(MaterialUBO, exprRefs) == 1088);
 static_assert(offsetof(MaterialUBO, combineInfo) == 1104);
-static_assert(sizeof(MaterialUBO) == 1120);
+static_assert(offsetof(MaterialUBO, fxParams) == 1120);
+static_assert(sizeof(MaterialUBO) == 1136);
 static_assert(kMaxCombineNodes == 8 && kMaxExtraConstColors == 4);
 // Operand ranges must not overlap.
 static_assert(kExprStageBase + static_cast<int>(kMaxTexStages) <= kExprConstBase);
@@ -639,7 +642,7 @@ void TestPostProcess() {
     CHECK(gFake.deleteFboCalls == fbos + 6);      // scene, resolve, 2 bloom, copy, RT
     CHECK(gFake.deleteRboCalls == rbos + 4);      // MS color, MS depth, copy, RT depth
     CHECK(gFake.deleteTexturesCalls == texs + 6); // resolve, 2 bloom, RT, white, black cube
-    CHECK(gFake.deleteProgramCalls == progs + 4 && gFake.deleteVaoCalls == vaos + 2);
+    CHECK(gFake.deleteProgramCalls == progs + 5 && gFake.deleteVaoCalls == vaos + 2); // stock, PBR, 3 post
 
     // Environment variables, and fallback to FBO 0 when the buffers cannot be created.
     setenv("URGL_MSAA", "4", 1);

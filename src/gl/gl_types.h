@@ -289,6 +289,7 @@ struct MaterialDesc {
     bool useVertexFog = false; // UE1 per-vertex fog in aSpecular
     bool detailUsesTexCoord = false; // sample uDetailTex from vStageUV[4].xy instead of diffuseUV*detailScale
     bool ue1BakedPbr = false; // UE1 CPU-lit surface/mesh with sidecar normal/ORM PBR
+    bool unlit = false; // explicitly unlit surface (suppresses Ambient IBL)
     bool modulateLighting2X = true;
     bool useVertexColor = true;
     bool exprUsesVertexColorRgb = false;
@@ -304,21 +305,25 @@ struct MaterialDesc {
     bool performLightingOnSpecular = false;
     bool modulateSpecular2X = false;
     // Stock distance-faded Modulate2X detail texture, tiled detailScale times over stage 0 UVs.
+    // When detailUsesTexCoord is true (UT99), detailScale/detailScaleV hold the detail/diffuse UV ratio for POM.
     float detailScale = 8.0f;
+    float detailScaleV = 0.0f;
     bool hasDetail = false;
     std::uint64_t detailCacheId = 0;
     // Tangent-space normal map: a sidecar _N, or the detail slot when DetailScale == 1.0.
     bool hasNormalMap = false;
     std::uint64_t normalMapCacheId = 0;
     // PBR shading requested. The ORM texture is optional (INI-only overrides have none);
-    // ormChannels says which of its channels replace the scalars below (1 AO, 2 R, 4 M).
+    // ormChannels says which of its channels replace the scalars below (1 AO, 2 R, 4 M, 8 Height).
     bool hasPbrOrm = false;
     std::uint64_t pbrOrmCacheId = 0;
     std::uint8_t ormChannels = 7;
+    bool hasPbrRm = false; // true when _R/_M maps or INI roughness/metallic/specularScale are set
     float roughness = 0.55f;
     float metallic = 0.0f;
     float normalStrength = 1.0f;
     float specularScale = 1.0f;
+    float pomScale = -1.0f; // < 0: use backend config POMScale
     bool bareSkinMatte = false;
     float alphaCutout = 0.0f; // > 0: discard fragments with lower alpha
     bool flipNormalY = false; // for OpenGL-style (+Y up) normal maps

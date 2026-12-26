@@ -7,12 +7,30 @@ import subprocess
 import sys
 import tempfile
 
-EXPECTED_PAIRS = [
-    ("kVertexShaderSrc", "kFragmentShaderSrc"),
-    ("kPostVertexShaderSrc", "kCompositeFragmentShaderSrc"),
-    ("kPostVertexShaderSrc", "kBrightFragmentShaderSrc"),
-    ("kPostVertexShaderSrc", "kBlurFragmentShaderSrc"),
+# Each entry is (vertex_shader, fragment_shader, defines_tuple).
+EXPECTED_PROGRAMS = [
+    ("kVertexShaderSrc", "kFragmentShaderSrc", ()),
+    ("kVertexShaderSrc", "kFragmentShaderSrc", ("URGL_PBR",)),
+    ("kPostVertexShaderSrc", "kCompositeFragmentShaderSrc", ()),
+    ("kPostVertexShaderSrc", "kBrightFragmentShaderSrc", ()),
+    ("kPostVertexShaderSrc", "kBlurFragmentShaderSrc", ()),
 ]
+
+
+def inject_defines(code: str, defines: tuple[str, ...]) -> str:
+    if not defines:
+        return code
+    ver_idx = code.find("#version")
+    if ver_idx == -1:
+        prefix = "".join(f"#define {d} 1\n" for d in defines)
+        return prefix + code
+    nl = code.find("\n", ver_idx)
+    if nl == -1:
+        nl = len(code)
+    else:
+        nl += 1
+    defs = "".join(f"#define {d} 1\n" for d in defines)
+    return code[:nl] + defs + code[nl:]
 
 
 def main() -> int:
@@ -36,33 +54,49 @@ def main() -> int:
         print(f"FAIL: expected at least 6 GLSL shaders in {shader_cpp}, found {len(shaders)}", file=sys.stderr)
         return 1
 
-    failed = False
-    with tempfile.TemporaryDirectory(prefix="urgl-glsl-") as tmpdir:
-        paths = {}
-        for name, code in shaders.items():
-            ext = "vert" if "Vertex" in name else "frag"
-            path = os.path.join(tmpdir, f"{name}.{ext}")
-            with open(path, "w", encoding="utf-8") as f:
-                f.write(code)
-            paths[name] = path
-            res = subprocess.run([tool, path], capture_output=True, text=True)
-            if res.returncode != 0:
-                failed = True
-                print(f"FAIL compile {name} ({ext}):", file=sys.stderr)
-                if res.stdout.strip():
-                    print(res.stdout.strip(), file=sys.stderr)
-                if res.stderr.strip():
-                    print(res.stderr.strip(), file=sys.stderr)
+    referenced = {s for v, f, _ in EXPECTED_PROGRAMS for s in (v, f)}
+    unused = sorted(set(shaders) - referenced)
+    if unused:
+        print(f"FAIL: shaders not covered by EXPECTED_PROGRAMS: {', '.join(unused)}", file=sys.stderr)
+        return 1
 
-        for v_name, f_name in EXPECTED_PAIRS:
-            if v_name not in paths or f_name not in paths:
+    failed = False
+    compiled_variants = 0
+    with tempfile.TemporaryDirectory(prefix="urgl-glsl-") as tmpdir:
+        stage_paths = {}
+        for v_name, f_name, defines in EXPECTED_PROGRAMS:
+            label = "_".join(defines) if defines else "stock"
+            if v_name not in shaders or f_name not in shaders:
                 failed = True
-                print(f"FAIL missing shader pair: {v_name} + {f_name}", file=sys.stderr)
+                print(f"FAIL missing shader pair: {v_name} + {f_name} [{label}]", file=sys.stderr)
                 continue
-            res = subprocess.run([tool, "-l", paths[v_name], paths[f_name]], capture_output=True, text=True)
+
+            pair_paths = []
+            for stage_name, ext in ((v_name, "vert"), (f_name, "frag")):
+                key = (stage_name, defines if ext == "frag" else ())
+                if key not in stage_paths:
+                    stage_defs = defines if ext == "frag" else ()
+                    code = inject_defines(shaders[stage_name], stage_defs)
+                    suffix = ("_" + "_".join(stage_defs)) if stage_defs else ""
+                    path = os.path.join(tmpdir, f"{stage_name}{suffix}.{ext}")
+                    with open(path, "w", encoding="utf-8") as f:
+                        f.write(code)
+                    stage_paths[key] = path
+                    compiled_variants += 1
+                    res = subprocess.run([tool, path], capture_output=True, text=True)
+                    if res.returncode != 0:
+                        failed = True
+                        print(f"FAIL compile {stage_name}{suffix} ({ext}):", file=sys.stderr)
+                        if res.stdout.strip():
+                            print(res.stdout.strip(), file=sys.stderr)
+                        if res.stderr.strip():
+                            print(res.stderr.strip(), file=sys.stderr)
+                pair_paths.append(stage_paths[key])
+
+            res = subprocess.run([tool, "-l", pair_paths[0], pair_paths[1]], capture_output=True, text=True)
             if res.returncode != 0:
                 failed = True
-                print(f"FAIL link {v_name} + {f_name}:", file=sys.stderr)
+                print(f"FAIL link {v_name} + {f_name} [{label}]:", file=sys.stderr)
                 if res.stdout.strip():
                     print(res.stdout.strip(), file=sys.stderr)
                 if res.stderr.strip():
@@ -70,7 +104,10 @@ def main() -> int:
 
     if failed:
         return 1
-    print(f"PASS: glslangValidator validated {len(shaders)} shaders and {len(EXPECTED_PAIRS)} linked programs")
+    print(
+        f"PASS: glslangValidator validated {compiled_variants} shader stages "
+        f"and {len(EXPECTED_PROGRAMS)} linked programs"
+    )
     return 0
 
 

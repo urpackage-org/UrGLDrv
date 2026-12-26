@@ -261,7 +261,7 @@ void TestBackendUe1Extensions() {
     // PF_NoSmooth only affects stage 0 diffuse; macro/fog layers stay smooth.
     CHECK(gFake.boundSampler[2] != 0 && gFake.samplerMinFilter[gFake.boundSampler[2]] == GL_LINEAR_MIPMAP_LINEAR);
     CHECK(gFake.boundSampler[3] != 0 && gFake.samplerMinFilter[gFake.boundSampler[3]] == GL_LINEAR_MIPMAP_LINEAR);
-    CHECK(gFake.lastMaterial.combineInfo[3] == (1 | 2 | 4 | 8 | 16));
+    CHECK(gFake.lastMaterial.combineInfo[3] == (1 | 2 | 4 | 8 | 16 | 32));
     CHECK(gFake.lastMaterial.texCoordSource[1][0] == 4);
 
     // PushState/PopState preserves clipPlane across temporary disables (e.g. DeviceEndFlash).
@@ -290,7 +290,7 @@ void TestBackendUe1Extensions() {
     CHECK(smoothSampler != 0 && smoothSampler != nearestSampler);
     CHECK(gFake.samplerMinFilter[smoothSampler] == GL_LINEAR_MIPMAP_LINEAR);
     CHECK(gFake.samplerMagFilter[smoothSampler] == GL_LINEAR);
-    CHECK(gFake.lastMaterial.combineInfo[3] == 0);
+    CHECK((gFake.lastMaterial.combineInfo[3] & ~32) == 0);
 
     backend.Shutdown();
 }

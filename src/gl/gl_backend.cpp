@@ -221,11 +221,43 @@ void UrGLBackend::SetAnisotropy(int level) {
     anisotropy_ = std::clamp(level, 1, 16);
 }
 
+void UrGLBackend::SetPom(bool enable, float scale) {
+    pomEnabled_ = enable;
+    if (std::isfinite(scale)) pomScale_ = std::clamp(scale, 0.0f, 0.1f);
+    materialDirty_ = true;
+}
+
+void UrGLBackend::SetSpecularAA(bool enable) {
+    specularAA_ = enable;
+    materialDirty_ = true;
+}
+
+void UrGLBackend::SetSkinScatter(bool enable) {
+    skinScatter_ = enable;
+    materialDirty_ = true;
+}
+
+void UrGLBackend::SetAmbientIbl(bool enable) {
+    ambientIbl_ = enable;
+    materialDirty_ = true;
+}
+
+void UrGLBackend::SetBicubicLightmaps(bool enable) {
+    bicubicLightmaps_ = enable;
+    objectLightDirty_ = true;
+}
+
 void UrGLBackend::ApplyConfig(const Config& config) {
     SetMsaaSamples(config.msaa);
     SetBloom(config.bloom, bloomThreshold_, bloomIntensity_);
     SetAnisotropy(config.anisotropy);
     SetSidecarPbr(config.sidecarPbr);
+    SetSidecarDiffuse(config.sidecarDiffuse);
+    SetPom(config.pom, config.pomScale);
+    SetSpecularAA(config.specularAA);
+    SetSkinScatter(config.skinScatter);
+    SetAmbientIbl(config.ambientIbl);
+    SetBicubicLightmaps(config.bicubicLightmaps);
     configApplied_ = true;
 }
 
@@ -242,7 +274,10 @@ bool UrGLBackend::HasGLExtension(const char* name) const {
 }
 
 bool UrGLBackend::InitPipelineObjects() {
-    if (!shader_.Init(gl_, log_)) return false;
+    if (!shader_.Init(gl_, log_, false)) return false;
+    if (!pbrShader_.Init(gl_, log_, true)) {
+        Log("UrGLDrv: PBR shader init failed; falling back to stock shader");
+    }
 
     gl_.GenVertexArrays(1, &vao_);
     gl_.BindVertexArray(vao_);
@@ -400,6 +435,7 @@ bool UrGLBackend::InitPipelineObjects() {
 
 void UrGLBackend::DestroyPipelineObjects() {
     shader_.Destroy(gl_);
+    pbrShader_.Destroy(gl_);
     bool anySampler = false;
     for (GLuint s : samplers_) anySampler = anySampler || (s != 0);
     if (anySampler) {
@@ -479,6 +515,7 @@ bool UrGLBackend::Init(GetProcFn getProc) {
     texCache_.clear();
     rtCache_.clear();
     shader_.Reset();
+    pbrShader_.Reset();
     vao_ = 0;
     dynVbo_[0] = dynVbo_[1] = 0;
     dynVboIndex_ = 0;
@@ -545,13 +582,29 @@ bool UrGLBackend::Init(GetProcFn getProc) {
     gl_.GetIntegerv(GL_MAX_SAMPLES, &maxSamples_);
     if (!configApplied_) {
         // Standalone callers may invoke Init() without ApplyConfig(); reuse urgl_config parsing
-        // so invalid env values cannot clobber previously set MSAA/bloom values.
+        // so invalid env values cannot clobber previously set values.
         Config envCfg;
         envCfg.msaa = msaaSamples_;
         envCfg.bloom = bloomEnabled_;
+        envCfg.anisotropy = anisotropy_;
+        envCfg.sidecarPbr = sidecarPbr_;
+        envCfg.sidecarDiffuse = sidecarDiffuse_;
+        envCfg.pom = pomEnabled_;
+        envCfg.pomScale = pomScale_;
+        envCfg.specularAA = specularAA_;
+        envCfg.skinScatter = skinScatter_;
+        envCfg.ambientIbl = ambientIbl_;
+        envCfg.bicubicLightmaps = bicubicLightmaps_;
         ApplyConfigEnv(envCfg);
         SetMsaaSamples(envCfg.msaa);
         SetBloom(envCfg.bloom, bloomThreshold_, bloomIntensity_);
+        SetSidecarPbr(envCfg.sidecarPbr);
+        SetSidecarDiffuse(envCfg.sidecarDiffuse);
+        SetPom(envCfg.pom, envCfg.pomScale);
+        SetSpecularAA(envCfg.specularAA);
+        SetSkinScatter(envCfg.skinScatter);
+        SetAmbientIbl(envCfg.ambientIbl);
+        SetBicubicLightmaps(envCfg.bicubicLightmaps);
     }
     ready_ = true;
     return true;
@@ -1131,14 +1184,36 @@ void UrGLBackend::SetAmbientLight(const Color4f& color) {
 }
 
 void UrGLBackend::SetLighting(bool useDynamic, bool useStatic, bool modulate2X,
-                              std::uint64_t lightmapCacheId, bool lightingOnly) {
+                              std::uint64_t lightmapCacheId, bool lightingOnly,
+                              bool allowBicubic) {
     state_.useDynamicLighting = useDynamic;
     state_.useStaticLighting = useStatic;
     state_.modulateLighting2X = modulate2X;
     state_.lightmapCacheId = lightmapCacheId;
     state_.lightingOnly = lightingOnly;
+    state_.allowBicubicLightmap = allowBicubic;
+    state_.lightmapBounds[0] = 0.0f;
+    state_.lightmapBounds[1] = 0.0f;
+    state_.lightmapBounds[2] = 1.0f;
+    state_.lightmapBounds[3] = 1.0f;
     objectLightDirty_ = true;
     materialDirty_ = true;
+}
+
+void UrGLBackend::SetLightmapBounds(float minU, float minV, float maxU, float maxV) {
+    if (std::isfinite(minU) && std::isfinite(minV) && std::isfinite(maxU) && std::isfinite(maxV) &&
+        minU <= maxU && minV <= maxV) {
+        state_.lightmapBounds[0] = minU;
+        state_.lightmapBounds[1] = minV;
+        state_.lightmapBounds[2] = maxU;
+        state_.lightmapBounds[3] = maxV;
+    } else {
+        state_.lightmapBounds[0] = 0.0f;
+        state_.lightmapBounds[1] = 0.0f;
+        state_.lightmapBounds[2] = 1.0f;
+        state_.lightmapBounds[3] = 1.0f;
+    }
+    objectLightDirty_ = true;
 }
 
 void UrGLBackend::SetLight(int index, const LightDesc& light) {
@@ -1158,6 +1233,17 @@ void UrGLBackend::SetClipPlane(bool enabled, float x, float y, float z, float w)
     state_.clipPlane[1] = y;
     state_.clipPlane[2] = z;
     state_.clipPlane[3] = w;
+    viewFogDirty_ = true;
+}
+
+void UrGLBackend::SetUpVector(const Vec3& up) {
+    const float lenSq = up.x * up.x + up.y * up.y + up.z * up.z;
+    if (std::isfinite(lenSq) && lenSq > 1e-8f) {
+        const float inv = 1.0f / std::sqrt(lenSq);
+        state_.upDir = {up.x * inv, up.y * inv, up.z * inv};
+    } else {
+        state_.upDir = {0.0f, 0.0f, 1.0f};
+    }
     viewFogDirty_ = true;
 }
 
@@ -2083,12 +2169,6 @@ bool UrGLBackend::BindVertexLayout(const StreamLayout& layout, bool* outHasColor
 void UrGLBackend::BindTexturesAndUniforms(bool hasColor, bool hasUV1) {
     const MaterialDesc& mat = state_.material;
 
-    if (!glState_.programBound || glState_.program != shader_.Handle()) {
-        gl_.UseProgram(shader_.Handle());
-        glState_.program = shader_.Handle();
-        glState_.programBound = true;
-    }
-
     const auto setActiveUnit = [this](std::uint32_t unit) {
         if (glState_.activeTexUnit != unit) {
             gl_.ActiveTexture(GL_TEXTURE0 + static_cast<GLenum>(unit));
@@ -2170,7 +2250,22 @@ void UrGLBackend::BindTexturesAndUniforms(bool hasColor, bool hasUV1) {
     std::int32_t pbrBits = 0;
     if (mat.hasPbrOrm) {
         pbrBits = 8;
-        if (bindExtra(true, mat.pbrOrmCacheId, kPbrOrmTexUnit)) pbrBits |= mat.ormChannels & 7;
+        if (bindExtra(true, mat.pbrOrmCacheId, kPbrOrmTexUnit)) {
+            pbrBits |= mat.ormChannels & 7;
+            if (mat.ormChannels & 8) pbrBits |= 16;
+        }
+    }
+
+    const std::int32_t effMode = state_.lightingOnly
+        ? static_cast<std::int32_t>(MaterialMode::LightingOnly)
+        : static_cast<std::int32_t>(mat.mode);
+    const bool wantPbr = (hasNormalMap || pbrBits) && (effMode <= 2 || effMode == 4);
+    const GLuint targetProg =
+        (wantPbr && pbrShader_.Handle()) ? pbrShader_.Handle() : shader_.Handle();
+    if (!glState_.programBound || glState_.program != targetProg) {
+        gl_.UseProgram(targetProg);
+        glState_.program = targetProg;
+        glState_.programBound = true;
     }
 
     // Lightmap on unit 7 (bind only when active).
@@ -2214,6 +2309,10 @@ void UrGLBackend::BindTexturesAndUniforms(bool hasColor, bool hasUV1) {
         ubo.clipPlane[1] = state_.clipPlane[1];
         ubo.clipPlane[2] = state_.clipPlane[2];
         ubo.clipPlane[3] = state_.clipPlane[3];
+        ubo.upDir[0] = state_.upDir.x;
+        ubo.upDir[1] = state_.upDir.y;
+        ubo.upDir[2] = state_.upDir.z;
+        ubo.upDir[3] = 0.35f;
         if (!viewFogUploaded_ || std::memcmp(&ubo, &lastViewFog_, sizeof(ubo)) != 0) {
             gl_.BindBuffer(GL_UNIFORM_BUFFER, uboViewFog_);
             gl_.BufferSubData(GL_UNIFORM_BUFFER, 0, static_cast<GLsizeiptr>(sizeof(ubo)), &ubo);
@@ -2228,8 +2327,10 @@ void UrGLBackend::BindTexturesAndUniforms(bool hasColor, bool hasUV1) {
     const std::int32_t mod2x = (state_.modulateLighting2X && mat.modulateLighting2X) ? 1 : 0;
     const std::int32_t hasLm = lmTex ? 1 : 0;
     const std::int32_t lmUvSlot = hasUV1 ? 1 : 0;
+    const std::int32_t bicubicLm = (bicubicLightmaps_ && state_.allowBicubicLightmap) ? 1 : 0;
     if (objectLightDirty_ || !objectLightUploaded_ || lastObjectLight_.lightFlags[2] != mod2x ||
-        lastObjectLight_.lightFlags[3] != hasLm || lastObjectLight_.objectFlags[0] != lmUvSlot) {
+        lastObjectLight_.lightFlags[3] != hasLm || lastObjectLight_.objectFlags[0] != lmUvSlot ||
+        lastObjectLight_.objectFlags[1] != bicubicLm) {
         ObjectLightUBO ubo{};
         ubo.model = state_.model;
         ubo.ambientColor[0] = state_.ambientLight.r;
@@ -2246,6 +2347,7 @@ void UrGLBackend::BindTexturesAndUniforms(bool hasColor, bool hasUV1) {
         ubo.lightFlags[2] = mod2x;
         ubo.lightFlags[3] = hasLm;
         ubo.objectFlags[0] = lmUvSlot;
+        ubo.objectFlags[1] = bicubicLm;
         for (std::size_t i = 0; i < kMaxLights; ++i) {
             const LightDesc& l = state_.lights[i];
             ubo.lightPos[i][0] = l.position.x;
@@ -2262,6 +2364,10 @@ void UrGLBackend::BindTexturesAndUniforms(bool hasColor, bool hasUV1) {
             ubo.lightEnabled[i >> 2][i & 3] = l.enabled ? 1 : 0;
             ubo.lightDirectional[i >> 2][i & 3] = l.directional ? 1 : (l.quadratic ? 2 : 0);
         }
+        ubo.lightmapBounds[0] = state_.lightmapBounds[0];
+        ubo.lightmapBounds[1] = state_.lightmapBounds[1];
+        ubo.lightmapBounds[2] = state_.lightmapBounds[2];
+        ubo.lightmapBounds[3] = state_.lightmapBounds[3];
         if (!objectLightUploaded_ || std::memcmp(&ubo, &lastObjectLight_, sizeof(ubo)) != 0) {
             gl_.BindBuffer(GL_UNIFORM_BUFFER, uboObjectLight_);
             gl_.BufferSubData(GL_UNIFORM_BUFFER, 0, static_cast<GLsizeiptr>(sizeof(ubo)), &ubo);
@@ -2283,9 +2389,6 @@ void UrGLBackend::BindTexturesAndUniforms(bool hasColor, bool hasUV1) {
             break;
         }
     }
-    const std::int32_t effMode = state_.lightingOnly
-        ? static_cast<std::int32_t>(MaterialMode::LightingOnly)
-        : static_cast<std::int32_t>(mat.mode);
     const std::int32_t useVertCol = (mat.useVertexColor && hasColor) ? 1 : 0;
     if (materialDirty_ || !materialUploaded_ || stageMetaChanged ||
         lastMaterial_.matFlags0[0] != effMode || lastMaterial_.matFlags0[3] != useVertCol) {
@@ -2365,7 +2468,18 @@ void UrGLBackend::BindTexturesAndUniforms(bool hasColor, bool hasUV1) {
                              ((mat.hasFogMap && resolvedValid[3]) ? 2 : 0) |
                              (mat.useVertexFog ? 4 : 0) |
                              (mat.detailUsesTexCoord ? 8 : 0) |
-                             (mat.ue1BakedPbr ? 16 : 0);
+                             (mat.ue1BakedPbr ? 16 : 0) |
+                             (specularAA_ ? 32 : 0);
+        const float effPomScale = (pomEnabled_ && (pbrBits & 16) != 0)
+            ? (mat.pomScale >= 0.0f ? std::clamp(mat.pomScale, 0.0f, 0.1f) : pomScale_)
+            : 0.0f;
+        const bool hasRm = ((pbrBits & 6) != 0) || mat.hasPbrRm;
+        const bool isLit = !mat.unlit &&
+            (state_.useDynamicLighting || state_.useStaticLighting || mat.ue1BakedPbr);
+        ubo.fxParams[0] = effPomScale;
+        ubo.fxParams[1] = mat.detailUsesTexCoord ? mat.detailScaleV : 0.0f;
+        ubo.fxParams[2] = skinScatter_ ? 0.35f : 0.0f;
+        ubo.fxParams[3] = (ambientIbl_ && hasRm && isLit) ? 1.0f : 0.0f;
         if (!materialUploaded_ || std::memcmp(&ubo, &lastMaterial_, sizeof(ubo)) != 0) {
             gl_.BindBuffer(GL_UNIFORM_BUFFER, uboMaterial_);
             gl_.BufferSubData(GL_UNIFORM_BUFFER, 0, static_cast<GLsizeiptr>(sizeof(ubo)), &ubo);

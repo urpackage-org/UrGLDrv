@@ -4,8 +4,12 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <vector>
 
 #include "../src/abi/linux_3374/material_translate.h"
+#include "test_temp_dir.h"
 
 extern "C" {
 alignas(16) BYTE gStubUModifierClass[kUClassStorage] __asm__("_ZN9UModifier18PrivateStaticClassE"){};
@@ -520,6 +524,114 @@ void TestTextureFlagsAndBlendModes(UrGLBackend& backend, SidecarStore& sidecars)
     CHECK(makeParticle(6).blendMode == BlendMode::Translucent);   // PTDS_Brighten
 }
 
+struct FakeNameEntry {
+    alignas(8) BYTE pad[kFNameEntryNameOffset]{};
+    TCHAR text[64]{};
+};
+
+void WriteTga24(const std::filesystem::path& path, int w, int h, std::uint8_t b, std::uint8_t g,
+                std::uint8_t r) {
+    std::filesystem::create_directories(path.parent_path());
+    std::vector<std::uint8_t> buf(18 + static_cast<std::size_t>(w * h * 3), 0);
+    buf[2] = 2; // uncompressed true-color
+    buf[12] = static_cast<std::uint8_t>(w & 0xff);
+    buf[13] = static_cast<std::uint8_t>((w >> 8) & 0xff);
+    buf[14] = static_cast<std::uint8_t>(h & 0xff);
+    buf[15] = static_cast<std::uint8_t>((h >> 8) & 0xff);
+    buf[16] = 24;
+    for (int i = 0; i < w * h; ++i) {
+        buf[18 + static_cast<std::size_t>(i * 3) + 0] = b;
+        buf[18 + static_cast<std::size_t>(i * 3) + 1] = g;
+        buf[18 + static_cast<std::size_t>(i * 3) + 2] = r;
+    }
+    std::ofstream out(path, std::ios::binary);
+    out.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+}
+
+void TestSidecarDiffuseAlphaAndMasks(UrGLBackend& backend) {
+    const auto dir = MakeTestDir("urgl-mat-diff-");
+    CHECK(!dir.empty());
+    WriteTga24(dir / "Pkg" / "Wall_D.tga", 4, 4, 20, 40, 60);
+
+    // Populate fake FName::Names table: 0="Pkg", 1="Wall".
+    FakeNameEntry namePkg{};
+    namePkg.text[0] = L'P';
+    namePkg.text[1] = L'k';
+    namePkg.text[2] = L'g';
+    FakeNameEntry nameWall{};
+    nameWall.text[0] = L'W';
+    nameWall.text[1] = L'a';
+    nameWall.text[2] = L'l';
+    nameWall.text[3] = L'l';
+    void* namePtrs[2] = {&namePkg, &nameWall};
+    const FArray savedNames = gStubFNameNames;
+    gStubFNameNames = {namePtrs, 2, 2};
+
+    // Fake UPackage outer object with Name index 0 ("Pkg") and Outer = nullptr.
+    alignas(16) BYTE pkgObj[kStubMatSize]{};
+    WriteOffset<INT>(pkgObj, kUObjectNameOffset, 0);
+
+    FakeTexture wallTex{};
+    wallTex.cacheId = 0x5001;
+    FakeTexture maskTex{};
+    maskTex.cacheId = 0x5002;
+    StubMat wall = MakeTexture(wallTex);
+    WriteOffset<void*>(wall.mem, kUObjectOuterOffset, pkgObj);
+    WriteOffset<INT>(wall.mem, kUObjectNameOffset, 1);
+    StubMat mask = MakeTexture(maskTex);
+
+    SidecarStore sidecars;
+    sidecars.Configure(dir, {});
+    backend.SetSidecarDiffuse(true);
+    backend.SetSidecarPbr(true);
+
+    // 1. UShader where Diffuse, Opacity, SpecularityMask, and SelfIlluminationMask all point to Wall.
+    //    Since Wall_D.tga is 24-bit (no alpha), ONLY stage 0 gets _D; stages 1, 3, 5 MUST keep Wall.
+    StubMat sh = MakeShader(wall.Ptr(), wall.Ptr(), wall.Ptr(), wall.Ptr(), wall.Ptr());
+    WriteOffset<UMaterial*>(sh.mem, kUShaderSelfIlluminationMaskOffset, wall.Ptr());
+    MaterialDesc desc = TranslateMaterial(backend, sidecars, sh.Ptr(), nullptr, 0.0f, false);
+    CHECK(desc.stages[0].texCacheId != wallTex.cacheId && desc.stages[0].texCacheId >= kSidecarCacheIdBase);
+    CHECK(desc.stages[1].texCacheId == wallTex.cacheId); // Opacity preserved!
+    CHECK(desc.stages[2].texCacheId == desc.stages[0].texCacheId); // Specular RGB uses _D
+    CHECK(desc.stages[3].texCacheId == wallTex.cacheId); // SpecularityMask preserved!
+    CHECK(desc.stages[4].texCacheId == desc.stages[0].texCacheId); // SelfIllum RGB uses _D
+    CHECK(desc.stages[5].texCacheId == wallTex.cacheId); // SelfIllumMask preserved!
+
+    // 2. UTexture with OpacityModifier whose opacity combiner multiplies Wall.a * MaskTex.a.
+    //    _D lacks alpha, so stage 0 gets _D while the combiner preserves Wall's original alpha!
+    StubMat opComb = MakeCombiner(0, 1, wall.Ptr(), mask.Ptr()); // op=UseMat1, alphaOp=Multiply
+    StubMat opMod = MakeOpacityMod(wall.Ptr(), opComb.Ptr());
+    desc = TranslateMaterial(backend, sidecars, opMod.Ptr(), nullptr, 0.0f, false);
+    CHECK(desc.stages[0].texCacheId >= kSidecarCacheIdBase);
+    bool foundOrigAlphaStage = false;
+    for (std::size_t s = 1; s < kMaxTexStages; ++s) {
+        if (desc.stages[s].isValid && desc.stages[s].texCacheId == wallTex.cacheId) {
+            foundOrigAlphaStage = true;
+            break;
+        }
+    }
+    CHECK(foundOrigAlphaStage);
+    CHECK(desc.numCombineNodes >= 3); // prepended merge node + opComb + WithOpacity
+    CHECK(desc.combineNodes[0].op == CombineOp::UseMat1 &&
+          desc.combineNodes[0].alphaOp == AlphaOp::UseAlphaMat2 &&
+          desc.combineNodes[0].arg1 == kExprStageBase + 0);
+
+    // 3. Procedural subclass of UTexture (e.g. UFireTexture / UWaterTexture) MUST NOT get _D replaced.
+    alignas(16) BYTE fireTexClass[kUClassStorage]{};
+    WriteOffset<void*>(fireTexClass, kUClassSuperClassOffset, gStubUTextureClass);
+    FakeTexture procTex{};
+    procTex.cacheId = 0x5003;
+    StubMat procMat = MakeTexture(procTex, MT_Texture, fireTexClass);
+    WriteOffset<void*>(procMat.mem, kUObjectOuterOffset, pkgObj);
+    WriteOffset<INT>(procMat.mem, kUObjectNameOffset, 1);
+    desc = TranslateMaterial(backend, sidecars, procMat.Ptr(), nullptr, 0.0f, false);
+    CHECK(desc.stages[0].texCacheId == procTex.cacheId);
+
+    gStubFNameNames = savedNames;
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}
+
 } // namespace
 
 int main() {
@@ -537,6 +649,7 @@ int main() {
     TestDetailOnTextureSubclass(backend, sidecars);
     TestSimpleOpacityExprOverride(backend, sidecars);
     TestTextureFlagsAndBlendModes(backend, sidecars);
+    TestSidecarDiffuseAlphaAndMasks(backend);
 
     backend.Shutdown();
     if (failures) return 1;

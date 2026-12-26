@@ -1,6 +1,8 @@
 // GLSL 450 Core uber-shader compilation and cached uniform locations.
 #pragma once
 
+#include <cstddef>
+
 #include "gl_loader.h"
 #include "gl_types.h"
 
@@ -14,22 +16,27 @@ struct alignas(16) ViewFogUBO {
     float fogColor[4]{};
     std::int32_t viewFlags[4]{}; // x = flipY, y = fogEnabled, z = clipPlaneEnabled
     float clipPlane[4]{};        // camera-space clip plane: dot(camPos.xyz, xyz) - w >= 0
+    float upDir[4]{0.0f, 0.0f, 1.0f, 0.35f}; // xyz = world up in lighting space, w = reserved
 };
-static_assert(sizeof(ViewFogUBO) == 208);
+static_assert(offsetof(ViewFogUBO, upDir) == 208);
+static_assert(sizeof(ViewFogUBO) == 224);
 
 struct alignas(16) ObjectLightUBO {
     Mat4 model{};
     float ambientColor[4]{};
     float globalColor[4]{};
     std::int32_t lightFlags[4]{};  // x = useStatic, y = useDynamic, z = mod2X, w = hasLightmap
-    std::int32_t objectFlags[4]{}; // x = lightmapUVSlot
+    std::int32_t objectFlags[4]{}; // x = lightmapUVSlot, y = bicubicLightmaps
     float lightPos[kMaxLights][4]{};
     float lightDir[kMaxLights][4]{};
     float lightColor[kMaxLights][4]{};
     std::int32_t lightEnabled[2][4]{};
     std::int32_t lightDirectional[2][4]{};
+    float lightmapBounds[4]{0.0f, 0.0f, 1.0f, 1.0f}; // xy = minUV, zw = maxUV (atlas chart clamp)
 };
-static_assert(sizeof(ObjectLightUBO) == 576);
+static_assert(offsetof(ObjectLightUBO, objectFlags) == 112);
+static_assert(offsetof(ObjectLightUBO, lightmapBounds) == 576);
+static_assert(sizeof(ObjectLightUBO) == 592);
 
 struct alignas(16) MaterialUBO {
     Mat4 texMatrix[kMaxTexStages]{};
@@ -45,7 +52,7 @@ struct alignas(16) MaterialUBO {
     std::int32_t matFlags0[4]{}; // x = mode, y = blendMode, z = alphaTest, w = useVertexColor
     std::int32_t matFlags1[4]{}; // x = useConstantColor, y = combineOp, z = alphaOp, w = invertMask
     std::int32_t matFlags2[4]{}; // x = mod2X, y = mod4X, z = performLightingOnSpecular, w = modulateSpecular2X
-    // x = hasDetail, y = hasNormalMap, z = PBR (8 = on, 1/2/4 = ORM channels), w = bareSkinMatte
+    // x = hasDetail, y = hasNormalMap, z = PBR (8=on, 1/2/4=ORM, 16=height), w = bareSkinMatte
     std::int32_t matFlags3[4]{};
     float pbrParams[4]{}; // x = roughness, y = metallic, z = normalStrength, w = specularScale
     // x = op, y = alphaOp, z = flags (1 invertMask, 2 mod2x, 4 mod4x)
@@ -53,9 +60,13 @@ struct alignas(16) MaterialUBO {
     std::int32_t combineArgs[kMaxCombineNodes][4]{}; // x = arg1, y = arg2, z = mask
     float extraConstColors[kMaxExtraConstColors][4]{};
     std::int32_t exprRefs[4]{};    // x = diffuse, y = specular, z = selfIllum, w = combiner
-    std::int32_t combineInfo[4]{}; // x = numCombineNodes, y = legacySlotMask, z = vcFlags, w = ue1Flags
+    std::int32_t combineInfo[4]{}; // x = numCombineNodes, y = legacySlotMask, z = vcFlags, w = flags
+    float fxParams[4]{};           // x = POM scale, y = detailScaleV (UT99 POM), z = skin wrap, w = IBL strength
 };
-static_assert(sizeof(MaterialUBO) == 1120);
+static_assert(offsetof(MaterialUBO, matFlags3) == 736);
+static_assert(offsetof(MaterialUBO, combineInfo) == 1104);
+static_assert(offsetof(MaterialUBO, fxParams) == 1120);
+static_assert(sizeof(MaterialUBO) == 1136);
 
 struct UberUniforms {
     GLint tex2D[kMaxTexStages]{};
@@ -74,7 +85,7 @@ public:
     static GLuint BuildProgram(const GLApi& gl, const char* vsSource, const char* fsSource,
                                LogFn log);
 
-    bool Init(const GLApi& gl, LogFn log);
+    bool Init(const GLApi& gl, LogFn log, bool pbr = false);
     void Destroy(const GLApi& gl);
     void Reset();
 

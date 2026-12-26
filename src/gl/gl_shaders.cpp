@@ -1,7 +1,9 @@
 #include "gl_shaders.h"
 
 #include <cstdio>
+#include <cstring>
 #include <initializer_list>
+#include <string>
 #include <vector>
 
 namespace urgl {
@@ -43,6 +45,7 @@ layout(std140, binding = 0) uniform ViewFogBlock {
     vec4 uFogColor;
     ivec4 uViewFlags;
     vec4 uClipPlane;
+    vec4 uUpDir;
 };
 
 layout(std140, binding = 1) uniform ObjectLightBlock {
@@ -56,6 +59,7 @@ layout(std140, binding = 1) uniform ObjectLightBlock {
     vec4 uLightColor[8];
     ivec4 uLightEnabled[2];
     ivec4 uLightDirectional[2];
+    vec4 uLightmapBounds;
 };
 
 layout(std140, binding = 2) uniform MaterialBlock {
@@ -79,6 +83,7 @@ layout(std140, binding = 2) uniform MaterialBlock {
     vec4 uExtraConstColors[4];
     ivec4 uExprRefs;
     ivec4 uCombineInfo;
+    vec4 uFxParams;
 };
 
 out float gl_ClipDistance[1];
@@ -203,8 +208,10 @@ uniform sampler2D uTex2D[6];
 uniform samplerCube uTexCube[6];
 uniform sampler2D uLightmap;
 uniform sampler2D uDetailTex;
+#ifdef URGL_PBR
 uniform sampler2D uNormalMapTex;
-uniform sampler2D uPbrOrmTex; // R = AO, G = roughness, B = metallic
+uniform sampler2D uPbrOrmTex; // R = AO, G = roughness, B = metallic, A = height
+#endif
 
 layout(std140, binding = 0) uniform ViewFogBlock {
     mat4 uView;
@@ -214,6 +221,7 @@ layout(std140, binding = 0) uniform ViewFogBlock {
     vec4 uFogColor;
     ivec4 uViewFlags;
     vec4 uClipPlane;
+    vec4 uUpDir;
 };
 
 layout(std140, binding = 1) uniform ObjectLightBlock {
@@ -227,6 +235,7 @@ layout(std140, binding = 1) uniform ObjectLightBlock {
     vec4 uLightColor[8];
     ivec4 uLightEnabled[2];
     ivec4 uLightDirectional[2];
+    vec4 uLightmapBounds;
 };
 
 layout(std140, binding = 2) uniform MaterialBlock {
@@ -249,7 +258,8 @@ layout(std140, binding = 2) uniform MaterialBlock {
     ivec4 uCombineArgs[8]; // arg1, arg2, mask
     vec4 uExtraConstColors[4];
     ivec4 uExprRefs;    // diffuse, specular, selfIllum, combiner
-    ivec4 uCombineInfo; // numCombineNodes, legacySlotMask
+    ivec4 uCombineInfo; // numCombineNodes, legacySlotMask, vcFlags, flags
+    vec4 uFxParams;     // x = POM scale, y = reserved, z = skin wrap, w = IBL strength
 };
 
 #define uNumCombineNodes uCombineInfo.x
@@ -297,28 +307,53 @@ vec3 safeNormalize(vec3 v, vec3 fallback) {
     return (lenSq > 1e-8) ? (v * inversesqrt(lenSq)) : fallback;
 }
 
-// Set by main() when a normal map perturbs the surface.
+#ifdef URGL_PBR
+// Set by main() when POM or a normal map modifies sampling.
 bool gPerturbReflect = false;
 vec3 gNormal = vec3(0.0, 0.0, 1.0);
+vec2 gPomDelta = vec2(0.0);
 
-// Redoes the vertex shader's environment-map coordinates with the perturbed normal.
+// Redoes env-map coordinates with the perturbed normal, and shifts stage-0-aligned 2D UVs for POM.
 vec4 stageCoord(int idx, vec4 interpolated) {
-    if (!gPerturbReflect) return interpolated;
-    int src = getPackedInt(uTexCoordSource[0], uTexCoordSource[1], idx);
-    if (src != 10 && src != 11) return interpolated;
-    vec3 dir;
-    if (src == 10) {
-        vec3 viewDir = safeNormalize(vWorldPos - uCamWorldPos.xyz, vec3(0.0, 0.0, 1.0));
-        dir = reflect(viewDir, gNormal);
-    } else {
-        vec3 camPos = (uView * vec4(vWorldPos, 1.0)).xyz;
-        vec3 camNormal = safeNormalize(mat3(uView) * gNormal, vec3(0.0, 0.0, 1.0));
-        dir = reflect(safeNormalize(camPos, vec3(0.0, 0.0, 1.0)), camNormal);
+    if (gPerturbReflect) {
+        int src = getPackedInt(uTexCoordSource[0], uTexCoordSource[1], idx);
+        if (src == 10 || src == 11) {
+            vec3 dir;
+            if (src == 10) {
+                vec3 viewDir = safeNormalize(vWorldPos - uCamWorldPos.xyz, vec3(0.0, 0.0, 1.0));
+                dir = reflect(viewDir, gNormal);
+            } else {
+                vec3 camPos = (uView * vec4(vWorldPos, 1.0)).xyz;
+                vec3 camNormal = safeNormalize(mat3(uView) * gNormal, vec3(0.0, 0.0, 1.0));
+                dir = reflect(safeNormalize(camPos, vec3(0.0, 0.0, 1.0)), camNormal);
+            }
+            vec4 coord = (STAGE_IS_CUBE(idx) != 0) ? vec4(dir, 1.0)
+                                                   : vec4(dir.xy * 0.5 + 0.5, 1.0, 0.0);
+            return uTexMatrix[idx] * coord;
+        }
     }
-    vec4 coord = (STAGE_IS_CUBE(idx) != 0) ? vec4(dir, 1.0)
-                                           : vec4(dir.xy * 0.5 + 0.5, 1.0, 0.0);
-    return uTexMatrix[idx] * coord;
+    if (any(notEqual(gPomDelta, vec2(0.0))) && STAGE_IS_CUBE(idx) == 0) {
+        bool matchesStage0 = (idx == 0) ||
+            (getPackedInt(uTexCoordSource[0], uTexCoordSource[1], idx) ==
+             getPackedInt(uTexCoordSource[0], uTexCoordSource[1], 0) &&
+             uTexMatrix[idx] == uTexMatrix[0]);
+        if (matchesStage0) {
+            if (STAGE_PROJECTED(idx) != 0) {
+                float q = (abs(interpolated.w) > 1e-6)
+                    ? interpolated.w
+                    : ((abs(interpolated.z) > 1e-6) ? interpolated.z : 1.0);
+                return vec4(interpolated.xy + gPomDelta * q, interpolated.zw);
+            }
+            return vec4(interpolated.xy + gPomDelta, interpolated.zw);
+        }
+    }
+    return interpolated;
 }
+#else
+vec4 stageCoord(int idx, vec4 interpolated) {
+    return interpolated;
+}
+#endif
 
 #define SAMPLE_STAGE(idx, scale) \
     sampleStageLiteral(uTex2D[idx], uTexCube[idx], STAGE_VALID(idx), STAGE_HAS_CONST(idx), \
@@ -398,6 +433,9 @@ vec3 applyDetail(vec3 rgb) {
     vec2 detailUv;
     if ((uCombineInfo.w & 8) != 0) {
         detailUv = vStageUV[4].xy;
+#ifdef URGL_PBR
+        detailUv += gPomDelta * vec2(uMatParams.y, uFxParams.y);
+#endif
     } else {
         vec4 coord = vStageUV[0];
         vec2 uv = coord.xy;
@@ -406,10 +444,47 @@ vec3 applyDetail(vec3 rgb) {
             else if (abs(coord.z) > 1e-6) uv = coord.xy / coord.z;
         }
         detailUv = uv * uMatParams.y;
+#ifdef URGL_PBR
+        detailUv += gPomDelta * uMatParams.y;
+#endif
     }
     vec3 detail = texture(uDetailTex, detailUv).rgb;
     float fade = clamp(1.0 - vFogDepth / 380.0, 0.0, 1.0);
     return rgb * mix(vec3(1.0), detail * 2.0, fade);
+}
+
+// 4-tap cubic B-spline lightmap filtering (smooth C1, zero ringing/overshoot).
+vec3 sampleLightmap(vec2 uv) {
+    if (uObjectFlags.y == 0) {
+        return texture(uLightmap, uv).rgb;
+    }
+    vec2 texSize = vec2(textureSize(uLightmap, 0));
+    if (any(lessThanEqual(texSize, vec2(1.0)))) {
+        return texture(uLightmap, uv).rgb;
+    }
+    vec2 invSize = 1.0 / texSize;
+    vec2 tc = uv * texSize - 0.5;
+    vec2 base = floor(tc);
+    vec2 f = tc - base;
+    vec2 f2 = f * f;
+    vec2 f3 = f2 * f;
+    vec2 omf = 1.0 - f;
+
+    vec2 w0 = (omf * omf * omf) * (1.0 / 6.0);
+    vec2 w1 = (3.0 * f3 - 6.0 * f2 + 4.0) * (1.0 / 6.0);
+    vec2 w2 = (-3.0 * f3 + 3.0 * f2 + 3.0 * f + 1.0) * (1.0 / 6.0);
+    vec2 w3 = f3 * (1.0 / 6.0);
+
+    vec2 s0 = w0 + w1;
+    vec2 s1 = w2 + w3;
+    vec2 t0 = clamp((base - 0.5 + w1 / s0) * invSize, uLightmapBounds.xy, uLightmapBounds.zw);
+    vec2 t1 = clamp((base + 1.5 + w3 / s1) * invSize, uLightmapBounds.xy, uLightmapBounds.zw);
+
+    vec3 c00 = texture(uLightmap, vec2(t0.x, t0.y)).rgb;
+    vec3 c10 = texture(uLightmap, vec2(t1.x, t0.y)).rgb;
+    vec3 c01 = texture(uLightmap, vec2(t0.x, t1.y)).rgb;
+    vec3 c11 = texture(uLightmap, vec2(t1.x, t1.y)).rgb;
+    return mix(mix(c00, c10, s1.x), mix(c01, c11, s1.x), s1.y);
 }
 
 vec3 computeLighting() {
@@ -428,7 +503,7 @@ vec3 computeLighting() {
     vec3 lighting = uAmbientColor.rgb;
     if (useStaticLighting != 0) {
         if (hasLightmap != 0) {
-            lighting = texture(uLightmap, vLightUV).rgb;
+            lighting = sampleLightmap(vLightUV);
         } else if (useVertexColor != 0) {
             // UE2 static meshes store baked static lighting in vertex color (GL_EMISSION).
             lighting += vColor.rgb;
@@ -472,7 +547,8 @@ vec3 computeLighting() {
 }
 
 )GLSL" R"GLSL(
-// --- Modern path: only reached with a normal map or PBR data --------------------------
+#ifdef URGL_PBR
+// --- Modern PBR path: compiled only into the PBR scene program ------------------------
 
 vec2 diffuseUV() {
     vec4 coord = vStageUV[0];
@@ -483,29 +559,91 @@ vec2 diffuseUV() {
     return coord.xy;
 }
 
-// Tangent frame from screen-space derivatives; returns n when it is degenerate.
-vec3 perturbNormal(vec3 n) {
-    vec2 uv = diffuseUV();
-    vec3 dp1 = dFdx(vRelWorldPos);
-    vec3 dp2 = dFdy(vRelWorldPos);
-    vec2 duv1 = dFdx(uv);
-    vec2 duv2 = dFdy(uv);
+// Tangent frame from screen-space derivatives of unshifted UV; false when degenerate.
+bool cotangentFrame(vec3 n, vec3 dp1, vec3 dp2, vec2 duv1, vec2 duv2,
+                    out vec3 tScaled, out vec3 bScaled,
+                    out vec3 tUnit, out vec3 bUnit) {
+    tScaled = vec3(0.0);
+    bScaled = vec3(0.0);
+    tUnit = vec3(0.0);
+    bUnit = vec3(0.0);
+    if (any(isnan(dp1)) || any(isinf(dp1)) || any(isnan(dp2)) || any(isinf(dp2)) ||
+        any(isnan(duv1)) || any(isinf(duv1)) || any(isnan(duv2)) || any(isinf(duv2))) {
+        return false;
+    }
+    float duv1Sq = dot(duv1, duv1);
+    float duv2Sq = dot(duv2, duv2);
+    float uvDet = duv1.x * duv2.y - duv1.y * duv2.x;
+    if (isnan(uvDet) || isinf(uvDet) || !(abs(uvDet) > 1e-12) ||
+        !(uvDet * uvDet > 1e-10 * duv1Sq * duv2Sq)) {
+        return false;
+    }
     vec3 dp2perp = cross(dp2, n);
     vec3 dp1perp = cross(n, dp1);
-    // Both axes come out scaled by this determinant; its sign flips with screen orientation.
     float handed = (dot(cross(dp1, dp2), n) < 0.0) ? -1.0 : 1.0;
     vec3 t = (dp2perp * duv1.x + dp1perp * duv2.x) * handed;
     vec3 b = (dp2perp * duv1.y + dp1perp * duv2.y) * handed;
-    vec3 m = texture(uNormalMapTex, uv).xyz * 2.0 - 1.0;
-    float scale = max(dot(t, t), dot(b, b));
-    if (!(scale > 1e-20)) return n;
+    float tLenSq = dot(t, t);
+    float bLenSq = dot(b, b);
+    float scale = max(tLenSq, bLenSq);
+    float minLenSq = min(tLenSq, bLenSq);
+    if (isnan(scale) || isinf(scale) || !(scale > 1e-20) || !(minLenSq > 1e-20)) {
+        return false;
+    }
+    vec3 tbCross = cross(t, b);
+    float tbCrossSq = dot(tbCross, tbCross);
+    if (isnan(tbCrossSq) || isinf(tbCrossSq) || !(tbCrossSq > 1e-10 * tLenSq * bLenSq)) {
+        return false;
+    }
     float invMax = inversesqrt(scale);
-    if (uMatParams.w > 0.5) m.y = -m.y;
-    m.xy *= uPbrParams.z;
-    return safeNormalize((t * invMax) * m.x + (b * invMax) * m.y + n * m.z, n);
+    tScaled = t * invMax;
+    bScaled = b * invMax;
+    tUnit = t * inversesqrt(tLenSq);
+    bUnit = b * inversesqrt(bLenSq);
+    return true;
 }
 
-// Same light model as computeLighting(), plus GGX specular and energy-conserving diffuse.
+// Steep parallax occlusion raymarch with 8-16 adaptive steps + linear refinement.
+vec2 pomOffset(vec2 uv, vec2 gx, vec2 gy, vec3 n, vec3 T, vec3 B) {
+    float dist = length(vRelWorldPos);
+    float fade = 1.0 - smoothstep(320.0, 400.0, dist);
+    if (fade <= 0.0) return vec2(0.0);
+    vec3 V = -vRelWorldPos / max(dist, 1e-4);
+    vec3 v = vec3(dot(V, T), dot(V, B), dot(V, n));
+    if (v.z <= 0.05) return vec2(0.0);
+    int steps = int(mix(16.0, 8.0, clamp(v.z, 0.0, 1.0)) + 0.5);
+    vec2 span = -v.xy / max(v.z, 0.25) * (uFxParams.x * fade);
+    float dStep = 1.0 / float(steps);
+    float rayD = 0.0;
+    float surfD = 1.0 - textureGrad(uPbrOrmTex, uv, gx, gy).a;
+    float prevGap = surfD;
+    for (int i = 0; i < steps && rayD < surfD; ++i) {
+        prevGap = surfD - rayD;
+        rayD += dStep;
+        surfD = 1.0 - textureGrad(uPbrOrmTex, uv + span * rayD, gx, gy).a;
+    }
+    float gap = surfD - rayD;
+    float t = (prevGap - gap > 1e-5) ? prevGap / (prevGap - gap) : 0.0;
+    return span * max(rayD - dStep * (1.0 - t), 0.0);
+}
+
+// Kaplanyan-Hill geometric roughness variance clamping against shiny-edge shimmer.
+float specAA(float r, vec3 n) {
+    vec3 dx = dFdx(n);
+    vec3 dy = dFdy(n);
+    float k = min(0.5 * (dot(dx, dx) + dot(dy, dy)), 0.18);
+    return pow(clamp(r * r * r * r + k, 0.0, 1.0), 0.25);
+}
+
+// Karis analytic BRDF LUT fit for ambient hemisphere IBL.
+vec3 envBrdf(vec3 f0, float r, float nv) {
+    vec4 rr = r * vec4(-1.0, -0.0275, -0.572, 0.022) + vec4(1.0, 0.0425, 1.04, -0.04);
+    float a = min(rr.x * rr.x, exp2(-9.28 * nv)) * rr.x + rr.y;
+    vec2 ab = vec2(-1.04, 1.04) * a + rr.zw;
+    return max(f0 * ab.x + ab.y, vec3(0.0));
+}
+
+// Same light model as computeLighting(), plus GGX specular, skin wrap, and energy conservation.
 vec3 computePbrLighting(vec3 n, vec3 nGeo, vec3 albedo, float roughness, float metallic,
                         out vec3 specular) {
     specular = vec3(0.0);
@@ -515,12 +653,13 @@ vec3 computePbrLighting(vec3 n, vec3 nGeo, vec3 albedo, float roughness, float m
     int useDynamicLighting = uLightFlags.y;
     int modulateLighting2X = uLightFlags.z;
     int hasLightmap = uLightFlags.w;
+    float wrap = (uMatFlags3.w != 0) ? uFxParams.z : 0.0;
 
     bool useLights = (useStaticLighting != 0 || useDynamicLighting != 0 || mode == 3);
     vec3 lighting = uAmbientColor.rgb;
     if (useStaticLighting != 0) {
         if (hasLightmap != 0) {
-            lighting = texture(uLightmap, vLightUV).rgb;
+            lighting = sampleLightmap(vLightUV);
         } else if (useVertexColor != 0) {
             // UE2 static meshes store baked static lighting in vertex color (GL_EMISSION).
             lighting += vColor.rgb;
@@ -538,7 +677,6 @@ vec3 computePbrLighting(vec3 n, vec3 nGeo, vec3 albedo, float roughness, float m
         if (useLights && modulateLighting2X != 0) baseLight *= 2.0;
         vec3 v = safeNormalize(uCamWorldPos.xyz - vWorldPos, n);
         // UE1 camera space has +Y down and +Z forward; overhead key sits slightly above and right.
-        // uView maps world->camera, so transpose(mat3(uView)) maps the offset back to world space.
         vec3 keyOffsetWorld = transpose(mat3(uView)) * vec3(0.2, -0.35, 0.0);
         vec3 ldir = safeNormalize(v + keyOffsetWorld, n);
         float nv = max(dot(n, v), 1e-4);
@@ -546,7 +684,11 @@ vec3 computePbrLighting(vec3 n, vec3 nGeo, vec3 albedo, float roughness, float m
         float relief = 1.0;
         if (uMatFlags3.y != 0) {
             float nlGeo = max(dot(nGeo, ldir), 0.2);
-            relief = clamp(0.6 + 0.4 * (nl / nlGeo), 0.5, 1.35);
+            if (wrap > 0.0) {
+                relief = clamp(0.6 + 0.4 * ((nl + wrap) / (nlGeo + wrap)), 0.5, 1.35);
+            } else {
+                relief = clamp(0.6 + 0.4 * (nl / nlGeo), 0.5, 1.35);
+            }
         }
         float rough = clamp(roughness, 0.045, 1.0);
         float a2 = rough * rough * rough * rough;
@@ -561,7 +703,11 @@ vec3 computePbrLighting(vec3 n, vec3 nGeo, vec3 albedo, float roughness, float m
                               + nv * sqrt(nl * nl * (1.0 - a2) + a2), 1e-5);
         float diffuseScale = mix(1.0, 0.55, metallic);
         specular = baseLight * (0.45 * nl) * f * (dTimesPi * vis);
-        return baseLight * relief * diffuseScale;
+        vec3 outBaked = baseLight * relief * diffuseScale;
+        if (wrap > 0.0) {
+            outBaked *= mix(vec3(1.0), vec3(1.06, 0.97, 0.93), 1.0 - nl);
+        }
+        return outBaked;
     }
 
     if (!useLights) {
@@ -592,19 +738,24 @@ vec3 computePbrLighting(vec3 n, vec3 nGeo, vec3 albedo, float roughness, float m
                     ? (1.0 / (1.0 + 8.0 * t * t))
                     : (2.0 * (1.0 - 3.0 * t * t + 2.0 * t * t * t));
             }
-            float nl = max(dot(n, ldir), 0.0);
-            if (nl <= 0.0) continue;
+            float ndl = dot(n, ldir);
+            float nl = max(ndl, 0.0);
+            float wl = (wrap > 0.0) ? clamp((ndl + wrap) / (1.0 + wrap), 0.0, 1.0) : nl;
+            if (wl <= 0.0) continue;
             vec3 h = safeNormalize(ldir + v, n);
             float nh = clamp(dot(n, h), 0.0, 1.0);
             float vh = max(dot(v, h), 0.0);
             vec3 f = f0 + (vec3(1.0) - f0) * pow(clamp(1.0 - vh, 0.0, 1.0), 5.0);
-            float d = nh * nh * (a2 - 1.0) + 1.0;
-            float dTimesPi = a2 / max(d * d, 1e-12);
-            float vis = 0.5 / max(nl * sqrt(nv * nv * (1.0 - a2) + a2)
-                                  + nv * sqrt(nl * nl * (1.0 - a2) + a2), 1e-5);
-            vec3 radiance = uLightColor[i].rgb * (nl * atten);
-            lighting += radiance * (vec3(1.0) - f) * (1.0 - metallic);
-            specular += max(radiance, vec3(0.0)) * f * (dTimesPi * vis);
+            vec3 diffNl = vec3(nl) + (wl - nl) * vec3(1.0, 0.6, 0.45);
+            lighting += uLightColor[i].rgb * atten * diffNl * (vec3(1.0) - f) * (1.0 - metallic);
+            if (nl > 0.0) {
+                float d = nh * nh * (a2 - 1.0) + 1.0;
+                float dTimesPi = a2 / max(d * d, 1e-12);
+                float vis = 0.5 / max(nl * sqrt(nv * nv * (1.0 - a2) + a2)
+                                      + nv * sqrt(nl * nl * (1.0 - a2) + a2), 1e-5);
+                vec3 radiance = uLightColor[i].rgb * (nl * atten);
+                specular += max(radiance, vec3(0.0)) * f * (dTimesPi * vis);
+            }
         }
     }
 
@@ -615,6 +766,7 @@ vec3 computePbrLighting(vec3 n, vec3 nGeo, vec3 albedo, float roughness, float m
     }
     return lighting;
 }
+#endif
 
 // Applies UE1 FogMap or per-vertex fog using the same blend-mode rules as distance fog.
 vec3 applyLayeredFog(vec3 rgb, float alpha, int blendMode, vec4 fog) {
@@ -650,24 +802,46 @@ void main() {
     float fogStart = uFogParams.x;
     float fogEnd = uFogParams.y;
 
-    // Stock materials take the first branch and do no PBR work.
-    bool pbr = (uMatFlags3.y != 0 || uMatFlags3.z != 0) && (mode <= 2 || mode == 4);
     vec3 lighting;
-    vec3 pbrSpec = vec3(0.0);
     float reflDamp = 1.0;
+#ifdef URGL_PBR
+    vec3 pbrSpec = vec3(0.0);
+    bool pbr = (uMatFlags3.y != 0 || uMatFlags3.z != 0) && (mode <= 2 || mode == 4);
     if (!pbr) {
         runCombineNodes();
         lighting = computeLighting();
     } else {
         vec3 n = safeNormalize(vWorldNormal, vec3(0.0, 0.0, 1.0));
+        // Compute all screen-space derivatives unconditionally in uniform control flow.
+        vec3 dp1 = dFdx(vRelWorldPos);
+        vec3 dp2 = dFdy(vRelWorldPos);
+        vec2 uv0 = diffuseUV();
+        vec2 uvDx = dFdx(uv0);
+        vec2 uvDy = dFdy(uv0);
         // Face the viewer (two-sided surfaces). Uses the geometric normal, not gl_FrontFacing,
         // which flips with mirroring and offscreen targets. A degenerate ng never flips.
-        vec3 ng = cross(dFdx(vRelWorldPos), dFdy(vRelWorldPos));
+        vec3 ng = cross(dp1, dp2);
         if (dot(ng, vRelWorldPos) > 0.0) ng = -ng;
         if (dot(n, ng) < 0.0) n = -n;
         vec3 nGeo = n;
-        if (uMatFlags3.y != 0) {
-            n = perturbNormal(n);
+
+        bool wantPom = (uFxParams.x > 0.0) && ((uMatFlags3.z & 16) != 0) &&
+                       (alphaTest == 0) && (uMatParams.z <= 0.0);
+        vec3 tScaled = vec3(0.0);
+        vec3 bScaled = vec3(0.0);
+        vec3 tUnit = vec3(0.0);
+        vec3 bUnit = vec3(0.0);
+        bool hasFrame = (uMatFlags3.y != 0 || wantPom) &&
+                        cotangentFrame(n, dp1, dp2, uvDx, uvDy, tScaled, bScaled, tUnit, bUnit);
+        if (wantPom && hasFrame) {
+            gPomDelta = pomOffset(uv0, uvDx, uvDy, n, tUnit, bUnit);
+        }
+        vec2 pbrUv = uv0 + gPomDelta;
+        if (uMatFlags3.y != 0 && hasFrame) {
+            vec3 m = textureGrad(uNormalMapTex, pbrUv, uvDx, uvDy).xyz * 2.0 - 1.0;
+            if (uMatParams.w > 0.5) m.y = -m.y;
+            m.xy *= uPbrParams.z;
+            n = safeNormalize(tScaled * m.x + bScaled * m.y + n * m.z, n);
             gNormal = n;
             gPerturbReflect = true;
         }
@@ -677,7 +851,7 @@ void main() {
         float metallic = uPbrParams.y;
         float specScale = uPbrParams.w;
         if ((uMatFlags3.z & 7) != 0) {
-            vec3 orm = texture(uPbrOrmTex, diffuseUV()).rgb;
+            vec3 orm = textureGrad(uPbrOrmTex, pbrUv, uvDx, uvDy).rgb;
             if ((uMatFlags3.z & 1) != 0) ao = orm.r;
             if ((uMatFlags3.z & 2) != 0) roughness = orm.g;
             if ((uMatFlags3.z & 4) != 0) metallic = orm.b;
@@ -689,6 +863,9 @@ void main() {
             specScale *= 0.25;
             reflDamp = 0.25;
         }
+        if ((uCombineInfo.w & 32) != 0) {
+            roughness = specAA(roughness, n);
+        }
         vec3 albedo;
         if (useConstantColor != 0 && mode != 2) albedo = uConstantColor.rgb;
         else if (mode == 1) albedo = shaderDiffuse().rgb;
@@ -699,7 +876,25 @@ void main() {
         }
         lighting = computePbrLighting(n, nGeo, albedo, roughness, metallic, pbrSpec) * ao;
         pbrSpec *= specScale * ao;
+
+        bool hasCube = any(notEqual(uTexValid[0] * uTexIsCube[0], ivec4(0))) ||
+                       any(notEqual(uTexValid[1] * uTexIsCube[1], ivec4(0)));
+        bool isLit = (uLightFlags.x != 0 || uLightFlags.y != 0 || (uCombineInfo.w & 16) != 0);
+        if (isLit && uFxParams.w > 0.0 && !hasCube && (blendMode == 0 || blendMode == 2)) {
+            vec3 V = safeNormalize(-vRelWorldPos, n);
+            vec3 F = envBrdf(mix(vec3(0.04), albedo, metallic), roughness, max(dot(n, V), 1e-4));
+            float band = mix(0.05, 0.5, roughness);
+            vec3 env = mix(vec3(0.45, 0.40, 0.35), vec3(1.0, 1.05, 1.15),
+                           smoothstep(-band, band, dot(reflect(-V, n), uUpDir.xyz)));
+            float level = max(dot(lighting, vec3(0.2126, 0.7152, 0.0722)), 0.12);
+            pbrSpec += env * F * level * uFxParams.w * specScale * ao;
+            lighting *= max(vec3(1.0) - F * uFxParams.w, vec3(0.0));
+        }
     }
+#else
+    runCombineNodes();
+    lighting = computeLighting();
+#endif
     float vertAlpha = (useVertexColor != 0 && (uCombineInfo.z & 2) == 0) ? vColor.a : 1.0;
     vec4 outColor = vec4(1.0);
     float cutAlpha = 1.0; // texture/opacity alpha only, so fading or tinting never cuts hair away
@@ -762,12 +957,14 @@ void main() {
         outColor = vec4(lighting, 1.0);
     }
 
+#ifdef URGL_PBR
     if (blendMode == 1 || blendMode == 5 || blendMode == 7) {
         pbrSpec = vec3(0.0);
     } else if (blendMode == 8) {
         pbrSpec *= clamp(outColor.a, 0.0, 1.0);
     }
-    outColor.rgb += pbrSpec; // zero on the stock path
+    outColor.rgb += pbrSpec;
+#endif
     outColor *= uColorModTint * uGlobalColor;
 
     if (alphaTest != 0 && outColor.a <= alphaRef) { // stock: glAlphaFunc(GL_GREATER)
@@ -1000,10 +1197,27 @@ void PostPrograms::Destroy(const GLApi& gl) {
     }
 }
 
-bool ShaderProgram::Init(const GLApi& gl, LogFn log) {
+bool ShaderProgram::Init(const GLApi& gl, LogFn log, bool pbr) {
     Destroy(gl);
 
-    program_ = BuildProgram(gl, kVertexShaderSrc, kFragmentShaderSrc, log);
+    std::string fsPatched;
+    const char* fsSource = kFragmentShaderSrc;
+    if (pbr) {
+        const char* nl = std::strchr(kFragmentShaderSrc, '\n');
+        // Skip any leading newline before #version, then find the end of the #version line.
+        const char* ver = std::strstr(kFragmentShaderSrc, "#version");
+        if (ver) nl = std::strchr(ver, '\n');
+        if (nl) {
+            const std::size_t prefixLen = static_cast<std::size_t>((nl - kFragmentShaderSrc) + 1);
+            fsPatched.reserve(std::strlen(kFragmentShaderSrc) + 32);
+            fsPatched.append(kFragmentShaderSrc, prefixLen);
+            fsPatched.append("#define URGL_PBR 1\n");
+            fsPatched.append(kFragmentShaderSrc + prefixLen);
+            fsSource = fsPatched.c_str();
+        }
+    }
+
+    program_ = BuildProgram(gl, kVertexShaderSrc, fsSource, log);
     if (!program_) return false;
     CacheUniforms(gl);
 
