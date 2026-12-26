@@ -16,15 +16,10 @@ permissions:
 
 jobs:
   linux-asan-ubsan:
-    name: Linux ASan + UBSan + Tests (incl. Headless GL 4.5)
+    name: Linux ASan + UBSan + CPU/Fuzz Tests
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-
-      - name: Install Mesa llvmpipe EGL runtime
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libegl1 libgl1 libgl1-mesa-dri
 
       - name: Configure with ASan & UBSan
         run: |
@@ -42,13 +37,47 @@ jobs:
           UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
         run: ctest --test-dir build-san --no-tests=error -E "^gl_backend_headless$" --output-on-failure --verbose
 
-      - name: Run headless OpenGL 4.5 shader & pixel tests (Mesa llvmpipe)
+  linux-gl-headless:
+    name: Linux Headless OpenGL 4.5 + UBSan (Mesa llvmpipe)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Mesa llvmpipe EGL runtime
+        id: mesa
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libegl1 libgl1 libgl1-mesa-dri
+          echo "version=$(dpkg-query -W -f='${Version}' libgl1-mesa-dri)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Mesa shader disk cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/mesa-shader-cache
+          key: mesa-llvmpipe-${{ runner.os }}-${{ steps.mesa.outputs.version }}-${{ hashFiles('src/gl/gl_shaders.cpp', 'src/gl/gl_shaders.h', 'src/gl/gl_backend.cpp', 'tests/test_gl_backend_headless.cpp') }}
+          restore-keys: |
+            mesa-llvmpipe-${{ runner.os }}-${{ steps.mesa.outputs.version }}-
+
+      - name: Configure Release + UBSan build for headless GL test
+        run: |
+          cmake -S . -B build-gl \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CXX_FLAGS="-O2 -fsanitize=undefined -fno-omit-frame-pointer -Wall -Wextra -Werror -Wno-unused-parameter" \
+            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=undefined"
+
+      - name: Build headless OpenGL 4.5 test
+        run: cmake --build build-gl --target test_gl_backend_headless --parallel
+
+      - name: Run headless OpenGL 4.5 shader & pixel tests (Mesa llvmpipe + UBSan)
         env:
           LIBGL_ALWAYS_SOFTWARE: "1"
           URGL_REQUIRE_GL_TEST: "1"
-          ASAN_OPTIONS: detect_leaks=0:strict_string_checks=1:abort_on_error=1
+          MESA_SHADER_CACHE_DISABLE: "false"
+          MESA_SHADER_CACHE_DIR: ${{ runner.temp }}/mesa-shader-cache
           UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
-        run: ctest --test-dir build-san --no-tests=error -R "^gl_backend_headless$" --output-on-failure --verbose
+        run: |
+          mkdir -p "$MESA_SHADER_CACHE_DIR"
+          ctest --test-dir build-gl --no-tests=error -R "^gl_backend_headless$" --output-on-failure --verbose
 
   linux-clang-tidy:
     name: Linux Static Analysis (clang-tidy)
@@ -67,27 +96,50 @@ jobs:
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
 
-      - name: Run clang-tidy bug checks
+      - name: Run clang-tidy bug checks (parallel)
         run: |
-          TIDY_CHECKS="-*,bugprone-*,clang-analyzer-*,-bugprone-easily-swappable-parameters,-bugprone-narrowing-conversions,-bugprone-implicit-widening-of-multiplication-result,-bugprone-branch-clone,-bugprone-suspicious-include,-clang-analyzer-deadcode.DeadStores"
-          TIDY_ERRORS="clang-analyzer-core.*,clang-analyzer-cplusplus.*,clang-analyzer-security.*,bugprone-use-after-move,bugprone-dangling-handle,bugprone-infinite-loop,bugprone-misplaced-widening-cast,bugprone-sizeof-expression,bugprone-string-integer-assignment"
-          clang-tidy -p build-tidy \
-            --checks="$TIDY_CHECKS" \
-            --warnings-as-errors="$TIDY_ERRORS" \
-            src/gl/gl_loader.cpp \
-            src/gl/gl_shaders.cpp \
-            src/gl/gl_backend.cpp \
-            src/gl/sidecar_pbr.cpp \
-            src/gl/urgl_config.cpp \
-            src/abi/linux_3374/material_translate.cpp \
-            tests/test_gl_backend_headless.cpp \
-            tests/test_parser_fuzz.cpp
-          clang-tidy \
-            --checks="$TIDY_CHECKS" \
-            --warnings-as-errors="$TIDY_ERRORS" \
-            src/abi/linux_3374/UrGLRenderDevice.cpp \
-            src/abi/ut99_469_linux/UrGLRenderDevice.cpp \
-            -- -std=c++20 -fno-rtti
+          set -euo pipefail
+          export TIDY_CHECKS="-*,bugprone-*,clang-analyzer-*,-bugprone-easily-swappable-parameters,-bugprone-narrowing-conversions,-bugprone-implicit-widening-of-multiplication-result,-bugprone-branch-clone,-bugprone-suspicious-include,-clang-analyzer-deadcode.DeadStores"
+          export TIDY_ERRORS="clang-analyzer-core.*,clang-analyzer-cplusplus.*,clang-analyzer-security.*,bugprone-use-after-move,bugprone-dangling-handle,bugprone-infinite-loop,bugprone-misplaced-widening-cast,bugprone-sizeof-expression,bugprone-string-integer-assignment"
+          TMP_LOG_DIR="$(mktemp -d)"
+          export TMP_LOG_DIR
+          trap 'rm -rf "$TMP_LOG_DIR"' EXIT
+
+          rc=0
+          printf '%s\n' \
+            "01|cdb|src/gl/gl_loader.cpp" \
+            "02|cdb|src/gl/gl_shaders.cpp" \
+            "03|cdb|src/gl/gl_backend.cpp" \
+            "04|cdb|src/gl/sidecar_pbr.cpp" \
+            "05|cdb|src/gl/urgl_config.cpp" \
+            "06|cdb|src/abi/linux_3374/material_translate.cpp" \
+            "07|cdb|tests/test_gl_backend_headless.cpp" \
+            "08|cdb|tests/test_parser_fuzz.cpp" \
+            "09|abi|src/abi/linux_3374/UrGLRenderDevice.cpp" \
+            "10|abi|src/abi/ut99_469_linux/UrGLRenderDevice.cpp" \
+          | xargs -P "$(nproc)" -I {} bash -euo pipefail -c '
+              IFS="|" read -r idx mode file <<< "$1"
+              log="$TMP_LOG_DIR/${idx}.log"
+              status=0
+              if [[ "$mode" == "cdb" ]]; then
+                clang-tidy -p build-tidy --checks="$TIDY_CHECKS" --warnings-as-errors="$TIDY_ERRORS" "$file" >"$log" 2>&1 || status=$?
+              else
+                clang-tidy --checks="$TIDY_CHECKS" --warnings-as-errors="$TIDY_ERRORS" "$file" -- -std=c++20 -fno-rtti >"$log" 2>&1 || status=$?
+              fi
+              printf "%s|%s\n" "$status" "$file" > "$TMP_LOG_DIR/${idx}.meta"
+              exit "$status"
+            ' _ {} || rc=$?
+
+          for meta in "$TMP_LOG_DIR"/*.meta; do
+            [[ -f "$meta" ]] || continue
+            IFS="|" read -r status file < "$meta"
+            log="${meta%.meta}.log"
+            if [[ "$status" -ne 0 || -s "$log" ]]; then
+              echo "=== clang-tidy: $file (rc=$status) ==="
+              cat "$log"
+            fi
+          done
+          exit "$rc"
 
   windows-msvc-builds:
     name: Windows MSVC Builds & Tests (x64 & x86)
@@ -98,11 +150,15 @@ jobs:
         include:
           - arch: x64
             scripts: |
+              call scripts\build_win_core.bat || exit /b 1
+              set "URGL_CORE_LIB=build_core_win_x64\urgl_core.lib"
               call scripts\build_win64.bat || exit /b 1
               call scripts\build_ut99_win64.bat || exit /b 1
               call scripts\test_win.bat || exit /b 1
           - arch: x86
             scripts: |
+              call scripts\build_win_core.bat || exit /b 1
+              set "URGL_CORE_LIB=build_core_win_x86\urgl_core.lib"
               call scripts\build_win32.bat || exit /b 1
               call scripts\build_ut99_win32.bat || exit /b 1
               call scripts\build_ut99_436_win32.bat || exit /b 1

@@ -147,8 +147,20 @@ run_sandboxed_game() {
     local src_dir="$1"
     local sb="$2"
     local ppm="$3"
-    local runlog="$4"
-    shift 4
+    local log="$4"
+    local runlog="$5"
+    shift 5
+    local max_wait_raw="${URGL_SMOKE_TIMEOUT:-10}"
+    if [[ ! "$max_wait_raw" =~ ^[0-9]+$ ]]; then
+        echo "FAIL: URGL_SMOKE_TIMEOUT must be a positive integer (got '$max_wait_raw')" >&2
+        return 1
+    fi
+    local max_wait=$((10#$max_wait_raw))
+    if (( max_wait <= 0 )); then
+        echo "FAIL: URGL_SMOKE_TIMEOUT must be > 0 (got '$max_wait_raw')" >&2
+        return 1
+    fi
+    local outer_wait=$((max_wait + 15))
     local rc=0
     (
         cd "$sb/game/System"
@@ -158,14 +170,57 @@ run_sandboxed_game() {
             XDG_DATA_HOME="$sb/xdg-data" \
             URGL_GL_DEBUG=1 URGL_MSAA=4 URGL_BLOOM=1 URGL_FPS_LOG=1 \
             URGL_DUMP_FRAME=30 URGL_DUMP_PATH="$ppm" \
-            timeout -k 5s -s TERM 25s \
+            timeout -k 5s -s TERM "${outer_wait}s" \
             gamescope --backend headless -W 1280 -H 720 -- \
             bwrap --dev-bind / / --ro-bind "$src_dir" "$src_dir" --die-with-parent -- \
-            timeout -k 5s -s INT 10s "$@" \
+            python3 -c '
+import os, signal, subprocess, sys, time
+
+ppm, log_path, max_wait = sys.argv[1], sys.argv[2], float(sys.argv[3])
+cmd = sys.argv[4:]
+
+def reset_signals():
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+
+proc = subprocess.Popen(cmd, preexec_fn=reset_signals)
+deadline = time.monotonic() + max_wait
+dumped = False
+
+while proc.poll() is None:
+    if os.path.isfile(ppm) and os.path.getsize(ppm) > 0 and os.path.isfile(log_path):
+        try:
+            with open(log_path, "rb") as f:
+                if b"UrGLDrv: dumped frame screenshot" in f.read():
+                    dumped = True
+                    break
+        except OSError:
+            pass
+    if time.monotonic() >= deadline:
+        break
+    time.sleep(0.1)
+
+if proc.poll() is None:
+    proc.send_signal(signal.SIGINT)
+    try:
+        proc.wait(timeout=5.0)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+        sys.exit(137)
+
+rc = proc.returncode
+if rc < 0:
+    rc = 128 + (-rc)
+if not dumped and rc in (0, 130):
+    sys.exit(124)
+sys.exit(rc)
+' "$ppm" "$log" "$max_wait" "$@" \
             >"$runlog" 2>&1
     ) || rc=$?
-    # 0 = clean exit, 124 = bounded timeout after rendering frames, 130 = SIGINT exit.
-    if [[ "$rc" -ne 0 && "$rc" -ne 124 && "$rc" -ne 130 ]]; then
+    # 0 = clean exit after frame dump, 130 = clean SIGINT exit after frame dump.
+    # 124 = timed out waiting for frame dump (or outer hang), 137 = hung on shutdown (SIGKILL).
+    if [[ "$rc" -ne 0 && "$rc" -ne 130 ]]; then
         echo "FAIL: sandboxed game exited unexpectedly with code $rc" >&2
         return 1
     fi
@@ -204,7 +259,7 @@ PY
     local log="$sb/out/UT2004.log"
     local runlog="$sb/out/run.log"
     echo "[UT2004] $map (MSAA=4, Bloom=1, GL_DEBUG=1)..."
-    if ! run_sandboxed_game "$UT2004_DIR" "$sb" "$ppm" "$runlog" \
+    if ! run_sandboxed_game "$UT2004_DIR" "$sb" "$ppm" "$log" "$runlog" \
             ./ut2004-sandbox "${map}?spectatoronly=1?numbots=4" -nohomedir -nosound -forcelogflush \
             -ini=UT2004.ini -userini=User.ini -log="$log"; then
         FAILED=1
@@ -263,7 +318,7 @@ PY
     local log="$sb/out/UnrealTournament.log"
     local runlog="$sb/out/run.log"
     echo "[UT99] $map (MSAA=4, Bloom=1, GL_DEBUG=1)..."
-    if ! run_sandboxed_game "$UT99_DIR" "$sb" "$ppm" "$runlog" \
+    if ! run_sandboxed_game "$UT99_DIR" "$sb" "$ppm" "$log" "$runlog" \
             ./ut-bin-sandbox "${map}?spectatoronly=1?numbots=4" -nohomedir -nosound -forcelogflush \
             -ini=UnrealTournament.ini -userini=User.ini -log="$log"; then
         FAILED=1

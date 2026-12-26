@@ -11,14 +11,26 @@ set "OUT=build_test_win_%VSCMD_ARG_TGT_ARCH%"
 if not exist "%OUT%" mkdir "%OUT%" || goto :fail
 set "CFLAGS=/nologo /std:c++20 /O2 /EHsc /MT /W3 /D_CRT_SECURE_NO_WARNINGS /DNOMINMAX"
 
-cl %CFLAGS% /c /Fo"%OUT%\\" src\gl\gl_loader.cpp src\gl\gl_shaders.cpp src\gl\gl_backend.cpp src\gl\sidecar_pbr.cpp src\gl\urgl_config.cpp
-if errorlevel 1 goto :fail
-lib /nologo /out:"%OUT%\urgl_core.lib" "%OUT%\gl_loader.obj" "%OUT%\gl_shaders.obj" "%OUT%\gl_backend.obj" "%OUT%\sidecar_pbr.obj" "%OUT%\urgl_config.obj"
+if defined URGL_CORE_LIB (
+    if not exist "%URGL_CORE_LIB%" (
+        echo error: URGL_CORE_LIB not found: "%URGL_CORE_LIB%"
+        goto :fail
+    )
+    set "CORE_LIB=%URGL_CORE_LIB%"
+) else (
+    cl /MP %CFLAGS% /c /Fo"%OUT%\\" src\gl\gl_loader.cpp src\gl\gl_shaders.cpp src\gl\gl_backend.cpp src\gl\sidecar_pbr.cpp src\gl\urgl_config.cpp
+    if errorlevel 1 goto :fail
+    lib /nologo /out:"%OUT%\urgl_core.lib" "%OUT%\gl_loader.obj" "%OUT%\gl_shaders.obj" "%OUT%\gl_backend.obj" "%OUT%\sidecar_pbr.obj" "%OUT%\urgl_config.obj"
+    if errorlevel 1 goto :fail
+    set "CORE_LIB=%OUT%\urgl_core.lib"
+)
+
+cl /MP %CFLAGS% /c /Fo"%OUT%\\" tests\test_sidecar_pbr.cpp tests\test_config.cpp tests\test_parser_fuzz.cpp
 if errorlevel 1 goto :fail
 
-call :test test_sidecar_pbr test_sidecar_pbr || goto :fail
-call :test test_config test_config || goto :fail
-call :test test_parser_fuzz test_parser_fuzz || goto :fail
+call :link_and_run test_sidecar_pbr || goto :fail
+call :link_and_run test_config || goto :fail
+call :link_and_run test_parser_fuzz || goto :fail
 call :test test_win_abi_layout_ut2004 test_win_abi_layout || goto :fail
 call :test test_win_abi_layout_ut99 test_win_abi_layout /DURGL_TEST_UT99_WIN || goto :fail
 set "COUNT=5"
@@ -31,9 +43,16 @@ echo PASS: all %COUNT% tests passed on %VSCMD_ARG_TGT_ARCH%
 popd
 exit /b 0
 
+:link_and_run
+echo Linking and running %1
+link /nologo /SUBSYSTEM:CONSOLE /OUT:"%OUT%\%1.exe" "%OUT%\%1.obj" "%CORE_LIB%" opengl32.lib gdi32.lib user32.lib
+if errorlevel 1 exit /b 1
+"%OUT%\%1.exe"
+exit /b %errorlevel%
+
 :test
 echo Building and running %1
-cl %CFLAGS% %3 %4 /Fo"%OUT%\%1.obj" /Fe"%OUT%\%1.exe" "tests\%2.cpp" "%OUT%\urgl_core.lib" opengl32.lib gdi32.lib user32.lib
+cl %CFLAGS% %3 %4 /Fo"%OUT%\%1.obj" /Fe"%OUT%\%1.exe" "tests\%2.cpp" "%CORE_LIB%" opengl32.lib gdi32.lib user32.lib
 if errorlevel 1 exit /b 1
 "%OUT%\%1.exe"
 exit /b %errorlevel%

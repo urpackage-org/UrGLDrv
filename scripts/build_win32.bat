@@ -14,15 +14,22 @@ set "OUT=build_win32"
 if not exist "%OUT%" mkdir "%OUT%"
 del /q "%OUT%\*.obj" 2>nul
 
-set "CFLAGS=/nologo /c /std:c++20 /O2 /EHsc /MT /W3 /DNDEBUG /D_CRT_SECURE_NO_WARNINGS /DNOMINMAX"
-
-cl %CFLAGS% /Fo"%OUT%\\" src\gl\gl_loader.cpp src\gl\gl_shaders.cpp src\gl\gl_backend.cpp src\gl\sidecar_pbr.cpp src\gl\urgl_config.cpp
-if errorlevel 1 goto :fail
+set "CFLAGS=/nologo /c /MP /std:c++20 /O2 /EHsc /MT /W3 /DNDEBUG /D_CRT_SECURE_NO_WARNINGS /DNOMINMAX"
 
 cl %CFLAGS% /GR- /Fo"%OUT%\\" src\abi\win32_3369\UrGLRenderDevice.cpp src\abi\win32_3369\win32_platform.cpp src\abi\linux_3374\material_translate.cpp
 if errorlevel 1 goto :fail
 
-link /nologo /DLL /Brepro /MACHINE:X86 /OUT:"%OUT%\UrGLDrv.dll" "%OUT%\*.obj" opengl32.lib gdi32.lib user32.lib
+if defined URGL_CORE_LIB (
+    if not exist "%URGL_CORE_LIB%" (
+        echo error: URGL_CORE_LIB not found: "%URGL_CORE_LIB%"
+        goto :fail
+    )
+    link /nologo /DLL /Brepro /MACHINE:X86 /OUT:"%OUT%\UrGLDrv.dll" "%OUT%\UrGLRenderDevice.obj" "%OUT%\win32_platform.obj" "%OUT%\material_translate.obj" "%URGL_CORE_LIB%" opengl32.lib gdi32.lib user32.lib
+) else (
+    cl %CFLAGS% /Fo"%OUT%\\" src\gl\gl_loader.cpp src\gl\gl_shaders.cpp src\gl\gl_backend.cpp src\gl\sidecar_pbr.cpp src\gl\urgl_config.cpp
+    if errorlevel 1 goto :fail
+    link /nologo /DLL /Brepro /MACHINE:X86 /OUT:"%OUT%\UrGLDrv.dll" "%OUT%\UrGLRenderDevice.obj" "%OUT%\win32_platform.obj" "%OUT%\material_translate.obj" "%OUT%\gl_loader.obj" "%OUT%\gl_shaders.obj" "%OUT%\gl_backend.obj" "%OUT%\sidecar_pbr.obj" "%OUT%\urgl_config.obj" opengl32.lib gdi32.lib user32.lib
+)
 if errorlevel 1 goto :fail
 
 dumpbin /nologo /exports "%OUT%\UrGLDrv.dll" > "%OUT%\exports.txt"

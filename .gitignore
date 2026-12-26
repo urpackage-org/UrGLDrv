@@ -1,4 +1,7 @@
 build/
+build-san/
+build-tidy/
+build_core_win_*/
 build_win32/
 build_win64/
 build_ut99_win32/
