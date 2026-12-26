@@ -1,6 +1,6 @@
 # UrGLDrv
 
-[![Release v0.3.1](https://img.shields.io/badge/release-v0.3.1-FFB61C?style=flat-square&labelColor=111111)](https://github.com/urpackage-org/UrGLDrv/releases)
+[![Release v0.3.2](https://img.shields.io/badge/release-v0.3.2-FFB61C?style=flat-square&labelColor=111111)](https://github.com/urpackage-org/UrGLDrv/releases)
 [![Bug Audit CI](https://github.com/urpackage-org/UrGLDrv/actions/workflows/bug-audit-ci.yml/badge.svg)](https://github.com/urpackage-org/UrGLDrv/actions/workflows/bug-audit-ci.yml)
 ![OpenGL 4.3+ Core](https://img.shields.io/badge/OpenGL-4.3%2B%20Core-26D9B8?style=flat-square&labelColor=111111)
 ![Games: UT2004 & UT99](https://img.shields.io/badge/games-UT2004%20%26%20UT99-3A7BD5?style=flat-square&labelColor=111111)
@@ -10,7 +10,7 @@ An open-source OpenGL 4.3+ Core render device (`UrGLDrv.UrGLRenderDevice`) for U
 
 UrGLDrv drops in next to stock `OpenGLDrv` with zero external libraries and zero vendor-specific GL extensions. It keeps stock visual parity across maps and mods while adding optional modern rendering: split stock and PBR shaders, drop-in `.zip` and `.upbr` PBR texture packs, Parallax Occlusion Mapping, `GL_RGBA16F` HDR with ACES/AgX tone mapping and clean HUD separation, soft particles, GTAO contact shadows, screen-space reflections, FXAA, and AMD FidelityFX CAS sharpening. Original `.utx` and `.u` packages stay untouched, so online checksums remain valid.
 
-> **Status (v0.3.1):**
+> **Status (v0.3.2):**
 > - UT2004: live-verified with 0 GL errors across all 3 targets: Linux x86_64 (OldUnreal v3374), Windows x86_64 (OldUnreal v3374), and Windows x86 (Retail / Steam v3369).
 > - UT99: live-verified with 0 GL errors across all 4 targets: OldUnreal v469f (Linux x86_64, Windows x86_64, Windows x86) and Classic Retail v436 (Windows x86), including UWindow menus, WarpZone portals, mirrors, F9 screenshots, and `TexturesPBR/` baked-light PBR.
 > - GPU support: requires OpenGL 4.3+ Core (AMD GCN+, NVIDIA GTX 400+, Intel Haswell HD 4200+ / Iris Xe / Arc). Uses standard OpenGL with zero vendor extensions and Khronos `glslangValidator`-verified GLSL 430 Core shaders (19 stages, 17 linked programs). Live-tested on AMD GPUs (Linux and Windows) and Mesa `llvmpipe`; NVIDIA and Intel feedback is welcome.
@@ -252,7 +252,7 @@ Packs load in alphabetical order so later packs override earlier ones. Each pack
 | :--- | :--- | :--- |
 | `_D` | High-resolution diffuse replacement (skips procedural/render-target textures; preserves stock alpha/mask) | `.dds` (DXT1/3/5, BC4, BC7, raw), `.tga` |
 | `_N` | Tangent-space normal map (BC5 2-channel RG reconstructs Z in shader) | `.dds` (BC5, BC7, DXT1/3/5, raw), `.tga` |
-| `_ORM` | Single-file packed AO (R), Roughness (G), Metallic (B), optional Height (A) | `.dds` (BC7, DXT1/3/5, raw), `.tga` |
+| `_ORM` | Single-file packed AO (R), Roughness (G), Metallic (B), optional Height or per-pixel Skin Mask (A) | `.dds` (BC7, DXT1/3/5, raw), `.tga` |
 | `_ORMH` | Single-file packed AO (R), Roughness (G), Metallic (B), Height (A) | `.dds` (BC7, DXT1/3/5, raw), `.tga` |
 | `_A` | Ambient occlusion (packed into ORM red) | `.dds` (BC4, DXT1/3/5, raw), `.tga` |
 | `_R` | Roughness (packed into ORM green) | `.dds` (BC4, DXT1/3/5, raw), `.tga` |
@@ -273,9 +273,25 @@ NormalStrength=1.0
 SpecularScale=1.0
 POMScale=0.035
 BareSkinMatte=1
+SkinMaskInOrmAlpha=0
 AlphaCutout=0.0
 FlipNormalY=0
+PBRReplaceCombiner=0
+EmissiveOverride=0
+EmissiveScale=1.0
+RimColor=0.0,0.0,0.0
+RimStrength=0.0
+RimPower=3.0
+; NormalFrom=Package.BaseTex
+; OrmFrom=Package.BaseTex
 ```
+
+Material override keys added in v0.3.2:
+- `SkinMaskInOrmAlpha`: treats the alpha channel of a packed `_ORM` map as a per-pixel skin mask for `BareSkinMatte` and `SkinScatter`, so armor, visors, and eyes on the same atlas stay glossy (automatically disabled when `_ORMH`, `_H`, or split maps are present).
+- `PBRReplaceCombiner`: lets sidecar PBR replace safe untinted UE2 combiners while keeping tinted or vertex-colored combiners intact.
+- `EmissiveOverride` and `EmissiveScale`: override emissive output (`0`/`1`) and scale `_E` glow intensity (`0.0` to `16.0`).
+- `RimColor`, `RimStrength`, and `RimPower`: Fresnel rim lighting (`R,G,B` floats `0.0` to `4.0`, strength `0.0` to `4.0`, power `0.5` to `16.0`).
+- `NormalFrom` and `OrmFrom`: share `_N` or `_ORM` maps from another `TexName` or `Package.TexName` across variants without duplicating textures.
 
 ## Architecture and milestones
 
@@ -288,6 +304,7 @@ UrGLDrv separates its platform-independent OpenGL 4.3+ Core backend (`src/gl/`) 
 - [x] Milestone 5, UT99 Windows (OldUnreal v469f x64/x86 + Classic Retail v436 x86): unified MSVC Win64/Win32 WGL adapter over shared `urgl_core`, live-verified on AMD Radeon with 0 GL errors and clean exit across OldUnreal v469f and Classic Retail v436.
 - [x] v0.3.0: UT2004 parity fixes, split stock/PBR shaders, `.zip`/`.upbr` sidecar packs, `_D` diffuse replacement, `_H` POM, Kaplanyan-Hill Specular AA, Skin Scatter, Ambient IBL, Bicubic Lightmaps, `GL_RGBA16F` HDR + linear bloom + ACES/AgX tone mapping, clean HUD separation, soft particles, GTAO, SSR, FXAA, FidelityFX CAS, and full release audit.
 - [x] v0.3.1: Direct GPU compressed DDS upload (`BC4`/`BC5`/`BC7` and multi-mip `DXT1`/`DXT3`/`DXT5`, legacy FourCC + `DX10` extended headers + full mip chains), BC5 2-channel normal Z-reconstruction, exact Khronos BC7 per-texel alpha inspection, single-file `_ORM`/`_ORMH` sidecar maps, and `scripts/pack_upbr.py` packer.
+- [x] v0.3.2: Per-pixel skin mask in packed `_ORM` alpha (`SkinMaskInOrmAlpha`), guarded UE2 combiner replacement (`PBRReplaceCombiner`), emissive override and scaling (`EmissiveOverride`, `EmissiveScale`), Fresnel rim lighting (`RimColor`, `RimStrength`, `RimPower`), and cross-texture `_N`/`_ORM` map aliasing (`NormalFrom`, `OrmFrom`).
 
 ## License
 

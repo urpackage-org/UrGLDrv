@@ -651,9 +651,11 @@ void ApplySidecar(DeviceState& s, const FTextureInfo& info, std::uint64_t glKey,
             mat.hasPbrOrm = true;
             mat.pbrOrmCacheId = side->ormId;
             mat.ormChannels = side->ormChannels;
+            mat.ormHasSkinMask = side->ormHasSkinMask;
         } else if (ini.RequestsPbr()) {
             mat.hasPbrOrm = true;
             mat.ormChannels = 0;
+            mat.ormHasSkinMask = false;
         }
         if ((side->ormChannels & (urgl::kOrmHasRoughness | urgl::kOrmHasMetallic)) != 0 ||
             ini.HasPbrRmOverride()) {
@@ -665,6 +667,16 @@ void ApplySidecar(DeviceState& s, const FTextureInfo& info, std::uint64_t glKey,
         if (ini.specularScale) mat.specularScale = *ini.specularScale;
         if (ini.pomScale) mat.pomScale = *ini.pomScale;
         if (ini.bareSkinMatte) mat.bareSkinMatte = *ini.bareSkinMatte;
+        if (ini.skinMaskInOrmAlpha) mat.skinMaskInOrmAlpha = *ini.skinMaskInOrmAlpha;
+        if (mat.skinMaskInOrmAlpha && mat.hasPbrOrm) {
+            mat.ormChannels = static_cast<std::uint8_t>(mat.ormChannels & ~urgl::kOrmHasHeight);
+        }
+        if (ini.emissiveScale) mat.emissiveScale = *ini.emissiveScale;
+        if (ini.rimColor) {
+            mat.rimColor = {(*ini.rimColor)[0], (*ini.rimColor)[1], (*ini.rimColor)[2]};
+        }
+        if (ini.rimStrength) mat.rimStrength = *ini.rimStrength;
+        if (ini.rimPower) mat.rimPower = *ini.rimPower;
         if (ini.flipNormalY) mat.flipNormalY = *ini.flipNormalY;
         if (ini.alphaCutout) {
             mat.alphaCutout = *ini.alphaCutout;

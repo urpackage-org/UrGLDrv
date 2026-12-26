@@ -2704,6 +2704,237 @@ void TestCompressedSidecars(UrGLBackend& b) {
     CHECK(bc7Glossy > bc5FlatLum + 30);
 }
 
+void TestV032PbrUpgrades(UrGLBackend& b) {
+    auto uploadRgba = [&b](std::uint64_t id, int r, int g, int bl, int a) {
+        std::vector<std::uint8_t> data;
+        for (int i = 0; i < 16; ++i) {
+            data.push_back(static_cast<std::uint8_t>(bl));
+            data.push_back(static_cast<std::uint8_t>(g));
+            data.push_back(static_cast<std::uint8_t>(r));
+            data.push_back(static_cast<std::uint8_t>(a));
+        }
+        return Upload(b, id, 4, 4, TexFormat::RGBA8, data.data(), data.size());
+    };
+    constexpr std::uint64_t kDiff = 9501;
+    constexpr std::uint64_t kEm = 9502;
+    constexpr std::uint64_t kEmMask0 = 9503;
+    constexpr std::uint64_t kEmMask1 = 9504;
+    constexpr std::uint64_t kFlatN = 9505;
+    constexpr std::uint64_t kOrmSkin0 = 9506;
+    constexpr std::uint64_t kOrmSkin128 = 9507;
+    constexpr std::uint64_t kOrmSkin255 = 9508;
+    constexpr std::uint64_t kOrmAoHalf = 9509;
+    CHECK(uploadRgba(kDiff, 20, 20, 20, 255) != 0);
+    CHECK(uploadRgba(kEm, 64, 64, 64, 255) != 0);
+    CHECK(uploadRgba(kEmMask0, 255, 255, 255, 0) != 0);
+    CHECK(uploadRgba(kEmMask1, 255, 255, 255, 255) != 0);
+    CHECK(uploadRgba(kFlatN, 128, 128, 255, 255) != 0);
+    CHECK(uploadRgba(kOrmSkin0, 255, 32, 255, 0) != 0);
+    CHECK(uploadRgba(kOrmSkin128, 255, 32, 255, 128) != 0);
+    CHECK(uploadRgba(kOrmSkin255, 255, 32, 255, 255) != 0);
+    CHECK(uploadRgba(kOrmAoHalf, 128, 128, 0, 255) != 0);
+
+    // 1. EmissiveScale multiplies selfIllum only when selfIllumMask > 0, stays unclamped in HDR,
+    //    and EmissiveScale=0 disables glow without blacking out lit diffuse underneath.
+    const auto renderEmissive = [&](float scale, std::uint64_t maskId, bool hdr,
+                                    std::uint64_t diffId) {
+        b.SetToneMap(hdr ? 1 : 0, 1.0f);
+        b.SetBloom(hdr, 0.9f, 0.5f);
+        Begin(b, 0, 0, 0);
+        b.SetTransform(TransformType::CameraToScreen, Mat4::Identity());
+        b.SetLighting(false, false, false, 0, false);
+        MaterialDesc m{};
+        m.mode = MaterialMode::Shader;
+        m.blendMode = BlendMode::Overwrite;
+        m.twoSided = true;
+        m.stages[0].texCacheId = diffId;
+        m.stages[0].isValid = true;
+        m.stages[4].texCacheId = kEm;
+        m.stages[4].isValid = true;
+        m.stages[5].texCacheId = maskId;
+        m.stages[5].isValid = true;
+        m.emissiveScale = scale;
+        b.SetMaterial(m);
+        DrawLit(b, kWhite);
+        b.EndFrame();
+        return Read(b).At(32, 32).g;
+    };
+    const int emBase = renderEmissive(1.0f, kEmMask1, false, kDiff);
+    const int emBoosted = renderEmissive(3.0f, kEmMask1, false, kDiff);
+    const int emMaskedOff = renderEmissive(4.0f, kEmMask0, false, kDiff);
+    const int emHdrBase = renderEmissive(1.0f, kEmMask1, true, kDiff);
+    const int emHdrBoosted = renderEmissive(8.0f, kEmMask1, true, kDiff);
+    const int emScaleZero = renderEmissive(0.0f, kEmMask1, false, kEm);
+    const int emScaleZeroOff = renderEmissive(0.0f, kEmMask0, false, kEm);
+    std::printf("v0.3.2 emissive: base=%d boosted=%d masked=%d hdrBase=%d hdrBoost=%d zero=%d\n",
+                emBase, emBoosted, emMaskedOff, emHdrBase, emHdrBoosted, emScaleZero);
+    CHECK(emBoosted > emBase + 80);
+    CHECK(emMaskedOff < 30);
+    CHECK(emHdrBoosted > emHdrBase + 60);
+    CHECK(emScaleZero == emScaleZeroOff && emScaleZero >= 60);
+    b.SetToneMap(0, 1.0f);
+    b.SetBloom(false, 0.9f, 0.5f);
+
+    // 2. SkinMaskInOrmAlpha: orm.a=255 matches BareSkinMatte=1 identically when ormHasSkinMask=true;
+    //    orm.a=0 matches off; orm.a=128 blends smoothly; ormHasSkinMask=false never forces matte;
+    //    POM is disabled even when kOrmHasHeight bit is set.
+    const auto renderSkinTerm = [&](bool bareSkin, bool skinInAlpha, bool ormHasSkinMask,
+                                    std::uint64_t ormId, std::uint8_t channels) {
+        b.SetSkinScatter(true);
+        b.SetPom(true, 0.05f);
+        Begin(b, 0, 0, 0);
+        b.SetLighting(true, false, false, 0, false);
+        LightDesc light;
+        light.enabled = true;
+        light.directional = true;
+        light.direction = Vec3{0.988f, 0.0f, -0.15f};
+        light.color = Vec3{1.0f, 1.0f, 1.0f};
+        b.SetLight(0, light);
+        MaterialDesc m = Pbr(kDiff, kFlatN, ormId);
+        m.stages[0].texCacheId = kEm; // bright albedo so wrap tint is easy to measure
+        m.ormChannels = channels;
+        m.bareSkinMatte = bareSkin;
+        m.skinMaskInOrmAlpha = skinInAlpha;
+        m.ormHasSkinMask = ormHasSkinMask;
+        b.SetMaterial(m);
+        DrawLit(b, kWhite);
+        b.EndFrame();
+        return Read(b).At(32, 32);
+    };
+    const Rgb bareRef = renderSkinTerm(true, false, false, kOrmSkin0, 7);
+    const Rgb offRef = renderSkinTerm(false, false, false, kOrmSkin255, 7);
+    const Rgb mask0 = renderSkinTerm(false, true, true, kOrmSkin0, 7 | 8);
+    const Rgb mask128 = renderSkinTerm(false, true, true, kOrmSkin128, 7 | 8);
+    const Rgb mask255 = renderSkinTerm(false, true, true, kOrmSkin255, 7 | 8);
+    const Rgb noProv255 = renderSkinTerm(false, true, false, kOrmSkin255, 7 | 8);
+    CHECK(mask255.r == bareRef.r && mask255.g == bareRef.g && mask255.b == bareRef.b);
+    CHECK(mask0.r == offRef.r && mask0.g == offRef.g && mask0.b == offRef.b);
+    CHECK(mask0.r == 0 && mask0.g == 0 && mask0.b == 0);
+    CHECK(noProv255.r == offRef.r && noProv255.g == offRef.g && noProv255.b == offRef.b);
+    CHECK(mask128.r > 0 && mask128.r < mask255.r);
+    b.SetPom(false, 0.0f);
+
+    // 2b. Verify SkinMaskInOrmAlpha suppresses SSR when orm.a >= 0.5 and ormHasSkinMask=true.
+    const auto renderSkinSsr = [&](std::uint64_t ormId, bool bareSkin, bool skinInAlpha,
+                                   bool ormHasSkinMask) {
+        b.SetSsr(true, 1.0f);
+        b.SetAmbientIbl(false);
+        Begin(b, 0, 0, 0);
+        b.SetTransform(TransformType::WorldToCamera, Mat4::Identity());
+        b.SetTransform(TransformType::CameraToScreen, MakePerspectiveZ(true, 1.0f, 1000.0f));
+        b.SetLighting(false, true, false, 0, false);
+        b.SetAmbientLight({0.25f, 0.25f, 0.25f, 1.0f});
+        MaterialDesc wallMat = Flat(BlendMode::Overwrite);
+        wallMat.zTest = true;
+        wallMat.zWrite = true;
+        b.SetMaterial(wallMat);
+        DrawQuad(b, QuadDesc{-100.0f, -10.0f, 100.0f, 100.0f, 80.0f, kRed});
+        MaterialDesc floorMat = Textured(kDiff);
+        floorMat.zTest = true;
+        floorMat.zWrite = true;
+        floorMat.twoSided = true;
+        floorMat.hasPbrOrm = true;
+        floorMat.pbrOrmCacheId = ormId;
+        floorMat.ormChannels = 7 | 8;
+        floorMat.bareSkinMatte = bareSkin;
+        floorMat.skinMaskInOrmAlpha = skinInAlpha;
+        floorMat.ormHasSkinMask = ormHasSkinMask;
+        b.SetMaterial(floorMat);
+        auto floorVert = [](float x, float y, float z, float u, float v) {
+            return Vertex{{x, y, z}, {0.0f, 1.0f, 0.0f}, kWhite, {u, v}};
+        };
+        const Vertex f0 = floorVert(-100.0f, -10.0f, 20.0f, 0.0f, 0.0f);
+        const Vertex f1 = floorVert(100.0f, -10.0f, 20.0f, 1.0f, 0.0f);
+        const Vertex f2 = floorVert(100.0f, -10.0f, 80.0f, 1.0f, 1.0f);
+        const Vertex f3 = floorVert(-100.0f, -10.0f, 80.0f, 0.0f, 1.0f);
+        DrawTriangles(b, {f0, f1, f2, f0, f2, f3});
+        b.EndFrame();
+        return Read(b).At(20, 44);
+    };
+    const Rgb ssrMetal = renderSkinSsr(kOrmSkin0, false, true, true);
+    const Rgb ssrSkin = renderSkinSsr(kOrmSkin255, false, true, true);
+    const Rgb ssrNoProv = renderSkinSsr(kOrmSkin255, false, true, false);
+    const Rgb ssrBare = renderSkinSsr(kOrmSkin0, true, false, false);
+    CHECK(ssrMetal.r > ssrSkin.r + 20);
+    CHECK(ssrNoProv.r == ssrMetal.r && ssrNoProv.g == ssrMetal.g && ssrNoProv.b == ssrMetal.b);
+    CHECK(ssrSkin.r == ssrBare.r && ssrSkin.g == ssrBare.g && ssrSkin.b == ssrBare.b);
+    b.SetSsr(false, 1.0f);
+
+    // 3. RimColor / RimStrength / RimPower on grazing PBR surface; zero on Modulate/Darken/Unlit;
+    //    AO applied once (not ao^2) and gentle 0.05 dark-room floor.
+    const auto renderRim = [&](Vec3 normal, Vec3 rimCol, float rimStr, float rimPow,
+                               BlendMode blend, bool lit, float ambient = 0.25f,
+                               std::uint64_t ormId = 0, std::uint8_t ormCh = 0,
+                               bool useVertCol = true) {
+        Begin(b, 0, 0, 0);
+        b.SetTransform(TransformType::WorldToCamera, Mat4::Identity());
+        b.SetTransform(TransformType::CameraToScreen, Mat4::Identity());
+        b.SetLighting(false, lit, false, 0, false);
+        b.SetAmbientLight({ambient, ambient, ambient, 1.0f});
+        MaterialDesc m = Textured(kDiff);
+        m.useVertexColor = useVertCol;
+        m.hasPbrOrm = true;
+        m.pbrOrmCacheId = ormId;
+        m.ormChannels = ormCh;
+        m.blendMode = blend;
+        m.rimColor = rimCol;
+        m.rimStrength = rimStr;
+        m.rimPower = rimPow;
+        b.SetMaterial(m);
+        const Vertex v0{{-1.0f, -1.0f, 0.5f}, {normal.x, normal.y, normal.z}, kWhite, {0.0f, 0.0f}};
+        const Vertex v1{{1.0f, -1.0f, 0.5f}, {normal.x, normal.y, normal.z}, kWhite, {1.0f, 0.0f}};
+        const Vertex v2{{1.0f, 1.0f, 0.5f}, {normal.x, normal.y, normal.z}, kWhite, {1.0f, 1.0f}};
+        const Vertex v3{{-1.0f, 1.0f, 0.5f}, {normal.x, normal.y, normal.z}, kWhite, {0.0f, 1.0f}};
+        DrawTriangles(b, {v0, v1, v2, v0, v2, v3});
+        b.EndFrame();
+        return Read(b).At(32, 32);
+    };
+    const Vec3 headOn{0.0f, 0.0f, -1.0f};
+    const Vec3 grazing{0.96f, 0.0f, -0.28f};
+    const Rgb rimNone = renderRim(grazing, {0.0f, 0.0f, 0.0f}, 0.0f, 2.0f, BlendMode::Overwrite, true);
+    const Rgb rimHeadOn = renderRim(headOn, {0.2f, 0.5f, 1.0f}, 2.0f, 2.0f, BlendMode::Overwrite, true);
+    const Rgb rimGrazing = renderRim(grazing, {0.2f, 0.5f, 1.0f}, 2.0f, 2.0f, BlendMode::Overwrite, true);
+    const Rgb rimHighPow = renderRim(grazing, {0.2f, 0.5f, 1.0f}, 2.0f, 8.0f, BlendMode::Overwrite, true);
+    const Rgb rimAlpha = renderRim(grazing, {0.2f, 0.5f, 1.0f}, 2.0f, 2.0f, BlendMode::AlphaBlend, true);
+    const Rgb rimMod = renderRim(grazing, {0.2f, 0.5f, 1.0f}, 2.0f, 2.0f, BlendMode::Modulate, true);
+    const Rgb rimDark = renderRim(grazing, {0.2f, 0.5f, 1.0f}, 2.0f, 2.0f, BlendMode::Darken, true);
+    const Rgb rimUnlit = renderRim(grazing, {0.2f, 0.5f, 1.0f}, 2.0f, 2.0f, BlendMode::Overwrite, false);
+    const Rgb rimModBase = renderRim(grazing, {0.0f, 0.0f, 0.0f}, 0.0f, 2.0f, BlendMode::Modulate, true);
+    const Rgb rimDarkBase = renderRim(grazing, {0.0f, 0.0f, 0.0f}, 0.0f, 2.0f, BlendMode::Darken, true);
+    const Rgb rimUnlitBase = renderRim(grazing, {0.0f, 0.0f, 0.0f}, 0.0f, 2.0f, BlendMode::Overwrite, false);
+    const Rgb rimDarkRoom =
+        renderRim(grazing, {0.2f, 0.5f, 1.0f}, 2.0f, 2.0f, BlendMode::Overwrite, true, 0.0f, 0, 0,
+                  false);
+    const Rgb rimLitAmb =
+        renderRim(grazing, {0.2f, 0.5f, 1.0f}, 2.0f, 2.0f, BlendMode::Overwrite, true, 0.25f, 0, 0,
+                  false);
+    const Rgb rimAoFull =
+        renderRim(grazing, {0.0f, 0.0f, 1.0f}, 2.0f, 2.0f, BlendMode::Overwrite, true, 0.5f, 0, 0,
+                  false);
+    const Rgb rimAoHalf =
+        renderRim(grazing, {0.0f, 0.0f, 1.0f}, 2.0f, 2.0f, BlendMode::Overwrite, true, 0.5f,
+                  kOrmAoHalf, 1, false);
+    const Rgb rimAoFullBase =
+        renderRim(grazing, {0.0f, 0.0f, 0.0f}, 0.0f, 2.0f, BlendMode::Overwrite, true, 0.5f, 0, 0,
+                  false);
+    const Rgb rimAoHalfBase =
+        renderRim(grazing, {0.0f, 0.0f, 0.0f}, 0.0f, 2.0f, BlendMode::Overwrite, true, 0.5f,
+                  kOrmAoHalf, 1, false);
+    const int deltaFull = rimAoFull.b - rimAoFullBase.b;
+    const int deltaHalf = rimAoHalf.b - rimAoHalfBase.b;
+    std::printf("v0.3.2 rim: litAmb=%d dark=%d aoFull=%d aoHalf=%d\n", rimLitAmb.b, rimDarkRoom.b,
+                deltaFull, deltaHalf);
+    CHECK(rimGrazing.b > rimNone.b + 20 && rimGrazing.b > rimGrazing.r);
+    CHECK(rimGrazing.b > rimHeadOn.b + 20);
+    CHECK(rimGrazing.b > rimHighPow.b + 5);
+    CHECK(rimAlpha.b > rimNone.b + 20);
+    CHECK(rimDarkRoom.b > 0 && rimDarkRoom.b <= 20 && rimDarkRoom.b < rimLitAmb.b / 3);
+    CHECK(deltaFull > 100 && std::abs(deltaHalf * 2 - deltaFull) <= 8);
+    CHECK(rimMod.r == rimModBase.r && rimMod.g == rimModBase.g && rimMod.b == rimModBase.b);
+    CHECK(rimDark.r == rimDarkBase.r && rimDark.g == rimDarkBase.g && rimDark.b == rimDarkBase.b);
+    CHECK(rimUnlit.r == rimUnlitBase.r && rimUnlit.g == rimUnlitBase.g && rimUnlit.b == rimUnlitBase.b);
+}
+
 } // namespace
 
 int main() {
@@ -2762,6 +2993,7 @@ int main() {
                           {"phase 3.4 combined stress", TestPhase34CombinedStress},
                           {"release gate audit fixes", TestReleaseGateAuditFixes},
                           {"compressed sidecars and BC5 normal", TestCompressedSidecars},
+                          {"v0.3.2 PBR upgrades", TestV032PbrUpgrades},
                           {"combiner tree", TestCombinerTree},
                           {"render target", TestRenderTarget},
                           {"post process", TestPostProcess},

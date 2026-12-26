@@ -2,6 +2,7 @@
 // dependencies: pixels are handed to the caller through an upload callback.
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -42,6 +43,7 @@ struct SidecarTextureData {
     SidecarPixelFormat format = SidecarPixelFormat::BGRA8;
     std::vector<SidecarMip> mips;
     bool hasAlpha = false;
+    bool hasAlphaChannel = false; // true only when the source format actually encodes an alpha channel
     bool allZeroAlpha = false;
 };
 
@@ -110,12 +112,24 @@ struct MaterialOverrides {
     std::optional<float> alphaCutout;
     std::optional<float> pomScale;
     std::optional<bool> bareSkinMatte;
+    std::optional<bool> skinMaskInOrmAlpha;
     std::optional<bool> flipNormalY;
+    std::optional<bool> pbrReplaceCombiner;
+    std::optional<bool> emissiveOverride;
+    std::optional<float> emissiveScale;
+    std::optional<std::array<float, 3>> rimColor;
+    std::optional<float> rimStrength;
+    std::optional<float> rimPower;
+    std::optional<std::string> normalFrom;
+    std::optional<std::string> ormFrom;
 
     void Merge(const MaterialOverrides& higherPriority);
     // True when any key that only matters to PBR shading is set.
     bool RequestsPbr() const {
-        return roughness || metallic || specularScale || bareSkinMatte.value_or(false);
+        const bool hasRim = rimStrength.value_or(0.0f) > 0.0f && rimColor.has_value() &&
+                            ((*rimColor)[0] > 0.0f || (*rimColor)[1] > 0.0f ||
+                             (*rimColor)[2] > 0.0f);
+        return roughness || metallic || specularScale || bareSkinMatte.value_or(false) || hasRim;
     }
     // True when roughness, metallic or specularScale was explicitly configured.
     bool HasPbrRmOverride() const {
@@ -145,6 +159,9 @@ struct SidecarLookupResult {
     std::uint64_t ormId = 0;
     std::uint64_t emissiveId = 0;
     std::uint8_t ormChannels = 0;
+    // True only when ormId came from a single packed _ORM with a real alpha channel and no
+    // _ORMH / split map / merged _H height provenance.
+    bool ormHasSkinMask = false;
     MaterialOverrides ini;
 };
 
@@ -226,6 +243,15 @@ private:
     // Per-source INI tables, ordered lowest-priority pack -> highest-priority pack -> loose files.
     std::vector<MaterialsIni> inis_;
     std::unordered_map<std::string, SidecarLookupResult> byName_;
+    struct SharedOrmEntry {
+        std::uint64_t ormId = 0;
+        std::uint8_t ormChannels = 0;
+        bool ormHasSkinMask = false;
+    };
+    // Maps lower(pkg.tex) to that texture's OWN uploaded normal / ORM map (never following
+    // NormalFrom / OrmFrom) so references share GPU cache ids with max depth 1 and no cycles.
+    std::unordered_map<std::string, std::uint64_t> sharedNormalIds_;
+    std::unordered_map<std::string, SharedOrmEntry> sharedOrm_;
     std::unordered_map<std::uint64_t, CacheEntry> byCacheId_;
     std::uint64_t nextId_ = kSidecarCacheIdBase;
 };

@@ -62,13 +62,15 @@ struct alignas(16) MaterialUBO {
     std::int32_t exprRefs[4]{};    // x = diffuse, y = specular, z = selfIllum, w = combiner
     std::int32_t combineInfo[4]{}; // x = numCombineNodes, y = legacySlotMask, z = vcFlags, w = flags
     float fxParams[4]{};           // x = POM scale, y = detailScaleV (UT99 POM), z = skin wrap, w = IBL strength
-    float fxParams2[4]{};          // x = softParticleDepth (0 = off), yzw = reserved
+    float fxParams2[4]{0.0f, 1.0f, 0.0f, 0.0f}; // x = softParticleDepth (0 = off), y = emissiveScale, zw = reserved
+    float rimParams[4]{0.0f, 0.0f, 0.0f, 3.0f}; // xyz = rimColor * rimStrength, w = rimPower
 };
 static_assert(offsetof(MaterialUBO, matFlags3) == 736);
 static_assert(offsetof(MaterialUBO, combineInfo) == 1104);
 static_assert(offsetof(MaterialUBO, fxParams) == 1120);
 static_assert(offsetof(MaterialUBO, fxParams2) == 1136);
-static_assert(sizeof(MaterialUBO) == 1152);
+static_assert(offsetof(MaterialUBO, rimParams) == 1152);
+static_assert(sizeof(MaterialUBO) == 1168);
 
 struct UberUniforms {
     GLint tex2D[kMaxTexStages]{};

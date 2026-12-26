@@ -416,15 +416,20 @@ bool DecodeBc7BlockAlpha(const std::uint8_t* blk, std::uint8_t (&alphas)[16]) {
 // Inspects compressed mip-0 blocks for alpha without allocating a decoded RGBA image.
 // Returns false only if a BC7 block has invalid reserved mode 0x00.
 bool InspectCompressedAlpha(SidecarPixelFormat fmt, const std::uint8_t* data, std::uint32_t w,
-                            std::uint32_t h, bool& outHasAlpha, bool& outAllZeroAlpha) {
+                            std::uint32_t h, bool& outHasAlpha, bool& outAllZeroAlpha,
+                            bool* outHasAlphaChannel = nullptr) {
     outHasAlpha = false;
     outAllZeroAlpha = false;
+    if (outHasAlphaChannel) {
+        *outHasAlphaChannel = (fmt == SidecarPixelFormat::DXT3 || fmt == SidecarPixelFormat::DXT5);
+    }
     if (fmt == SidecarPixelFormat::BC4 || fmt == SidecarPixelFormat::BC5) return true;
 
     const std::size_t bw = (static_cast<std::size_t>(w) + 3u) / 4u;
     const std::size_t bh = (static_cast<std::size_t>(h) + 3u) / 4u;
     bool anyLtMax = false;
     bool anyGt0 = false;
+    bool bc7AnyAlphaMode = false;
 
     if (fmt == SidecarPixelFormat::DXT1) {
         for (std::size_t by = 0; by < bh; ++by) {
@@ -492,6 +497,7 @@ bool InspectCompressedAlpha(SidecarPixelFormat fmt, const std::uint8_t* data, st
                 const std::uint8_t* blk = data + (by * bw + bx) * 16u;
                 std::uint8_t alphas[16]{};
                 if (!DecodeBc7BlockAlpha(blk, alphas)) return false;
+                if ((blk[0] & 0x0Fu) == 0u) bc7AnyAlphaMode = true;
                 for (std::size_t y = 0; y < 4 && by * 4 + y < h; ++y) {
                     for (std::size_t x = 0; x < 4 && bx * 4 + x < w; ++x) {
                         const std::uint8_t a = alphas[y * 4 + x];
@@ -501,6 +507,7 @@ bool InspectCompressedAlpha(SidecarPixelFormat fmt, const std::uint8_t* data, st
                 }
             }
         }
+        if (outHasAlphaChannel) *outHasAlphaChannel = bc7AnyAlphaMode;
     }
 
     outHasAlpha = anyLtMax;
@@ -585,9 +592,58 @@ bool ParseBool(std::string_view s, bool& out) {
     return true;
 }
 
+bool ParseRgbColor(std::string_view s, std::array<float, 3>& out) {
+    for (int i = 0; i < 3; ++i) {
+        const std::size_t comma = s.find(',');
+        if (i < 2 && comma == std::string_view::npos) return false;
+        if (i == 2 && comma != std::string_view::npos) return false;
+        const std::string_view part =
+            Trim(comma == std::string_view::npos ? s : s.substr(0, comma));
+        float v = 0.0f;
+        if (part.empty() || !ParseFloat(part, v)) return false;
+        out[static_cast<std::size_t>(i)] = std::clamp(v, 0.0f, 4.0f);
+        if (i < 2) s.remove_prefix(comma + 1);
+    }
+    return true;
+}
+
+bool IsValidSidecarRef(std::string_view raw) {
+    if (raw.empty() || raw.size() > 256) return false;
+    for (char c : raw) {
+        const unsigned char uc = static_cast<unsigned char>(c);
+        if (uc <= 0x20u || uc == 0x7Fu || c == '/' || c == '\\' || c == ':') return false;
+    }
+    if (raw.find("..") != std::string_view::npos) return false;
+    const std::size_t dot = raw.find('.');
+    if (dot != std::string_view::npos &&
+        (dot == 0 || dot + 1 >= raw.size() || raw.rfind('.') != dot)) {
+        return false;
+    }
+    return true;
+}
+
+bool ParseSidecarRef(std::string_view raw, const std::string& defaultPkg,
+                     std::string& outPkg, std::string& outTex) {
+    outPkg.clear();
+    outTex.clear();
+    raw = Trim(raw);
+    if (!IsValidSidecarRef(raw)) return false;
+    const std::size_t dot = raw.find('.');
+    if (dot == std::string_view::npos) {
+        outPkg = defaultPkg;
+        outTex = raw;
+        return true;
+    }
+    outPkg = raw.substr(0, dot);
+    outTex = raw.substr(dot + 1);
+    return true;
+}
+
 } // namespace
 
-bool DecodeTGA(const std::uint8_t* data, std::size_t size, Image& out) {
+static bool DecodeTGAWithMeta(const std::uint8_t* data, std::size_t size, Image& out,
+                              bool* outHasAlphaChannel) {
+    if (outHasAlphaChannel) *outHasAlphaChannel = false;
     if (!data || size < 18) return false;
     const std::size_t idLength = data[0];
     const unsigned colorMapType = data[1];
@@ -649,8 +705,13 @@ bool DecodeTGA(const std::uint8_t* data, std::size_t size, Image& out) {
         }
         pos += need;
     }
+    if (outHasAlphaChannel) *outHasAlphaChannel = (bpp == 32 && (descriptor & 0x0Fu) != 0);
     out = std::move(decoded);
     return true;
+}
+
+bool DecodeTGA(const std::uint8_t* data, std::size_t size, Image& out) {
+    return DecodeTGAWithMeta(data, size, out, nullptr);
 }
 
 bool ParseCompressedDDS(const std::uint8_t* data, std::size_t size, SidecarTextureData& out) {
@@ -695,7 +756,7 @@ bool ParseCompressedDDS(const std::uint8_t* data, std::size_t size, SidecarTextu
     if (!InspectCompressedAlpha(parsed.format, top.bytes.data(),
                                 static_cast<std::uint32_t>(top.width),
                                 static_cast<std::uint32_t>(top.height), parsed.hasAlpha,
-                                parsed.allZeroAlpha)) {
+                                parsed.allZeroAlpha, &parsed.hasAlphaChannel)) {
         return false;
     }
 
@@ -703,7 +764,9 @@ bool ParseCompressedDDS(const std::uint8_t* data, std::size_t size, SidecarTextu
     return true;
 }
 
-bool DecodeDDS(const std::uint8_t* data, std::size_t size, Image& out) {
+static bool DecodeDDSWithMeta(const std::uint8_t* data, std::size_t size, Image& out,
+                              bool* outHasAlphaChannel) {
+    if (outHasAlphaChannel) *outHasAlphaChannel = false;
     if (!data || size < 128 || std::memcmp(data, "DDS ", 4) != 0) return false;
     if (Le32(data + 4) != 124 || Le32(data + 76) != 32) return false;
     const std::uint32_t h = Le32(data + 12);
@@ -750,6 +813,10 @@ bool DecodeDDS(const std::uint8_t* data, std::size_t size, Image& out) {
                 }
             }
         }
+        if (outHasAlphaChannel) {
+            *outHasAlphaChannel =
+                (hdr.format == SidecarPixelFormat::DXT3 || hdr.format == SidecarPixelFormat::DXT5);
+        }
         out = std::move(decoded);
         return true;
     }
@@ -792,7 +859,12 @@ bool DecodeDDS(const std::uint8_t* data, std::size_t size, Image& out) {
             dst[3] = Masked(pixel, aMask, 255);
         }
     }
+    if (outHasAlphaChannel) *outHasAlphaChannel = (aMask != 0u);
     return true;
+}
+
+bool DecodeDDS(const std::uint8_t* data, std::size_t size, Image& out) {
+    return DecodeDDSWithMeta(data, size, out, nullptr);
 }
 
 std::uint8_t PackORM(const Image* ao, const Image* roughness, const Image* metallic, Image& out,
@@ -1388,7 +1460,16 @@ void MaterialOverrides::Merge(const MaterialOverrides& o) {
     if (o.alphaCutout) alphaCutout = o.alphaCutout;
     if (o.pomScale) pomScale = o.pomScale;
     if (o.bareSkinMatte) bareSkinMatte = o.bareSkinMatte;
+    if (o.skinMaskInOrmAlpha) skinMaskInOrmAlpha = o.skinMaskInOrmAlpha;
     if (o.flipNormalY) flipNormalY = o.flipNormalY;
+    if (o.pbrReplaceCombiner) pbrReplaceCombiner = o.pbrReplaceCombiner;
+    if (o.emissiveOverride) emissiveOverride = o.emissiveOverride;
+    if (o.emissiveScale) emissiveScale = o.emissiveScale;
+    if (o.rimColor) rimColor = o.rimColor;
+    if (o.rimStrength) rimStrength = o.rimStrength;
+    if (o.rimPower) rimPower = o.rimPower;
+    if (o.normalFrom) normalFrom = o.normalFrom;
+    if (o.ormFrom) ormFrom = o.ormFrom;
 }
 
 void MaterialsIni::Parse(std::string_view text) {
@@ -1420,6 +1501,7 @@ void MaterialsIni::Parse(std::string_view text) {
         MaterialOverrides one;
         float f = 0.0f;
         bool b = false;
+        std::array<float, 3> rgb{};
         const auto number = [&](std::optional<float>& dst, float lo, float hi) {
             if (ParseFloat(value, f)) dst = std::clamp(f, lo, hi);
         };
@@ -1430,7 +1512,16 @@ void MaterialsIni::Parse(std::string_view text) {
         else if (key == "alphacutout") number(one.alphaCutout, 0.0f, 1.0f);
         else if (key == "pomscale") number(one.pomScale, 0.0f, 0.1f);
         else if (key == "bareskinmatte" && ParseBool(value, b)) one.bareSkinMatte = b;
+        else if (key == "skinmaskinormalpha" && ParseBool(value, b)) one.skinMaskInOrmAlpha = b;
         else if (key == "flipnormaly" && ParseBool(value, b)) one.flipNormalY = b;
+        else if (key == "pbrreplacecombiner" && ParseBool(value, b)) one.pbrReplaceCombiner = b;
+        else if (key == "emissiveoverride" && ParseBool(value, b)) one.emissiveOverride = b;
+        else if (key == "emissivescale") number(one.emissiveScale, 0.0f, 16.0f);
+        else if (key == "rimcolor" && ParseRgbColor(value, rgb)) one.rimColor = rgb;
+        else if (key == "rimstrength") number(one.rimStrength, 0.0f, 4.0f);
+        else if (key == "rimpower") number(one.rimPower, 0.5f, 16.0f);
+        else if (key == "normalfrom" && IsValidSidecarRef(value)) one.normalFrom = std::string(value);
+        else if (key == "ormfrom" && IsValidSidecarRef(value)) one.ormFrom = std::string(value);
         else continue;
         sections_[section].Merge(one);
     }
@@ -1739,6 +1830,18 @@ void SidecarStore::Forget(std::uint64_t engineCacheId, bool lostUpload) {
                 byName_.erase(named);
             }
         }
+        if (lost.normalId != 0) {
+            for (auto sit = sharedNormalIds_.begin(); sit != sharedNormalIds_.end();) {
+                if (sit->second == lost.normalId) sit = sharedNormalIds_.erase(sit);
+                else ++sit;
+            }
+        }
+        if (lost.ormId != 0) {
+            for (auto sit = sharedOrm_.begin(); sit != sharedOrm_.end();) {
+                if (sit->second.ormId == lost.ormId) sit = sharedOrm_.erase(sit);
+                else ++sit;
+            }
+        }
     }
     byCacheId_.erase(it);
 }
@@ -1749,6 +1852,8 @@ void SidecarStore::Clear() {
     zipFiles_.clear();
     inis_.clear();
     byName_.clear();
+    sharedNormalIds_.clear();
+    sharedOrm_.clear();
     byCacheId_.clear();
     loaded_ = false;
 }
@@ -1915,21 +2020,31 @@ bool SidecarStore::LoadGpuTexture(const std::string& pkg, const std::string& tex
                 // Fall through to CPU DecodeDDS for S3TC fallback / single-mip DXT / DXT _E /
                 // zero-alpha DXT3/5.
                 Image decoded;
-                if (!DecodeDDS(bytes.data(), bytes.size(), decoded)) return false;
+                bool hasAlphaChannel = false;
+                if (!DecodeDDSWithMeta(bytes.data(), bytes.size(), decoded, &hasAlphaChannel)) {
+                    return false;
+                }
                 if constexpr (sizeof(void*) == 4) DownsampleToMaxDimension(decoded, 2048);
                 out = ImageToTextureData(std::move(decoded), forceOpaqueZeroAlpha, emissiveMode);
+                out.hasAlphaChannel = hasAlphaChannel;
                 return true;
             }
             Image decoded;
-            if (!DecodeDDS(bytes.data(), bytes.size(), decoded)) return false;
+            bool hasAlphaChannel = false;
+            if (!DecodeDDSWithMeta(bytes.data(), bytes.size(), decoded, &hasAlphaChannel)) {
+                return false;
+            }
             if constexpr (sizeof(void*) == 4) DownsampleToMaxDimension(decoded, 2048);
             out = ImageToTextureData(std::move(decoded), forceOpaqueZeroAlpha, emissiveMode);
+            out.hasAlphaChannel = hasAlphaChannel;
             return true;
         }
         Image decoded;
-        if (!DecodeTGA(bytes.data(), bytes.size(), decoded)) return false;
+        bool hasAlphaChannel = false;
+        if (!DecodeTGAWithMeta(bytes.data(), bytes.size(), decoded, &hasAlphaChannel)) return false;
         if constexpr (sizeof(void*) == 4) DownsampleToMaxDimension(decoded, 2048);
         out = ImageToTextureData(std::move(decoded), forceOpaqueZeroAlpha, emissiveMode);
+        out.hasAlphaChannel = hasAlphaChannel;
         return true;
     };
 
@@ -2052,167 +2167,286 @@ const SidecarLookupResult& SidecarStore::Resolve(std::uint64_t engineCacheId,
                 }
 
                 if (pbrEnabled_) {
-                    MaterialOverrides merged;
-                    for (const MaterialsIni& src : inis_) {
-                        merged.Merge(src.Find(pkg, tex));
-                    }
+                    const auto mergedIniFor = [&](const std::string& p,
+                                                  const std::string& t) -> MaterialOverrides {
+                        MaterialOverrides out;
+                        for (const MaterialsIni& src : inis_) {
+                            out.Merge(src.Find(p, t));
+                        }
+                        return out;
+                    };
+                    MaterialOverrides merged = mergedIniFor(pkg, tex);
                     result.ini = merged;
 
-                    SidecarTextureData normal;
-                    if (LoadGpuTexture(pkg, tex, "n", kNormalFormats,
-                                       /*forceOpaqueZeroAlpha=*/false, /*emissiveMode=*/false,
-                                       normal)) {
-                        result.normalId = UploadTexture(normal, upload);
+                    const auto loadOwnNormal = [&](const std::string& p, const std::string& t,
+                                                   const std::string& k) -> std::uint64_t {
+                        if (const auto it = sharedNormalIds_.find(k);
+                            it != sharedNormalIds_.end()) {
+                            return it->second;
+                        }
+                        if (!HasMap(p, t, "n")) {
+                            sharedNormalIds_.emplace(k, 0);
+                            return 0;
+                        }
+                        SidecarTextureData normal;
+                        if (LoadGpuTexture(p, t, "n", kNormalFormats,
+                                           /*forceOpaqueZeroAlpha=*/false, /*emissiveMode=*/false,
+                                           normal)) {
+                            const std::uint64_t id = UploadTexture(normal, upload);
+                            if (id != 0) sharedNormalIds_.emplace(k, id);
+                            return id;
+                        }
+                        sharedNormalIds_.emplace(k, 0);
+                        return 0;
+                    };
+
+                    result.normalId = loadOwnNormal(pkg, tex, key);
+                    if (result.normalId == 0 && !HasMap(pkg, tex, "n") && merged.normalFrom) {
+                        std::string refPkg;
+                        std::string refTex;
+                        if (ParseSidecarRef(*merged.normalFrom, pkg, refPkg, refTex)) {
+                            const std::string refKey = Lower(refPkg + "." + refTex);
+                            if (refKey != key) {
+                                result.normalId = loadOwnNormal(refPkg, refTex, refKey);
+                            }
+                        }
                     }
 
-                    const std::size_t ormhRank = MapRank(pkg, tex, "ormh");
-                    const std::size_t ormRank = MapRank(pkg, tex, "orm");
-                    const std::size_t packedRank = std::max(ormhRank, ormRank);
-                    const std::size_t hRank = heightEnabled_ ? MapRank(pkg, tex, "h") : 0;
-                    // Do not let a loose _H alone suppress a packed _ORM; _H merges below when
-                    // possible, while _A/_R/_S/_M overrides at a higher rank win cleanly.
-                    const std::size_t splitRank = std::max({MapRank(pkg, tex, "a"),
-                                                            MapRank(pkg, tex, "r"),
-                                                            MapRank(pkg, tex, "s"),
-                                                            MapRank(pkg, tex, "m")});
+                    // Only real ORM/split maps suppress OrmFrom; a lone _H must not block OrmFrom.
+                    const auto hasOwnOrmMaps = [&](const std::string& p,
+                                                   const std::string& t) -> bool {
+                        return MapRank(p, t, "ormh") > 0 || MapRank(p, t, "orm") > 0 ||
+                               MapRank(p, t, "a") > 0 || MapRank(p, t, "r") > 0 ||
+                               MapRank(p, t, "s") > 0 || MapRank(p, t, "m") > 0;
+                    };
 
-                    const auto tryLoadPackedOrm = [&](std::size_t minRank) -> bool {
-                        SidecarTextureData ormTex;
-                        bool loadedOrmH = false;
-                        std::size_t loadedRank = 0;
-                        // Load the highest actually-decodable rank across _ORMH and _ORM,
-                        // preferring _ORMH on ties so corrupt top-rank _ORMH cannot jump ahead
-                        // of a higher-ranked valid _ORM.
-                        SidecarTextureData ormhCand;
-                        std::size_t ormhLoadedRank = 0;
-                        const bool hasOrmH =
-                            ormhRank >= minRank && ormhRank > 0 &&
-                            LoadGpuTexture(pkg, tex, "ormh", kOrmFormats, false, false, ormhCand,
-                                           &ormhLoadedRank) &&
-                            ormhLoadedRank >= minRank;
-
-                        SidecarTextureData ormCand;
-                        std::size_t ormLoadedRank = 0;
-                        const bool needOrm =
-                            ormRank >= minRank && ormRank > 0 && (!hasOrmH || ormRank > ormhLoadedRank);
-                        const bool hasOrm =
-                            needOrm &&
-                            LoadGpuTexture(pkg, tex, "orm", kOrmFormats, false, false, ormCand,
-                                           &ormLoadedRank) &&
-                            ormLoadedRank >= minRank;
-
-                        if (hasOrmH && (!hasOrm || ormhLoadedRank >= ormLoadedRank)) {
-                            ormTex = std::move(ormhCand);
-                            loadedOrmH = true;
-                            loadedRank = ormhLoadedRank;
-                        } else if (hasOrm) {
-                            ormTex = std::move(ormCand);
-                            loadedOrmH = false;
-                            loadedRank = ormLoadedRank;
-                        } else {
-                            return false;
+                    const auto loadOwnOrm = [&](const std::string& p, const std::string& t,
+                                                const std::string& k,
+                                                bool allowHeight) -> SharedOrmEntry {
+                        if (const auto it = sharedOrm_.find(k); it != sharedOrm_.end()) {
+                            return it->second;
+                        }
+                        const std::size_t ormhRank = MapRank(p, t, "ormh");
+                        const std::size_t ormRank = MapRank(p, t, "orm");
+                        const std::size_t packedRank = std::max(ormhRank, ormRank);
+                        const std::size_t hRank = allowHeight ? MapRank(p, t, "h") : 0;
+                        // Do not let a loose _H alone suppress a packed _ORM; _H merges below when
+                        // possible, while _A/_R/_S/_M overrides at a higher rank win cleanly.
+                        const std::size_t splitRank = std::max({MapRank(p, t, "a"),
+                                                                MapRank(p, t, "r"),
+                                                                MapRank(p, t, "s"),
+                                                                MapRank(p, t, "m")});
+                        if (packedRank == 0 && splitRank == 0 && hRank == 0) {
+                            sharedOrm_.emplace(k, SharedOrmEntry{0, 0, false});
+                            return {};
                         }
 
-                        const bool alphaIsHeight = ormTex.hasAlpha && !ormTex.allZeroAlpha;
-                        bool ormHasHeight = heightEnabled_ && (loadedOrmH || alphaIsHeight);
-                        // If opaque/empty-alpha _ORM coexists with _H at the same or higher actual
-                        // loaded rank, merge height only when _ORM is CPU-decodable at loadedRank
-                        // (never downgrade a BC7 _ORM or pull in an older fallback _H).
-                        if (heightEnabled_ && !loadedOrmH && !alphaIsHeight &&
-                            hRank >= loadedRank && ormTex.format != SidecarPixelFormat::BC7) {
-                            Image ormImg;
-                            Image hImg;
-                            std::size_t cpuOrmRank = 0;
-                            std::size_t cpuHRank = 0;
-                            if (LoadMap(pkg, tex, "orm", ormImg, &cpuOrmRank) &&
-                                cpuOrmRank == loadedRank &&
-                                LoadMap(pkg, tex, "h", hImg, &cpuHRank) &&
-                                cpuHRank >= loadedRank) {
-                                const int tw = std::max(ormImg.width, hImg.width);
-                                const int th = std::max(ormImg.height, hImg.height);
-                                Image combined;
-                                if (Allocate(combined, static_cast<std::uint32_t>(tw),
-                                             static_cast<std::uint32_t>(th))) {
-                                    for (int y = 0; y < th; ++y) {
-                                        const int oy = static_cast<int>(
-                                            static_cast<std::int64_t>(y) * ormImg.height / th);
-                                        const int hy = static_cast<int>(
-                                            static_cast<std::int64_t>(y) * hImg.height / th);
-                                        for (int x = 0; x < tw; ++x) {
-                                            const int ox = static_cast<int>(
-                                                static_cast<std::int64_t>(x) * ormImg.width / tw);
-                                            const int hx = static_cast<int>(
-                                                static_cast<std::int64_t>(x) * hImg.width / tw);
-                                            const std::uint8_t* os =
-                                                ormImg.bgra.data() +
-                                                (static_cast<std::size_t>(oy) * ormImg.width + ox) *
-                                                    4u;
-                                            const std::uint8_t* hs =
-                                                hImg.bgra.data() +
-                                                (static_cast<std::size_t>(hy) * hImg.width + hx) *
-                                                    4u;
-                                            std::uint8_t* dst =
-                                                combined.bgra.data() +
-                                                (static_cast<std::size_t>(y) * tw + x) * 4u;
-                                            dst[0] = os[0];
-                                            dst[1] = os[1];
-                                            dst[2] = os[2];
-                                            dst[3] = hs[2]; // red channel of _H
+                        SharedOrmEntry loaded{};
+                        bool uploadFailed = false;
+                        const auto tryLoadPackedOrm = [&](std::size_t minRank) -> bool {
+                            SidecarTextureData ormTex;
+                            bool loadedOrmH = false;
+                            std::size_t loadedRank = 0;
+                            // Load the highest actually-decodable rank across _ORMH and _ORM,
+                            // preferring _ORMH on ties so corrupt top-rank _ORMH cannot jump ahead
+                            // of a higher-ranked valid _ORM.
+                            SidecarTextureData ormhCand;
+                            std::size_t ormhLoadedRank = 0;
+                            const bool hasOrmH =
+                                ormhRank >= minRank && ormhRank > 0 &&
+                                LoadGpuTexture(p, t, "ormh", kOrmFormats, false, false, ormhCand,
+                                               &ormhLoadedRank) &&
+                                ormhLoadedRank >= minRank;
+
+                            SidecarTextureData ormCand;
+                            std::size_t ormLoadedRank = 0;
+                            const bool needOrm =
+                                ormRank >= minRank && ormRank > 0 &&
+                                (!hasOrmH || ormRank > ormhLoadedRank);
+                            const bool hasOrm =
+                                needOrm &&
+                                LoadGpuTexture(p, t, "orm", kOrmFormats, false, false, ormCand,
+                                               &ormLoadedRank) &&
+                                ormLoadedRank >= minRank;
+
+                            if (hasOrmH && (!hasOrm || ormhLoadedRank >= ormLoadedRank)) {
+                                ormTex = std::move(ormhCand);
+                                loadedOrmH = true;
+                                loadedRank = ormhLoadedRank;
+                            } else if (hasOrm) {
+                                ormTex = std::move(ormCand);
+                                loadedOrmH = false;
+                                loadedRank = ormLoadedRank;
+                            } else {
+                                return false;
+                            }
+
+                            const bool alphaIsHeight = ormTex.hasAlpha && !ormTex.allZeroAlpha;
+                            bool ormHasHeight = allowHeight && (loadedOrmH || alphaIsHeight);
+                            bool mergedHeight = false;
+                            // If opaque/empty-alpha _ORM coexists with _H at the same or higher
+                            // actual loaded rank, merge height only when _ORM is CPU-decodable at
+                            // loadedRank (never downgrade a BC7 _ORM or pull in an older fallback
+                            // _H).
+                            if (allowHeight && !loadedOrmH && !alphaIsHeight &&
+                                hRank >= loadedRank && ormTex.format != SidecarPixelFormat::BC7) {
+                                Image ormImg;
+                                Image hImg;
+                                std::size_t cpuOrmRank = 0;
+                                std::size_t cpuHRank = 0;
+                                if (LoadMap(p, t, "orm", ormImg, &cpuOrmRank) &&
+                                    cpuOrmRank == loadedRank &&
+                                    LoadMap(p, t, "h", hImg, &cpuHRank) &&
+                                    cpuHRank >= loadedRank) {
+                                    const int tw = std::max(ormImg.width, hImg.width);
+                                    const int th = std::max(ormImg.height, hImg.height);
+                                    Image combined;
+                                    if (Allocate(combined, static_cast<std::uint32_t>(tw),
+                                                 static_cast<std::uint32_t>(th))) {
+                                        for (int y = 0; y < th; ++y) {
+                                            const int oy = static_cast<int>(
+                                                static_cast<std::int64_t>(y) * ormImg.height / th);
+                                            const int hy = static_cast<int>(
+                                                static_cast<std::int64_t>(y) * hImg.height / th);
+                                            for (int x = 0; x < tw; ++x) {
+                                                const int ox = static_cast<int>(
+                                                    static_cast<std::int64_t>(x) * ormImg.width /
+                                                    tw);
+                                                const int hx = static_cast<int>(
+                                                    static_cast<std::int64_t>(x) * hImg.width / tw);
+                                                const std::uint8_t* os =
+                                                    ormImg.bgra.data() +
+                                                    (static_cast<std::size_t>(oy) * ormImg.width +
+                                                     ox) *
+                                                        4u;
+                                                const std::uint8_t* hs =
+                                                    hImg.bgra.data() +
+                                                    (static_cast<std::size_t>(hy) * hImg.width +
+                                                     hx) *
+                                                        4u;
+                                                std::uint8_t* dst =
+                                                    combined.bgra.data() +
+                                                    (static_cast<std::size_t>(y) * tw + x) * 4u;
+                                                dst[0] = os[0];
+                                                dst[1] = os[1];
+                                                dst[2] = os[2];
+                                                dst[3] = hs[2]; // red channel of _H
+                                            }
                                         }
+                                        ormTex =
+                                            ImageToTextureData(std::move(combined), false, false);
+                                        ormHasHeight = true;
+                                        mergedHeight = true;
                                     }
-                                    ormTex = ImageToTextureData(std::move(combined), false, false);
-                                    ormHasHeight = true;
+                                }
+                            }
+                            // Real skin-mask provenance: single packed _ORM with a real alpha
+                            // channel, never _ORMH, split maps, or _H merged into alpha.
+                            const bool ormHasSkinMask =
+                                !loadedOrmH && !mergedHeight && ormTex.hasAlphaChannel;
+                            const std::uint8_t channels =
+                                kOrmHasAo | kOrmHasRoughness | kOrmHasMetallic |
+                                (ormHasHeight ? kOrmHasHeight : static_cast<std::uint8_t>(0));
+                            const std::uint64_t id = UploadTexture(ormTex, upload);
+                            if (id != 0) {
+                                loaded = {id, channels, ormHasSkinMask};
+                                return true;
+                            }
+                            uploadFailed = true;
+                            return false;
+                        };
+
+                        bool packedLoaded = false;
+                        if (packedRank > 0 && packedRank >= splitRank) {
+                            packedLoaded = tryLoadPackedOrm(splitRank);
+                        }
+
+                        if (!packedLoaded && !uploadFailed) {
+                            Image ao, rough, metal, height, orm;
+                            std::size_t aoLoadedRank = 0, roughLoadedRank = 0, metalLoadedRank = 0;
+                            const bool hasAo = LoadMap(p, t, "a", ao, &aoLoadedRank);
+                            bool hasRough = LoadMap(p, t, "r", rough, &roughLoadedRank);
+                            // Specular / gloss maps stand in only when there is no _R file at all.
+                            if (!HasMap(p, t, "r") &&
+                                LoadMap(p, t, "s", rough, &roughLoadedRank)) {
+                                for (std::size_t i = 0; i + 3 < rough.bgra.size(); i += 4) {
+                                    const int b = rough.bgra[i + 0];
+                                    const int g = rough.bgra[i + 1];
+                                    const int r = rough.bgra[i + 2];
+                                    const int lum = (r * 77 + g * 150 + b * 29 + 128) >> 8;
+                                    rough.bgra[i + 2] = static_cast<std::uint8_t>(255 - lum);
+                                }
+                                hasRough = true;
+                            }
+                            const bool hasMetal = LoadMap(p, t, "m", metal, &metalLoadedRank);
+                            const std::size_t actualSplitRank =
+                                std::max({aoLoadedRank, roughLoadedRank, metalLoadedRank});
+                            // If higher-priority split files failed to decode and a valid packed
+                            // _ORM/_ORMH sits above every actually-decoded split map, prefer
+                            // packed.
+                            if (packedRank > actualSplitRank &&
+                                tryLoadPackedOrm(actualSplitRank + 1)) {
+                                packedLoaded = true;
+                            }
+                            if (!packedLoaded && !uploadFailed) {
+                                const bool hasHeight = allowHeight && LoadMap(p, t, "h", height);
+                                const std::uint8_t channels =
+                                    PackORM(hasAo ? &ao : nullptr, hasRough ? &rough : nullptr,
+                                            hasMetal ? &metal : nullptr, orm,
+                                            hasHeight ? &height : nullptr);
+                                if (channels) {
+                                    const std::uint64_t id = Upload(std::move(orm), upload);
+                                    if (id != 0) loaded = {id, channels, false};
+                                    else uploadFailed = true;
                                 }
                             }
                         }
-                        const std::uint8_t channels =
-                            kOrmHasAo | kOrmHasRoughness | kOrmHasMetallic |
-                            (ormHasHeight ? kOrmHasHeight : static_cast<std::uint8_t>(0));
-                        result.ormId = UploadTexture(ormTex, upload);
-                        if (result.ormId) result.ormChannels = channels;
-                        return result.ormId != 0;
+
+                        if (!uploadFailed) sharedOrm_.emplace(k, loaded);
+                        return loaded;
                     };
 
-                    bool packedLoaded = false;
-                    if (packedRank > 0 && packedRank >= splitRank) {
-                        packedLoaded = tryLoadPackedOrm(splitRank);
-                    }
-
-                    if (!packedLoaded) {
-                        Image ao, rough, metal, height, orm;
-                        std::size_t aoLoadedRank = 0, roughLoadedRank = 0, metalLoadedRank = 0;
-                        const bool hasAo = LoadMap(pkg, tex, "a", ao, &aoLoadedRank);
-                        bool hasRough = LoadMap(pkg, tex, "r", rough, &roughLoadedRank);
-                        // Specular / gloss maps stand in only when there is no _R file at all.
-                        if (!HasMap(pkg, tex, "r") &&
-                            LoadMap(pkg, tex, "s", rough, &roughLoadedRank)) {
-                            for (std::size_t i = 0; i + 3 < rough.bgra.size(); i += 4) {
-                                const int b = rough.bgra[i + 0];
-                                const int g = rough.bgra[i + 1];
-                                const int r = rough.bgra[i + 2];
-                                const int lum = (r * 77 + g * 150 + b * 29 + 128) >> 8;
-                                rough.bgra[i + 2] = static_cast<std::uint8_t>(255 - lum);
+                    const bool ownAllowHeight =
+                        heightEnabled_ && !merged.skinMaskInOrmAlpha.value_or(false);
+                    bool ormAssigned = false;
+                    if (hasOwnOrmMaps(pkg, tex)) {
+                        const SharedOrmEntry ownOrm = loadOwnOrm(pkg, tex, key, ownAllowHeight);
+                        if (ownOrm.ormId != 0) {
+                            result.ormId = ownOrm.ormId;
+                            result.ormChannels = ownOrm.ormChannels;
+                            result.ormHasSkinMask = ownOrm.ormHasSkinMask;
+                            ormAssigned = true;
+                        }
+                    } else {
+                        if (merged.ormFrom) {
+                            std::string refPkg;
+                            std::string refTex;
+                            if (ParseSidecarRef(*merged.ormFrom, pkg, refPkg, refTex)) {
+                                const std::string refKey = Lower(refPkg + "." + refTex);
+                                if (refKey != key) {
+                                    const MaterialOverrides refMerged =
+                                        mergedIniFor(refPkg, refTex);
+                                    const bool refAllowHeight =
+                                        heightEnabled_ &&
+                                        !refMerged.skinMaskInOrmAlpha.value_or(false);
+                                    const SharedOrmEntry refOrm =
+                                        loadOwnOrm(refPkg, refTex, refKey, refAllowHeight);
+                                    if (refOrm.ormId != 0) {
+                                        result.ormId = refOrm.ormId;
+                                        result.ormChannels = refOrm.ormChannels;
+                                        result.ormHasSkinMask = refOrm.ormHasSkinMask;
+                                        ormAssigned = true;
+                                    }
+                                }
                             }
-                            hasRough = true;
                         }
-                        const bool hasMetal = LoadMap(pkg, tex, "m", metal, &metalLoadedRank);
-                        const std::size_t actualSplitRank =
-                            std::max({aoLoadedRank, roughLoadedRank, metalLoadedRank});
-                        // If higher-priority split files failed to decode and a valid packed
-                        // _ORM/_ORMH sits above every actually-decoded split map, prefer packed.
-                        if (packedRank > actualSplitRank &&
-                            tryLoadPackedOrm(actualSplitRank + 1)) {
-                            packedLoaded = true;
-                        }
-                        if (!packedLoaded) {
-                            const bool hasHeight = heightEnabled_ && LoadMap(pkg, tex, "h", height);
-                            const std::uint8_t channels =
-                                PackORM(hasAo ? &ao : nullptr, hasRough ? &rough : nullptr,
-                                        hasMetal ? &metal : nullptr, orm,
-                                        hasHeight ? &height : nullptr);
-                            if (channels) {
-                                result.ormId = Upload(std::move(orm), upload);
-                                if (result.ormId) result.ormChannels = channels;
+                        if (!ormAssigned) {
+                            const SharedOrmEntry ownOrm =
+                                loadOwnOrm(pkg, tex, key, ownAllowHeight);
+                            if (ownOrm.ormId != 0) {
+                                result.ormId = ownOrm.ormId;
+                                result.ormChannels = ownOrm.ormChannels;
+                                result.ormHasSkinMask = ownOrm.ormHasSkinMask;
                             }
                         }
                     }

@@ -85,6 +85,7 @@ layout(std140, binding = 2) uniform MaterialBlock {
     ivec4 uCombineInfo;
     vec4 uFxParams;
     vec4 uFxParams2;
+    vec4 uRimParams;
 };
 
 out float gl_ClipDistance[1];
@@ -255,7 +256,7 @@ layout(std140, binding = 2) uniform MaterialBlock {
     ivec4 uMatFlags0;
     ivec4 uMatFlags1;
     ivec4 uMatFlags2;
-    ivec4 uMatFlags3; // x = hasDetail, y = hasNormalMap, z = PBR bits, w = bareSkinMatte
+    ivec4 uMatFlags3; // x = hasDetail, y = hasNormalMap, z = PBR bits, w = skinMode (0=off, 1=bareSkinMatte, 2=skinMaskInOrmAlpha)
     vec4 uPbrParams;  // roughness, metallic, normalStrength, specularScale
     ivec4 uCombineOps[8];  // op, alphaOp, flags
     ivec4 uCombineArgs[8]; // arg1, arg2, mask
@@ -263,7 +264,8 @@ layout(std140, binding = 2) uniform MaterialBlock {
     ivec4 uExprRefs;    // diffuse, specular, selfIllum, combiner
     ivec4 uCombineInfo; // numCombineNodes, legacySlotMask, vcFlags, flags
     vec4 uFxParams;     // x = POM scale, y = detailScaleV (UT99 POM), z = skin wrap, w = IBL strength
-    vec4 uFxParams2;    // x = softParticleDepth (0 = off), yzw = reserved
+    vec4 uFxParams2;    // x = softParticleDepth (0 = off), y = emissiveScale, zw = reserved
+    vec4 uRimParams;    // xyz = rimColor * rimStrength, w = rimPower
 };
 
 #define uNumCombineNodes uCombineInfo.x
@@ -660,7 +662,7 @@ vec3 envBrdf(vec3 f0, float r, float nv) {
 
 // Same light model as computeLighting(), plus GGX specular, skin wrap, and energy conservation.
 vec3 computePbrLighting(vec3 n, vec3 nGeo, vec3 albedo, float roughness, float metallic,
-                        out vec3 specular) {
+                        float skinMask, out vec3 specular) {
     specular = vec3(0.0);
     int mode = uMatFlags0.x;
     int useVertexColor = uMatFlags0.w;
@@ -668,7 +670,7 @@ vec3 computePbrLighting(vec3 n, vec3 nGeo, vec3 albedo, float roughness, float m
     int useDynamicLighting = uLightFlags.y;
     int modulateLighting2X = uLightFlags.z;
     int hasLightmap = uLightFlags.w;
-    float wrap = (uMatFlags3.w != 0) ? uFxParams.z : 0.0;
+    float wrap = (skinMask > 0.0) ? uFxParams.z : 0.0;
 
     bool useLights = (useStaticLighting != 0 || useDynamicLighting != 0 || mode == 3);
     vec3 lighting = uAmbientColor.rgb;
@@ -699,10 +701,12 @@ vec3 computePbrLighting(vec3 n, vec3 nGeo, vec3 albedo, float roughness, float m
         float relief = 1.0;
         if (uMatFlags3.y != 0) {
             float nlGeo = max(dot(nGeo, ldir), 0.2);
+            float reliefStd = clamp(0.6 + 0.4 * (nl / nlGeo), 0.5, 1.35);
             if (wrap > 0.0) {
-                relief = clamp(0.6 + 0.4 * ((nl + wrap) / (nlGeo + wrap)), 0.5, 1.35);
+                float reliefWrap = clamp(0.6 + 0.4 * ((nl + wrap) / (nlGeo + wrap)), 0.5, 1.35);
+                relief = mix(reliefStd, reliefWrap, skinMask);
             } else {
-                relief = clamp(0.6 + 0.4 * (nl / nlGeo), 0.5, 1.35);
+                relief = reliefStd;
             }
         }
         float rough = clamp(roughness, 0.045, 1.0);
@@ -720,7 +724,7 @@ vec3 computePbrLighting(vec3 n, vec3 nGeo, vec3 albedo, float roughness, float m
         specular = baseLight * (0.45 * nl) * f * (dTimesPi * vis);
         vec3 outBaked = baseLight * relief * diffuseScale;
         if (wrap > 0.0) {
-            outBaked *= mix(vec3(1.0), vec3(1.06, 0.97, 0.93), 1.0 - nl);
+            outBaked *= mix(vec3(1.0), vec3(1.06, 0.97, 0.93), (1.0 - nl) * skinMask);
         }
         return outBaked;
     }
@@ -755,13 +759,15 @@ vec3 computePbrLighting(vec3 n, vec3 nGeo, vec3 albedo, float roughness, float m
             }
             float ndl = dot(n, ldir);
             float nl = max(ndl, 0.0);
-            float wl = (wrap > 0.0) ? clamp((ndl + wrap) / (1.0 + wrap), 0.0, 1.0) : nl;
+            float wlRaw = (wrap > 0.0) ? clamp((ndl + wrap) / (1.0 + wrap), 0.0, 1.0) : nl;
+            float wl = mix(nl, wlRaw, skinMask);
             if (wl <= 0.0) continue;
             vec3 h = safeNormalize(ldir + v, n);
             float nh = clamp(dot(n, h), 0.0, 1.0);
             float vh = max(dot(v, h), 0.0);
             vec3 f = f0 + (vec3(1.0) - f0) * pow(clamp(1.0 - vh, 0.0, 1.0), 5.0);
-            vec3 diffNl = vec3(nl) + (wl - nl) * vec3(1.0, 0.6, 0.45);
+            vec3 diffNlWrap = vec3(nl) + (wlRaw - nl) * vec3(1.0, 0.6, 0.45);
+            vec3 diffNl = mix(vec3(nl), diffNlWrap, skinMask);
             lighting += uLightColor[i].rgb * atten * diffNl * (vec3(1.0) - f) * (1.0 - metallic);
             if (nl > 0.0) {
                 float d = nh * nh * (a2 - 1.0) + 1.0;
@@ -915,24 +921,28 @@ void main() {
         float roughness = uPbrParams.x;
         float metallic = uPbrParams.y;
         float specScale = uPbrParams.w;
-        if ((uMatFlags3.z & 7) != 0) {
-            vec3 orm = textureGrad(uPbrOrmTex, pbrUv, uvDx, uvDy).rgb;
+        bool hasOrm = (uMatFlags3.z & 7) != 0;
+        vec4 orm = vec4(1.0, roughness, metallic, 0.0);
+        if (hasOrm) {
+            orm = textureGrad(uPbrOrmTex, pbrUv, uvDx, uvDy);
             if ((uMatFlags3.z & 1) != 0) ao = orm.r;
             if ((uMatFlags3.z & 2) != 0) roughness = orm.g;
             if ((uMatFlags3.z & 4) != 0) metallic = orm.b;
         }
-        if (uMatFlags3.w != 0) {
-            // Bare skin stays matte whatever the maps say.
-            roughness = max(roughness, 0.85);
-            metallic = 0.0;
-            specScale *= 0.25;
-            reflDamp = 0.25;
+        float skinMask = (uMatFlags3.w == 1) ? 1.0
+                       : ((uMatFlags3.w == 2 && hasOrm) ? clamp(orm.a, 0.0, 1.0) : 0.0);
+        if (skinMask > 0.0) {
+            // Bare skin (or per-pixel skin mask in ORM alpha) stays matte whatever the maps say.
+            roughness = mix(roughness, max(roughness, 0.85), skinMask);
+            metallic *= (1.0 - skinMask);
+            specScale *= mix(1.0, 0.25, skinMask);
+            reflDamp = mix(1.0, 0.25, skinMask);
         }
         if ((uCombineInfo.w & 32) != 0) {
             roughness = specAA(roughness, normalVar);
         }
 #ifdef URGL_SSR
-        if (blendMode == 0 && (uCombineInfo.w & 64) != 0 && uMatFlags3.w == 0 &&
+        if (blendMode == 0 && (uCombineInfo.w & 64) != 0 && skinMask < 0.5 &&
             roughness <= uUpDir.w) {
             vec3 viewN = safeNormalize(mat3(uView) * n, vec3(0.0, 0.0, -1.0));
             vec3 viewP = (uView * vec4(vWorldPos, 1.0)).xyz;
@@ -949,7 +959,7 @@ void main() {
         if (mode == 0 && (uCombineInfo.w & 1) != 0) {
             albedo = clamp(albedo * SAMPLE_STAGE(2, 1.0).rgb * 2.0, 0.0, 1.0);
         }
-        lighting = computePbrLighting(n, nGeo, albedo, roughness, metallic, pbrSpec) * ao;
+        lighting = computePbrLighting(n, nGeo, albedo, roughness, metallic, skinMask, pbrSpec) * ao;
         pbrSpec *= specScale * ao;
 
         bool hasCube = any(notEqual(uTexValid[0] * uTexIsCube[0], ivec4(0))) ||
@@ -964,6 +974,15 @@ void main() {
             float level = max(dot(lighting, vec3(0.2126, 0.7152, 0.0722)), 0.12);
             pbrSpec += env * F * level * uFxParams.w * specScale * ao;
             lighting *= max(vec3(1.0) - F * uFxParams.w, vec3(0.0));
+        }
+        if (isLit && (blendMode == 0 || blendMode == 2) && dot(uRimParams.xyz, vec3(1.0)) > 0.0) {
+            vec3 V = safeNormalize(-vRelWorldPos, n);
+            float nv = max(dot(n, V), 1e-4);
+            // lighting already includes ao; keep ao applied once (including the dark-room floor).
+            float luma = dot(lighting, vec3(0.2126, 0.7152, 0.0722));
+            vec3 rimTerm = uRimParams.xyz * pow(clamp(1.0 - nv, 0.0, 1.0), uRimParams.w)
+                         * max(luma, 0.05 * ao);
+            pbrSpec += rimTerm;
         }
     }
 #else
@@ -1001,7 +1020,11 @@ void main() {
             * reflDamp;
         vec3 lit = base * lighting + specTerm;
         cutAlpha = opac;
-        outColor = vec4(mix(lit, selfIllum, clamp(selfIllumMask, 0.0, 1.0)), opac * vertAlpha);
+        float emMask = (uFxParams2.y > 0.0) ? clamp(selfIllumMask, 0.0, 1.0) : 0.0;
+        if (emMask > 0.0) {
+            selfIllum *= uFxParams2.y;
+        }
+        outColor = vec4(mix(lit, selfIllum, emMask), opac * vertAlpha);
     } else if (mode == 2) {
         vec4 c;
         if (uCombinerExprRef >= 0) {
@@ -1023,8 +1046,8 @@ void main() {
         vec4 diff = SAMPLE_STAGE(0, 1.0);
         float alpha = (STAGE_VALID(1) != 0) ? texture(uTex2D[1], vBaseUV).a : diff.a;
         vec3 terrainRgb = diff.rgb * lighting;
-        if (STAGE_VALID(4) != 0) {
-            terrainRgb += SAMPLE_STAGE(4, 1.0).rgb;
+        if (STAGE_VALID(4) != 0 && uFxParams2.y > 0.0) {
+            terrainRgb += SAMPLE_STAGE(4, 1.0).rgb * uFxParams2.y;
         }
         cutAlpha = alpha;
         outColor = vec4(terrainRgb, alpha);

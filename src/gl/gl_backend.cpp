@@ -3454,7 +3454,7 @@ void UrGLBackend::BindTexturesAndUniforms(bool hasColor, bool hasUV1) {
         pbrBits = 8;
         if (bindExtra(true, mat.pbrOrmCacheId, kPbrOrmTexUnit)) {
             pbrBits |= mat.ormChannels & 7;
-            if (mat.ormChannels & 8) pbrBits |= 16;
+            if ((mat.ormChannels & 8) && !mat.skinMaskInOrmAlpha) pbrBits |= 16;
         }
     }
 
@@ -3605,9 +3605,14 @@ void UrGLBackend::BindTexturesAndUniforms(bool hasColor, bool hasUV1) {
     }
 
     // UBO 2: MaterialBlock
+    const std::int32_t skinFlag =
+        mat.bareSkinMatte
+            ? 1
+            : ((mat.skinMaskInOrmAlpha && mat.ormHasSkinMask && ((pbrBits & 7) != 0)) ? 2 : 0);
     bool stageMetaChanged = lastMaterial_.matFlags3[0] != hasDetail ||
                             lastMaterial_.matFlags3[1] != hasNormalMap ||
-                            lastMaterial_.matFlags3[2] != pbrBits;
+                            lastMaterial_.matFlags3[2] != pbrBits ||
+                            lastMaterial_.matFlags3[3] != skinFlag;
     for (std::size_t i = 0; i < kMaxTexStages; ++i) {
         if (lastMaterial_.texValid[i >> 2][i & 3] != resolvedValid[i] ||
             lastMaterial_.texIsCube[i >> 2][i & 3] != resolvedIsCube[i]) {
@@ -3659,7 +3664,7 @@ void UrGLBackend::BindTexturesAndUniforms(bool hasColor, bool hasUV1) {
         ubo.matFlags3[0] = hasDetail;
         ubo.matFlags3[1] = hasNormalMap;
         ubo.matFlags3[2] = pbrBits;
-        ubo.matFlags3[3] = mat.bareSkinMatte ? 1 : 0;
+        ubo.matFlags3[3] = skinFlag;
         ubo.matParams[2] = mat.alphaCutout;
         ubo.matParams[3] = mat.flipNormalY ? 1.0f : 0.0f;
         ubo.pbrParams[0] = mat.roughness;
@@ -3709,7 +3714,16 @@ void UrGLBackend::BindTexturesAndUniforms(bool hasColor, bool hasUV1) {
         ubo.fxParams[1] = mat.detailUsesTexCoord ? mat.detailScaleV : 0.0f;
         ubo.fxParams[2] = skinScatter_ ? 0.35f : 0.0f;
         ubo.fxParams[3] = (ambientIbl_ && hasRm && isLit) ? 1.0f : 0.0f;
+        const auto clampFinite = [](float v, float lo, float hi, float def) {
+            return std::isfinite(v) ? std::clamp(v, lo, hi) : def;
+        };
         ubo.fxParams2[0] = effSoftDepth;
+        ubo.fxParams2[1] = clampFinite(mat.emissiveScale, 0.0f, 16.0f, 1.0f);
+        const float rimStrength = clampFinite(mat.rimStrength, 0.0f, 4.0f, 0.0f);
+        ubo.rimParams[0] = clampFinite(mat.rimColor.x, 0.0f, 4.0f, 0.0f) * rimStrength;
+        ubo.rimParams[1] = clampFinite(mat.rimColor.y, 0.0f, 4.0f, 0.0f) * rimStrength;
+        ubo.rimParams[2] = clampFinite(mat.rimColor.z, 0.0f, 4.0f, 0.0f) * rimStrength;
+        ubo.rimParams[3] = clampFinite(mat.rimPower, 0.5f, 16.0f, 3.0f);
         if (!materialUploaded_ || std::memcmp(&ubo, &lastMaterial_, sizeof(ubo)) != 0) {
             gl_.BindBuffer(GL_UNIFORM_BUFFER, uboMaterial_);
             gl_.BufferSubData(GL_UNIFORM_BUFFER, 0, static_cast<GLsizeiptr>(sizeof(ubo)), &ubo);

@@ -330,6 +330,14 @@ struct MaterialDesc {
     float specularScale = 1.0f;
     float pomScale = -1.0f; // < 0: use backend config POMScale
     bool bareSkinMatte = false;
+    bool skinMaskInOrmAlpha = false;
+    bool ormHasSkinMask = false; // true only when packed _ORM has real alpha channel (no _ORMH/_H/split)
+    bool pbrReplaceCombiner = false;
+    bool emissiveOverride = false;
+    float emissiveScale = 1.0f;
+    Vec3 rimColor{};
+    float rimStrength = 0.0f;
+    float rimPower = 3.0f;
     float alphaCutout = 0.0f; // > 0: discard fragments with lower alpha
     bool flipNormalY = false; // for OpenGL-style (+Y up) normal maps
     // [0] Diffuse/Mat1, [1] Opacity/Mat2, [2] Specular/Mask, [3] SpecMask,

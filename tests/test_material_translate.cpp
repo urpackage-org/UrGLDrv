@@ -818,6 +818,284 @@ void TestParticleMaterialSoftFlag(UrGLBackend& backend, SidecarStore& sidecars) 
     CHECK(pDesc.zTest && !pDesc.zWrite && pDesc.blendMode == BlendMode::Additive);
 }
 
+void WriteTga32(const std::filesystem::path& path, int w, int h, std::uint8_t r, std::uint8_t g,
+                std::uint8_t b, std::uint8_t a) {
+    std::filesystem::create_directories(path.parent_path());
+    std::vector<std::uint8_t> bytes(18 + static_cast<std::size_t>(w * h * 4), 0);
+    bytes[2] = 2;
+    bytes[12] = static_cast<std::uint8_t>(w & 0xff);
+    bytes[14] = static_cast<std::uint8_t>(h & 0xff);
+    bytes[16] = 32;
+    bytes[17] = 0x28;
+    for (int i = 0; i < w * h; ++i) {
+        bytes[18 + i * 4 + 0] = b;
+        bytes[18 + i * 4 + 1] = g;
+        bytes[18 + i * 4 + 2] = r;
+        bytes[18 + i * 4 + 3] = a;
+    }
+    std::FILE* f = std::fopen(path.string().c_str(), "wb");
+    CHECK(f != nullptr);
+    if (f) {
+        CHECK(std::fwrite(bytes.data(), 1, bytes.size(), f) == bytes.size());
+        std::fclose(f);
+    }
+}
+
+void TestV032MaterialFeatures(UrGLBackend& backend) {
+    const auto dir = MakeTestDir("urgl-mat-v032-");
+    CHECK(!dir.empty());
+    WriteTga24(dir / "Pkg" / "Body_D_D.tga", 4, 4, 180, 120, 80);
+    WriteTga24(dir / "Pkg" / "Body_D_N.tga", 4, 4, 128, 128, 255);
+    WriteTga32(dir / "Pkg" / "Body_D_ORM.tga", 4, 4, 255, 100, 200, 160);
+    WriteTga32(dir / "Pkg" / "Body_D_E.tga", 4, 4, 20, 180, 240, 255);
+    WriteTga24(dir / "Pkg" / "Body_D_0_D.tga", 4, 4, 20, 160, 200);
+    WriteTga24(dir / "Pkg" / "EmOnly_E.tga", 4, 4, 255, 80, 0);
+
+    const std::filesystem::path iniPath = dir / "UrGLDrv_Materials.ini";
+    const std::string iniText =
+        "[Pkg.Body_D]\n"
+        "PbrReplaceCombiner=true\n"
+        "EmissiveOverride=true\n"
+        "EmissiveScale=3.5\n"
+        "SkinMaskInOrmAlpha=true\n"
+        "RimColor=0.2, 0.5, 1.0\n"
+        "RimStrength=1.25\n"
+        "RimPower=4.0\n"
+        "[Pkg.Body_D_0]\n"
+        "NormalFrom=Body_D\n"
+        "OrmFrom=Body_D\n"
+        "SkinMaskInOrmAlpha=true\n"
+        "[Pkg.NoPbr]\n"
+        "PbrReplaceCombiner=true\n"
+        "[Pkg.EmOnly]\n"
+        "EmissiveOverride=false\n"
+        "EmissiveScale=2.0\n";
+    {
+        std::FILE* f = std::fopen(iniPath.string().c_str(), "wb");
+        CHECK(f != nullptr);
+        if (f) {
+            CHECK(std::fwrite(iniText.data(), 1, iniText.size(), f) == iniText.size());
+            std::fclose(f);
+        }
+    }
+
+    auto makeName = [](const char* s) {
+        FakeNameEntry e{};
+        for (std::size_t i = 0; s[i] != '\0' && i < 63; ++i) e.text[i] = static_cast<TCHAR>(s[i]);
+        return e;
+    };
+    FakeNameEntry nPkg = makeName("Pkg");
+    FakeNameEntry nBody = makeName("Body_D");
+    FakeNameEntry nVar = makeName("Body_D_0");
+    FakeNameEntry nNoPbr = makeName("NoPbr");
+    FakeNameEntry nEmOnly = makeName("EmOnly");
+    void* namePtrs[5] = {&nPkg, &nBody, &nVar, &nNoPbr, &nEmOnly};
+    const FArray savedNames = gStubFNameNames;
+    gStubFNameNames = {namePtrs, 5, 5};
+
+    alignas(16) BYTE pkgObj[kStubMatSize]{};
+    WriteOffset<INT>(pkgObj, kUObjectNameOffset, 0);
+
+    FakeTexture bodyTex{}, varTex{}, noPbrTex{}, emOnlyTex{}, hmTex{}, specTex{}, specMaskTex{},
+        opTex{}, siTex{};
+    bodyTex.cacheId = 0x7001;
+    varTex.cacheId = 0x7002;
+    noPbrTex.cacheId = 0x7003;
+    emOnlyTex.cacheId = 0x7004;
+    hmTex.cacheId = 0x7005;
+    specTex.cacheId = 0x7006;
+    specMaskTex.cacheId = 0x7007;
+    opTex.cacheId = 0x7008;
+    siTex.cacheId = 0x7009;
+
+    StubMat body = MakeTexture(bodyTex);
+    WriteOffset<void*>(body.mem, kUObjectOuterOffset, pkgObj);
+    WriteOffset<INT>(body.mem, kUObjectNameOffset, 1);
+    StubMat var = MakeTexture(varTex);
+    WriteOffset<void*>(var.mem, kUObjectOuterOffset, pkgObj);
+    WriteOffset<INT>(var.mem, kUObjectNameOffset, 2);
+    StubMat noPbr = MakeTexture(noPbrTex);
+    WriteOffset<void*>(noPbr.mem, kUObjectOuterOffset, pkgObj);
+    WriteOffset<INT>(noPbr.mem, kUObjectNameOffset, 3);
+    StubMat emOnly = MakeTexture(emOnlyTex);
+    WriteOffset<void*>(emOnly.mem, kUObjectOuterOffset, pkgObj);
+    WriteOffset<INT>(emOnly.mem, kUObjectNameOffset, 4);
+    StubMat hm = MakeTexture(hmTex);
+    StubMat spec = MakeTexture(specTex);
+    StubMat specMask = MakeTexture(specMaskTex);
+    StubMat op = MakeTexture(opTex);
+    StubMat si = MakeTexture(siTex);
+
+    SidecarStore sidecars;
+    sidecars.Configure(dir, {iniPath});
+    backend.SetSidecarDiffuse(true);
+    backend.SetSidecarPbr(true);
+
+    // 1. PbrReplaceCombiner=true + EmissiveOverride=true + SkinMaskInOrmAlpha=true + Rim* on UShader.
+    StubMat fakeSpecComb = MakeCombiner(2 /* Multiply */, 3, spec.Ptr(), hm.Ptr());
+    StubMat diffComb = MakeCombiner(3 /* Add */, 3, fakeSpecComb.Ptr(), body.Ptr());
+    StubMat siExpr = MakeColorMod(si.Ptr(), FColor{255, 100, 50, 255});
+    // Shader flags: 0x01 TwoSided | 0x04 ModulateStaticLighting2X.
+    StubMat sh = MakeShader(diffComb.Ptr(), op.Ptr(), spec.Ptr(), specMask.Ptr(), siExpr.Ptr(),
+                            0x05u);
+    StubMat cm = MakeColorMod(sh.Ptr(), FColor{192, 255, 128, 255}); // BGRA -> R=128, G=255, B=192
+    MaterialDesc desc = TranslateMaterial(backend, sidecars, cm.Ptr(), nullptr, 0.0f, false);
+    CHECK(desc.mode == MaterialMode::Shader);
+    CHECK(desc.pbrReplaceCombiner);
+    CHECK(desc.diffuseExprRef == kExprUnused);
+    CHECK(desc.specularExprRef == kExprUnused);
+    CHECK(desc.selfIllumExprRef == kExprUnused);
+    CHECK(desc.numCombineNodes == 0);
+    CHECK(desc.stages[0].isValid && desc.stages[0].texCacheId >= kSidecarCacheIdBase); // sidecar _D
+    CHECK(desc.stages[1].isValid && desc.stages[1].texCacheId == opTex.cacheId);        // Opacity kept
+    CHECK(!desc.stages[2].isValid && !desc.stages[2].hasConstColor);                    // Spec cleared
+    CHECK(!desc.stages[3].isValid && !desc.stages[3].hasConstColor);                    // SpecMask cleared
+    CHECK((desc.legacySlotMask & ((1u << 2) | (1u << 3))) == 0);
+    CHECK(desc.stages[4].isValid && desc.stages[4].texCacheId >= kSidecarCacheIdBase);  // _E override
+    CHECK(desc.stages[5].isValid && desc.stages[5].texCacheId == desc.stages[4].texCacheId);
+    CHECK(desc.stages[4].texCacheId != desc.stages[0].texCacheId);
+    CHECK(desc.twoSided && desc.modulateLighting2X);
+    CHECK(desc.colorModTint.r < 0.55f && desc.colorModTint.g > 0.95f);
+    CHECK(desc.emissiveOverride && desc.emissiveScale == 3.5f);
+    CHECK(desc.skinMaskInOrmAlpha && (desc.ormChannels & kOrmHasHeight) == 0);
+    CHECK(desc.rimColor.x == 0.2f && desc.rimColor.y == 0.5f && desc.rimColor.z == 1.0f);
+    CHECK(desc.rimStrength == 1.25f && desc.rimPower == 4.0f);
+
+    // 2. PbrReplaceCombiner=true WITHOUT sidecar PBR/diffuse keeps the combiner intact.
+    StubMat noPbrComb = MakeCombiner(3 /* Add */, 3, spec.Ptr(), noPbr.Ptr());
+    StubMat noPbrSh = MakeShader(noPbrComb.Ptr());
+    MaterialDesc noPbrDesc = TranslateMaterial(backend, sidecars, noPbrSh.Ptr(), nullptr, 0.0f, false);
+    CHECK(noPbrDesc.mode == MaterialMode::Shader);
+    CHECK(noPbrDesc.diffuseExprRef != kExprUnused && noPbrDesc.numCombineNodes > 0);
+
+    // 3. PbrReplaceCombiner=true on standalone UCombiner (e.g. UTComp Mode 3) NEVER bypasses.
+    StubMat utcomp = MakeCombiner(2 /* Multiply */, 3, body.Ptr(), spec.Ptr());
+    MaterialDesc utcDesc = TranslateMaterial(backend, sidecars, utcomp.Ptr(), nullptr, 0.0f, false);
+    CHECK(utcDesc.mode == MaterialMode::Combiner);
+    CHECK(!utcDesc.pbrReplaceCombiner);
+    CHECK(utcDesc.stages[1].isValid && utcDesc.stages[1].texCacheId == specTex.cacheId);
+
+    // 4. EmissiveOverride=false keeps stock SelfIllumination intact while applying EmissiveScale.
+    StubMat emSh = MakeShader(emOnly.Ptr(), nullptr, nullptr, nullptr, si.Ptr());
+    MaterialDesc emDesc = TranslateMaterial(backend, sidecars, emSh.Ptr(), nullptr, 0.0f, false);
+    CHECK(!emDesc.emissiveOverride && emDesc.emissiveScale == 2.0f);
+    CHECK(emDesc.stages[4].isValid && emDesc.stages[4].texCacheId == siTex.cacheId);
+
+    // 5. Team variant with only _D + NormalFrom/OrmFrom gets PBR and shares Body_D's cache ids.
+    StubMat varSh = MakeShader(var.Ptr());
+    MaterialDesc varDesc = TranslateMaterial(backend, sidecars, varSh.Ptr(), nullptr, 0.0f, false);
+    CHECK(varDesc.hasNormalMap && varDesc.normalMapCacheId == desc.normalMapCacheId);
+    CHECK(varDesc.hasPbrOrm && varDesc.pbrOrmCacheId == desc.pbrOrmCacheId);
+    CHECK(varDesc.hasPbrRm);
+    CHECK(desc.ormHasSkinMask && varDesc.ormHasSkinMask);
+    CHECK(varDesc.skinMaskInOrmAlpha && (varDesc.ormChannels & kOrmHasHeight) == 0);
+
+    // 6. H1: 24-bit _ORM with SkinMaskInOrmAlpha=true sets ormHasSkinMask=false.
+    WriteTga24(dir / "Pkg" / "OpaqueOrm_ORM.tga", 4, 4, 255, 100, 200);
+    FakeNameEntry nOpaqueOrm = makeName("OpaqueOrm");
+    FakeNameEntry nCombEm = makeName("CombEm");
+    void* namePtrs2[7] = {&nPkg, &nBody, &nVar, &nNoPbr, &nEmOnly, &nOpaqueOrm, &nCombEm};
+    gStubFNameNames = {namePtrs2, 7, 7};
+    const std::string iniText2 = iniText +
+                                 "[Pkg.OpaqueOrm]\n"
+                                 "SkinMaskInOrmAlpha=true\n"
+                                 "[Pkg.CombEm]\n"
+                                 "EmissiveOverride=true\n";
+    {
+        std::FILE* f = std::fopen(iniPath.string().c_str(), "wb");
+        CHECK(f != nullptr);
+        if (f) {
+            CHECK(std::fwrite(iniText2.data(), 1, iniText2.size(), f) == iniText2.size());
+            std::fclose(f);
+        }
+    }
+    WriteTga24(dir / "Pkg" / "CombEm_E.tga", 4, 4, 255, 100, 0);
+    sidecars.Clear();
+    FakeTexture opaqueOrmTex{}, combEmTex{}, leaf4Tex{}, leaf5Tex{}, leaf6Tex{}, leaf7Tex{};
+    opaqueOrmTex.cacheId = 0x7010;
+    combEmTex.cacheId = 0x7011;
+    leaf4Tex.cacheId = 0x7012;
+    leaf5Tex.cacheId = 0x7013;
+    leaf6Tex.cacheId = 0x7014;
+    leaf7Tex.cacheId = 0x7015;
+    StubMat opaqueOrm = MakeTexture(opaqueOrmTex);
+    WriteOffset<void*>(opaqueOrm.mem, kUObjectOuterOffset, pkgObj);
+    WriteOffset<INT>(opaqueOrm.mem, kUObjectNameOffset, 5);
+    StubMat combEm = MakeTexture(combEmTex);
+    WriteOffset<void*>(combEm.mem, kUObjectOuterOffset, pkgObj);
+    WriteOffset<INT>(combEm.mem, kUObjectNameOffset, 6);
+    StubMat leaf4 = MakeTexture(leaf4Tex);
+    StubMat leaf5 = MakeTexture(leaf5Tex);
+    StubMat leaf6 = MakeTexture(leaf6Tex);
+    StubMat leaf7 = MakeTexture(leaf7Tex);
+    StubMat opaqueOrmSh = MakeShader(opaqueOrm.Ptr());
+    MaterialDesc opaqueOrmDesc =
+        TranslateMaterial(backend, sidecars, opaqueOrmSh.Ptr(), nullptr, 0.0f, false);
+    CHECK(opaqueOrmDesc.hasPbrOrm && opaqueOrmDesc.skinMaskInOrmAlpha &&
+          !opaqueOrmDesc.ormHasSkinMask);
+
+    // 7. M1: PbrReplaceCombiner preserves ColorModifier tint on UShader.Diffuse.
+    //    (a) ColorModifier wrapping plain UTexture: never bypassed; tint lives in diffuseExprRef.
+    StubMat diffCmTex = MakeColorMod(body.Ptr(), FColor{64, 128, 255, 255}); // BGRA -> R=255,G=128,B=64
+    StubMat m1TexSh = MakeShader(diffCmTex.Ptr(), nullptr, spec.Ptr(), specMask.Ptr(), nullptr);
+    MaterialDesc m1TexDesc = TranslateMaterial(backend, sidecars, m1TexSh.Ptr(), nullptr, 0.0f, false);
+    CHECK(m1TexDesc.mode == MaterialMode::Shader && m1TexDesc.pbrReplaceCombiner);
+    CHECK(m1TexDesc.diffuseExprRef != kExprUnused && m1TexDesc.numCombineNodes > 0);
+    CHECK(m1TexDesc.extraConstColors[0].r > 0.95f && m1TexDesc.extraConstColors[0].b < 0.3f);
+    CHECK(!m1TexDesc.stages[2].isValid && !m1TexDesc.stages[3].isValid); // Spec still replaced
+
+    //    (b) ColorModifier wrapping UCombiner (no SelfIllum): bypassed with tint folded into colorModTint.
+    StubMat diffCmComb = MakeColorMod(diffComb.Ptr(), FColor{64, 128, 255, 255});
+    StubMat m1CombSh = MakeShader(diffCmComb.Ptr(), nullptr, spec.Ptr(), specMask.Ptr(), nullptr);
+    // Use OpaqueOrm (no _E sidecar) so hasActiveSelfIllum is false.
+    StubMat fakeSpecCombNoEm = MakeCombiner(2, 3, spec.Ptr(), hm.Ptr());
+    StubMat diffCombNoEm = MakeCombiner(3, 3, fakeSpecCombNoEm.Ptr(), opaqueOrm.Ptr());
+    StubMat diffCmCombNoEm = MakeColorMod(diffCombNoEm.Ptr(), FColor{64, 128, 255, 255});
+    StubMat m1NoEmSh = MakeShader(diffCmCombNoEm.Ptr(), nullptr, spec.Ptr(), specMask.Ptr(), nullptr);
+    MaterialDesc m1NoEmDesc =
+        TranslateMaterial(backend, sidecars, m1NoEmSh.Ptr(), nullptr, 0.0f, false);
+    // OpaqueOrm doesn't set PbrReplaceCombiner, so give Body_D an explicit test via m1CombSh?
+    // Wait: Body_D has Body_D_E + EmissiveOverride=true, so m1CombSh tests case (c) (SelfIllum active)!
+    CHECK(m1CombSh.Ptr() != nullptr);
+    MaterialDesc m1WithEmDesc =
+        TranslateMaterial(backend, sidecars, m1CombSh.Ptr(), nullptr, 0.0f, false);
+    CHECK(m1WithEmDesc.diffuseExprRef != kExprUnused && m1WithEmDesc.numCombineNodes > 0);
+    CHECK(m1NoEmDesc.mode == MaterialMode::Shader);
+    // Add PbrReplaceCombiner=true to OpaqueOrm and re-test case (b).
+    {
+        // Put under [Pkg.OpaqueOrm] by appending a fresh section.
+        const std::string iniText4 = iniText2 + "[Pkg.OpaqueOrm]\nPbrReplaceCombiner=true\n";
+        std::FILE* f = std::fopen(iniPath.string().c_str(), "wb");
+        CHECK(f != nullptr);
+        if (f) {
+            CHECK(std::fwrite(iniText4.data(), 1, iniText4.size(), f) == iniText4.size());
+            std::fclose(f);
+        }
+    }
+    sidecars.Clear();
+    MaterialDesc m1FoldDesc =
+        TranslateMaterial(backend, sidecars, m1NoEmSh.Ptr(), nullptr, 0.0f, false);
+    CHECK(m1FoldDesc.diffuseExprRef == kExprUnused && m1FoldDesc.numCombineNodes == 0);
+    CHECK(m1FoldDesc.colorModTint.r > 0.95f && m1FoldDesc.colorModTint.g > 0.45f &&
+          m1FoldDesc.colorModTint.g < 0.55f && m1FoldDesc.colorModTint.b < 0.3f);
+
+    // 8. M2: EmissiveOverride=true on MaterialMode::Combiner never clobbers stages 4/5.
+    StubMat cInner1 = MakeCombiner(2, 3, leaf4.Ptr(), leaf5.Ptr());
+    StubMat cInner2 = MakeCombiner(3, 3, leaf6.Ptr(), hm.Ptr());
+    StubMat cInner3 = MakeCombiner(2, 3, leaf7.Ptr(), cInner2.Ptr());
+    StubMat cOuter = MakeCombiner(2, 3, cInner1.Ptr(), cInner3.Ptr());
+    StubMat cRoot = MakeCombiner(3, 3, combEm.Ptr(), cOuter.Ptr());
+    MaterialDesc cDesc = TranslateMaterial(backend, sidecars, cRoot.Ptr(), nullptr, 0.0f, false);
+    CHECK(cDesc.mode == MaterialMode::Combiner);
+    CHECK(!cDesc.emissiveOverride);
+    CHECK(cDesc.stages[4].isValid && cDesc.stages[4].texCacheId < kSidecarCacheIdBase);
+    CHECK(cDesc.stages[5].isValid && cDesc.stages[5].texCacheId < kSidecarCacheIdBase);
+
+    gStubFNameNames = savedNames;
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}
+
 } // namespace
 
 int main() {
@@ -837,6 +1115,7 @@ int main() {
     TestTextureFlagsAndBlendModes(backend, sidecars);
     TestSidecarDiffuseAlphaAndMasks(backend);
     TestParticleMaterialSoftFlag(backend, sidecars);
+    TestV032MaterialFeatures(backend);
 
     backend.Shutdown();
     if (failures) return 1;

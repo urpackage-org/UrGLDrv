@@ -1119,6 +1119,347 @@ void TestCompressedAndPackedOrm(const fs::path& dir) {
     CHECK(oldSplit.ormId && cxUps[oldSplit.ormId].format == SidecarPixelFormat::BC7);
 }
 
+void TestV032SidecarFeatures(const fs::path& dir) {
+    // 1. INI parsing, clamping, validation, and RequestsPbr() for all 5 v0.3.2 keys.
+    MaterialsIni ini;
+    ini.Parse(
+        "[Base]\n"
+        "PbrReplaceCombiner=true\n"
+        "EmissiveOverride=1\n"
+        "EmissiveScale=99.0\n"
+        "SkinMaskInOrmAlpha=true\n"
+        "RimColor=0.2, 5.0, -1.0\n"
+        "RimStrength=8.0\n"
+        "RimPower=0.1\n"
+        "NormalFrom=Reaper_Body_D\n"
+        "OrmFrom=OtherPkg.Reaper_Body_D\n"
+        "[Pkg.Base]\n"
+        "PbrReplaceCombiner=0\n"
+        "EmissiveOverride=false\n"
+        "EmissiveScale=-2.0\n"
+        "SkinMaskInOrmAlpha=0\n"
+        "RimPower=32.0\n"
+        "[Bad]\n"
+        "RimColor=1,2\n"
+        "NormalFrom=../evil\n"
+        "OrmFrom=a/b\n"
+        "[Bad2]\n"
+        "RimColor=1,2,3,4\n"
+        "NormalFrom=a\\b\n"
+        "OrmFrom=a..b\n"
+        "[Bad3]\n"
+        "RimColor=x,y,z\n"
+        "NormalFrom=Pkg.Grp.Tex\n"
+        "OrmFrom=.leading\n"
+        "[Bad4]\n"
+        "NormalFrom=trailing.\n"
+        "OrmFrom=bad\x07" "name\n"
+        "[RimOnly]\n"
+        "RimColor=0.5,0.2,0.1\n"
+        "RimStrength=1.0\n"
+        "[RimZero]\n"
+        "RimColor=0,0,0\n"
+        "RimStrength=2.0\n"
+        "[RimZeroStr]\n"
+        "RimColor=1,1,1\n"
+        "RimStrength=0.0\n");
+    const MaterialOverrides base = ini.Find("Other", "Base");
+    CHECK(base.pbrReplaceCombiner.has_value() && *base.pbrReplaceCombiner);
+    CHECK(base.emissiveOverride.has_value() && *base.emissiveOverride);
+    CHECK(base.emissiveScale.has_value() && *base.emissiveScale == 16.0f);
+    CHECK(base.skinMaskInOrmAlpha.has_value() && *base.skinMaskInOrmAlpha);
+    CHECK(base.rimColor.has_value() && (*base.rimColor)[0] == 0.2f &&
+          (*base.rimColor)[1] == 4.0f && (*base.rimColor)[2] == 0.0f);
+    CHECK(base.rimStrength.has_value() && *base.rimStrength == 4.0f);
+    CHECK(base.rimPower.has_value() && *base.rimPower == 0.5f);
+    CHECK(base.normalFrom.has_value() && *base.normalFrom == "Reaper_Body_D");
+    CHECK(base.ormFrom.has_value() && *base.ormFrom == "OtherPkg.Reaper_Body_D");
+
+    const MaterialOverrides scoped = ini.Find("Pkg", "Base");
+    CHECK(scoped.pbrReplaceCombiner.has_value() && !*scoped.pbrReplaceCombiner);
+    CHECK(scoped.emissiveOverride.has_value() && !*scoped.emissiveOverride);
+    CHECK(scoped.emissiveScale.has_value() && *scoped.emissiveScale == 0.0f);
+    CHECK(scoped.skinMaskInOrmAlpha.has_value() && !*scoped.skinMaskInOrmAlpha);
+    CHECK(scoped.rimPower.has_value() && *scoped.rimPower == 16.0f);
+
+    for (const char* badName : {"Bad", "Bad2", "Bad3", "Bad4"}) {
+        const MaterialOverrides bad = ini.Find("Pkg", badName);
+        CHECK(!bad.rimColor.has_value());
+        CHECK(!bad.normalFrom.has_value());
+        CHECK(!bad.ormFrom.has_value());
+    }
+    // Embedded NUL byte inside NormalFrom / OrmFrom must be rejected.
+    {
+        MaterialsIni nulIni;
+        std::string txt("[Nul]\nNormalFrom=ab");
+        txt.push_back('\0');
+        txt += "cd\nOrmFrom=ef";
+        txt.push_back('\0');
+        txt += "gh\n";
+        nulIni.Parse(txt);
+        const MaterialOverrides n = nulIni.Find("Pkg", "Nul");
+        CHECK(!n.normalFrom.has_value() && !n.ormFrom.has_value());
+    }
+    CHECK(ini.Find("Pkg", "RimOnly").RequestsPbr());
+    CHECK(!ini.Find("Pkg", "RimZero").RequestsPbr());
+    CHECK(!ini.Find("Pkg", "RimZeroStr").RequestsPbr());
+
+    // 2. NormalFrom / OrmFrom cacheId sharing, cross-pkg, own-map precedence, max depth 1,
+    //    cycle safety, and SkinMaskInOrmAlpha suppressing _H merge into opaque _ORM.
+    const fs::path root = dir / "V032";
+    fs::create_directories(root / "Pkg");
+    fs::create_directories(root / "Other");
+    const Bytes nTga = Tga(2, 2, 2, 24, 0x20,
+                           {255, 128, 128, 255, 128, 128, 255, 128, 128, 255, 128, 128});
+    const Bytes nOwnTga = Tga(2, 2, 2, 24, 0x20,
+                              {250, 120, 130, 250, 120, 130, 250, 120, 130, 250, 120, 130});
+    const Bytes dTga = Tga(2, 2, 2, 24, 0x20,
+                           {20, 40, 60, 20, 40, 60, 20, 40, 60, 20, 40, 60});
+    const Bytes ormOpaque = Tga(2, 2, 2, 24, 0x20,
+                                {0, 100, 255, 0, 100, 255, 0, 100, 255, 0, 100, 255});
+    const Bytes ormAlpha = Tga(2, 2, 2, 32, 0x28,
+                               {0, 100, 255, 180, 0, 100, 255, 180,
+                                0, 100, 255, 180, 0, 100, 255, 180});
+    const Bytes hTga = Tga(2, 2, 2, 24, 0x20,
+                           {40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40});
+    WriteFile(root / "Pkg" / "Reaper_Body_D_N.tga", nTga);
+    WriteFile(root / "Pkg" / "Reaper_Body_D_ORM.tga", ormAlpha);
+    WriteFile(root / "Pkg" / "Reaper_Body_D_0_D.tga", dTga);
+    WriteFile(root / "Pkg" / "HasOwn_N.tga", nOwnTga);
+    WriteFile(root / "Pkg" / "HasOwn_ORM.tga", ormOpaque);
+    WriteFile(root / "Pkg" / "ChainC_N.tga", nTga);
+    WriteFile(root / "Pkg" / "ChainC_ORM.tga", ormOpaque);
+    WriteFile(root / "Pkg" / "SkinOpaque_ORM.tga", ormOpaque);
+    WriteFile(root / "Pkg" / "SkinOpaque_H.tga", hTga);
+    WriteFile(root / "Other" / "Shared_N.tga", nTga);
+    WriteFile(root / "Other" / "Shared_ORM.tga", ormAlpha);
+
+    const fs::path iniPath = root / "UrGLDrv_Materials.ini";
+    const std::string iniText =
+        "[Pkg.Reaper_Body_D_0]\n"
+        "NormalFrom=Reaper_Body_D\n"
+        "OrmFrom=Reaper_Body_D\n"
+        "[Pkg.CrossVar]\n"
+        "NormalFrom=Other.Shared\n"
+        "OrmFrom=Other.Shared\n"
+        "[Pkg.HasOwn]\n"
+        "NormalFrom=Reaper_Body_D\n"
+        "OrmFrom=Reaper_Body_D\n"
+        "[Pkg.Self]\n"
+        "NormalFrom=Self\n"
+        "OrmFrom=Self\n"
+        "[Pkg.CycA]\n"
+        "NormalFrom=CycB\n"
+        "OrmFrom=CycB\n"
+        "[Pkg.CycB]\n"
+        "NormalFrom=CycA\n"
+        "OrmFrom=CycA\n"
+        "[Pkg.ChainA]\n"
+        "NormalFrom=ChainB\n"
+        "OrmFrom=ChainB\n"
+        "[Pkg.ChainB]\n"
+        "NormalFrom=ChainC\n"
+        "OrmFrom=ChainC\n"
+        "[Pkg.SkinOpaque]\n"
+        "SkinMaskInOrmAlpha=true\n";
+    WriteFile(iniPath, Bytes(iniText.begin(), iniText.end()));
+
+    SidecarStore store;
+    store.Configure(root, {iniPath});
+    int uploads = 0;
+    std::unordered_map<std::uint64_t, SidecarTextureData> ups;
+    const SidecarStore::UploadFn upFn = [&](std::uint64_t id, const SidecarTextureData& tex) {
+        ++uploads;
+        ups[id] = tex;
+        return true;
+    };
+
+    // Variant resolved BEFORE base: shares exact cacheId and uploads _N/_ORM only once.
+    const SidecarLookupResult var0 = store.Resolve(1, "Pkg", "Reaper_Body_D_0", upFn);
+    CHECK(var0.diffuseId != 0 && var0.normalId != 0 && var0.ormId != 0);
+    const int uploadsAfterVar = uploads;
+    CHECK(uploadsAfterVar == 3); // _D + shared _N + shared _ORM
+    const SidecarLookupResult baseRes = store.Resolve(2, "Pkg", "Reaper_Body_D", upFn);
+    CHECK(baseRes.normalId == var0.normalId);
+    CHECK(baseRes.ormId == var0.ormId);
+    CHECK(baseRes.ormChannels == var0.ormChannels);
+    CHECK(uploads == uploadsAfterVar); // zero duplicate uploads!
+
+    // Cross-package reference works and shares cacheId.
+    const SidecarLookupResult crossVar = store.Resolve(3, "Pkg", "CrossVar", upFn);
+    const SidecarLookupResult crossBase = store.Resolve(4, "Other", "Shared", upFn);
+    CHECK(crossVar.normalId != 0 && crossVar.normalId == crossBase.normalId);
+    CHECK(crossVar.ormId != 0 && crossVar.ormId == crossBase.ormId);
+
+    // Own maps always win over NormalFrom / OrmFrom.
+    const SidecarLookupResult own = store.Resolve(5, "Pkg", "HasOwn", upFn);
+    CHECK(own.normalId != 0 && own.normalId != baseRes.normalId);
+    CHECK(own.ormId != 0 && own.ormId != baseRes.ormId);
+
+    // Self-cycle and 2-cycle terminate safely with 0.
+    const SidecarLookupResult self = store.Resolve(6, "Pkg", "Self", upFn);
+    CHECK(self.normalId == 0 && self.ormId == 0);
+    const SidecarLookupResult cycA = store.Resolve(7, "Pkg", "CycA", upFn);
+    const SidecarLookupResult cycB = store.Resolve(8, "Pkg", "CycB", upFn);
+    CHECK(cycA.normalId == 0 && cycA.ormId == 0 && cycB.normalId == 0 && cycB.ormId == 0);
+
+    // Max depth 1 (order-independent): ChainA -> ChainB -> ChainC gives ChainA=0, ChainB=ChainC.
+    const SidecarLookupResult chA = store.Resolve(9, "Pkg", "ChainA", upFn);
+    const SidecarLookupResult chB = store.Resolve(10, "Pkg", "ChainB", upFn);
+    const SidecarLookupResult chC = store.Resolve(11, "Pkg", "ChainC", upFn);
+    CHECK(chA.normalId == 0 && chA.ormId == 0);
+    CHECK(chB.normalId != 0 && chB.normalId == chC.normalId);
+    CHECK(chB.ormId != 0 && chB.ormId == chC.ormId);
+
+    // Reverse order check (ChainB first, then ChainA) produces identical max-depth-1 result.
+    store.Clear();
+    const SidecarLookupResult chB2 = store.Resolve(10, "Pkg", "ChainB", upFn);
+    const SidecarLookupResult chA2 = store.Resolve(9, "Pkg", "ChainA", upFn);
+    CHECK(chB2.normalId != 0 && chB2.ormId != 0);
+    CHECK(chA2.normalId == 0 && chA2.ormId == 0);
+
+    // SkinMaskInOrmAlpha=true prevents _H merge into opaque _ORM and keeps kOrmHasHeight clear.
+    const SidecarLookupResult skinOp = store.Resolve(12, "Pkg", "SkinOpaque", upFn);
+    CHECK(skinOp.ormId != 0);
+    CHECK((skinOp.ormChannels & kOrmHasHeight) == 0);
+    CHECK(!skinOp.ormHasSkinMask);
+    CHECK(ups[skinOp.ormId].mips[0].bytes[3] == 255); // _H (40) was NOT merged into alpha!
+
+    // Forget(..., lostUpload=true) drops shared id so next Resolve re-uploads cleanly.
+    const SidecarLookupResult vBefore = store.Resolve(20, "Pkg", "Reaper_Body_D_0", upFn);
+    store.Forget(20, true);
+    store.Forget(21, true);
+    const SidecarLookupResult bAfter = store.Resolve(22, "Pkg", "Reaper_Body_D", upFn);
+    CHECK(bAfter.normalId != 0 && bAfter.normalId != vBefore.normalId);
+    CHECK(bAfter.ormId != 0 && bAfter.ormId != vBefore.ormId);
+
+    // 3. H1/H2/Low regression checks: explicit ormHasSkinMask provenance and lone _H + OrmFrom.
+    const fs::path provRoot = dir / "SkinMaskProv";
+    fs::create_directories(provRoot / "Pkg");
+    const Bytes dxt1Opaque = DdsFourCC(4, 4, "DXT1", 1, Bytes{0x00, 0xF8, 0x1F, 0x00, 0, 0, 0, 0});
+    const Bytes dxt1Punch = DdsFourCC(4, 4, "DXT1", 1, Bytes{0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF});
+    Bytes dxt3Payload(16, 0x88);
+    const Bytes dxt3Orm = DdsFourCC(4, 4, "DXT3", 1, dxt3Payload);
+    Bytes dxt5Payload(16, 0);
+    dxt5Payload[0] = 180;
+    dxt5Payload[1] = 180;
+    const Bytes dxt5Orm = DdsFourCC(4, 4, "DXT5", 1, dxt5Payload);
+    Bytes dxt5MultiPayload;
+    for (int i = 0; i < 3; ++i) dxt5MultiPayload.insert(dxt5MultiPayload.end(), dxt5Payload.begin(), dxt5Payload.end());
+    const Bytes dxt5MultiOrm = DdsFourCC(4, 4, "DXT5", 3, dxt5MultiPayload);
+    Bytes bc7Mode3Block(16, 0);
+    bc7Mode3Block[0] = 0x08u; // mode 3 (opaque, no alpha channel)
+    const Bytes bc7OpaqueOrm = DdsDx10(4, 4, 98u, 1, bc7Mode3Block);
+    const Bytes bc7AlphaOrm = DdsDx10(4, 4, 98u, 1, Bc7Mode6SolidBlock(220, 100, 180, 128));
+    Bytes rgbaDds = DdsHeader(2, 2);
+    Put32(rgbaDds, 80, 0x41u); // DDPF_RGB | DDPF_ALPHAPIXELS
+    Put32(rgbaDds, 88, 32u);
+    Put32(rgbaDds, 92, 0x00FF0000u);
+    Put32(rgbaDds, 96, 0x0000FF00u);
+    Put32(rgbaDds, 100, 0x000000FFu);
+    Put32(rgbaDds, 104, 0xFF000000u);
+    for (int i = 0; i < 4; ++i) rgbaDds.insert(rgbaDds.end(), {10, 100, 255, 180});
+    Bytes xrgbDds = DdsHeader(2, 2);
+    Put32(xrgbDds, 80, 0x40u); // DDPF_RGB (no alpha)
+    Put32(xrgbDds, 88, 32u);
+    Put32(xrgbDds, 92, 0x00FF0000u);
+    Put32(xrgbDds, 96, 0x0000FF00u);
+    Put32(xrgbDds, 100, 0x000000FFu);
+    for (int i = 0; i < 4; ++i) xrgbDds.insert(xrgbDds.end(), {10, 100, 255, 180});
+
+    WriteFile(provRoot / "Pkg" / "Dxt1Orm_ORM.dds", dxt1Opaque);
+    WriteFile(provRoot / "Pkg" / "Dxt1Punch_ORM.dds", dxt1Punch);
+    WriteFile(provRoot / "Pkg" / "Tga24Orm_ORM.tga", ormOpaque);
+    WriteFile(provRoot / "Pkg" / "XrgbOrm_ORM.dds", xrgbDds);
+    WriteFile(provRoot / "Pkg" / "Bc7Opaque_ORM.dds", bc7OpaqueOrm);
+    WriteFile(provRoot / "Pkg" / "Ormh32_ORMH.tga", ormAlpha);
+    WriteFile(provRoot / "Pkg" / "OrmhBc7_ORMH.dds", bc7AlphaOrm);
+    WriteFile(provRoot / "Pkg" / "SplitArm_A.tga", hTga);
+    WriteFile(provRoot / "Pkg" / "SplitArm_R.tga", hTga);
+    WriteFile(provRoot / "Pkg" / "SplitArm_M.tga", hTga);
+    WriteFile(provRoot / "Pkg" / "Dxt5Single_ORM.dds", dxt5Orm);
+    WriteFile(provRoot / "Pkg" / "Dxt5Multi_ORM.dds", dxt5MultiOrm);
+    WriteFile(provRoot / "Pkg" / "Dxt3Orm_ORM.dds", dxt3Orm);
+    WriteFile(provRoot / "Pkg" / "Tga32Orm_ORM.tga", ormAlpha);
+    WriteFile(provRoot / "Pkg" / "RgbaDds_ORM.dds", rgbaDds);
+    WriteFile(provRoot / "Pkg" / "Bc7Alpha_ORM.dds", bc7AlphaOrm);
+    WriteFile(provRoot / "Pkg" / "MergedHBase_ORM.tga", ormOpaque);
+    WriteFile(provRoot / "Pkg" / "MergedHBase_H.tga", hTga);
+    WriteFile(provRoot / "Pkg" / "LoneHVar_H.tga", hTga);
+    WriteFile(provRoot / "Pkg" / "GoodBase_ORM.tga", ormAlpha);
+
+    const fs::path provIni = provRoot / "UrGLDrv_Materials.ini";
+    const std::string provIniText =
+        "[Pkg.Dxt1Orm]\nSkinMaskInOrmAlpha=true\n"
+        "[Pkg.Dxt1Punch]\nSkinMaskInOrmAlpha=true\n"
+        "[Pkg.Tga24Orm]\nSkinMaskInOrmAlpha=true\n"
+        "[Pkg.XrgbOrm]\nSkinMaskInOrmAlpha=true\n"
+        "[Pkg.Bc7Opaque]\nSkinMaskInOrmAlpha=true\n"
+        "[Pkg.Ormh32]\nSkinMaskInOrmAlpha=true\n"
+        "[Pkg.OrmhBc7]\nSkinMaskInOrmAlpha=true\n"
+        "[Pkg.SplitArm]\nSkinMaskInOrmAlpha=true\n"
+        "[Pkg.Dxt5Single]\nSkinMaskInOrmAlpha=true\n"
+        "[Pkg.Dxt5Multi]\nSkinMaskInOrmAlpha=true\n"
+        "[Pkg.Dxt3Orm]\nSkinMaskInOrmAlpha=true\n"
+        "[Pkg.Tga32Orm]\nSkinMaskInOrmAlpha=true\n"
+        "[Pkg.RgbaDds]\nSkinMaskInOrmAlpha=true\n"
+        "[Pkg.Bc7Alpha]\nSkinMaskInOrmAlpha=true\n"
+        "[Pkg.VarFromOrmh]\nOrmFrom=Ormh32\nSkinMaskInOrmAlpha=true\n"
+        "[Pkg.VarFromMergedH]\nOrmFrom=MergedHBase\nSkinMaskInOrmAlpha=true\n"
+        "[Pkg.LoneHVar]\nOrmFrom=GoodBase\nSkinMaskInOrmAlpha=true\n"
+        "[Pkg.GoodBase]\nSkinMaskInOrmAlpha=true\n"
+        "[Pkg.LoneHMissing]\nOrmFrom=NoSuchBase\n";
+    WriteFile(provIni, Bytes(provIniText.begin(), provIniText.end()));
+    WriteFile(provRoot / "Pkg" / "LoneHMissing_H.tga", hTga);
+
+    SidecarStore provStore;
+    provStore.Configure(provRoot, {provIni});
+    std::unordered_map<std::uint64_t, SidecarTextureData> provUps;
+    const SidecarStore::UploadFn provUp = [&](std::uint64_t id, const SidecarTextureData& tex) {
+        provUps[id] = tex;
+        return true;
+    };
+    // H1: non-alpha / _ORMH / split maps must have ormHasSkinMask == false.
+    CHECK(!provStore.Resolve(100, "Pkg", "Dxt1Orm", provUp).ormHasSkinMask);
+    CHECK(!provStore.Resolve(101, "Pkg", "Dxt1Punch", provUp).ormHasSkinMask);
+    CHECK(!provStore.Resolve(102, "Pkg", "Tga24Orm", provUp).ormHasSkinMask);
+    CHECK(!provStore.Resolve(103, "Pkg", "XrgbOrm", provUp).ormHasSkinMask);
+    CHECK(!provStore.Resolve(104, "Pkg", "Bc7Opaque", provUp).ormHasSkinMask);
+    const SidecarLookupResult ormh32 = provStore.Resolve(105, "Pkg", "Ormh32", provUp);
+    CHECK(ormh32.ormId != 0 && !ormh32.ormHasSkinMask && (ormh32.ormChannels & kOrmHasHeight) == 0);
+    const SidecarLookupResult ormhBc7 = provStore.Resolve(106, "Pkg", "OrmhBc7", provUp);
+    CHECK(ormhBc7.ormId != 0 && !ormhBc7.ormHasSkinMask && (ormhBc7.ormChannels & kOrmHasHeight) == 0);
+    const SidecarLookupResult splitArm = provStore.Resolve(107, "Pkg", "SplitArm", provUp);
+    CHECK(splitArm.ormId != 0 && !splitArm.ormHasSkinMask);
+    // H1: packed _ORM with real alpha channel must have ormHasSkinMask == true.
+    CHECK(provStore.Resolve(108, "Pkg", "Dxt5Single", provUp).ormHasSkinMask);
+    CHECK(provStore.Resolve(109, "Pkg", "Dxt5Multi", provUp).ormHasSkinMask);
+    CHECK(provStore.Resolve(110, "Pkg", "Dxt3Orm", provUp).ormHasSkinMask);
+    CHECK(provStore.Resolve(111, "Pkg", "Tga32Orm", provUp).ormHasSkinMask);
+    CHECK(provStore.Resolve(112, "Pkg", "RgbaDds", provUp).ormHasSkinMask);
+    CHECK(provStore.Resolve(113, "Pkg", "Bc7Alpha", provUp).ormHasSkinMask);
+    // H2: OrmFrom pointing at _ORMH or _H-merged _ORM must NOT set ormHasSkinMask (both orders).
+    const SidecarLookupResult fromOrmh = provStore.Resolve(114, "Pkg", "VarFromOrmh", provUp);
+    CHECK(fromOrmh.ormId != 0 && !fromOrmh.ormHasSkinMask);
+    const SidecarLookupResult fromMergedFirst =
+        provStore.Resolve(115, "Pkg", "VarFromMergedH", provUp);
+    CHECK(fromMergedFirst.ormId != 0 && !fromMergedFirst.ormHasSkinMask);
+    provStore.Clear();
+    const SidecarLookupResult mergedBase = provStore.Resolve(116, "Pkg", "MergedHBase", provUp);
+    CHECK(mergedBase.ormId != 0 && (mergedBase.ormChannels & kOrmHasHeight) != 0 &&
+          !mergedBase.ormHasSkinMask);
+    const SidecarLookupResult fromMergedSecond =
+        provStore.Resolve(117, "Pkg", "VarFromMergedH", provUp);
+    CHECK(fromMergedSecond.ormId == mergedBase.ormId && !fromMergedSecond.ormHasSkinMask);
+    // Low #3: lone _H on team skin does NOT block OrmFrom; missing OrmFrom still falls back to _H.
+    const SidecarLookupResult loneHVar = provStore.Resolve(118, "Pkg", "LoneHVar", provUp);
+    const SidecarLookupResult goodBase = provStore.Resolve(119, "Pkg", "GoodBase", provUp);
+    CHECK(loneHVar.ormId != 0 && loneHVar.ormId == goodBase.ormId && loneHVar.ormHasSkinMask);
+    const SidecarLookupResult loneHMiss = provStore.Resolve(120, "Pkg", "LoneHMissing", provUp);
+    CHECK(loneHMiss.ormId != 0 && loneHMiss.ormChannels == kOrmHasHeight &&
+          !loneHMiss.ormHasSkinMask);
+}
+
 } // namespace
 
 int main() {
@@ -1138,6 +1479,7 @@ int main() {
     TestSpecular(dir);
     TestZipAndDiffuseHeight(dir);
     TestCompressedAndPackedOrm(dir);
+    TestV032SidecarFeatures(dir);
     std::error_code ec;
     fs::remove_all(dir, ec);
 

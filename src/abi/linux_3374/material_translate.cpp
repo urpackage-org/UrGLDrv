@@ -851,6 +851,7 @@ bool ApplySidecarPbr(urgl::UrGLBackend& backend, urgl::SidecarStore& sidecars,
                 desc.hasPbrOrm = true;
                 desc.pbrOrmCacheId = side.ormId;
                 desc.ormChannels = side.ormChannels;
+                desc.ormHasSkinMask = side.ormId != 0 && side.ormHasSkinMask;
             }
             if ((side.ormChannels & (urgl::kOrmHasRoughness | urgl::kOrmHasMetallic)) != 0 ||
                 ini.HasPbrRmOverride()) {
@@ -862,15 +863,47 @@ bool ApplySidecarPbr(urgl::UrGLBackend& backend, urgl::SidecarStore& sidecars,
             desc.specularScale = ini.specularScale.value_or(desc.specularScale);
             desc.pomScale = ini.pomScale.value_or(desc.pomScale);
             desc.bareSkinMatte = ini.bareSkinMatte.value_or(desc.bareSkinMatte);
+            desc.skinMaskInOrmAlpha = ini.skinMaskInOrmAlpha.value_or(desc.skinMaskInOrmAlpha);
+            if (desc.skinMaskInOrmAlpha && desc.hasPbrOrm) {
+                desc.ormChannels =
+                    static_cast<std::uint8_t>(desc.ormChannels & ~urgl::kOrmHasHeight);
+            }
             desc.flipNormalY = ini.flipNormalY.value_or(desc.flipNormalY);
+            if (desc.mode == urgl::MaterialMode::Shader) {
+                desc.pbrReplaceCombiner =
+                    ini.pbrReplaceCombiner.value_or(desc.pbrReplaceCombiner);
+            }
+            if (desc.mode == urgl::MaterialMode::Shader ||
+                desc.mode == urgl::MaterialMode::Simple) {
+                desc.emissiveOverride = ini.emissiveOverride.value_or(desc.emissiveOverride);
+            }
+            desc.emissiveScale = ini.emissiveScale.value_or(desc.emissiveScale);
+            if (ini.rimColor) {
+                desc.rimColor = {(*ini.rimColor)[0], (*ini.rimColor)[1], (*ini.rimColor)[2]};
+            }
+            desc.rimStrength = ini.rimStrength.value_or(desc.rimStrength);
+            desc.rimPower = ini.rimPower.value_or(desc.rimPower);
             cutout = ini.alphaCutout.value_or(cutout);
             iniCutout = ini.alphaCutout.has_value();
 
-            // Emissive takes the self-illumination slots only when the material leaves them free.
-            if (side.emissiveId && allowEmissive && !desc.useConstantColor &&
-                !desc.stages[4].isValid && !desc.stages[4].hasConstColor) {
+            // Emissive takes the self-illumination slots when free, or when
+            // EmissiveOverride=true on a Shader (or unused Simple) with a sidecar _E map.
+            // Never override stages 4..5 on Combiner where expression leaves may live.
+            const bool canOverrideEmissive =
+                desc.mode == urgl::MaterialMode::Shader ||
+                (desc.mode == urgl::MaterialMode::Simple &&
+                 !desc.stages[4].isValid && !desc.stages[4].hasConstColor &&
+                 !desc.stages[5].isValid && !desc.stages[5].hasConstColor);
+            const bool overrideEmissive =
+                desc.emissiveOverride && side.emissiveId != 0 && canOverrideEmissive;
+            if (side.emissiveId && !desc.useConstantColor &&
+                (overrideEmissive ||
+                 (allowEmissive && desc.mode != urgl::MaterialMode::Combiner &&
+                  !desc.stages[4].isValid && !desc.stages[4].hasConstColor &&
+                  !desc.stages[5].isValid && !desc.stages[5].hasConstColor))) {
                 desc.stages[4] = outState.origStage0;
                 desc.stages[4].texCacheId = side.emissiveId;
+                desc.selfIllumExprRef = urgl::kExprUnused;
                 desc.legacySlotMask |= (1u << 4);
                 if (desc.mode != urgl::MaterialMode::Terrain) {
                     desc.stages[5] = desc.stages[4];
@@ -1110,6 +1143,26 @@ bool NeedsExpression(UMaterial* mat, float timeSeconds, bool includeConstants = 
     if (IsMat(base, MT_Shader, &UShaderClass)) {
         return NeedsExpression(ReadOffset<UMaterial*>(base, kUShaderDiffuseOffset), timeSeconds,
                                includeConstants, path);
+    }
+    return false;
+}
+
+bool CombinerHasTintOrVertexColor(UMaterial* mat, float timeSeconds, MaterialPath path = {}) {
+    if (!mat || path.depth >= kMaxExprDepth) return false;
+    ModifierAccum mod{};
+    UMaterial* base = UnwrapModifiers(mat, timeSeconds, mod);
+    if (!path.Enter(base)) return false;
+    if (mod.hasColorMod || IsMat(base, MT_VertexColor, &UVertexColorClass) ||
+        IsMat(base, MT_ConstantMaterial, &UConstantMaterialClass)) {
+        return true;
+    }
+    if (IsMat(base, MT_Combiner, &UCombinerClass)) {
+        UMaterial* m1 = ReadOffset<UMaterial*>(base, kUCombinerMaterial1Offset);
+        UMaterial* m2 = ReadOffset<UMaterial*>(base, kUCombinerMaterial2Offset);
+        UMaterial* mask = ReadOffset<UMaterial*>(base, kUCombinerMaskOffset);
+        return CombinerHasTintOrVertexColor(m1, timeSeconds, path) ||
+               CombinerHasTintOrVertexColor(m2, timeSeconds, path) ||
+               CombinerHasTintOrVertexColor(mask, timeSeconds, path);
     }
     return false;
 }
@@ -1579,8 +1632,48 @@ urgl::MaterialDesc TranslateMaterial(urgl::UrGLBackend& backend, urgl::SidecarSt
         SidecarState sideState{};
         iniAlphaCutout = ApplySidecarPbr(backend, sidecars, diffuse, hairCutout,
                                          rootMod.colorModAlphaBlend, desc, sideState, !selfExpr);
+        const bool hasSidecarDiff = sideState.wantDiff && sideState.side &&
+                                    sideState.side->diffuseId != 0 &&
+                                    IsPlainStaticTexture(sideState.bitmap);
+        ModifierAccum diffMod{};
+        UMaterial* diffBase =
+            diffuseMat ? UnwrapModifiers(diffuseMat, timeSeconds, diffMod) : nullptr;
+        const bool diffIsCombiner = IsMat(diffBase, MT_Combiner, &UCombinerClass);
+        const bool hasActiveSelfIllum =
+            selfExpr || desc.stages[4].isValid || desc.stages[4].hasConstColor;
+        const bool canFoldDiffTint =
+            !hasActiveSelfIllum && !(hasOpacity && diffMod.colorModTint.a < 1.0f);
+        const bool replaceCombiner =
+            desc.mode == urgl::MaterialMode::Shader && desc.pbrReplaceCombiner &&
+            (desc.hasNormalMap || desc.hasPbrOrm || desc.hasPbrRm || hasSidecarDiff);
+        const bool replaceDiff =
+            replaceCombiner && diffExpr && diffIsCombiner &&
+            (!diffMod.hasColorMod || canFoldDiffTint) &&
+            !CombinerHasTintOrVertexColor(diffBase, timeSeconds);
+        if (replaceDiff && diffMod.hasColorMod) {
+            desc.colorModTint = MultiplyColor(desc.colorModTint, diffMod.colorModTint);
+            desc.twoSided = desc.twoSided || diffMod.colorModTwoSided;
+        }
+        if (replaceCombiner) {
+            if (replaceDiff) desc.diffuseExprRef = urgl::kExprUnused;
+            desc.specularExprRef = urgl::kExprUnused;
+            for (urgl::CombineNode& n : desc.combineNodes) n = urgl::CombineNode{};
+            desc.numCombineNodes = 0;
+            desc.stages[2] = urgl::TexStageDesc{};
+            desc.stages[3] = urgl::TexStageDesc{};
+            std::uint32_t used = 0;
+            for (std::size_t i = 0; i < urgl::kMaxTexStages; ++i) {
+                if (desc.stages[i].isValid || desc.stages[i].hasConstColor) used |= 1u << i;
+            }
+            desc.legacySlotMask = used;
+        }
+        const bool effDiffExpr = diffExpr && !replaceDiff;
+        const bool effSpecExpr = specExpr && !replaceCombiner;
+        const bool effSelfExpr =
+            selfExpr && !(desc.emissiveOverride && sideState.side && sideState.side->emissiveId);
+
         // Reserve slot 1 before expression compilation when fixed diffuse needs original alpha.
-        if (!diffExpr && !opacityExpr && (specExpr || selfExpr) &&
+        if (!effDiffExpr && !opacityExpr && (effSpecExpr || effSelfExpr) &&
             !desc.stages[1].isValid && !desc.stages[1].hasConstColor &&
             sideState.wantDiff && sideState.side && sideState.side->diffuseId &&
             !sideState.side->diffuseHasAlpha && IsPlainStaticTexture(sideState.bitmap) &&
@@ -1589,13 +1682,13 @@ urgl::MaterialDesc TranslateMaterial(urgl::UrGLBackend& backend, urgl::SidecarSt
         }
 
         // Last, so expression leaves only take stages the fixed slots left free.
-        if (diffExpr || opacityExpr || specExpr || selfExpr) {
+        if (effDiffExpr || opacityExpr || effSpecExpr || effSelfExpr) {
             std::uint32_t used = 0;
             for (std::size_t i = 0; i < urgl::kMaxTexStages; ++i) {
                 if (desc.stages[i].isValid || desc.stages[i].hasConstColor) used |= 1u << i;
             }
             desc.legacySlotMask = used;
-            if (diffExpr) {
+            if (effDiffExpr) {
                 desc.diffuseExprRef = CompileMaterialExpr(expr, diffuseMat, &rootMod);
             }
             if (opacityExpr) {
@@ -1618,10 +1711,10 @@ urgl::MaterialDesc TranslateMaterial(urgl::UrGLBackend& backend, urgl::SidecarSt
                     }
                 }
             }
-            if (specExpr) {
+            if (effSpecExpr) {
                 desc.specularExprRef = CompileMaterialExpr(expr, specMat, &rootMod);
             }
-            if (selfExpr) {
+            if (effSelfExpr) {
                 desc.selfIllumExprRef = CompileMaterialExpr(expr, selfIllumMat, &rootMod);
             }
             if (ExprUsesVertexColor(desc, desc.diffuseExprRef)) {
