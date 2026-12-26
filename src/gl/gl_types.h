@@ -86,12 +86,15 @@ enum class PrimitiveType : std::int32_t {
 };
 
 // Verified against OpenGLDrv.so CommitStreams .rodata table [16, 12, 8, 4, 4].
+// Color is BGRA (static UE2 streams & UT99); ColorRGBA is RGBA (UT2004 dynamic streams
+// where Engine swaps R/B because GIsOpenGL = 1).
 enum class VertexAttribType : std::uint8_t {
     Float4 = 0,
     Float3 = 1,
     Float2 = 2,
     Float1 = 3,
     Color = 4,
+    ColorRGBA = 5,
 };
 
 enum class VertexAttribFunc : std::uint8_t {
@@ -109,7 +112,7 @@ enum class VertexAttribFunc : std::uint8_t {
     TexCoord7 = 11,
 };
 
-constexpr std::size_t kMaxVertexStreams = 4;
+constexpr std::size_t kMaxVertexStreams = 16;
 constexpr std::size_t kMaxVertexAttribs = 12;
 
 struct VertexAttribDesc {
@@ -180,6 +183,7 @@ constexpr std::size_t kMaxLights = 8;
 struct LightDesc {
     bool enabled = false;
     bool directional = false;
+    bool quadratic = false; // LE_QuadraticNonIncidence: 1/(1 + 8*(d/r)^2)
     Vec3 position{};
     Vec3 direction{0.0f, 0.0f, -1.0f};
     Vec3 color{};
@@ -226,6 +230,7 @@ enum class BlendMode : std::uint8_t {
     Brighten = 6,
     Invisible = 7,
     Premultiplied = 8,
+    Additive = 9,
 };
 
 enum class CombineOp : std::uint8_t {

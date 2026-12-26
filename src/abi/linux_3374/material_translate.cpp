@@ -541,17 +541,20 @@ void ResolveDetail(urgl::UrGLBackend& backend, UMaterial* shader, UMaterial* dif
 
 void ApplyShaderOutputBlending(std::uint8_t outputBlending, bool hasOpacity,
                                urgl::MaterialDesc& desc) {
+    // Verified against OpenGLDrv.so SetShaderMaterial jump table (0x1ed30, 0x2dc00..0x2dd40).
     switch (outputBlending) {
     case OB_Normal:
         if (hasOpacity) {
             desc.blendMode = urgl::BlendMode::AlphaBlend;
             desc.zWrite = false;
+            desc.alphaTest = true;
+            desc.alphaRef = 0;
         } else {
             desc.blendMode = urgl::BlendMode::Overwrite;
             desc.zWrite = true;
+            desc.alphaTest = false;
+            desc.alphaRef = 0;
         }
-        desc.alphaTest = false;
-        desc.alphaRef = 0;
         break;
     case OB_Masked:
         desc.blendMode = urgl::BlendMode::Overwrite;
@@ -565,7 +568,8 @@ void ApplyShaderOutputBlending(std::uint8_t outputBlending, bool hasOpacity,
         desc.alphaTest = false;
         break;
     case OB_Translucent:
-        desc.blendMode = urgl::BlendMode::Translucent;
+        // OpenGLDrv.so OB_Translucent uses GL_ONE, GL_ONE (additive).
+        desc.blendMode = urgl::BlendMode::Additive;
         desc.zWrite = false;
         desc.alphaTest = false;
         break;
@@ -575,7 +579,8 @@ void ApplyShaderOutputBlending(std::uint8_t outputBlending, bool hasOpacity,
         desc.alphaTest = false;
         break;
     case OB_Brighten:
-        desc.blendMode = urgl::BlendMode::Brighten;
+        // OpenGLDrv.so OB_Brighten uses GL_ONE, GL_ONE_MINUS_SRC_COLOR (screen).
+        desc.blendMode = urgl::BlendMode::Translucent;
         desc.zWrite = false;
         desc.alphaTest = false;
         break;
@@ -739,6 +744,7 @@ bool ApplySidecar(urgl::UrGLBackend& backend, urgl::SidecarStore& sidecars,
         // A cutout is opaque: write depth instead of blending, so strands need no sorting.
         if (!keepBlend && desc.blendMode == urgl::BlendMode::AlphaBlend) {
             desc.blendMode = urgl::BlendMode::Overwrite;
+            desc.alphaTest = false;
             desc.zWrite = true;
         }
     }
@@ -751,10 +757,10 @@ urgl::BlendMode MapParticleBlending(INT blending) {
     case 0: return urgl::BlendMode::Overwrite;     // PTDS_Regular
     case 1: return urgl::BlendMode::AlphaBlend;    // PTDS_AlphaBlend
     case 2: return urgl::BlendMode::Modulate;      // PTDS_Modulated
-    case 3: return urgl::BlendMode::Translucent;   // PTDS_Translucent
-    case 4: return urgl::BlendMode::AlphaModulate; // PTDS_AlphaModulate
+    case 3: return urgl::BlendMode::Additive;      // PTDS_Translucent (GL_ONE, GL_ONE)
+    case 4: return urgl::BlendMode::AlphaModulate; // PTDS_AlphaModulate (GL_ONE, 1-SRC_ALPHA)
     case 5: return urgl::BlendMode::Darken;        // PTDS_Darken
-    case 6: return urgl::BlendMode::Brighten;      // PTDS_Brighten
+    case 6: return urgl::BlendMode::Translucent;   // PTDS_Brighten (GL_ONE, 1-SRC_COLOR)
     default: return urgl::BlendMode::Overwrite;
     }
 }
@@ -1383,25 +1389,29 @@ urgl::MaterialDesc TranslateMaterial(urgl::UrGLBackend& backend, urgl::SidecarSt
         ResolveStage(backend, base, viewport, timeSeconds, &rootMod, desc.stages[0], nullptr,
                      nullptr, nullptr, {}, &diffuse);
         ResolveDetail(backend, nullptr, diffuse.head, viewport, timeSeconds, desc);
+        bool texMasked = false;
         if (IsMat(base, MT_Texture, &UTextureClass)) {
             // bit 0 = bMasked, bit 1 = bAlphaTexture, bit 2 = bTwoSided.
+            // Verified against OpenGLDrv.so SetSimpleMaterial (0x2e383..0x2ec65):
+            // bMasked takes precedence over bAlphaTexture, and both keep ZWrite=true.
             const DWORD texFlags = ReadOffset<DWORD>(base, kUTextureFlagsOffset);
             if (texFlags & 0x01u) {
+                texMasked = true;
                 desc.alphaTest = true;
                 desc.alphaRef = 127;
-            }
-            if (texFlags & 0x02u) {
+            } else if (texFlags & 0x02u) {
                 desc.blendMode = urgl::BlendMode::AlphaBlend;
-                desc.zWrite = false;
+                desc.alphaTest = true;
+                desc.alphaRef = 0;
             }
-            if (texFlags & 0x04u) {
+            if ((texFlags & 0x04u) && !rootMod.hasColorMod) {
                 desc.twoSided = true;
             }
         }
         applySimpleOpacity(false);
         if (rootMod.colorModAlphaBlend) {
             desc.blendMode = urgl::BlendMode::AlphaBlend;
-            desc.zWrite = false;
+            if (!texMasked) desc.zWrite = false;
         }
         iniAlphaCutout = ApplySidecar(backend, sidecars, diffuse, false,
                                       rootMod.colorModAlphaBlend, desc);

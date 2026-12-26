@@ -388,6 +388,63 @@ void TestBlendModes(UrGLBackend& b) {
     EXPECT_PIXEL(blend(BlendMode::Translucent, 0xff008000u), 32, 32, 128, 192, 128, __LINE__);
     EXPECT_PIXEL(blend(BlendMode::Modulate, 0xffc04080u), 32, 32, 193, 64, 128, __LINE__);
     EXPECT_PIXEL(blend(BlendMode::Premultiplied, 0x80400000u), 32, 32, 128, 64, 64, __LINE__);
+    // AlphaModulate = GL_ONE, GL_ONE_MINUS_SRC_ALPHA: src(64,0,0,a=0.5) + dst(128)*(1-0.5) = (128,64,64).
+    EXPECT_PIXEL(blend(BlendMode::AlphaModulate, 0x80400000u), 32, 32, 128, 64, 64, __LINE__);
+    // Brighten = GL_SRC_ALPHA, GL_ONE: src(255,0,0,a=0.5)*0.5 + dst(128) = (255,128,128).
+    EXPECT_PIXEL(blend(BlendMode::Brighten, 0x80ff0000u), 32, 32, 255, 128, 128, __LINE__);
+    // Additive = GL_ONE, GL_ONE: src(64,32,0) + dst(128) = (192,160,128).
+    EXPECT_PIXEL(blend(BlendMode::Additive, 0xff402000u), 32, 32, 192, 160, 128, __LINE__);
+
+    // VertexAttribType::ColorRGBA (UT2004 dynamic streams) vs Color (BGRA static/UT99 streams).
+    // Bytes in memory (little-endian 0xff0040ffu): [0xff, 0x40, 0x00, 0xff].
+    //   ColorRGBA -> R=255, G=64, B=0 (warm orange)
+    //   Color     -> B=255, G=64, R=0 (blue)
+    constexpr std::uint32_t kOrangeRGBA = 0xff0040ffu;
+    const auto drawColorFormat = [&b](VertexAttribType colorType) {
+        Begin(b, 0, 0, 0);
+        b.SetMaterial(Flat());
+        const Vertex verts[4] = {MakeVertex(-1.0f, 1.0f, 0.0f, kOrangeRGBA, 0.0f, 0.0f),
+                                 MakeVertex(1.0f, 1.0f, 0.0f, kOrangeRGBA, 1.0f, 0.0f),
+                                 MakeVertex(1.0f, -1.0f, 0.0f, kOrangeRGBA, 1.0f, 1.0f),
+                                 MakeVertex(-1.0f, -1.0f, 0.0f, kOrangeRGBA, 0.0f, 1.0f)};
+        std::int32_t offset = 0;
+        const GLuint vbo = b.UploadDynamicVertexBuffer(verts, sizeof(verts), &offset);
+        StreamLayout layout = VertexLayout(0, vbo, offset);
+        for (std::uint32_t i = 0; i < layout.streams[0].attribCount; ++i) {
+            if (layout.streams[0].attribs[i].func ==
+                static_cast<std::uint8_t>(VertexAttribFunc::Diffuse)) {
+                layout.streams[0].attribs[i].type = static_cast<std::uint8_t>(colorType);
+            }
+        }
+        b.BindVertexStreams(layout);
+        b.DrawQuads(0, 1);
+        return Read(b);
+    };
+    EXPECT_PIXEL(drawColorFormat(VertexAttribType::ColorRGBA), 32, 32, 255, 64, 0, __LINE__);
+    EXPECT_PIXEL(drawColorFormat(VertexAttribType::Color), 32, 32, 0, 64, 255, __LINE__);
+
+    // DrawDynQuads rgbaColor=true (UT2004 GIsOpenGL=1 dynamic scratch) vs rgbaColor=false (BGRA).
+    struct DynColorVert {
+        float pos[3];
+        std::uint32_t color;
+    };
+    const DynColorVert dynOrange[4] = {{{-1.0f, 1.0f, 0.0f}, kOrangeRGBA},
+                                       {{1.0f, 1.0f, 0.0f}, kOrangeRGBA},
+                                       {{1.0f, -1.0f, 0.0f}, kOrangeRGBA},
+                                       {{-1.0f, -1.0f, 0.0f}, kOrangeRGBA}};
+    const auto drawDynColor = [&](bool rgba) {
+        Begin(b, 0, 0, 0);
+        b.SetMaterial(Flat());
+        std::uint8_t* scratch = nullptr;
+        const int granted = b.LockScratch(&scratch, 4, static_cast<int>(sizeof(DynColorVert)));
+        CHECK(granted == 4 && scratch != nullptr);
+        if (granted == 4 && scratch) std::memcpy(scratch, dynOrange, sizeof(dynOrange));
+        b.UnlockScratch();
+        b.DrawDynQuads(1, static_cast<std::int32_t>(sizeof(DynColorVert)), 0x01u | 0x04u, rgba);
+        return Read(b);
+    };
+    EXPECT_PIXEL(drawDynColor(true), 32, 32, 255, 64, 0, __LINE__);
+    EXPECT_PIXEL(drawDynColor(false), 32, 32, 0, 64, 255, __LINE__);
 }
 
 void TestAlphaTestAndCutout(UrGLBackend& b) {
@@ -428,6 +485,96 @@ void TestFog(UrGLBackend& b) {
     EXPECT_PIXEL(draw(BlendMode::Overwrite, kWhite, 1.0f), 32, 32, 255, 128, 128, __LINE__);
     // Additive fades to black, so full fog leaves the background untouched.
     EXPECT_PIXEL(draw(BlendMode::Translucent, kWhite, 0.5f), 32, 32, 128, 128, 128, __LINE__);
+    // AlphaModulate (GL_ONE, 1-SRC_ALPHA) is premultiplied: full red fog blends toward
+    // fog*alpha + dst*(1-alpha) instead of turning opaque smoke dark.
+    EXPECT_PIXEL(draw(BlendMode::AlphaModulate, 0x80000000u, 0.5f), 32, 32, 192, 64, 64, __LINE__,
+                 4);
+}
+
+void DrawLit(UrGLBackend& b, std::uint32_t color);
+
+void TestDynamicLightFalloff(UrGLBackend& b) {
+    const auto renderLit = [&b](const LightDesc& l0, const LightDesc* l1 = nullptr) {
+        Begin(b, 0, 0, 0);
+        b.SetLighting(true, false, false, 0, false);
+        b.SetLight(0, l0);
+        if (l1) b.SetLight(1, *l1);
+        b.SetMaterial(Flat());
+        DrawLit(b, kWhite);
+        return Read(b).At(32, 32).r;
+    };
+
+    // Hermite point light: 2*(1 - 3t^2 + 2t^3). At dist=0.5, radius=1.0 -> t=0.5 -> atten=1.0.
+    LightDesc hermite{};
+    hermite.enabled = true;
+    hermite.position = Vec3{0.0f, 0.0f, -0.5f};
+    hermite.radius = 1.0f;
+    hermite.color = Vec3{0.5f, 0.5f, 0.5f};
+    const int hermiteHalf = renderLit(hermite);
+    CHECK(Near(hermiteHalf, 128, 4));
+
+    // Outside Hermite radius (dist=1.5 > radius=1.0) -> 0.
+    LightDesc hermiteFar = hermite;
+    hermiteFar.position = Vec3{0.0f, 0.0f, -1.5f};
+    CHECK(renderLit(hermiteFar) == 0);
+
+    // QuadraticNonIncidence: 1/(1 + 8t^2). At t=0.5 -> 1/3 (~85 for color=1.0);
+    // beyond radius (t=1.0 -> 1/9 ~28) it still illuminates.
+    LightDesc quad{};
+    quad.enabled = true;
+    quad.quadratic = true;
+    quad.position = Vec3{0.0f, 0.0f, -0.5f};
+    quad.radius = 1.0f;
+    quad.color = Vec3{1.0f, 1.0f, 1.0f};
+    const int quadHalf = renderLit(quad);
+    CHECK(Near(quadHalf, 85, 4));
+    LightDesc quadBeyond = quad;
+    quadBeyond.position = Vec3{0.0f, 0.0f, -1.0f};
+    const int quadAtRadius = renderLit(quadBeyond);
+    CHECK(Near(quadAtRadius, 28, 4));
+
+    // Negative light subtracts from positive light and clamps cleanly at 0.
+    LightDesc posDir{};
+    posDir.enabled = true;
+    posDir.directional = true;
+    posDir.direction = Vec3{0.0f, 0.0f, 1.0f};
+    posDir.color = Vec3{0.8f, 0.8f, 0.8f};
+    LightDesc negDir = posDir;
+    negDir.color = Vec3{-0.5f, -0.5f, -0.5f};
+    CHECK(Near(renderLit(posDir, &negDir), 77, 4));
+    negDir.color = Vec3{-2.0f, -2.0f, -2.0f};
+    CHECK(renderLit(posDir, &negDir) == 0);
+
+    // Multi-stream binding: stream 0 holds positions, stream 1 holds UV0, stream 2 holds UV1.
+    const std::uint8_t leftRedRightBlue[8] = {0, 0, 255, 255, 255, 0, 0, 255};
+    CHECK(Upload(b, 260, 2, 1, TexFormat::RGBA8, leftRedRightBlue, sizeof(leftRedRightBlue)) != 0);
+    const float pos[12] = {-1.0f, 1.0f, 0.0f, 1.0f, 1.0f, 0.0f,
+                           1.0f, -1.0f, 0.0f, -1.0f, -1.0f, 0.0f};
+    const float uv0[8] = {0.1f, 0.5f, 0.1f, 0.5f, 0.1f, 0.5f, 0.1f, 0.5f}; // left (red)
+    const float uv1[8] = {0.9f, 0.5f, 0.9f, 0.5f, 0.9f, 0.5f, 0.9f, 0.5f}; // right (blue)
+    const std::uint16_t idx[6] = {0, 1, 2, 0, 2, 3};
+    const GLuint vPos = b.UploadVertexBuffer(261, 1, pos, sizeof(pos));
+    const GLuint vUv0 = b.UploadVertexBuffer(262, 1, uv0, sizeof(uv0));
+    const GLuint vUv1 = b.UploadVertexBuffer(263, 1, uv1, sizeof(uv1));
+    const GLuint ibo = b.UploadIndexBuffer(264, 1, idx, sizeof(idx), 2);
+    CHECK(vPos && vUv0 && vUv1 && ibo);
+    StreamLayout ms{};
+    ms.streamCount = 3;
+    ms.streams[0] = {261, vPos, 12, 0, 1, {{static_cast<std::uint8_t>(VertexAttribFunc::Position),
+                                            static_cast<std::uint8_t>(VertexAttribType::Float3), 0}}};
+    ms.streams[1] = {262, vUv0, 8, 0, 1, {{static_cast<std::uint8_t>(VertexAttribFunc::TexCoord0),
+                                           static_cast<std::uint8_t>(VertexAttribType::Float2), 0}}};
+    ms.streams[2] = {263, vUv1, 8, 0, 1, {{static_cast<std::uint8_t>(VertexAttribFunc::TexCoord1),
+                                           static_cast<std::uint8_t>(VertexAttribType::Float2), 0}}};
+    Begin(b, 0, 0, 0);
+    MaterialDesc m = Textured(260);
+    m.noSmooth = true;
+    m.stages[0].coordSource = 1;
+    b.SetMaterial(m);
+    b.BindVertexStreams(ms);
+    b.BindIndexBuffer(264, ibo, 2, 0);
+    b.DrawPrimitive(PrimitiveType::TriangleList, 0, 2, 0, 3);
+    EXPECT_PIXEL(Read(b), 32, 32, 0, 0, 255, __LINE__);
 }
 
 void TestClipPlane(UrGLBackend& b) {
@@ -799,6 +946,7 @@ int main() {
                           {"blend modes", TestBlendModes},
                           {"alpha test", TestAlphaTestAndCutout},
                           {"fog", TestFog},
+                          {"dynamic light falloff", TestDynamicLightFalloff},
                           {"clip plane", TestClipPlane},
                           {"textures", TestTextures},
                           {"dynamic PBR", TestDynamicPbr},

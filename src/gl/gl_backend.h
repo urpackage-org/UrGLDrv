@@ -151,7 +151,7 @@ public:
     void DrawPrimitive(PrimitiveType type, std::int32_t firstIndex, std::int32_t numPrimitives,
                        std::int32_t minIndex, std::int32_t maxIndex);
     void DrawDynQuads(std::int32_t numQuads, std::int32_t vertexStride,
-                      std::uint32_t componentFlags);
+                      std::uint32_t componentFlags, bool rgbaColor = false);
     void DrawQuads(std::int32_t firstVertex, std::int32_t numQuads);
 
     // Scratch memory for the engine's dynamic vertex writes; returns granted vertex count.

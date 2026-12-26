@@ -446,6 +446,80 @@ void TestSimpleOpacityExprOverride(UrGLBackend& backend, SidecarStore& sidecars)
     CHECK(!desc.zWrite);
 }
 
+void TestTextureFlagsAndBlendModes(UrGLBackend& backend, SidecarStore& sidecars) {
+    FakeTexture tex{};
+    tex.cacheId = 0x5001;
+
+    // UTexture bMasked | bAlphaTexture (0x3): bMasked wins and ZWrite stays true.
+    StubMat maskedAlpha = MakeTexture(tex);
+    WriteOffset<DWORD>(maskedAlpha.mem, kUTextureFlagsOffset, 0x03u);
+    MaterialDesc desc = TranslateMaterial(backend, sidecars, maskedAlpha.Ptr(), nullptr, 0.0f, false);
+    CHECK(desc.blendMode == BlendMode::Overwrite);
+    CHECK(desc.zWrite);
+    CHECK(desc.alphaTest && desc.alphaRef == 127);
+
+    // UTexture bAlphaTexture alone (0x2): AlphaBlend, AlphaTest=true, AlphaRef=0, ZWrite=true.
+    StubMat alphaTex = MakeTexture(tex);
+    WriteOffset<DWORD>(alphaTex.mem, kUTextureFlagsOffset, 0x02u);
+    desc = TranslateMaterial(backend, sidecars, alphaTex.Ptr(), nullptr, 0.0f, false);
+    CHECK(desc.blendMode == BlendMode::AlphaBlend);
+    CHECK(desc.zWrite);
+    CHECK(desc.alphaTest && desc.alphaRef == 0);
+
+    // UTexture bTwoSided (0x4): honored alone, suppressed when wrapped in UColorModifier.
+    StubMat twoSidedTex = MakeTexture(tex);
+    WriteOffset<DWORD>(twoSidedTex.mem, kUTextureFlagsOffset, 0x04u);
+    desc = TranslateMaterial(backend, sidecars, twoSidedTex.Ptr(), nullptr, 0.0f, false);
+    CHECK(desc.twoSided);
+
+    StubMat cmNoTwoSided = MakeColorMod(twoSidedTex.Ptr(), FColor{255, 255, 255, 255}, 0u);
+    desc = TranslateMaterial(backend, sidecars, cmNoTwoSided.Ptr(), nullptr, 0.0f, false);
+    CHECK(!desc.twoSided);
+
+    StubMat cmTwoSided = MakeColorMod(twoSidedTex.Ptr(), FColor{255, 255, 255, 255}, 0x01u);
+    desc = TranslateMaterial(backend, sidecars, cmTwoSided.Ptr(), nullptr, 0.0f, false);
+    CHECK(desc.twoSided);
+
+    // UTexture bMasked + UColorModifier(AlphaBlend) keeps ZWrite=true.
+    StubMat cmAlphaMasked = MakeColorMod(maskedAlpha.Ptr(), FColor{255, 255, 255, 128}, 0x02u);
+    desc = TranslateMaterial(backend, sidecars, cmAlphaMasked.Ptr(), nullptr, 0.0f, false);
+    CHECK(desc.blendMode == BlendMode::AlphaBlend);
+    CHECK(desc.zWrite);
+    CHECK(desc.alphaTest && desc.alphaRef == 127);
+
+    // UShader output blending parity against OpenGLDrv.so.
+    StubMat tBase = MakeTexture(tex);
+    StubMat shNormOpac = MakeShader(tBase.Ptr(), tBase.Ptr());
+    WriteOffset<BYTE>(shNormOpac.mem, kUShaderOutputBlendingOffset, 0); // OB_Normal
+    desc = TranslateMaterial(backend, sidecars, shNormOpac.Ptr(), nullptr, 0.0f, false);
+    CHECK(desc.blendMode == BlendMode::AlphaBlend);
+    CHECK(!desc.zWrite);
+    CHECK(desc.alphaTest && desc.alphaRef == 0);
+
+    StubMat shTranslucent = MakeShader(tBase.Ptr());
+    WriteOffset<BYTE>(shTranslucent.mem, kUShaderOutputBlendingOffset, 3); // OB_Translucent
+    desc = TranslateMaterial(backend, sidecars, shTranslucent.Ptr(), nullptr, 0.0f, false);
+    CHECK(desc.blendMode == BlendMode::Additive);
+
+    StubMat shBrighten = MakeShader(tBase.Ptr());
+    WriteOffset<BYTE>(shBrighten.mem, kUShaderOutputBlendingOffset, 5); // OB_Brighten
+    desc = TranslateMaterial(backend, sidecars, shBrighten.Ptr(), nullptr, 0.0f, false);
+    CHECK(desc.blendMode == BlendMode::Translucent);
+
+    // UParticleMaterial draw styles parity against OpenGLDrv.so.
+    const auto makeParticle = [&](INT blending) {
+        StubMat pm(gBaseVtbl, MT_ParticleMaterial, gStubUParticleMaterialClass);
+        WriteOffset<INT>(pm.mem, kUParticleMaterialBlendingOffset, blending);
+        WriteOffset<UMaterial*>(pm.mem, kUParticleMaterialBitmapMaterialOffset, tBase.Ptr());
+        WriteOffset<UBOOL>(pm.mem, kUParticleMaterialZTestOffset, 1);
+        WriteOffset<UBOOL>(pm.mem, kUParticleMaterialZWriteOffset, 0);
+        return TranslateMaterial(backend, sidecars, pm.Ptr(), nullptr, 0.0f, false);
+    };
+    CHECK(makeParticle(3).blendMode == BlendMode::Additive);      // PTDS_Translucent
+    CHECK(makeParticle(4).blendMode == BlendMode::AlphaModulate); // PTDS_AlphaModulate
+    CHECK(makeParticle(6).blendMode == BlendMode::Translucent);   // PTDS_Brighten
+}
+
 } // namespace
 
 int main() {
@@ -462,6 +536,7 @@ int main() {
     TestResolveStageAndOpacityStage(backend, sidecars);
     TestDetailOnTextureSubclass(backend, sidecars);
     TestSimpleOpacityExprOverride(backend, sidecars);
+    TestTextureFlagsAndBlendModes(backend, sidecars);
 
     backend.Shutdown();
     if (failures) return 1;

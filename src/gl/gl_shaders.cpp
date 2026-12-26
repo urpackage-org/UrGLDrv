@@ -441,7 +441,8 @@ vec3 computeLighting() {
             : vec3(0.0, 0.0, 1.0);
         for (int i = 0; i < 8; ++i) {
             if (getPackedInt(uLightEnabled[0], uLightEnabled[1], i) == 0) continue;
-            if (getPackedInt(uLightDirectional[0], uLightDirectional[1], i) != 0) {
+            int lightType = getPackedInt(uLightDirectional[0], uLightDirectional[1], i);
+            if (lightType == 1) {
                 vec3 d = uLightDir[i].xyz;
                 vec3 ldir = (dot(d, d) > 1e-8) ? normalize(-d) : vec3(0.0, 0.0, 1.0);
                 float ndl = max(dot(n, ldir), 0.0);
@@ -450,17 +451,20 @@ vec3 computeLighting() {
                 vec3 toLight = uLightPos[i].xyz - vWorldPos;
                 float dist = length(toLight);
                 float radius = uLightPos[i].w;
-                if (radius > 0.0 && dist < radius) {
+                if (radius > 0.0 && (lightType == 2 || dist < radius)) {
                     vec3 ldir = (dist > 1e-5) ? (toLight / dist) : vec3(0.0, 0.0, 1.0);
                     float ndl = max(dot(n, ldir), 0.0);
-                    float t = 1.0 - (dist / radius);
-                    lighting += uLightColor[i].rgb * (ndl * t * t);
+                    float t = dist / radius;
+                    float atten = (lightType == 2)
+                        ? (1.0 / (1.0 + 8.0 * t * t))
+                        : (2.0 * (1.0 - 3.0 * t * t + 2.0 * t * t * t));
+                    lighting += uLightColor[i].rgb * (ndl * atten);
                 }
             }
         }
     }
 
-    lighting = min(lighting, vec3(1.0));
+    lighting = clamp(lighting, vec3(0.0), vec3(1.0));
     if (modulateLighting2X != 0) {
         lighting *= 2.0;
     }
@@ -572,18 +576,21 @@ vec3 computePbrLighting(vec3 n, vec3 nGeo, vec3 albedo, float roughness, float m
         vec3 f0 = mix(vec3(0.04), albedo, metallic);
         for (int i = 0; i < 8; ++i) {
             if (getPackedInt(uLightEnabled[0], uLightEnabled[1], i) == 0) continue;
+            int lightType = getPackedInt(uLightDirectional[0], uLightDirectional[1], i);
             vec3 ldir;
             float atten = 1.0;
-            if (getPackedInt(uLightDirectional[0], uLightDirectional[1], i) != 0) {
+            if (lightType == 1) {
                 ldir = safeNormalize(-uLightDir[i].xyz, vec3(0.0, 0.0, 1.0));
             } else {
                 vec3 toLight = uLightPos[i].xyz - vWorldPos;
                 float dist = length(toLight);
                 float radius = uLightPos[i].w;
-                if (!(radius > 0.0 && dist < radius)) continue;
+                if (!(radius > 0.0 && (lightType == 2 || dist < radius))) continue;
                 ldir = (dist > 1e-5) ? (toLight / dist) : vec3(0.0, 0.0, 1.0);
-                float t = 1.0 - (dist / radius);
-                atten = t * t;
+                float t = dist / radius;
+                atten = (lightType == 2)
+                    ? (1.0 / (1.0 + 8.0 * t * t))
+                    : (2.0 * (1.0 - 3.0 * t * t + 2.0 * t * t * t));
             }
             float nl = max(dot(n, ldir), 0.0);
             if (nl <= 0.0) continue;
@@ -597,11 +604,11 @@ vec3 computePbrLighting(vec3 n, vec3 nGeo, vec3 albedo, float roughness, float m
                                   + nv * sqrt(nl * nl * (1.0 - a2) + a2), 1e-5);
             vec3 radiance = uLightColor[i].rgb * (nl * atten);
             lighting += radiance * (vec3(1.0) - f) * (1.0 - metallic);
-            specular += radiance * f * (dTimesPi * vis);
+            specular += max(radiance, vec3(0.0)) * f * (dTimesPi * vis);
         }
     }
 
-    lighting = min(lighting, vec3(1.0));
+    lighting = clamp(lighting, vec3(0.0), vec3(1.0));
     if (modulateLighting2X != 0) {
         lighting *= 2.0;
         specular *= 2.0;
@@ -612,16 +619,13 @@ vec3 computePbrLighting(vec3 n, vec3 nGeo, vec3 albedo, float roughness, float m
 // Applies UE1 FogMap or per-vertex fog using the same blend-mode rules as distance fog.
 vec3 applyLayeredFog(vec3 rgb, float alpha, int blendMode, vec4 fog) {
     float fogA = clamp(fog.a, 0.0, 1.0);
-    if (blendMode == 4 || blendMode == 5 || blendMode == 6) {
+    if (blendMode == 4 || blendMode == 5 || blendMode == 6 || blendMode == 9) {
         return rgb * (1.0 - fogA);
     }
     if (blendMode == 1) {
         return mix(rgb, vec3(0.5), fogA);
     }
-    if (blendMode == 3) {
-        return mix(rgb, vec3(alpha), fogA);
-    }
-    if (blendMode == 8) {
+    if (blendMode == 8 || blendMode == 3) {
         return clamp(rgb * (1.0 - fogA) + fog.rgb * alpha, 0.0, 1.0);
     }
     return clamp(rgb * (1.0 - fogA) + fog.rgb, 0.0, 1.0);
@@ -789,10 +793,13 @@ void main() {
         float denom = max(fogEnd - fogStart, 1e-4);
         float fogFactor = clamp((vFogDepth - fogStart) / denom, 0.0, 1.0);
         vec3 fogRgb = uFogColor.rgb;
-        if (blendMode == 4 || blendMode == 5 || blendMode == 6) fogRgb = vec3(0.0);
-        else if (blendMode == 1) fogRgb = vec3(0.5);
-        else if (blendMode == 3) fogRgb = vec3(outColor.a); // clear texels stay invisible
-        else if (blendMode == 8) fogRgb *= outColor.a; // keep transparent premultiplied texels clear
+        if (blendMode == 4 || blendMode == 5 || blendMode == 6 || blendMode == 9) {
+            fogRgb = vec3(0.0);
+        } else if (blendMode == 1) {
+            fogRgb = vec3(0.5);
+        } else if (blendMode == 8 || blendMode == 3) {
+            fogRgb *= outColor.a; // keep transparent premultiplied texels clear
+        }
         outColor.rgb = mix(outColor.rgb, fogRgb, fogFactor);
     }
 

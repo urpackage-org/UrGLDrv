@@ -86,7 +86,7 @@ enum EMaterialType : DWORD {
     MT_TexModifier = 0x1000,
     MT_Texture = 0x2000,
 };
-enum ELightEffect : BYTE { LE_Sunlight = 20, LE_QuadraticNonIncidence = 21 };
+enum ELightEffect : BYTE { LE_Negative = 19, LE_Sunlight = 20, LE_QuadraticNonIncidence = 21 };
 enum EPrecacheMode : INT {};
 enum EVertexShader : INT {};
 enum EHardwareEmulationMode : INT {};

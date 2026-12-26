@@ -1921,20 +1921,27 @@ void UrGLBackend::ApplyRenderState() {
                                   GL_ONE_MINUS_SRC_ALPHA);
             break;
         case BlendMode::AlphaModulate:
-            gl_.BlendFuncSeparate(GL_DST_COLOR, GL_ONE_MINUS_SRC_ALPHA, GL_DST_ALPHA,
+            // Verified against OpenGLDrv.so FB_AlphaModulate / PTDS_AlphaModulate (0x1ed10).
+            gl_.BlendFuncSeparate(GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ONE,
                                   GL_ONE_MINUS_SRC_ALPHA);
             break;
         case BlendMode::Translucent:
+            // Screen blend: UT99 PF_Translucent, UT2004 FB_Translucent / PTDS_Brighten / OB_Brighten.
             gl_.BlendFuncSeparate(GL_ONE, GL_ONE_MINUS_SRC_COLOR, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
             break;
         case BlendMode::Darken:
             gl_.BlendFuncSeparate(GL_ZERO, GL_ONE_MINUS_SRC_COLOR, GL_ZERO, GL_ONE);
             break;
         case BlendMode::Brighten:
+            // Verified against OpenGLDrv.so FB_Brighten (0x1eab0).
             gl_.BlendFuncSeparate(GL_SRC_ALPHA, GL_ONE, GL_ZERO, GL_ONE);
             break;
         case BlendMode::Premultiplied:
             gl_.BlendFuncSeparate(GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+            break;
+        case BlendMode::Additive:
+            // Verified against OpenGLDrv.so PTDS_Translucent / OB_Translucent (0x1ec90).
+            gl_.BlendFuncSeparate(GL_ONE, GL_ONE, GL_ZERO, GL_ONE);
             break;
         case BlendMode::Overwrite:
         case BlendMode::Invisible:
@@ -2039,6 +2046,9 @@ bool UrGLBackend::BindVertexLayout(const StreamLayout& layout, bool* outHasColor
             case VertexAttribType::Color:
                 gl_.VertexAttribPointer(loc, static_cast<GLint>(GL_BGRA), GL_UNSIGNED_BYTE,
                                         GL_TRUE, sb.stride, ptr);
+                break;
+            case VertexAttribType::ColorRGBA:
+                gl_.VertexAttribPointer(loc, 4, GL_UNSIGNED_BYTE, GL_TRUE, sb.stride, ptr);
                 break;
             default:
                 continue;
@@ -2250,7 +2260,7 @@ void UrGLBackend::BindTexturesAndUniforms(bool hasColor, bool hasUV1) {
             ubo.lightColor[i][2] = l.color.z;
             ubo.lightColor[i][3] = 1.0f;
             ubo.lightEnabled[i >> 2][i & 3] = l.enabled ? 1 : 0;
-            ubo.lightDirectional[i >> 2][i & 3] = l.directional ? 1 : 0;
+            ubo.lightDirectional[i >> 2][i & 3] = l.directional ? 1 : (l.quadratic ? 2 : 0);
         }
         if (!objectLightUploaded_ || std::memcmp(&ubo, &lastObjectLight_, sizeof(ubo)) != 0) {
             gl_.BindBuffer(GL_UNIFORM_BUFFER, uboObjectLight_);
@@ -2404,7 +2414,7 @@ void UrGLBackend::DrawPrimitive(PrimitiveType type, std::int32_t firstIndex,
 }
 
 void UrGLBackend::DrawDynQuads(std::int32_t numQuads, std::int32_t vertexStride,
-                               std::uint32_t componentFlags) {
+                               std::uint32_t componentFlags, bool rgbaColor) {
     if (!ready_ || !shader_.Handle() || !quadIbo_ || numQuads <= 0 || vertexStride <= 0 ||
         componentFlags == 0 || scratch_.empty()) {
         return;
@@ -2440,10 +2450,12 @@ void UrGLBackend::DrawDynQuads(std::int32_t numQuads, std::int32_t vertexStride,
             off = static_cast<std::uint16_t>(off + size);
         }
     };
+    const VertexAttribType colorType =
+        rgbaColor ? VertexAttribType::ColorRGBA : VertexAttribType::Color;
     addComp(0x01u, VertexAttribFunc::Position, VertexAttribType::Float3, 12);
     addComp(0x02u, VertexAttribFunc::Normal, VertexAttribType::Float3, 12);
-    addComp(0x04u, VertexAttribFunc::Diffuse, VertexAttribType::Color, 4);
-    addComp(0x08u, VertexAttribFunc::Specular, VertexAttribType::Color, 4);
+    addComp(0x04u, VertexAttribFunc::Diffuse, colorType, 4);
+    addComp(0x08u, VertexAttribFunc::Specular, colorType, 4);
     addComp(0x10u, VertexAttribFunc::TexCoord0, VertexAttribType::Float2, 8);
     addComp(0x20u, VertexAttribFunc::TexCoord1, VertexAttribType::Float2, 8);
     if (sb.attribCount == 0) return;

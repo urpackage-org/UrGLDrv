@@ -174,6 +174,7 @@ enum EDynBufferComponent : DWORD {
 };
 
 enum ELightEffect : BYTE {
+    LE_Negative = 19,              // 0x13
     LE_Sunlight = 20,              // 0x14
     LE_QuadraticNonIncidence = 21, // 0x15
 };

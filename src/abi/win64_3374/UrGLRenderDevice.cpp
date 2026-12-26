@@ -54,8 +54,20 @@ std::uint16_t ComponentByteSize(INT type) {
     }
 }
 
+void AdvanceStreamTexCoords(FVertexStream* stream, int& nextTexCoord) {
+    FVertexComponent comps[16]{};
+    const INT count = std::min<INT>(stream->GetComponents(comps), 16);
+    for (INT i = 0; i < count; ++i) {
+        if (ComponentByteSize(comps[i].Type) == 0) continue;
+        if (comps[i].Function >= FVF_TexCoord0 && comps[i].Function <= FVF_TexCoord7 &&
+            nextTexCoord < 8) {
+            ++nextTexCoord;
+        }
+    }
+}
+
 void FillStreamBinding(urgl::StreamBinding& sb, FVertexStream* stream, std::uint64_t cacheId,
-                       urgl::GLuint vbo) {
+                       urgl::GLuint vbo, bool rgbaColor, int& nextTexCoord) {
     sb = urgl::StreamBinding{};
     sb.cacheId = cacheId;
     sb.vbo = vbo;
@@ -68,12 +80,23 @@ void FillStreamBinding(urgl::StreamBinding& sb, FVertexStream* stream, std::uint
     for (INT i = 0; i < count; ++i) {
         const std::uint16_t sz = ComponentByteSize(comps[i].Type);
         if (sz == 0) continue;
-        if (comps[i].Function >= 0 &&
-            comps[i].Function < static_cast<INT>(urgl::kMaxVertexAttribs) &&
+        INT func = comps[i].Function;
+        if (func >= FVF_TexCoord0 && func <= FVF_TexCoord7) {
+            if (nextTexCoord >= 8) {
+                offset = static_cast<std::uint16_t>(offset + sz);
+                continue;
+            }
+            func = FVF_TexCoord0 + nextTexCoord++;
+        }
+        const std::uint8_t type =
+            (comps[i].Type == CT_Color && rgbaColor)
+                ? static_cast<std::uint8_t>(urgl::VertexAttribType::ColorRGBA)
+                : static_cast<std::uint8_t>(comps[i].Type);
+        if (func >= 0 && func < static_cast<INT>(urgl::kMaxVertexAttribs) &&
             sb.attribCount < urgl::kMaxVertexAttribs) {
             sb.attribs[sb.attribCount++] = {
-                static_cast<std::uint8_t>(comps[i].Function),
-                static_cast<std::uint8_t>(comps[i].Type),
+                static_cast<std::uint8_t>(func),
+                type,
                 offset,
             };
         }
@@ -123,18 +146,27 @@ public:
     void SetLight(INT LightIndex, FDynamicLight* Light, FLOAT Scale) override {
         urgl::LightDesc desc{};
         if (Light && Scale != 0.0f) {
-            const float k = Light->Alpha * Scale;
+            const BYTE effect = LightEffectOf(Light);
+            float k = Light->Alpha * Scale;
             desc.enabled = true;
-            desc.color = {Light->ColorR * k, Light->ColorG * k, Light->ColorB * k};
-            if (LightEffectOf(Light) == LE_Sunlight) {
+            if (effect == LE_Sunlight) {
+                k *= 2.25f;
                 desc.directional = true;
                 // gl_shaders.cpp negates uLightDir[i] to form the surface-to-light vector.
                 desc.direction = {Light->Direction.X, Light->Direction.Y, Light->Direction.Z};
+            } else if (effect == LE_QuadraticNonIncidence) {
+                desc.directional = false;
+                desc.quadratic = true;
+                desc.position = {Light->Position.X, Light->Position.Y, Light->Position.Z};
+                desc.radius = Light->Radius;
             } else {
+                k *= 1.25f;
                 desc.directional = false;
                 desc.position = {Light->Position.X, Light->Position.Y, Light->Position.Z};
                 desc.radius = Light->Radius;
             }
+            if (effect == LE_Negative) k = -k;
+            desc.color = {Light->ColorR * k, Light->ColorG * k, Light->ColorB * k};
         }
         B.SetLight(LightIndex, desc);
     }
@@ -168,13 +200,17 @@ public:
         urgl::StreamLayout layout{};
         if (Streams && NumStreams > 0) {
             const INT count = std::min<INT>(NumStreams, static_cast<INT>(urgl::kMaxVertexStreams));
+            int nextTexCoord = 0;
             for (INT i = 0; i < count; ++i) {
                 FVertexStream* stream = Streams[i];
                 if (!stream) continue;
                 const std::uint64_t cacheId = static_cast<std::uint64_t>(stream->GetCacheId());
                 const std::int32_t revision = stream->GetRevision();
                 const INT sizeBytes = stream->GetSize();
-                if (!cacheId || sizeBytes <= 0) continue;
+                if (!cacheId || sizeBytes <= 0) {
+                    AdvanceStreamTexCoords(stream, nextTexCoord);
+                    continue;
+                }
 
                 urgl::GLuint vbo = 0;
                 if (B.IsBufferCached(cacheId, revision, false,
@@ -192,7 +228,10 @@ public:
                                                static_cast<std::size_t>(sizeBytes));
                 }
                 if (vbo) {
-                    FillStreamBinding(layout.streams[layout.streamCount++], stream, cacheId, vbo);
+                    FillStreamBinding(layout.streams[layout.streamCount++], stream, cacheId, vbo,
+                                      stream->HintDynamic() != 0, nextTexCoord);
+                } else {
+                    AdvanceStreamTexCoords(stream, nextTexCoord);
                 }
             }
         }
@@ -215,7 +254,8 @@ public:
                 const urgl::GLuint vbo = B.UploadDynamicVertexBuffer(
                     raw, static_cast<std::size_t>(sizeBytes), &byteOffset);
                 if (vbo) {
-                    FillStreamBinding(layout.streams[0], Stream, 0, vbo);
+                    int nextTexCoord = 0;
+                    FillStreamBinding(layout.streams[0], Stream, 0, vbo, true, nextTexCoord);
                     layout.streams[0].baseOffset = byteOffset;
                     layout.streamCount = 1;
                 }
@@ -293,7 +333,7 @@ public:
         return 1;
     }
     void DrawDynQuads(INT NumPrimitives) override {
-        B.DrawDynQuads(NumPrimitives, dynStride, dynFlags);
+        B.DrawDynQuads(NumPrimitives, dynStride, dynFlags, true);
     }
     void DrawQuads(INT FirstVertex, INT NumPrimitives) override {
         B.DrawQuads(FirstVertex, NumPrimitives);
