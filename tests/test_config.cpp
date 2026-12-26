@@ -6,6 +6,7 @@
 #include <map>
 #include <string>
 
+#include "test_temp_dir.h"
 #include "../src/gl/urgl_config.h"
 
 static int failures = 0;
@@ -54,6 +55,14 @@ void TestParse() {
     CHECK(c.msaa == 8);
 }
 
+int SetEnv(const char* name, const char* value) {
+#if defined(_WIN32)
+    return _putenv_s(name, value ? value : "");
+#else
+    return value ? setenv(name, value, 1) : unsetenv(name);
+#endif
+}
+
 void TestEnv() {
     Config c{4, true, true, 16, false};
     gEnv.clear();
@@ -71,11 +80,11 @@ void TestEnv() {
     ApplyConfigEnv(c, &FakeEnv);
     CHECK(c.msaa == 4 && !c.bloom && !c.vsync);
     for (const char* value : {"false", "off", "no", "  ", " 0 ", "", " OFF "}) {
-        CHECK(setenv("URGL_TEST_FLAG", value, 1) == 0);
+        CHECK(SetEnv("URGL_TEST_FLAG", value) == 0);
         CHECK(!EnvFlagSet("URGL_TEST_FLAG"));
     }
-    CHECK(setenv("URGL_TEST_FLAG", " yes ", 1) == 0 && EnvFlagSet("URGL_TEST_FLAG"));
-    unsetenv("URGL_TEST_FLAG");
+    CHECK(SetEnv("URGL_TEST_FLAG", " yes ") == 0 && EnvFlagSet("URGL_TEST_FLAG"));
+    CHECK(SetEnv("URGL_TEST_FLAG", nullptr) == 0);
 
     // Empty counts as unset.
     gEnv = {{"URGL_BLOOM", ""}, {"URGL_ANISOTROPY", "junk"}};
@@ -103,13 +112,24 @@ void TestLoad(const fs::path& dir) {
 void TestHomeFallback(const fs::path& dir) {
     const auto original = fs::current_path();
     const auto home = fs::absolute(dir);
-    const auto system = home / ".ut2004" / "System";
-    fs::create_directories(system);
     fs::create_directories(home / "game" / "System");
     fs::current_path(home / "game");
-    CHECK(setenv("HOME", home.c_str(), 1) == 0);
-    unsetenv("URGL_MSAA");
-    unsetenv("URGL_BLOOM");
+    CHECK(SetEnv("URGL_MSAA", nullptr) == 0);
+    CHECK(SetEnv("URGL_BLOOM", nullptr) == 0);
+    CHECK(SetEnv("URGL_ANISOTROPY", nullptr) == 0);
+#if !defined(_WIN32)
+    CHECK(SetEnv("HOME", home.c_str()) == 0);
+#endif
+    std::ofstream("UT2004.ini") << "[UrGLDrv.UrGLRenderDevice]\nBloom=True\n";
+    std::ofstream("System/UrGLDrv.ini") << "[UrGLDrv.UrGLRenderDevice]\nMSAA=2\nAnisotropy=4\n";
+    const auto local = LoadConfig();
+    CHECK(local.bloom && local.msaa == 2 && local.anisotropy == 4);
+    fs::remove("UT2004.ini");
+    fs::remove("System/UrGLDrv.ini");
+
+#if !defined(_WIN32)
+    const auto system = home / ".ut2004" / "System";
+    fs::create_directories(system);
     std::ofstream(system / "UT2004.ini") << "[UrGLDrv.UrGLRenderDevice]\nBloom=True\n";
     std::ofstream(system / "UrGLDrv.ini") << "[UrGLDrv.UrGLRenderDevice]\nMSAA=8\n";
     const auto config = LoadConfig();
@@ -118,6 +138,7 @@ void TestHomeFallback(const fs::path& dir) {
     std::ofstream("System/UrGLDrv.ini") << "[UrGLDrv.UrGLRenderDevice]\nMSAA=2\nAnisotropy=4\n";
     const auto overlaid = LoadConfig();
     CHECK(overlaid.msaa == 8 && overlaid.anisotropy == 4);
+#endif
     fs::current_path(original);
 }
 
@@ -127,15 +148,15 @@ int main() {
     TestParse();
     TestEnv();
 
-    std::string pattern = (fs::temp_directory_path() / "urgl-config-XXXXXX").string();
-    if (!mkdtemp(pattern.data())) {
+    const auto dir = MakeTestDir("urgl-config-");
+    if (dir.empty()) {
         std::printf("FAIL: cannot create temp dir\n");
         return 1;
     }
-    TestLoad(pattern);
-    TestHomeFallback(pattern);
+    TestLoad(dir);
+    TestHomeFallback(dir);
     std::error_code ec;
-    fs::remove_all(pattern, ec);
+    fs::remove_all(dir, ec);
 
     if (failures) return 1;
     std::printf("all checks passed\n");

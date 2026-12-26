@@ -1,0 +1,803 @@
+// Parser robustness: hand-written malformed inputs plus a seeded mutation loop over the image
+// and INI parsers. Portable (no POSIX calls). Files are only written inside a fresh temp
+// directory. Best run under ASan/UBSan: inputs are copied into exact-size buffers.
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <exception>
+#include <filesystem>
+#include <fstream>
+#include <initializer_list>
+#include <optional>
+#include <random>
+#include <string>
+#include <string_view>
+#include <system_error>
+#include <vector>
+
+#include "../src/gl/sidecar_pbr.h"
+#include "../src/gl/urgl_config.h"
+
+static int failures = 0;
+#define CHECK(x)                                                          \
+    do {                                                                  \
+        if (!(x)) {                                                       \
+            std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #x);      \
+            ++failures;                                                   \
+        }                                                                 \
+    } while (0)
+
+namespace {
+
+using namespace urgl;
+namespace fs = std::filesystem;
+using Bytes = std::vector<std::uint8_t>;
+
+constexpr int kMax = kMaxSidecarDimension;
+
+// --- builders ----------------------------------------------------------------
+
+void Put16(Bytes& b, std::size_t at, std::uint32_t v) {
+    for (int i = 0; i < 2; ++i) b[at + i] = static_cast<std::uint8_t>(v >> (8 * i));
+}
+
+void Put32(Bytes& b, std::size_t at, std::uint32_t v) {
+    for (int i = 0; i < 4; ++i) b[at + i] = static_cast<std::uint8_t>(v >> (8 * i));
+}
+
+void Append(Bytes& b, std::size_t count, int value) {
+    b.insert(b.end(), count, static_cast<std::uint8_t>(value));
+}
+
+void Append(Bytes& b, std::initializer_list<int> values) {
+    for (int v : values) b.push_back(static_cast<std::uint8_t>(v));
+}
+
+Bytes Tga(int type, int w, int h, int bpp, int descriptor = 0x20) {
+    Bytes out(18, 0);
+    out[2] = static_cast<std::uint8_t>(type);
+    Put16(out, 12, static_cast<std::uint32_t>(w));
+    Put16(out, 14, static_cast<std::uint32_t>(h));
+    out[16] = static_cast<std::uint8_t>(bpp);
+    out[17] = static_cast<std::uint8_t>(descriptor);
+    return out;
+}
+
+Bytes DdsHeader(std::uint32_t w, std::uint32_t h) {
+    Bytes out(128, 0);
+    std::memcpy(out.data(), "DDS ", 4);
+    Put32(out, 4, 124);
+    Put32(out, 12, h);
+    Put32(out, 16, w);
+    Put32(out, 76, 32);
+    return out;
+}
+
+Bytes DdsFourCC(std::uint32_t w, std::uint32_t h, const char* cc, std::size_t payload) {
+    Bytes out = DdsHeader(w, h);
+    Put32(out, 80, 0x4);
+    std::memcpy(out.data() + 84, cc, 4);
+    Append(out, payload, 0x5a);
+    return out;
+}
+
+Bytes DdsRaw(std::uint32_t w, std::uint32_t h, std::uint32_t bits, std::size_t payload) {
+    Bytes out = DdsHeader(w, h);
+    Put32(out, 80, 0x41); // RGB | ALPHAPIXELS
+    Put32(out, 88, bits);
+    Put32(out, 92, bits == 8 ? 0xffu : 0x00ff0000u);
+    Put32(out, 96, bits == 8 ? 0u : 0x0000ff00u);
+    Put32(out, 100, bits == 8 ? 0u : 0x000000ffu);
+    Put32(out, 104, bits == 32 ? 0xff000000u : 0u);
+    Append(out, payload, 0x7f);
+    return out;
+}
+
+Bytes ToBytes(std::string_view s) { return Bytes(s.begin(), s.end()); }
+
+std::string_view View(const Bytes& b) {
+    return {reinterpret_cast<const char*>(b.data()), b.size()};
+}
+
+std::string Utf16Le(std::string_view ascii) {
+    std::string out = "\xFF\xFE";
+    for (char c : ascii) {
+        out.push_back(c);
+        out.push_back('\0');
+    }
+    return out;
+}
+
+// --- invariants --------------------------------------------------------------
+
+bool ImageEmpty(const Image& img) {
+    return img.width == 0 && img.height == 0 && img.bgra.empty();
+}
+
+bool ImageSound(const Image& img) {
+    return img.width > 0 && img.height > 0 && img.width <= kMax && img.height <= kMax &&
+           img.bgra.size() ==
+               static_cast<std::size_t>(img.width) * static_cast<std::size_t>(img.height) * 4u;
+}
+
+using DecodeFn = bool (*)(const std::uint8_t*, std::size_t, Image&);
+
+// Always decodes into a fresh Image from an exact-size copy, and checks the result.
+bool Decode(DecodeFn decode, const Bytes& input, Image& img) {
+    const Bytes exact(input.begin(), input.end());
+    img = Image{};
+    const bool ok = decode(exact.data(), exact.size(), img);
+    if (ok) {
+        const bool sound = ImageSound(img);
+        CHECK(sound);
+        return sound;
+    }
+    CHECK(ImageEmpty(img));
+    return false;
+}
+
+bool Rejects(DecodeFn decode, const Bytes& input) {
+    Image img;
+    return !Decode(decode, input, img) && ImageEmpty(img);
+}
+
+bool Accepts(DecodeFn decode, const Bytes& input) {
+    Image img;
+    return Decode(decode, input, img);
+}
+
+bool ConfigSound(const Config& c) {
+    return (c.msaa == 0 || c.msaa == 2 || c.msaa == 4 || c.msaa == 8) && c.anisotropy >= 1 &&
+           c.anisotropy <= 16;
+}
+
+bool IsDefault(const Config& c) {
+    const Config d;
+    return c.msaa == d.msaa && c.bloom == d.bloom && c.vsync == d.vsync &&
+           c.anisotropy == d.anisotropy && c.sidecarPbr == d.sidecarPbr;
+}
+
+bool InRange(const std::optional<float>& v, float hi) {
+    return !v || (std::isfinite(*v) && *v >= 0.0f && *v <= hi);
+}
+
+bool OverridesSound(const MaterialOverrides& m) {
+    return InRange(m.roughness, 1.0f) && InRange(m.metallic, 1.0f) &&
+           InRange(m.normalStrength, 8.0f) && InRange(m.specularScale, 16.0f) &&
+           InRange(m.alphaCutout, 1.0f);
+}
+
+// --- TGA ---------------------------------------------------------------------
+
+void TestTgaMalformed() {
+    Image none;
+    CHECK(!DecodeTGA(nullptr, 0, none) && ImageEmpty(none));
+
+    Bytes valid = Tga(2, 1, 1, 24);
+    Append(valid, {1, 2, 3});
+    CHECK(Accepts(DecodeTGA, valid));
+    for (std::size_t n = 0; n < valid.size(); ++n) {
+        CHECK(Rejects(DecodeTGA, Bytes(valid.begin(), valid.begin() + static_cast<long>(n))));
+    }
+
+    // Dimensions. The payload is large enough that only the size limit can reject it.
+    CHECK(Rejects(DecodeTGA, Tga(2, 0, 0, 24)));
+    CHECK(Rejects(DecodeTGA, Tga(2, 0, 1, 24)));
+    CHECK(Rejects(DecodeTGA, Tga(2, 1, 0, 24)));
+    for (const bool wide : {true, false}) {
+        Bytes t = Tga(3, wide ? kMax + 1 : 1, wide ? 1 : kMax + 1, 8);
+        Append(t, static_cast<std::size_t>(kMax) + 1, 9);
+        CHECK(Rejects(DecodeTGA, t));
+        Put16(t, wide ? 12 : 14, static_cast<std::uint32_t>(kMax));
+        CHECK(Accepts(DecodeTGA, t));
+    }
+
+    // Unsupported depths and image types.
+    for (const int bpp : {0, 1, 15, 16, 48, 255}) {
+        Bytes t = Tga(2, 1, 1, bpp);
+        Append(t, 64, 1);
+        CHECK(Rejects(DecodeTGA, t));
+    }
+    for (const int type : {0, 1, 9, 32, 33, 255}) { // 1 and 9 are color-mapped
+        Bytes t = Tga(type, 1, 1, 24);
+        Append(t, 8, 1);
+        CHECK(Rejects(DecodeTGA, t));
+    }
+
+    // A true-color image may carry a color map, which is skipped.
+    Bytes mapped = Tga(2, 1, 1, 24);
+    mapped[1] = 1;
+    Put16(mapped, 5, 2);
+    mapped[7] = 24;
+    Append(mapped, 6, 0xee);
+    Append(mapped, {1, 2, 3});
+    Image img;
+    CHECK(Decode(DecodeTGA, mapped, img) && img.bgra[0] == 1 && img.bgra[2] == 3);
+    Put16(mapped, 5, 0xffff);
+    mapped[7] = 255;
+    CHECK(Rejects(DecodeTGA, mapped));
+    mapped[1] = 2;
+    CHECK(Rejects(DecodeTGA, mapped));
+
+    // RLE packets that overrun the image or stop inside a pixel.
+    Bytes over = Tga(10, 2, 1, 24);
+    Append(over, {0x82, 1, 2, 3});
+    CHECK(Rejects(DecodeTGA, over));
+    Bytes overLiteral = Tga(10, 1, 1, 24);
+    Append(overLiteral, {0x01, 1, 2, 3, 4, 5, 6});
+    CHECK(Rejects(DecodeTGA, overLiteral));
+    Bytes cut = Tga(10, 2, 1, 32);
+    Append(cut, {0x01, 1, 2, 3, 4, 5, 6});
+    CHECK(Rejects(DecodeTGA, cut));
+    Bytes cutRun = Tga(10, 2, 1, 32);
+    Append(cutRun, {0x00, 1, 2, 3, 4, 0x80, 5, 6});
+    CHECK(Rejects(DecodeTGA, cutRun));
+    Bytes noHeader = Tga(10, 2, 1, 24);
+    Append(noHeader, {0x00, 1, 2, 3});
+    CHECK(Rejects(DecodeTGA, noHeader));
+
+    // ID field longer than the buffer.
+    Bytes id = valid;
+    id[0] = 255;
+    CHECK(Rejects(DecodeTGA, id));
+
+    // All four origins: the first stored pixel lands in the matching corner.
+    for (const int descriptor : {0x00, 0x10, 0x20, 0x30}) {
+        Bytes t = Tga(2, 2, 2, 24, descriptor);
+        Append(t, {1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4, 4});
+        const int x = (descriptor & 0x10) ? 1 : 0;
+        const int y = (descriptor & 0x20) ? 0 : 1;
+        CHECK(Decode(DecodeTGA, t, img) && img.bgra[static_cast<std::size_t>(y * 2 + x) * 4] == 1);
+    }
+}
+
+// --- DDS ---------------------------------------------------------------------
+
+void TestDdsMalformed() {
+    Image none;
+    CHECK(!DecodeDDS(nullptr, 0, none) && ImageEmpty(none));
+
+    const Bytes valid = DdsRaw(1, 1, 32, 4);
+    CHECK(Accepts(DecodeDDS, valid));
+    for (const std::size_t n : {0u, 3u, 4u, 18u, 127u, 128u, 131u}) {
+        CHECK(Rejects(DecodeDDS, Bytes(valid.begin(), valid.begin() + static_cast<long>(n))));
+    }
+
+    Bytes bad = valid;
+    bad[3] = 'X';
+    CHECK(Rejects(DecodeDDS, bad));
+    for (const std::uint32_t v : {0u, 123u, 125u, 0xffffffffu}) {
+        bad = valid;
+        Put32(bad, 4, v); // dwSize
+        CHECK(Rejects(DecodeDDS, bad));
+    }
+    for (const std::uint32_t v : {0u, 31u, 33u, 0xffffffffu}) {
+        bad = valid;
+        Put32(bad, 76, v); // ddpfSize
+        CHECK(Rejects(DecodeDDS, bad));
+    }
+    for (const std::uint32_t caps : {0x200u, 0xfe00u, 0x200000u}) {
+        bad = valid;
+        Put32(bad, 112, caps); // cubemap / volume
+        CHECK(Rejects(DecodeDDS, bad));
+    }
+
+    // Overflowing and oversized dimensions, compressed and uncompressed.
+    const std::uint32_t over = static_cast<std::uint32_t>(kMax) + 1;
+    CHECK(Rejects(DecodeDDS, DdsRaw(0, 0, 32, 4)));
+    CHECK(Rejects(DecodeDDS, DdsRaw(0xffffffffu, 0xffffffffu, 32, 64)));
+    CHECK(Rejects(DecodeDDS, DdsRaw(over, 1, 8, over)));
+    CHECK(Rejects(DecodeDDS, DdsRaw(1, over, 8, over)));
+    CHECK(Accepts(DecodeDDS, DdsRaw(static_cast<std::uint32_t>(kMax), 1, 8, over)));
+    for (const char* cc : {"DXT1", "DXT3", "DXT5"}) {
+        CHECK(Rejects(DecodeDDS, DdsFourCC(0, 0, cc, 64)));
+        CHECK(Rejects(DecodeDDS, DdsFourCC(0xffffffffu, 0xffffffffu, cc, 64)));
+        CHECK(Rejects(DecodeDDS, DdsFourCC(over, 4, cc, (over + 3u) / 4u * 16u)));
+    }
+
+    for (const char* cc : {"DX10", "DXT2", "DXT4", "ATI2", "dxt1", "\0\0\0\0"}) {
+        CHECK(Rejects(DecodeDDS, DdsFourCC(4, 4, cc, 64)));
+    }
+
+    // 5x5 is 2x2 blocks: one byte short must fail.
+    for (const char* cc : {"DXT1", "DXT3", "DXT5"}) {
+        const std::size_t payload = std::strcmp(cc, "DXT1") == 0 ? 32 : 64;
+        CHECK(Accepts(DecodeDDS, DdsFourCC(5, 5, cc, payload)));
+        CHECK(Rejects(DecodeDDS, DdsFourCC(5, 5, cc, payload - 1)));
+    }
+
+    for (const std::uint32_t bits : {8u, 24u, 32u}) {
+        const std::size_t payload = 3u * 3u * (bits / 8u);
+        const Bytes good = DdsRaw(3, 3, bits, payload);
+        CHECK(Accepts(DecodeDDS, good));
+        CHECK(Rejects(DecodeDDS, DdsRaw(3, 3, bits, payload - 1)));
+
+        Bytes m = good;
+        for (std::size_t at = 92; at <= 104; at += 4) Put32(m, at, 0);
+        CHECK(Rejects(DecodeDDS, m)); // no red mask
+        Put32(m, 92, 0xffu);
+        CHECK(Accepts(DecodeDDS, m)); // other masks may be empty
+
+        // Shifted, single-bit, full-width, gapped and out-of-range masks.
+        for (const std::uint32_t mask :
+             {0x1u, 0x80000000u, 0xffffffffu, 0x80000001u, 0x0000ff00u, 0xff000000u}) {
+            m = good;
+            for (std::size_t at = 92; at <= 104; at += 4) Put32(m, at, mask);
+            CHECK(Accepts(DecodeDDS, m));
+        }
+    }
+    for (const std::uint32_t bits : {0u, 1u, 16u, 64u, 0xffffffffu}) {
+        CHECK(Rejects(DecodeDDS, DdsRaw(1, 1, bits, 16)));
+    }
+}
+
+// --- PackORM / BuildMipChain --------------------------------------------------
+// Both trust bgra to match width x height, so only consistent (or never-read) images go in.
+
+void TestPackAndMips() {
+    Image out;
+    CHECK(PackORM(nullptr, nullptr, nullptr, out) == 0 && ImageEmpty(out));
+
+    const Image none;
+    CHECK(PackORM(&none, &none, &none, out) == 0 && ImageEmpty(out));
+    const Image negative{-1, -1, {}};
+    CHECK(PackORM(&negative, nullptr, nullptr, out) == 0 && ImageEmpty(out));
+    const Image huge{kMax + 1, 1, {}};
+    CHECK(PackORM(&huge, nullptr, nullptr, out) == 0 && ImageEmpty(out));
+
+    const Image tall{1, 7, Bytes(28, 11)};
+    const Image wide{5, 1, Bytes(20, 22)};
+    CHECK(PackORM(&tall, &wide, nullptr, out) == (kOrmHasAo | kOrmHasRoughness));
+    CHECK(out.width == 5 && out.height == 7 && ImageSound(out));
+
+    const std::vector<Image> empty = BuildMipChain(Image{});
+    CHECK(empty.size() == 1 && ImageEmpty(empty[0]));
+
+    for (const auto& size : {Image{1, 1, {}}, Image{7, 1, {}}, Image{1, 7, {}}, Image{5, 3, {}},
+                             Image{kMax, 1, {}}}) {
+        Image base = size;
+        base.bgra.assign(static_cast<std::size_t>(base.width) * base.height * 4u, 255);
+        const std::vector<Image> mips = BuildMipChain(std::move(base));
+        CHECK(!mips.empty() && mips.back().width == 1 && mips.back().height == 1);
+        for (const Image& mip : mips) {
+            CHECK(ImageSound(mip));
+            CHECK(!mip.bgra.empty() && mip.bgra.back() == 255);
+        }
+    }
+}
+
+// --- texture names -------------------------------------------------------------
+
+// Checks the output contract and returns the parser's result.
+bool Name(const char* full) {
+    std::string pkg = "stale";
+    std::string tex = "stale";
+    const bool ok = ParseUTextureFullName(full, pkg, tex);
+    if (ok) {
+        CHECK(!pkg.empty() && !tex.empty());
+        CHECK(pkg.find_first_of(" /\\.") == std::string::npos);
+        CHECK(tex.find_first_of(" /\\.") == std::string::npos);
+    } else {
+        CHECK(pkg.empty() && tex.empty());
+    }
+    return ok;
+}
+
+void TestNamesMalformed() {
+    CHECK(!Name(nullptr));
+    for (const char* bad :
+         {"", " ", "..", "/", "\\", ".", "Texture", "Texture ", "Texture .", "Texture ..",
+          "Texture /", "Texture \\", "Texture ...", " Pkg.Tex", "Texture  Pkg.Tex",
+          "Texture Pkg.Tex ", "Texture Pkg.T ex", "Texture .Tex", "Texture Pkg.",
+          "Texture Pkg..", "Texture ../Pkg.Tex", "Texture Pkg./Tex", "Texture Pkg.\\Tex",
+          "Texture Pkg.Grp/../Tex"}) {
+        CHECK(!Name(bad));
+    }
+    CHECK(Name("Texture a..b"));
+    CHECK(Name("Texture a.b.c.d.e.f"));
+
+    const std::string part(100 * 1024, 'x');
+    CHECK(Name(("Texture " + part + "." + part).c_str()));
+    CHECK(!Name(part.c_str()));
+    CHECK(!Name(("Texture " + part).c_str()));
+    CHECK(Name(("Texture P" + std::string(100 * 1024, '.') + "T").c_str()));
+}
+
+// --- INI -----------------------------------------------------------------------
+
+constexpr std::string_view kSection = "[UrGLDrv.UrGLRenderDevice]";
+
+Config ParseConfig(std::string_view text) {
+    const Bytes exact = ToBytes(text); // no terminator for an over-read to lean on
+    Config config;
+    ParseConfigIni(View(exact), config);
+    CHECK(ConfigSound(config));
+    return config;
+}
+
+MaterialOverrides ParseMaterial(std::string_view text) {
+    const Bytes exact = ToBytes(text);
+    MaterialsIni ini;
+    ini.Parse(View(exact));
+    const MaterialOverrides found = ini.Find("Pkg", "Skin");
+    CHECK(OverridesSound(found));
+    return found;
+}
+
+void TestConfigIniMalformed() {
+    const std::string section(kSection);
+    CHECK(IsDefault(ParseConfig("")));
+    CHECK(ParseConfig("\xEF\xBB\xBF" + section + "\nmsaa=4\n").msaa == 4);
+    CHECK(IsDefault(ParseConfig("\xEF\xBB\xBF")));
+    CHECK(IsDefault(ParseConfig("\xEF\xBB")));
+    CHECK(IsDefault(ParseConfig("\xFF\xFE")));
+    CHECK(IsDefault(ParseConfig("\xFF")));
+
+    std::string wide = Utf16Le(section + "\r\nmsaa=4");
+    CHECK(ParseConfig(wide).msaa == 4);
+    wide.push_back('x'); // odd byte count: the stray byte is dropped
+    CHECK(ParseConfig(wide).msaa == 4);
+    wide.resize(wide.size() - 2); // cuts the last character in half
+    CHECK(IsDefault(ParseConfig(wide)));
+
+    std::string nul = section + "\nmsaa=4";
+    nul.push_back('\0');
+    nul += "\nanisotropy=2\n";
+    nul.push_back('\0');
+    nul += "bloom=1\n";
+    const Config afterNul = ParseConfig(nul);
+    CHECK(afterNul.msaa == 0 && afterNul.anisotropy == 2 && !afterNul.bloom);
+
+    const Config longLine = ParseConfig(section + "\nmsaa=" + std::string(100 * 1024, '9') +
+                                        "\nanisotropy=4\n");
+    CHECK(longLine.msaa == 0 && longLine.anisotropy == 4);
+    CHECK(IsDefault(ParseConfig(std::string(100 * 1024, '['))));
+
+    CHECK(IsDefault(ParseConfig("[UrGLDrv.UrGLRenderDevice\nmsaa=4\n")));
+    CHECK(IsDefault(ParseConfig("[\nmsaa=4\n")));
+    CHECK(IsDefault(ParseConfig(section + "\n[Other\nmsaa=4\n")));
+    CHECK(IsDefault(ParseConfig(section + "\n=\n=5\nmsaa=\nbloom=\n===\nmsaa\n")));
+
+    for (const char* value : {"NaN", "nan", "Inf", "-Inf", "1e309", "-2147483649", "2147483648",
+                              "4x", "0x4", "-4"}) {
+        const std::string v = value;
+        CHECK(IsDefault(ParseConfig(section + "\nmsaa=" + v + "\nanisotropy=" + v +
+                                    "\nbloom=" + v + "\n")));
+    }
+
+    CHECK(ParseConfig(section + "\r\nmsaa=2\nanisotropy=3\r\n\r\n\rbloom=1\r\n").msaa == 2);
+    CHECK(ParseConfig(section + "\r\nmsaa=2\nanisotropy=3\r\n").anisotropy == 3);
+    ParseConfig(section + "\rmsaa=4\r"); // CR only: must simply not crash
+}
+
+// Fake environment: every URGL_* variable reads as this value.
+const char* g_envValue = nullptr;
+const char* FakeEnv(const char*) { return g_envValue; }
+
+void TestConfigEnvMalformed() {
+    for (const char* value : {"", "   ", "\t\r\n", "NaN", "Inf", "-Inf", "1e309", "-2147483649",
+                              "99999999999999999999", "=", "4x", "-1", "3", "17", "0"}) {
+        g_envValue = value;
+        Config config;
+        ApplyConfigEnv(config, FakeEnv);
+        CHECK(ConfigSound(config));
+    }
+    const std::string longValue(100 * 1024, '9');
+    g_envValue = longValue.c_str();
+    Config config;
+    ApplyConfigEnv(config, FakeEnv);
+    CHECK(config.msaa == 0 && config.anisotropy == 8);
+
+    g_envValue = nullptr;
+    config = Config{};
+    ApplyConfigEnv(config, FakeEnv);
+    CHECK(IsDefault(config));
+}
+
+void TestMaterialsIniMalformed() {
+    CHECK(!ParseMaterial("").RequestsPbr());
+    CHECK(ParseMaterial("\xEF\xBB\xBF[Skin]\nmetallic=1").metallic.has_value());
+    CHECK(!ParseMaterial("\xFF\xFE").RequestsPbr());
+    CHECK(!ParseMaterial("\xFF").RequestsPbr());
+
+    std::string wide = Utf16Le("[Skin]\r\nmetallic=1");
+    wide.push_back('x');
+    CHECK(ParseMaterial(wide).metallic.has_value());
+
+    std::string nul = "[Skin]\nroughness=0.5";
+    nul.push_back('\0');
+    nul += "\nmetallic=1\n";
+    const MaterialOverrides afterNul = ParseMaterial(nul);
+    CHECK(!afterNul.roughness && afterNul.metallic);
+
+    const MaterialOverrides longLine = ParseMaterial(
+        "[Skin]\nroughness=" + std::string(100 * 1024, 'a') + "\nmetallic=1\n");
+    CHECK(!longLine.roughness && longLine.metallic);
+
+    CHECK(!ParseMaterial("[Skin\nmetallic=1\n").metallic);
+    CHECK(!ParseMaterial("[Skin]\n[Other\nmetallic=1\n").metallic);
+    CHECK(!ParseMaterial("[]\nmetallic=1\n[\nmetallic=1\n").metallic);
+    CHECK(!ParseMaterial("[Skin]\n=\n=1\nmetallic=\nroughness\n").RequestsPbr());
+
+    for (const char* value : {"NaN", "nan", "Inf", "-Inf", "1e309", "-1e309", "+", "++1"}) {
+        const std::string v = value;
+        const MaterialOverrides bad =
+            ParseMaterial("[Skin]\nroughness=" + v + "\nmetallic=" + v + "\nnormalstrength=" + v +
+                          "\nspecularscale=" + v + "\nalphacutout=" + v + "\n");
+        CHECK(!bad.roughness && !bad.metallic && !bad.normalStrength && !bad.specularScale &&
+              !bad.alphaCutout);
+    }
+    const MaterialOverrides low = ParseMaterial("[Skin]\nroughness=-2147483649\n");
+    CHECK(low.roughness && *low.roughness == 0.0f);
+
+    const MaterialOverrides mixed =
+        ParseMaterial("[Skin]\r\nroughness=1\nmetallic=1\r\n\r\n\ralphacutout=1\r\n");
+    CHECK(mixed.roughness && mixed.metallic && mixed.alphaCutout);
+    ParseMaterial("[Skin]\rmetallic=1\r"); // CR only: must simply not crash
+}
+
+// --- SidecarStore ---------------------------------------------------------------
+
+// A new directory under the system temp folder, removed when it goes out of scope.
+struct TempDir {
+    fs::path path;
+
+    TempDir() {
+        std::random_device random;
+        const fs::path base = fs::temp_directory_path();
+        for (int attempt = 0; attempt < 100 && path.empty(); ++attempt) {
+            const auto ticks = std::chrono::steady_clock::now().time_since_epoch().count();
+            const fs::path candidate = base / ("urgl-fuzz-" + std::to_string(random()) + "-" +
+                                               std::to_string(ticks));
+            if (fs::create_directory(candidate)) path = candidate;
+        }
+    }
+    ~TempDir() {
+        std::error_code ec;
+        if (!path.empty()) {
+            fs::remove_all(path, ec);
+            CHECK(!ec);
+        }
+    }
+    TempDir(const TempDir&) = delete;
+    TempDir& operator=(const TempDir&) = delete;
+};
+
+void WriteFile(const fs::path& path, const Bytes& bytes) {
+    std::ofstream out(path, std::ios::binary);
+    out.write(reinterpret_cast<const char*>(bytes.data()),
+              static_cast<std::streamsize>(bytes.size()));
+    out.close();
+    CHECK(out.good());
+}
+
+int g_loadFailures = 0;
+void CountLog(const char* message) {
+    if (std::strstr(message, "cannot load sidecar")) ++g_loadFailures;
+}
+
+void TestStoreCorrupt() {
+    const TempDir temp;
+    CHECK(!temp.path.empty());
+    if (temp.path.empty()) return;
+
+    const fs::path root = temp.path / "TexturesPBR";
+    fs::create_directories(root / "Pkg");
+    fs::create_directories(root / "Dir_N.tga"); // a folder that looks like a map
+
+    Bytes goodTga = Tga(2, 1, 1, 24);
+    Append(goodTga, {1, 2, 3});
+
+    WriteFile(root / "Bad_N.dds", ToBytes("DDS not really"));
+    WriteFile(root / "Bad_R.tga", Tga(10, 64, 64, 32));
+    WriteFile(root / "Bad_E.dds", DdsFourCC(8, 8, "DXT5", 63));
+    WriteFile(root / "Bad_S.tga", goodTga); // ignored because an _R file exists
+    WriteFile(root / "Pkg" / "Bad_A.tga", Bytes(17, 0xff));
+    WriteFile(root / "Pkg" / "Bad_M.dds", DdsRaw(0xffffffffu, 0xffffffffu, 32, 4));
+    WriteFile(root / "Empty_N.tga", Bytes{});
+    WriteFile(root / "Mix_N.dds", ToBytes("junk"));
+    WriteFile(root / "Mix_N.tga", goodTga);
+
+    const fs::path ini = root / "UrGLDrv_Materials.ini";
+    std::string text = "\xEF\xBB\xBF[Broken\nmetallic=1\n=\n[Bad]\nroughness=NaN\n";
+    text.push_back('\0');
+    text += std::string(100 * 1024, '[') + "\nmetallic=0.5\n";
+    WriteFile(ini, ToBytes(text));
+
+    // Over the 1 MB limit: skipped as a whole.
+    const fs::path bigIni = temp.path / "big.ini";
+    WriteFile(bigIni, ToBytes("[Bad]\nalphacutout=1\n" + std::string(1024 * 1024, ';')));
+
+    g_loadFailures = 0;
+    SidecarStore store(CountLog);
+    store.Configure(root, {ini, bigIni, root, temp.path / "missing.ini"});
+    CHECK(store.Active());
+
+    int uploads = 0;
+    const SidecarStore::UploadFn upload = [&](std::uint64_t, const std::vector<Image>& mips) {
+        ++uploads;
+        CHECK(!mips.empty());
+        for (const Image& mip : mips) CHECK(ImageSound(mip));
+        return true;
+    };
+
+    const SidecarLookupResult bad = store.Resolve(1, "Pkg", "Bad", upload);
+    CHECK(!bad.normalId && !bad.ormId && !bad.emissiveId && !bad.ormChannels);
+    CHECK(uploads == 0);
+    CHECK(g_loadFailures == 5);
+    CHECK(OverridesSound(bad.ini));
+    CHECK(!bad.ini.roughness && !bad.ini.alphaCutout);
+    CHECK(bad.ini.metallic && *bad.ini.metallic == 0.5f);
+
+    CHECK(!store.Resolve(2, "Pkg", "Empty", upload).normalId && uploads == 0);
+    CHECK(!store.Resolve(3, "Pkg", "Dir", upload).normalId && uploads == 0);
+    CHECK(store.Resolve(4, "Pkg", "Mix", upload).normalId != 0 && uploads == 1);
+
+    const std::string longName(100 * 1024, 'n');
+    CHECK(!store.Resolve(5, "", "", upload).normalId);
+    CHECK(!store.Resolve(6, "..", "..", upload).normalId);
+    CHECK(!store.Resolve(7, longName, longName, upload).normalId);
+
+    // Refused uploads must not leave ids behind.
+    store.Clear();
+    const SidecarStore::UploadFn refuse = [](std::uint64_t, const std::vector<Image>&) {
+        return false;
+    };
+    CHECK(!store.Resolve(8, "Pkg", "Mix", refuse).normalId);
+
+    // A root that is a file, not a folder.
+    store.Configure(ini, {});
+    CHECK(!store.Active());
+    CHECK(!store.Resolve(9, "Pkg", "Mix", upload).normalId);
+}
+
+// --- seeded mutation loop -------------------------------------------------------
+
+struct XorShift64 {
+    std::uint64_t state;
+    std::uint64_t Next() {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        return state;
+    }
+    std::size_t Below(std::size_t n) { return static_cast<std::size_t>(Next() % n); }
+};
+
+constexpr std::size_t kMaxMutantBytes = 4096;
+
+Bytes Mutate(XorShift64& rng, const std::vector<Bytes>& seeds,
+             const std::vector<std::size_t>& fields) {
+    Bytes b = seeds[rng.Below(seeds.size())];
+    const std::size_t rounds = 1 + rng.Below(4);
+    for (std::size_t r = 0; r < rounds; ++r) {
+        switch (rng.Below(5)) {
+        case 0: // bit flip
+            if (!b.empty()) {
+                const std::size_t at = rng.Below(b.size());
+                b[at] = static_cast<std::uint8_t>(b[at] ^ (1u << rng.Below(8)));
+            }
+            break;
+        case 1: // truncation
+            b.resize(rng.Below(b.size() + 1));
+            break;
+        case 2: { // splice a piece of another seed in
+            const Bytes& other = seeds[rng.Below(seeds.size())];
+            const std::size_t from = rng.Below(other.size());
+            const std::size_t count = 1 + rng.Below(other.size() - from);
+            const std::size_t at = rng.Below(b.size() + 1);
+            const auto first = other.begin() + static_cast<long>(from);
+            b.insert(b.begin() + static_cast<long>(at), first, first + static_cast<long>(count));
+            break;
+        }
+        case 3: { // header tweak with a boundary value
+            const std::uint32_t values[] = {0, 1, 2, 3, 4, 8, 10, 11, 16, 24, 32, 124, 127, 128,
+                                            255, 256, 0x200, 0x7fff, 0x8000, 0xffff,
+                                            static_cast<std::uint32_t>(kMax),
+                                            static_cast<std::uint32_t>(kMax) + 1,
+                                            0x7fffffff, 0x80000000u, 0xffffffffu};
+            const std::size_t at = fields[rng.Below(fields.size())];
+            const std::uint32_t v = values[rng.Below(sizeof(values) / sizeof(values[0]))];
+            const std::size_t width = std::size_t{1} << rng.Below(3);
+            for (std::size_t i = 0; i < width && at + i < b.size(); ++i) {
+                b[at + i] = static_cast<std::uint8_t>(v >> (8 * i));
+            }
+            break;
+        }
+        default: // random byte
+            if (!b.empty()) b[rng.Below(b.size())] = static_cast<std::uint8_t>(rng.Next());
+            break;
+        }
+        if (b.size() > kMaxMutantBytes) b.resize(kMaxMutantBytes);
+    }
+    return b;
+}
+
+void TestMutations() {
+    std::vector<Bytes> tga;
+    for (const int bpp : {24, 32}) {
+        Bytes raw = Tga(2, 4, 4, bpp);
+        Append(raw, static_cast<std::size_t>(16 * bpp / 8), 0x33);
+        tga.push_back(raw);
+        Bytes rle = Tga(10, 4, 4, bpp, 0x10);
+        Append(rle, {0x8f});
+        Append(rle, static_cast<std::size_t>(bpp / 8), 0x44);
+        tga.push_back(rle);
+    }
+    Bytes gray = Tga(3, 4, 4, 8, 0);
+    Append(gray, 16, 0x55);
+    tga.push_back(gray);
+    Bytes grayRle = Tga(11, 4, 1, 8);
+    Append(grayRle, {0x03, 1, 2, 3, 4});
+    tga.push_back(grayRle);
+
+    const std::vector<Bytes> dds = {
+        DdsFourCC(8, 8, "DXT1", 32), DdsFourCC(5, 5, "DXT3", 64), DdsFourCC(4, 4, "DXT5", 16),
+        DdsRaw(4, 4, 8, 16),         DdsRaw(3, 3, 24, 27),        DdsRaw(2, 2, 32, 16)};
+
+    const std::string section(kSection);
+    const std::vector<Bytes> config = {
+        ToBytes(section + "\r\nmsaa=4\r\nanisotropy=16\r\nbloom=true\r\n"),
+        ToBytes("\xEF\xBB\xBF; c\n" + section + "\nusevsync=1\nsidecarpbr=0\n"),
+        ToBytes(Utf16Le(section + "\nmsaa=8\n"))};
+
+    const std::vector<Bytes> materials = {
+        ToBytes("[Skin]\r\nroughness=0.5\r\nmetallic=1\r\nbareskinmatte=true\r\n"),
+        ToBytes("[pkg.skin]\nnormalstrength=2 # c\nspecularscale=+3\nalphacutout=0.1\n"
+                "flipnormaly=0\n"),
+        ToBytes(Utf16Le("[Skin]\nroughness=1e2\n"))};
+
+    const std::vector<std::size_t> tgaFields = {0, 1, 2, 5, 7, 12, 14, 16, 17};
+    const std::vector<std::size_t> ddsFields = {4,  8,  12, 16, 20,  76,  80,
+                                                84, 88, 92, 96, 100, 104, 112};
+    const std::vector<std::size_t> textFields = {0, 1, 2, 3, 8, 16, 27};
+
+    constexpr std::uint64_t kSeed = 0x9E3779B97F4A7C15ull;
+    constexpr int kRounds = 2000; // per format
+    XorShift64 rng{kSeed};
+    int tgaDecoded = 0;
+    int ddsDecoded = 0;
+
+    for (int i = 0; i < kRounds; ++i) {
+        const int before = failures;
+        Image img;
+        if (Decode(DecodeTGA, Mutate(rng, tga, tgaFields), img)) ++tgaDecoded;
+        if (Decode(DecodeDDS, Mutate(rng, dds, ddsFields), img)) ++ddsDecoded;
+        ParseConfig(View(Mutate(rng, config, textFields)));
+        ParseMaterial(View(Mutate(rng, materials, textFields)));
+        if (failures != before) {
+            std::printf("mutation seed 0x%llx, iteration %d\n",
+                        static_cast<unsigned long long>(kSeed), i);
+            return;
+        }
+    }
+    // Guards against mutants that never get past the header checks.
+    CHECK(tgaDecoded > 0 && ddsDecoded > 0);
+}
+
+} // namespace
+
+int main() {
+    try {
+        TestTgaMalformed();
+        TestDdsMalformed();
+        TestPackAndMips();
+        TestNamesMalformed();
+        TestConfigIniMalformed();
+        TestConfigEnvMalformed();
+        TestMaterialsIniMalformed();
+        TestStoreCorrupt();
+        TestMutations();
+    } catch (const std::exception& e) {
+        std::printf("FAIL: unexpected exception: %s\n", e.what());
+        return 1;
+    }
+
+    if (failures) return 1;
+    std::printf("all checks passed\n");
+    return 0;
+}

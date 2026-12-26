@@ -1,0 +1,96 @@
+// Windows engine layouts and backend state without an engine or GL context.
+#include <cstddef>
+#include <cstdio>
+
+#include "../src/gl/gl_backend.h"
+#include "../src/gl/sidecar_pbr.h"
+
+#if !defined(_WIN32)
+#error This test requires a Windows target.
+#elif defined(URGL_TEST_UT99_WIN)
+#include "../include/ue1_abi_469_win.h"
+#elif defined(_WIN64)
+#include "../include/ue2_abi_3374_win64.h"
+#else
+#include "../include/ue2_abi_3369_win32.h"
+#endif
+
+constexpr bool win64 = sizeof(void*) == 8;
+static_assert(urgl::kMaxSidecarDimension == (win64 ? 8192 : 4096));
+static_assert(sizeof(FColor) == 4 && sizeof(TCHAR) == 2);
+static_assert(sizeof(URenderDevice) == (win64 ? 0xe8 : 0xbc));
+
+#if defined(URGL_TEST_UT99_WIN)
+static_assert(sizeof(FPlaneParam) == 16 && alignof(FPlaneParam) == 4);
+static_assert(sizeof(FVectorParam) == (win64 ? 16 : 12) && alignof(FVectorParam) == 4);
+static_assert(alignof(FPlane) == (win64 ? 16 : 4) && alignof(FVector) == alignof(FPlane));
+static_assert(sizeof(FTextureInfo) == (win64 ? 0xd0 : 0x80));
+static_assert(offsetof(FTextureInfo, Mips) == (win64 ? 0x70 : 0x50));
+static_assert(sizeof(FSceneNode) == (win64 ? 0x1f0 : 0x170));
+static_assert(offsetof(FSceneNode, NearClip) == (win64 ? 0x40 : 0x24));
+static_assert(offsetof(URenderDevice, Viewport) == (win64 ? 0x58 : 0x34));
+static_assert(SLOT_Init == 23 && SLOT_Lock == 27 && SLOT_DrawTile == 31 && SLOT_ReadPixels == 40);
+static_assert(kViewportResizeSlot == 25 && kViewportGetWindowSlot == 32);
+#if defined(URGL_UT99_436)
+static_assert(!win64 && SLOT_V436_Count == 53 && kViewportColorBytesOffset == 0x78);
+static_assert(PF_AlphaTexture == 0);
+#else
+static_assert(sizeof(URenderDeviceOldUnreal469) == (win64 ? 0x570 : 0x540));
+static_assert(SLOT_UpdateTextureRect == 55 && SLOT_DrawTileList == 59 && SLOT_Count == 60);
+static_assert(kViewportColorBytesOffset == (win64 ? 0xc8 : 0x80) && PF_AlphaTexture == 0x20000);
+#endif
+#else
+static_assert(sizeof(FMatrix) == 64 && sizeof(FRenderCaps) == 16);
+static_assert(sizeof(FArray) == (win64 ? 16 : 12));
+static_assert(sizeof(UObject) == (win64 ? 0x50 : 0x2c));
+static_assert(offsetof(URenderDevice, ExecVTable) == sizeof(UObject));
+static_assert(offsetof(FDynamicLight, Position) == (win64 ? 0x1c : 0x18));
+static_assert(offsetof(FDynamicLight, Alpha) == (win64 ? 0x44 : 0x40));
+static_assert(SLOT_Init == (win64 ? 26 : 29) && SLOT_Lock == (win64 ? 34 : 37));
+static_assert(SLOT_Present == (win64 ? 36 : 39) && SLOT_Count == (win64 ? 40 : 43));
+static_assert(kViewportResizeSlot == (win64 ? 31 : 34));
+static_assert(kViewportGetWindowSlot == (win64 ? 37 : 40));
+static_assert(kUMaterialPreSetMaterialSlot == (win64 ? 28 : 31));
+#endif
+
+#define CHECK(expr) do { if (!(expr)) { \
+    std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #expr); \
+    return 1; \
+} } while (0)
+
+int main() {
+    urgl::UrGLBackend backend;
+    auto model = urgl::Mat4::Identity();
+    model.m[12] = 7.0f;
+    urgl::MaterialDesc material{};
+    material.mode = urgl::MaterialMode::Shader;
+    material.detailScale = 4.0f;
+    backend.SetTransform(urgl::TransformType::LocalToWorld, model);
+    backend.SetMaterial(material);
+    backend.SetClipPlane(true, 0, 0, 1, 12.5f);
+
+    backend.PushState();
+    CHECK(backend.StateDepth() == 1);
+    backend.SetTransform(urgl::TransformType::LocalToWorld, urgl::Mat4::Identity());
+    backend.SetMaterial({});
+    backend.SetClipPlane(false, 0, 0, 0, 0);
+    CHECK(backend.State().model.m[12] == 0 && !backend.State().clipPlaneEnabled);
+    CHECK(backend.State().material.mode != urgl::MaterialMode::Shader);
+    backend.PopState();
+    const auto& state = backend.State();
+    CHECK(backend.StateDepth() == 0 && state.model.m[12] == 7.0f);
+    CHECK(state.material.mode == urgl::MaterialMode::Shader && state.material.detailScale == 4.0f);
+    CHECK(state.clipPlaneEnabled && state.clipPlane[2] == 1 && state.clipPlane[3] == 12.5f);
+    backend.PopState();
+    CHECK(backend.StateDepth() == 0);
+
+    std::uint8_t* data = nullptr;
+    CHECK(backend.LockScratch(&data, 1025, 32) == 1025 && data);
+    CHECK(backend.ScratchSize() >= 1025 * 64);
+    CHECK(backend.LockScratch(&data, 1, 32) == 0 && !data);
+    backend.UnlockScratch();
+    CHECK(backend.LockScratch(&data, 1, 32) == 1 && data);
+    backend.UnlockScratch();
+    std::puts("Windows ABI and headless state checks passed");
+    return 0;
+}

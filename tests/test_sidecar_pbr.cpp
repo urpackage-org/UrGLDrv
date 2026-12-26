@@ -11,6 +11,7 @@
 #include <string>
 #include <vector>
 
+#include "test_temp_dir.h"
 #include "../src/gl/sidecar_pbr.h"
 
 static int failures = 0;
@@ -345,15 +346,15 @@ int main() {
     TestOrm();
     TestIni();
 
-    std::string pattern = (fs::temp_directory_path() / "urgl-sidecar-XXXXXX").string();
-    if (!mkdtemp(pattern.data())) {
+    const auto dir = MakeTestDir("urgl-sidecar-");
+    if (dir.empty()) {
         std::printf("FAIL: cannot create temp dir\n");
         return 1;
     }
-    TestStore(pattern);
-    TestSpecular(pattern);
+    TestStore(dir);
+    TestSpecular(dir);
     std::error_code ec;
-    fs::remove_all(pattern, ec);
+    fs::remove_all(dir, ec);
 
     if (failures) return 1;
     std::printf("all checks passed\n");

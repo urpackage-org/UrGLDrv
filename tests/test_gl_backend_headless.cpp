@@ -1,0 +1,835 @@
+// Headless golden-pixel tests for UrGLBackend on an offscreen EGL OpenGL 4.5 Core context.
+// Needs no EGL/GL headers or link libraries: libEGL.so.1 (and libGL.so.1) are dlopen'ed.
+// Link with gl_loader.cpp, gl_shaders.cpp, gl_backend.cpp, urgl_config.cpp and -ldl.
+// Without a usable context the test prints SKIP and succeeds, unless URGL_REQUIRE_GL_TEST=1.
+
+#include <dlfcn.h>
+
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <vector>
+
+#include "../src/gl/gl_backend.h"
+
+using namespace urgl;
+
+namespace {
+
+// --- Minimal EGL -----------------------------------------------------------------------
+
+using EGLint = std::int32_t;
+using EGLBoolean = unsigned int;
+using EGLenum = unsigned int;
+
+constexpr EGLint kEglNone = 0x3038, kEglSurfaceType = 0x3033, kEglPbufferBit = 0x0001,
+                 kEglRenderableType = 0x3040, kEglOpenGLBit = 0x0008, kEglRedSize = 0x3024,
+                 kEglGreenSize = 0x3023, kEglBlueSize = 0x3022, kEglAlphaSize = 0x3021,
+                 kEglDepthSize = 0x3025, kEglStencilSize = 0x3026, kEglWidth = 0x3057,
+                 kEglHeight = 0x3056, kEglContextMajor = 0x3098, kEglContextMinor = 0x30FB,
+                 kEglContextProfileMask = 0x30FD, kEglContextCoreBit = 0x0001,
+                 kEglContextDebug = 0x31B0;
+constexpr EGLenum kEglOpenGLApi = 0x30A2, kEglPlatformSurfacelessMesa = 0x31DD;
+
+using EglProc = void (*)();
+
+struct EglApi {
+    EglProc (*GetProcAddress)(const char*) = nullptr;
+    void* (*GetDisplay)(void*) = nullptr;
+    EGLBoolean (*Initialize)(void*, EGLint*, EGLint*) = nullptr;
+    EGLBoolean (*Terminate)(void*) = nullptr;
+    EGLBoolean (*BindAPI)(EGLenum) = nullptr;
+    EGLBoolean (*ChooseConfig)(void*, const EGLint*, void**, EGLint, EGLint*) = nullptr;
+    void* (*CreatePbufferSurface)(void*, void*, const EGLint*) = nullptr;
+    void* (*CreateContext)(void*, void*, void*, const EGLint*) = nullptr;
+    EGLBoolean (*MakeCurrent)(void*, void*, void*, void*) = nullptr;
+    EGLBoolean (*DestroyContext)(void*, void*) = nullptr;
+    EGLBoolean (*DestroySurface)(void*, void*) = nullptr;
+    EGLBoolean (*ReleaseThread)() = nullptr;
+};
+
+EglApi egl;
+void* g_eglLib = nullptr;
+void* g_glLib = nullptr;
+void* g_display = nullptr;
+void* g_surface = nullptr;
+void* g_context = nullptr;
+bool g_debugContext = false;
+
+template <typename Fn>
+bool Sym(Fn& out, const char* name) {
+    out = reinterpret_cast<Fn>(dlsym(g_eglLib, name));
+    return out != nullptr;
+}
+
+void* GetGLProc(const char* name) {
+    if (const EglProc fn = egl.GetProcAddress(name)) return reinterpret_cast<void*>(fn);
+    return g_glLib ? dlsym(g_glLib, name) : nullptr;
+}
+
+void DestroyContext() {
+    if (!g_display) return;
+    egl.MakeCurrent(g_display, nullptr, nullptr, nullptr);
+    if (g_context) egl.DestroyContext(g_display, g_context);
+    if (g_surface) egl.DestroySurface(g_display, g_surface);
+    egl.Terminate(g_display);
+    egl.ReleaseThread();
+    g_display = g_surface = g_context = nullptr;
+}
+
+void CloseLibraries() {
+    DestroyContext();
+    if (g_glLib) {
+        dlclose(g_glLib);
+        g_glLib = nullptr;
+    }
+    if (g_eglLib) {
+        dlclose(g_eglLib);
+        g_eglLib = nullptr;
+    }
+}
+
+bool TryDisplay(void* display) {
+    if (!display) return false;
+    EGLint major = 0, minor = 0;
+    if (!egl.Initialize(display, &major, &minor)) return false;
+    g_display = display;
+
+    const EGLint configAttribs[] = {kEglSurfaceType, kEglPbufferBit,
+                                    kEglRenderableType, kEglOpenGLBit,
+                                    kEglRedSize, 8, kEglGreenSize, 8,
+                                    kEglBlueSize, 8, kEglAlphaSize, 8,
+                                    kEglDepthSize, 24, kEglStencilSize, 8,
+                                    kEglNone};
+    void* config = nullptr;
+    EGLint count = 0;
+    if (!egl.BindAPI(kEglOpenGLApi) ||
+        !egl.ChooseConfig(display, configAttribs, &config, 1, &count) || count < 1) {
+        DestroyContext();
+        return false;
+    }
+    const EGLint surfaceAttribs[] = {kEglWidth, 64, kEglHeight, 64, kEglNone};
+    g_surface = egl.CreatePbufferSurface(display, config, surfaceAttribs);
+    if (!g_surface) {
+        DestroyContext();
+        return false;
+    }
+    for (int debug = 1; debug >= 0 && !g_context; --debug) {
+        const EGLint contextAttribs[] = {kEglContextMajor, 4, kEglContextMinor, 5,
+                                         kEglContextProfileMask, kEglContextCoreBit,
+                                         debug ? kEglContextDebug : kEglNone, 1,
+                                         kEglNone};
+        g_context = egl.CreateContext(display, config, nullptr, contextAttribs);
+        g_debugContext = g_context && debug;
+    }
+    if (!g_context || !egl.MakeCurrent(display, g_surface, g_surface, g_context)) {
+        DestroyContext();
+        return false;
+    }
+    return true;
+}
+
+bool CreateContext() {
+    g_eglLib = dlopen("libEGL.so.1", RTLD_NOW | RTLD_LOCAL);
+    if (!g_eglLib) return false;
+    g_glLib = dlopen("libGL.so.1", RTLD_NOW | RTLD_LOCAL); // optional fallback
+    if (!(Sym(egl.GetProcAddress, "eglGetProcAddress") && Sym(egl.GetDisplay, "eglGetDisplay") &&
+          Sym(egl.Initialize, "eglInitialize") && Sym(egl.Terminate, "eglTerminate") &&
+          Sym(egl.BindAPI, "eglBindAPI") && Sym(egl.ChooseConfig, "eglChooseConfig") &&
+          Sym(egl.CreatePbufferSurface, "eglCreatePbufferSurface") &&
+          Sym(egl.CreateContext, "eglCreateContext") && Sym(egl.MakeCurrent, "eglMakeCurrent") &&
+          Sym(egl.DestroyContext, "eglDestroyContext") &&
+          Sym(egl.DestroySurface, "eglDestroySurface") &&
+          Sym(egl.ReleaseThread, "eglReleaseThread"))) {
+        CloseLibraries();
+        return false;
+    }
+
+    using PlatformExtFn = void* (*)(EGLenum, void*, const EGLint*);
+    using PlatformFn = void* (*)(EGLenum, void*, const std::intptr_t*);
+    if (const auto ext = reinterpret_cast<PlatformExtFn>(
+            egl.GetProcAddress("eglGetPlatformDisplayEXT"))) {
+        if (TryDisplay(ext(kEglPlatformSurfacelessMesa, nullptr, nullptr))) return true;
+    }
+    PlatformFn core = nullptr;
+    if (Sym(core, "eglGetPlatformDisplay")) {
+        if (TryDisplay(core(kEglPlatformSurfacelessMesa, nullptr, nullptr))) return true;
+    }
+    if (TryDisplay(egl.GetDisplay(nullptr))) return true;
+    CloseLibraries();
+    return false;
+}
+
+// --- Harness ---------------------------------------------------------------------------
+
+GLApi gl; // the test's own entry points, for error checks
+std::vector<std::string> g_errorLines;
+int g_failures = 0;
+
+void CaptureLog(const char* line) {
+    for (const char* marker : {"GL debug", "GL error", "error", "failed", "incomplete",
+                               "unavailable", "missing", "unsupported"}) {
+        if (std::strstr(line, marker)) {
+            g_errorLines.emplace_back(line);
+            break;
+        }
+    }
+}
+
+#define CHECK(x)                                                            \
+    do {                                                                    \
+        if (!(x)) {                                                         \
+            std::fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #x);       \
+            ++g_failures;                                                   \
+        }                                                                   \
+    } while (0)
+
+void CheckNoErrors(UrGLBackend& b, const char* test) {
+    gl.Finish();
+    b.FlushDiagnostics();
+    for (int i = 0; i < 16; ++i) {
+        const GLenum err = gl.GetError();
+        if (err == 0) break;
+        std::fprintf(stderr, "FAIL %s: glGetError 0x%04x\n", test, err);
+        ++g_failures;
+    }
+    for (const std::string& line : g_errorLines) {
+        std::fprintf(stderr, "FAIL %s: log: %s\n", test, line.c_str());
+        ++g_failures;
+    }
+    g_errorLines.clear();
+}
+
+struct Rgb {
+    int r, g, b;
+};
+
+struct Image {
+    std::vector<std::uint8_t> bgra = std::vector<std::uint8_t>(64 * 64 * 4);
+    Rgb At(int x, int y) const { // top row first
+        const std::size_t i = static_cast<std::size_t>(y * 64 + x) * 4;
+        return {bgra[i + 2], bgra[i + 1], bgra[i]};
+    }
+};
+
+Image Read(UrGLBackend& b) {
+    Image img;
+    b.ReadPixels(64, 64, img.bgra.data(), false);
+    return img;
+}
+
+bool Near(int a, int b, int tol) { return std::abs(a - b) <= tol; }
+
+void ExpectAt(const Image& img, int x, int y, int r, int g, int b, int line, int tol = 2) {
+    const Rgb p = img.At(x, y);
+    if (Near(p.r, r, tol) && Near(p.g, g, tol) && Near(p.b, b, tol)) return;
+    std::fprintf(stderr, "FAIL line %d: pixel (%d,%d) = %d,%d,%d, expected %d,%d,%d +-%d\n", line,
+                 x, y, p.r, p.g, p.b, r, g, b, tol);
+    ++g_failures;
+}
+#define EXPECT_PIXEL(img, x, y, ...) ExpectAt(img, x, y, __VA_ARGS__)
+
+// --- Scene helpers ---------------------------------------------------------------------
+
+struct Vertex {
+    float pos[3];
+    float normal[3];
+    std::uint32_t color; // BGRA
+    float uv[2];
+};
+
+constexpr std::uint32_t kWhite = 0xffffffffu, kRed = 0xffff0000u, kGreen = 0xff00ff00u;
+
+struct QuadDesc {
+    float x0 = -1.0f, y0 = -1.0f, x1 = 1.0f, y1 = 1.0f, z = 0.0f;
+    std::uint32_t color = kWhite;
+    float u0 = 0.0f, v0 = 0.0f, u1 = 1.0f, v1 = 1.0f; // (u0,v0) is the top-left corner
+};
+
+Vertex MakeVertex(float x, float y, float z, std::uint32_t color, float u, float v) {
+    return Vertex{{x, y, z}, {0.0f, 0.0f, -1.0f}, color, {u, v}};
+}
+
+StreamLayout VertexLayout(std::uint64_t cacheId, GLuint vbo, std::int32_t offset) {
+    StreamLayout layout{};
+    layout.streamCount = 1;
+    StreamBinding& s = layout.streams[0];
+    s.cacheId = cacheId;
+    s.vbo = vbo;
+    s.stride = static_cast<std::int32_t>(sizeof(Vertex));
+    s.baseOffset = offset;
+    const auto add = [&s](VertexAttribFunc func, VertexAttribType type, std::size_t off) {
+        s.attribs[s.attribCount++] = {static_cast<std::uint8_t>(func),
+                                      static_cast<std::uint8_t>(type),
+                                      static_cast<std::uint16_t>(off)};
+    };
+    add(VertexAttribFunc::Position, VertexAttribType::Float3, offsetof(Vertex, pos));
+    add(VertexAttribFunc::Normal, VertexAttribType::Float3, offsetof(Vertex, normal));
+    add(VertexAttribFunc::Diffuse, VertexAttribType::Color, offsetof(Vertex, color));
+    add(VertexAttribFunc::TexCoord0, VertexAttribType::Float2, offsetof(Vertex, uv));
+    return layout;
+}
+
+void DrawTriangles(UrGLBackend& b, const std::vector<Vertex>& v) {
+    std::int32_t offset = 0;
+    const GLuint vbo = b.UploadDynamicVertexBuffer(v.data(), v.size() * sizeof(Vertex), &offset);
+    CHECK(vbo != 0);
+    b.BindVertexStreams(VertexLayout(0, vbo, offset));
+    b.BindIndexBuffer(0, 0, 2, 0);
+    b.DrawPrimitive(PrimitiveType::TriangleList, 0, static_cast<std::int32_t>(v.size() / 3), 0,
+                    static_cast<std::int32_t>(v.size()) - 1);
+}
+
+void DrawQuad(UrGLBackend& b, const QuadDesc& q = {}) {
+    const Vertex tl = MakeVertex(q.x0, q.y1, q.z, q.color, q.u0, q.v0);
+    const Vertex tr = MakeVertex(q.x1, q.y1, q.z, q.color, q.u1, q.v0);
+    const Vertex br = MakeVertex(q.x1, q.y0, q.z, q.color, q.u1, q.v1);
+    const Vertex bl = MakeVertex(q.x0, q.y0, q.z, q.color, q.u0, q.v1);
+    DrawTriangles(b, {tl, tr, br, tl, br, bl});
+}
+
+MaterialDesc Flat(BlendMode blend = BlendMode::Overwrite) {
+    MaterialDesc m;
+    m.blendMode = blend;
+    m.zTest = false;
+    m.zWrite = false;
+    m.twoSided = true;
+    return m;
+}
+
+MaterialDesc Textured(std::uint64_t id) {
+    MaterialDesc m = Flat();
+    m.stages[0].texCacheId = id;
+    m.stages[0].isValid = true;
+    return m;
+}
+
+void Begin(UrGLBackend& b, int r, int g, int bl) {
+    b.BeginFrame(64, 64);
+    b.Clear(true, static_cast<float>(r) / 255.0f, static_cast<float>(g) / 255.0f,
+            static_cast<float>(bl) / 255.0f, 1.0f, true, 1.0f, true, 0);
+    b.SetMaterial(Flat());
+}
+
+GLuint Upload(UrGLBackend& b, std::uint64_t id, int w, int h, TexFormat format, const void* data,
+              std::size_t size) {
+    TextureUploadDesc d;
+    d.cacheId = id;
+    d.revision = 1;
+    d.width = w;
+    d.height = h;
+    d.numMips = 1;
+    d.format = format;
+    d.uClamp = TexClamp::Clamp;
+    d.vClamp = TexClamp::Clamp;
+    d.mips[0][0].data = data;
+    d.mips[0][0].size = size;
+    d.mips[0][0].width = w;
+    d.mips[0][0].height = h;
+    return b.UploadTexture2D(d);
+}
+
+GLuint UploadSolid(UrGLBackend& b, std::uint64_t id, int r, int g, int bl) {
+    std::vector<std::uint8_t> data;
+    for (int i = 0; i < 16; ++i) {
+        for (int c : {bl, g, r, 255}) data.push_back(static_cast<std::uint8_t>(c));
+    }
+    return Upload(b, id, 4, 4, TexFormat::RGBA8, data.data(), data.size());
+}
+
+// --- Tests -----------------------------------------------------------------------------
+
+void TestLifecycle(UrGLBackend& b) {
+    CHECK(b.Ready());
+    CHECK(b.ShaderHandle() != 0);
+    b.FlushDiagnostics();
+    b.Shutdown();
+    CHECK(!b.Ready());
+    CHECK(b.Init(&GetGLProc));
+    CHECK(b.ShaderHandle() != 0);
+
+    if (g_debugContext) { // canary: a deliberate error must reach the log, or checks are blind
+        CheckNoErrors(b, "before canary");
+        gl.Enable(0xFFFF);
+        gl.Finish();
+        b.FlushDiagnostics();
+        CHECK(gl.GetError() != 0);
+        CHECK(!g_errorLines.empty());
+        g_errorLines.clear();
+    }
+}
+
+void TestSolidQuad(UrGLBackend& b) {
+    Begin(b, 0, 0, 255);
+    QuadDesc q;
+    q.x0 = q.y0 = -0.5f;
+    q.x1 = q.y1 = 0.5f;
+    q.color = kRed;
+    DrawQuad(b, q);
+    const Image img = Read(b);
+    EXPECT_PIXEL(img, 32, 32, 255, 0, 0, __LINE__);
+    EXPECT_PIXEL(img, 2, 2, 0, 0, 255, __LINE__);
+    b.EndFrame();
+    EXPECT_PIXEL(Read(b), 32, 32, 255, 0, 0, __LINE__); // saved copy after present
+}
+
+void TestBlendModes(UrGLBackend& b) {
+    const auto blend = [&b](BlendMode mode, std::uint32_t color) {
+        Begin(b, 128, 128, 128);
+        b.SetMaterial(Flat(mode));
+        QuadDesc q;
+        q.color = color;
+        DrawQuad(b, q);
+        return Read(b);
+    };
+    EXPECT_PIXEL(blend(BlendMode::AlphaBlend, 0x80ff0000u), 32, 32, 192, 64, 64, __LINE__);
+    EXPECT_PIXEL(blend(BlendMode::Translucent, 0xff008000u), 32, 32, 128, 192, 128, __LINE__);
+    EXPECT_PIXEL(blend(BlendMode::Modulate, 0xffc04080u), 32, 32, 193, 64, 128, __LINE__);
+    EXPECT_PIXEL(blend(BlendMode::Premultiplied, 0x80400000u), 32, 32, 128, 64, 64, __LINE__);
+}
+
+void TestAlphaTestAndCutout(UrGLBackend& b) {
+    // Left column opaque red, right column transparent blue (BGRA).
+    const std::uint8_t texels[16] = {0, 0, 255, 255, 255, 0, 0, 0,
+                                     0, 0, 255, 255, 255, 0, 0, 0};
+    CHECK(Upload(b, 10, 2, 2, TexFormat::RGBA8, texels, sizeof(texels)) != 0);
+    const auto draw = [&b](bool test, float cutout) {
+        Begin(b, 0, 255, 0);
+        MaterialDesc m = Textured(10);
+        m.noSmooth = true;
+        m.alphaTest = test;
+        m.alphaRef = 128;
+        m.alphaCutout = cutout;
+        b.SetMaterial(m);
+        DrawQuad(b);
+        return Read(b);
+    };
+    const Image control = draw(false, 0.0f);
+    EXPECT_PIXEL(control, 48, 32, 0, 0, 255, __LINE__);
+    for (const Image& img : {draw(true, 0.0f), draw(false, 0.5f)}) {
+        EXPECT_PIXEL(img, 16, 32, 255, 0, 0, __LINE__);
+        EXPECT_PIXEL(img, 48, 32, 0, 255, 0, __LINE__);
+    }
+}
+
+void TestFog(UrGLBackend& b) {
+    const auto draw = [&b](BlendMode mode, std::uint32_t color, float end) {
+        Begin(b, 128, 128, 128);
+        b.SetFog(FogDesc{true, 0.0f, end, Color4f{1.0f, 0.0f, 0.0f, 1.0f}});
+        b.SetMaterial(Flat(mode));
+        QuadDesc q;
+        q.z = 0.5f;
+        q.color = color;
+        DrawQuad(b, q);
+        return Read(b);
+    };
+    EXPECT_PIXEL(draw(BlendMode::Overwrite, kWhite, 1.0f), 32, 32, 255, 128, 128, __LINE__);
+    // Additive fades to black, so full fog leaves the background untouched.
+    EXPECT_PIXEL(draw(BlendMode::Translucent, kWhite, 0.5f), 32, 32, 128, 128, 128, __LINE__);
+}
+
+void TestClipPlane(UrGLBackend& b) {
+    Begin(b, 0, 0, 255);
+    b.SetClipPlane(true, 1.0f, 0.0f, 0.0f, 0.0f);
+    QuadDesc q;
+    q.color = kRed;
+    DrawQuad(b, q);
+    const Image img = Read(b);
+    EXPECT_PIXEL(img, 16, 32, 0, 0, 255, __LINE__);
+    EXPECT_PIXEL(img, 48, 32, 255, 0, 0, __LINE__);
+}
+
+void TestTextures(UrGLBackend& b) {
+    const std::uint8_t dxt1[8] = {0x00, 0xF8, 0x00, 0xF8, 0, 0, 0, 0}; // red
+    const std::uint8_t dxt5[16] = {255, 255, 0, 0, 0, 0, 0, 0,         // opaque
+                                   0x1F, 0x00, 0x1F, 0x00, 0, 0, 0, 0}; // blue
+    const std::vector<std::uint8_t> l8(16, 100);
+    CHECK(UploadSolid(b, 20, 255, 255, 0) != 0);
+    CHECK(Upload(b, 21, 4, 4, TexFormat::DXT1, dxt1, sizeof(dxt1)) != 0);
+    CHECK(Upload(b, 22, 4, 4, TexFormat::DXT5, dxt5, sizeof(dxt5)) != 0);
+    CHECK(Upload(b, 23, 4, 4, TexFormat::L8, l8.data(), l8.size()) != 0);
+
+    const auto draw = [&b](std::uint64_t id, bool noSmooth, const QuadDesc& q) {
+        Begin(b, 0, 0, 0);
+        MaterialDesc m = Textured(id);
+        m.noSmooth = noSmooth;
+        b.SetMaterial(m);
+        DrawQuad(b, q);
+        return Read(b);
+    };
+    EXPECT_PIXEL(draw(20, false, {}), 32, 32, 255, 255, 0, __LINE__);
+    EXPECT_PIXEL(draw(21, false, {}), 32, 32, 255, 0, 0, __LINE__);
+    EXPECT_PIXEL(draw(22, false, {}), 32, 32, 0, 0, 255, __LINE__);
+    EXPECT_PIXEL(draw(23, false, {}), 32, 32, 100, 100, 100, __LINE__);
+
+    std::vector<std::uint8_t> green;
+    for (int i = 0; i < 8; ++i) green.insert(green.end(), {0, 255, 0, 255});
+    CHECK(b.UpdateTextureRect(20, 2, 0, 2, 4, green.data()));
+    const Image updated = draw(20, true, {});
+    EXPECT_PIXEL(updated, 8, 32, 255, 255, 0, __LINE__);
+    EXPECT_PIXEL(updated, 56, 32, 0, 255, 0, __LINE__);
+
+    const std::uint8_t blackWhite[8] = {0, 0, 0, 255, 255, 255, 255, 255};
+    CHECK(Upload(b, 24, 2, 1, TexFormat::RGBA8, blackWhite, sizeof(blackWhite)) != 0);
+    QuadDesc q;
+    q.u0 = q.u1 = 0.4f;
+    q.v0 = q.v1 = 0.5f;
+    EXPECT_PIXEL(draw(24, true, q), 32, 32, 0, 0, 0, __LINE__);
+    EXPECT_PIXEL(draw(24, false, q), 32, 32, 76, 76, 76, __LINE__, 4);
+}
+
+// A camera-facing quad at world z = 0 with the eye at z = -0.5.
+void DrawLit(UrGLBackend& b, std::uint32_t color) {
+    Mat4 view = Mat4::Identity();
+    view.m[14] = 0.5f;
+    b.SetTransform(TransformType::WorldToCamera, view);
+    QuadDesc q;
+    q.color = color;
+    DrawQuad(b, q);
+}
+
+constexpr std::uint64_t kAlbedo = 30, kFlatN = 31, kTiltN = 32, kOrmSmooth = 33, kOrmRough = 34,
+                        kOrmMetal = 35;
+
+void UploadPbrTextures(UrGLBackend& b) {
+    CHECK(UploadSolid(b, kAlbedo, 128, 128, 128) != 0);
+    CHECK(UploadSolid(b, kFlatN, 128, 128, 255) != 0);
+    CHECK(UploadSolid(b, kTiltN, 218, 128, 218) != 0); // 45 degrees along the tangent
+    CHECK(UploadSolid(b, kOrmSmooth, 255, 89, 0) != 0);
+    CHECK(UploadSolid(b, kOrmRough, 255, 255, 0) != 0);
+    CHECK(UploadSolid(b, kOrmMetal, 255, 255, 255) != 0);
+}
+
+MaterialDesc Pbr(std::uint64_t albedo, std::uint64_t normal, std::uint64_t orm) {
+    MaterialDesc m = Textured(albedo);
+    m.hasNormalMap = true;
+    m.normalMapCacheId = normal;
+    m.hasPbrOrm = true;
+    m.pbrOrmCacheId = orm;
+    return m;
+}
+
+void TestDynamicPbr(UrGLBackend& b) {
+    UploadPbrTextures(b);
+    const auto lum = [&b](const MaterialDesc& m) {
+        Begin(b, 0, 0, 0);
+        b.SetLighting(true, false, false, 0, false);
+        LightDesc light;
+        light.enabled = true;
+        light.directional = true;
+        light.direction = Vec3{0.0f, 0.0f, 1.0f};
+        light.color = Vec3{0.6f, 0.6f, 0.6f};
+        b.SetLight(0, light);
+        b.SetMaterial(m);
+        DrawLit(b, kWhite);
+        return Read(b).At(32, 32).g;
+    };
+    MaterialDesc diffuseOnly = Pbr(kAlbedo, kFlatN, kOrmSmooth);
+    diffuseOnly.specularScale = 0.0f;
+    MaterialDesc tilted = diffuseOnly;
+    tilted.normalMapCacheId = kTiltN;
+    MaterialDesc skin = Pbr(kAlbedo, kFlatN, kOrmSmooth);
+    skin.bareSkinMatte = true;
+
+    const int flatDiffuse = lum(diffuseOnly);
+    const int tiltedDiffuse = lum(tilted);
+    const int glossy = lum(Pbr(kAlbedo, kFlatN, kOrmSmooth));
+    const int matte = lum(skin);
+    const int rough = lum(Pbr(kAlbedo, kFlatN, kOrmRough));
+    const int metal = lum(Pbr(kAlbedo, kFlatN, kOrmMetal));
+    std::printf("PBR green: flat %d tilted %d glossy %d skin %d rough %d metal %d\n", flatDiffuse,
+                tiltedDiffuse, glossy, matte, rough, metal);
+    CHECK(Near(flatDiffuse, 74, 4));
+    CHECK(flatDiffuse - tiltedDiffuse >= 15);
+    CHECK(glossy - flatDiffuse >= 40);
+    CHECK(glossy - matte >= 40);
+    CHECK(Near(matte, flatDiffuse, 8));
+    CHECK(rough - metal >= 30);
+}
+
+void TestBakedPbr(UrGLBackend& b) {
+    UploadPbrTextures(b);
+    CHECK(UploadSolid(b, 36, 255, 255, 255) != 0);
+    const auto lum = [&b](std::uint64_t normal, float specScale) {
+        Begin(b, 0, 0, 0);
+        MaterialDesc m = Pbr(36, normal, kOrmSmooth);
+        m.ue1BakedPbr = true;
+        m.specularScale = specScale;
+        b.SetMaterial(m);
+        DrawLit(b, 0xff808080u);
+        return Read(b).At(32, 32).g;
+    };
+    const int flat = lum(kFlatN, 0.0f);
+    const int tilted = lum(kTiltN, 0.0f);
+    const int shiny = lum(kFlatN, 4.0f);
+    std::printf("Baked PBR green: flat %d tilted %d specular %d\n", flat, tilted, shiny);
+    CHECK(Near(flat, 128, 4));
+    CHECK(std::abs(flat - tilted) >= 5);
+    CHECK(shiny - flat >= 4);
+}
+
+void TestCombinerTree(UrGLBackend& b) {
+    Begin(b, 0, 0, 0);
+    MaterialDesc m = Flat();
+    m.mode = MaterialMode::Combiner;
+    m.extraConstColors[0] = Color4f{0.8f, 0.4f, 0.2f, 1.0f};
+    m.extraConstColors[1] = Color4f{0.5f, 0.5f, 1.0f, 1.0f};
+    m.extraConstColors[2] = Color4f{0.1f, 0.2f, 0.3f, 0.0f};
+    m.numCombineNodes = 2;
+    m.combineNodes[0].op = CombineOp::Multiply;
+    m.combineNodes[0].arg1 = kExprConstBase;
+    m.combineNodes[0].arg2 = kExprConstBase + 1;
+    m.combineNodes[1].op = CombineOp::Add;
+    m.combineNodes[1].arg1 = kExprNodeBase;
+    m.combineNodes[1].arg2 = kExprConstBase + 2;
+    m.combinerExprRef = kExprNodeBase + 1;
+    b.SetMaterial(m);
+    DrawQuad(b);
+    EXPECT_PIXEL(Read(b), 32, 32, 128, 102, 128, __LINE__);
+}
+
+void TestRenderTarget(UrGLBackend& b) {
+    constexpr std::uint64_t kRt = 100;
+    Begin(b, 0, 0, 0);
+    CHECK(b.EnsureRenderTarget(kRt, 32, 32));
+    CHECK(b.SetRenderTarget(kRt, 32, 32));
+    b.Clear(true, 1.0f, 0.0f, 1.0f, 1.0f, true, 1.0f, true, 0);
+    QuadDesc top; // also checks the offscreen flip: this must sample back at the top
+    top.y0 = 0.0f;
+    top.color = kGreen;
+    DrawQuad(b, top);
+    b.ResolveRenderTarget(kRt);
+    CHECK(b.SetRenderTarget(0, 0, 0));
+    b.SetMaterial(Textured(kRt));
+    DrawQuad(b);
+    const Image img = Read(b);
+    EXPECT_PIXEL(img, 32, 12, 0, 255, 0, __LINE__);
+    EXPECT_PIXEL(img, 32, 52, 255, 0, 255, __LINE__);
+}
+
+void TestPostProcess(UrGLBackend& b) {
+    const auto square = [&b] {
+        Begin(b, 0, 0, 0);
+        QuadDesc q;
+        q.x0 = q.y0 = -0.25f;
+        q.x1 = q.y1 = 0.25f;
+        DrawQuad(b, q);
+    };
+    // Partially covered pixels along a slanted edge only exist with multisampling.
+    const auto edgePixels = [&b] {
+        Begin(b, 0, 0, 0);
+        DrawTriangles(b, {MakeVertex(-0.8f, -0.8f, 0.0f, kWhite, 0.0f, 0.0f),
+                          MakeVertex(0.8f, -0.8f, 0.0f, kWhite, 0.0f, 0.0f),
+                          MakeVertex(-0.8f, 0.65f, 0.0f, kWhite, 0.0f, 0.0f)});
+        const Image img = Read(b);
+        int partial = 0;
+        for (int y = 0; y < 64; ++y) {
+            for (int x = 0; x < 64; ++x) {
+                const int r = img.At(x, y).r;
+                if (r > 20 && r < 235) ++partial;
+            }
+        }
+        b.EndFrame();
+        return partial;
+    };
+
+    square();
+    EXPECT_PIXEL(Read(b), 42, 32, 0, 0, 0, __LINE__);
+    CHECK(edgePixels() == 0);
+
+    b.SetMsaaSamples(4);
+    CHECK(edgePixels() > 0);
+    b.SetBloom(true, 0.7f, 0.8f);
+    square();
+    const Image mid = Read(b); // composited on demand
+    b.EndFrame();
+    // Wipe default FBO 0 after EndFrame() so ReadPixels must return the saved copy, not FBO 0.
+    gl.BindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+    gl.Disable(GL_SCISSOR_TEST);
+    gl.ClearColor(0.0f, 1.0f, 0.0f, 1.0f);
+    gl.Clear(GL_COLOR_BUFFER_BIT);
+    const Image presented = Read(b);
+    for (const Image* img : {&mid, &presented}) {
+        EXPECT_PIXEL(*img, 32, 32, 255, 255, 255, __LINE__);
+        CHECK(img->At(42, 32).r > 2);
+        CHECK(img->At(21, 32).r > 2);
+        CHECK(img->At(2, 2).r <= 2);
+    }
+    b.SetMsaaSamples(0);
+    b.SetBloom(false, 0.7f, 0.8f);
+
+    const auto gray = [&b](float gamma) {
+        b.SetColorCorrection(0.5f, 0.5f, gamma);
+        Begin(b, 0, 0, 0);
+        QuadDesc q;
+        q.color = 0xff808080u;
+        DrawQuad(b, q);
+        b.EndFrame();
+        return Read(b);
+    };
+    EXPECT_PIXEL(gray(2.0f), 32, 32, 181, 181, 181, __LINE__);
+    EXPECT_PIXEL(gray(1.0f), 32, 32, 128, 128, 128, __LINE__);
+    square();
+    const Image plain = Read(b);
+    EXPECT_PIXEL(plain, 32, 32, 255, 255, 255, __LINE__);
+    EXPECT_PIXEL(plain, 42, 32, 0, 0, 0, __LINE__);
+}
+
+void TestStateAndResources(UrGLBackend& b) {
+    // Push/Pop restores transform, clip and material.
+    Begin(b, 0, 0, 255);
+    Mat4 moved = Mat4::Identity();
+    moved.m[12] = 0.5f;
+    b.SetTransform(TransformType::LocalToWorld, moved);
+    b.SetClipPlane(true, 1.0f, 0.0f, 0.0f, 0.0f);
+    b.PushState();
+    CHECK(b.StateDepth() == 1);
+    b.SetTransform(TransformType::LocalToWorld, Mat4::Identity());
+    b.SetClipPlane(false, 0.0f, 0.0f, 0.0f, 0.0f);
+    b.SetMaterial(Flat(BlendMode::Translucent));
+    b.PopState();
+    CHECK(b.StateDepth() == 0);
+    CHECK(b.State().model.m[12] == 0.5f);
+    CHECK(b.State().clipPlaneEnabled);
+    CHECK(b.State().material.blendMode == BlendMode::Overwrite);
+    QuadDesc q;
+    q.x0 = q.y0 = -0.25f;
+    q.x1 = q.y1 = 0.25f;
+    q.color = kRed;
+    DrawQuad(b, q);
+    Image img = Read(b);
+    EXPECT_PIXEL(img, 48, 32, 255, 0, 0, __LINE__);
+    EXPECT_PIXEL(img, 32, 32, 0, 0, 255, __LINE__);
+
+    // DrawDynQuads from scratch memory: position, color, uv.
+    struct DynVertex {
+        float pos[3];
+        std::uint32_t color;
+        float uv[2];
+    };
+    const DynVertex dyn[4] = {{{-0.5f, 0.5f, 0.0f}, kGreen, {0.0f, 0.0f}},
+                              {{0.5f, 0.5f, 0.0f}, kGreen, {1.0f, 0.0f}},
+                              {{0.5f, -0.5f, 0.0f}, kGreen, {1.0f, 1.0f}},
+                              {{-0.5f, -0.5f, 0.0f}, kGreen, {0.0f, 1.0f}}};
+    Begin(b, 0, 0, 0);
+    std::uint8_t* scratch = nullptr;
+    const int granted = b.LockScratch(&scratch, 4, static_cast<int>(sizeof(DynVertex)));
+    CHECK(granted == 4 && scratch != nullptr);
+    if (granted == 4 && scratch) std::memcpy(scratch, dyn, sizeof(dyn));
+    b.UnlockScratch();
+    b.DrawDynQuads(1, static_cast<std::int32_t>(sizeof(DynVertex)), 0x01u | 0x04u | 0x10u);
+    img = Read(b);
+    EXPECT_PIXEL(img, 32, 32, 0, 255, 0, __LINE__);
+    EXPECT_PIXEL(img, 2, 2, 0, 0, 0, __LINE__);
+
+    // Cached vertex/index buffers, then FlushResource / FlushAllResources.
+    const Vertex verts[4] = {MakeVertex(-0.5f, 0.5f, 0.0f, kRed, 0.0f, 0.0f),
+                             MakeVertex(0.5f, 0.5f, 0.0f, kRed, 1.0f, 0.0f),
+                             MakeVertex(0.5f, -0.5f, 0.0f, kRed, 1.0f, 1.0f),
+                             MakeVertex(-0.5f, -0.5f, 0.0f, kRed, 0.0f, 1.0f)};
+    const std::uint16_t indices[6] = {0, 1, 2, 0, 2, 3};
+    Begin(b, 0, 0, 0);
+    const GLuint vbo = b.UploadVertexBuffer(200, 1, verts, sizeof(verts));
+    const GLuint ibo = b.UploadIndexBuffer(201, 1, indices, sizeof(indices), 2);
+    CHECK(vbo != 0 && ibo != 0);
+    CHECK(UploadSolid(b, 202, 255, 255, 255) != 0);
+    b.BindVertexStreams(VertexLayout(200, vbo, 0));
+    b.BindIndexBuffer(201, ibo, 2, 0);
+    b.DrawPrimitive(PrimitiveType::TriangleList, 0, 2, 0, 3);
+    EXPECT_PIXEL(Read(b), 32, 32, 255, 0, 0, __LINE__);
+    for (std::uint64_t id : {200u, 201u, 202u}) {
+        CHECK(b.ResourceCached(id));
+        b.FlushResource(id);
+        CHECK(!b.ResourceCached(id));
+    }
+    b.DrawPrimitive(PrimitiveType::TriangleList, 0, 2, 0, 3); // must be skipped safely
+    CHECK(UploadSolid(b, 203, 255, 255, 255) != 0);
+    b.FlushAllResources();
+    CHECK(!b.ResourceCached(203));
+
+    for (const auto& size : {Rect{0, 0, 64, 64}, Rect{0, 0, 96, 48}, Rect{0, 0, 64, 64}}) {
+        b.Resize(size.w, size.h);
+        CHECK(b.Width() == size.w && b.Height() == size.h);
+        b.BeginFrame(size.w, size.h);
+        b.Clear(true, 0.0f, 0.0f, 0.0f, 1.0f, true, 1.0f, true, 0);
+        b.SetMaterial(Flat());
+        DrawQuad(b);
+        b.EndFrame();
+    }
+    EXPECT_PIXEL(Read(b), 32, 32, 255, 255, 255, __LINE__);
+}
+
+} // namespace
+
+int main() {
+    setenv("URGL_GL_DEBUG", "1", 1);
+    // Keep the caller's player settings from changing golden pixels.
+    for (const char* name : {"URGL_MSAA", "URGL_BLOOM", "URGL_ANISOTROPY", "URGL_SIDECAR_PBR",
+                             "URGL_FPS_LOG"}) {
+        unsetenv(name);
+    }
+
+    const char* require = std::getenv("URGL_REQUIRE_GL_TEST");
+    const bool required =
+        require && (std::strcmp(require, "1") == 0 || std::strcmp(require, "true") == 0);
+    if (!CreateContext()) {
+        if (required) {
+            std::fprintf(stderr, "ERROR: headless GL 4.5 context unavailable and required\n");
+            return 1;
+        }
+        std::printf("SKIP: headless GL 4.5 context unavailable\n");
+        return 0;
+    }
+    if (const char* missing = LoadGL(gl, &GetGLProc)) {
+        std::fprintf(stderr, "ERROR: missing OpenGL function %s\n", missing);
+        DestroyContext();
+        return 1;
+    }
+    std::printf("GL_RENDERER %s (debug context: %d)\n",
+                reinterpret_cast<const char*>(gl.GetString(GL_RENDERER)), g_debugContext ? 1 : 0);
+
+    struct Test {
+        const char* name;
+        void (*run)(UrGLBackend&);
+    };
+    const Test tests[] = {{"lifecycle", TestLifecycle},
+                          {"solid quad", TestSolidQuad},
+                          {"blend modes", TestBlendModes},
+                          {"alpha test", TestAlphaTestAndCutout},
+                          {"fog", TestFog},
+                          {"clip plane", TestClipPlane},
+                          {"textures", TestTextures},
+                          {"dynamic PBR", TestDynamicPbr},
+                          {"baked PBR", TestBakedPbr},
+                          {"combiner tree", TestCombinerTree},
+                          {"render target", TestRenderTarget},
+                          {"post process", TestPostProcess},
+                          {"state and resources", TestStateAndResources}};
+    {
+        UrGLBackend backend(&CaptureLog);
+        if (!backend.Init(&GetGLProc)) {
+            for (const std::string& line : g_errorLines) std::fprintf(stderr, "%s\n", line.c_str());
+            std::fprintf(stderr, "FAIL: UrGLBackend::Init\n");
+            CloseLibraries();
+            return 1;
+        }
+        for (const Test& test : tests) {
+            const int before = g_failures;
+            test.run(backend);
+            CheckNoErrors(backend, test.name);
+            std::printf("%s: %s\n", g_failures == before ? "PASS" : "FAIL", test.name);
+        }
+        backend.Shutdown();
+        CheckNoErrors(backend, "shutdown");
+    }
+    CloseLibraries();
+
+    if (g_failures) {
+        std::fprintf(stderr, "%d check(s) failed\n", g_failures);
+        return 1;
+    }
+    std::printf("all GL backend tests passed\n");
+    return 0;
+}

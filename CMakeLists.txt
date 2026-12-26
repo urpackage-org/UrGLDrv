@@ -105,7 +105,7 @@ else()
             "UT99 libraries not found in ${UT99_SYSTEM_DIR}; ut99/UrGLDrv.so will not be built")
     endif()
 
-    # The tests use the Linux ABI header and POSIX calls.
+    # The Linux ABI and headless EGL tests use Linux ABI headers / dlopen.
     enable_testing()
     add_executable(test_abi_layout tests/test_abi_layout.cpp)
     target_link_libraries(test_abi_layout PRIVATE urgl_core)
@@ -128,4 +128,12 @@ else()
     target_compile_options(test_material_translate PRIVATE -fno-rtti)
     target_link_libraries(test_material_translate PRIVATE urgl_core)
     add_test(NAME material_translate COMMAND test_material_translate)
+
+    add_executable(test_parser_fuzz tests/test_parser_fuzz.cpp)
+    target_link_libraries(test_parser_fuzz PRIVATE urgl_core)
+    add_test(NAME parser_fuzz COMMAND test_parser_fuzz)
+
+    add_executable(test_gl_backend_headless tests/test_gl_backend_headless.cpp)
+    target_link_libraries(test_gl_backend_headless PRIVATE urgl_core ${CMAKE_DL_LIBS})
+    add_test(NAME gl_backend_headless COMMAND test_gl_backend_headless)
 endif()
