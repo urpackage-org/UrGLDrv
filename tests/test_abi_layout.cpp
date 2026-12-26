@@ -96,6 +96,10 @@ struct FakeGLState {
     int colorTex16FCalls = 0;
     GLuint lastDrawArraysFbo = 0;
     bool failFbo = false;
+    float lastCompositeParams[8]{};
+    float firstCompositeParams[8]{};
+    int compositeUniformCalls = 0;
+    float lastPost1Params[4]{};
 };
 
 FakeGLState gFake;
@@ -224,6 +228,18 @@ void FakeGetProgramiv(GLuint, GLenum pname, GLint* out) {
 }
 GLint FakeGetUniformLocation(GLuint, const GLchar*) { return 1; }
 void FakeUniform1i(GLint, GLint v) { gFake.lastUniform1i = v; }
+void FakeUniform4fv(GLint, GLsizei count, const GLfloat* value) {
+    if (!value) return;
+    if (count == 2) {
+        if (gFake.compositeUniformCalls == 0) {
+            std::memcpy(gFake.firstCompositeParams, value, sizeof(gFake.firstCompositeParams));
+        }
+        std::memcpy(gFake.lastCompositeParams, value, sizeof(gFake.lastCompositeParams));
+        ++gFake.compositeUniformCalls;
+    } else if (count == 1) {
+        std::memcpy(gFake.lastPost1Params, value, sizeof(gFake.lastPost1Params));
+    }
+}
 void FakeBufferData(GLenum target, GLsizeiptr, const void* data, GLenum usage) {
     ++gFake.bufferDataCalls;
     if (target == GL_ARRAY_BUFFER && data == nullptr && usage == GL_DYNAMIC_DRAW)
@@ -344,6 +360,7 @@ void* FakeProc(const char* name) {
     if (is("glGetProgramiv")) return reinterpret_cast<void*>(&FakeGetProgramiv);
     if (is("glGetUniformLocation")) return reinterpret_cast<void*>(&FakeGetUniformLocation);
     if (is("glUniform1i")) return reinterpret_cast<void*>(&FakeUniform1i);
+    if (is("glUniform4fv")) return reinterpret_cast<void*>(&FakeUniform4fv);
     if (is("glBufferData")) return reinterpret_cast<void*>(&FakeBufferData);
     if (is("glBufferSubData")) return reinterpret_cast<void*>(&FakeBufferSubData);
     if (is("glTexImage2D")) return reinterpret_cast<void*>(&FakeTexImage2D);
@@ -421,7 +438,9 @@ static_assert(offsetof(MaterialUBO, extraConstColors) == 1024);
 static_assert(offsetof(MaterialUBO, exprRefs) == 1088);
 static_assert(offsetof(MaterialUBO, combineInfo) == 1104);
 static_assert(offsetof(MaterialUBO, fxParams) == 1120);
-static_assert(sizeof(MaterialUBO) == 1136);
+static_assert(offsetof(MaterialUBO, fxParams2) == 1136);
+static_assert(sizeof(MaterialUBO) == 1152);
+static_assert(kSoftDepthTexUnit == kNormalMapTexUnit);
 static_assert(kMaxCombineNodes == 8 && kMaxExtraConstColors == 4);
 // Operand ranges must not overlap.
 static_assert(kExprStageBase + static_cast<int>(kMaxTexStages) <= kExprConstBase);
@@ -615,23 +634,132 @@ void TestPostProcess() {
     p.BeginFrame(80, 40);
     CHECK(gFake.deleteFboCalls == fbos + 3 && gFake.msStorageCalls == msBefore + 2);
 
-    // Bloom: HDR buffers and bright + two blur + composite passes.
+    // Helper perspective matrix and triangle vertex stream for 3D scene draws.
+    Mat4 perspProj{};
+    perspProj.m[0] = 1.0f;
+    perspProj.m[5] = 1.0f;
+    perspProj.m[10] = 1.002f;
+    perspProj.m[11] = 1.0f;
+    perspProj.m[14] = -2.002f;
+    const float tri[9] = {0};
+    StreamLayout sl{};
+    sl.streamCount = 1;
+    sl.streams[0].vbo = p.UploadVertexBuffer(0x9001, 1, tri, sizeof(tri));
+    sl.streams[0].stride = 12;
+    sl.streams[0].attribCount = 1;
+    sl.streams[0].attribs[0] = {static_cast<std::uint8_t>(VertexAttribFunc::Position),
+                                static_cast<std::uint8_t>(VertexAttribType::Float3), 0};
+
+    // Bloom (3D perspective frame): HDR buffers, UI FBO, bright + two blur + HDR->UI + UI->FBO0.
     p.SetMsaaSamples(0);
     p.SetBloom(true, 0.8f, 0.5f);
     const int hdrBefore = gFake.colorTex16FCalls;
     p.BeginFrame(80, 40);
     CHECK(gFake.colorTex16FCalls == hdrBefore + 3);
+    p.SetTransform(TransformType::CameraToScreen, perspProj);
+    p.BindVertexStreams(sl);
+    p.SetMaterial(MaterialDesc{});
+    p.DrawPrimitive(PrimitiveType::TriangleList, 0, 1, 0, 2);
+    CHECK(p.HasPerspectiveDraw());
+    // BlendMode::Translucent in active HDR scene uses additive (GL_ONE, GL_ONE), and switches
+    // back to screen blend (GL_ONE, GL_ONE_MINUS_SRC_COLOR) on offscreen RT / UI phase.
+    MaterialDesc trMat{};
+    trMat.blendMode = BlendMode::Translucent;
+    p.SetMaterial(trMat);
+    p.DrawPrimitive(PrimitiveType::TriangleList, 0, 1, 0, 2);
+    CHECK(gFake.lastBlendSrcRGB == GL_ONE && gFake.lastBlendDstRGB == GL_ONE);
+    CHECK(p.SetRenderTarget(0x2, 16, 16));
+    p.DrawPrimitive(PrimitiveType::TriangleList, 0, 1, 0, 2);
+    CHECK(gFake.lastBlendSrcRGB == GL_ONE && gFake.lastBlendDstRGB == GL_ONE_MINUS_SRC_COLOR);
+    CHECK(p.SetRenderTarget(0, 0, 0));
+    p.DrawPrimitive(PrimitiveType::TriangleList, 0, 1, 0, 2);
+    CHECK(gFake.lastBlendSrcRGB == GL_ONE && gFake.lastBlendDstRGB == GL_ONE);
     int draws = gFake.drawArraysCalls;
+    gFake.compositeUniformCalls = 0;
     p.EndFrame();
-    CHECK(gFake.drawArraysCalls == draws + 4 && gFake.lastDrawArraysFbo == 0);
+    CHECK(gFake.drawArraysCalls == draws + 5 && gFake.lastDrawArraysFbo == 0);
+    CHECK(Near(gFake.firstCompositeParams[3], 0.5f)); // bloomIntensity active for 3D scene
+
+    // Menu-only frame (0 perspective draws): skips bloom and tone mapping completely.
+    p.SetToneMap(1, 1.5f);
+    p.BeginFrame(80, 40);
+    p.BindVertexStreams(sl);
+    p.SetMaterial(MaterialDesc{});
+    p.DrawPrimitive(PrimitiveType::TriangleList, 0, 1, 0, 2); // affine identity proj only
+    CHECK(!p.HasPerspectiveDraw());
+    draws = gFake.drawArraysCalls;
+    gFake.compositeUniformCalls = 0;
+    p.EndFrame();
+    CHECK(gFake.drawArraysCalls == draws + 2 && gFake.lastDrawArraysFbo == 0); // no bright/blur
+    CHECK(Near(gFake.firstCompositeParams[3], 0.0f)); // bloom skipped on menu-only frame
+    CHECK(Near(gFake.firstCompositeParams[4], 0.0f)); // toneMap skipped on menu-only frame
+
+    p.SetToneMap(0, 1.0f);
     fbos = gFake.deleteFboCalls;
     p.SetBloom(false, 0.8f, 0.5f);
     p.BeginFrame(80, 40);
-    CHECK(gFake.boundFbo == 0 && gFake.deleteFboCalls == fbos + 3);
+    CHECK(gFake.boundFbo == 0 && gFake.deleteFboCalls == fbos + 4); // scene, 2 bloom, ui
+
+    // ToneMap without Bloom: HDR scene + UI FBO, NO bloom targets.
+    p.SetToneMap(1, 1.5f);
+    const int tmHdrBefore = gFake.colorTex16FCalls;
+    p.BeginFrame(80, 40);
+    CHECK(gFake.boundFbo != 0 && gFake.colorTex16FCalls == tmHdrBefore + 1);
+    p.SetTransform(TransformType::CameraToScreen, perspProj);
+    p.BindVertexStreams(sl);
+    p.SetMaterial(MaterialDesc{});
+    p.DrawPrimitive(PrimitiveType::TriangleList, 0, 1, 0, 2);
+    draws = gFake.drawArraysCalls;
+    gFake.compositeUniformCalls = 0;
+    p.EndFrame();
+    CHECK(gFake.drawArraysCalls == draws + 2 && gFake.lastDrawArraysFbo == 0); // HDR->UI, UI->FBO0
+    CHECK(Near(gFake.firstCompositeParams[4], 1.0f));
+    p.SetToneMap(0, 1.0f);
+
+    // SoftParticles: creates depth-resolve FBO, rejects affine draws, selects URGL_SOFT on
+    // perspective draws, caches depth, and re-blits after an interleaved zWrite draw.
+    p.SetSoftParticles(true, 32.0f);
+    p.BeginFrame(80, 40);
+    CHECK(gFake.boundFbo != 0 && p.SoftShaderHandle() != 0);
+    {
+        p.BindVertexStreams(sl);
+        MaterialDesc sm{};
+        sm.softParticle = true;
+        sm.zTest = true;
+        sm.zWrite = false;
+        sm.blendMode = BlendMode::Additive;
+        p.SetMaterial(sm);
+        const int blitsBefore = gFake.blitCalls;
+        // Affine draw is excluded from soft particles.
+        p.DrawPrimitive(PrimitiveType::TriangleList, 0, 1, 0, 2);
+        CHECK(gFake.blitCalls == blitsBefore);
+        CHECK(p.ActiveProgramHandle() == p.ShaderHandle());
+        // Perspective draw enables soft particles and blits scene depth once.
+        p.SetTransform(TransformType::CameraToScreen, perspProj);
+        p.DrawPrimitive(PrimitiveType::TriangleList, 0, 1, 0, 2);
+        CHECK(gFake.blitCalls == blitsBefore + 1);
+        CHECK(p.ActiveProgramHandle() == p.SoftShaderHandle());
+        CHECK(gFake.lastBoundSampler[kSoftDepthTexUnit] == 0);
+        CHECK(Near(gFake.lastMaterial.fxParams2[0], 32.0f));
+        // Second soft draw reuses cached depth copy (no second blit).
+        p.DrawPrimitive(PrimitiveType::TriangleList, 0, 1, 0, 2);
+        CHECK(gFake.blitCalls == blitsBefore + 1);
+        // Interleaved opaque zWrite draw invalidates softDepthValid_ -> next soft draw re-blits.
+        MaterialDesc opaque{};
+        opaque.zTest = true;
+        opaque.zWrite = true;
+        p.SetMaterial(opaque);
+        p.DrawPrimitive(PrimitiveType::TriangleList, 0, 1, 0, 2);
+        p.SetMaterial(sm);
+        p.DrawPrimitive(PrimitiveType::TriangleList, 0, 1, 0, 2);
+        CHECK(gFake.blitCalls == blitsBefore + 2);
+    }
+    p.SetSoftParticles(false, 24.0f);
 
     // Shutdown with everything active releases every object.
     p.SetMsaaSamples(4);
     p.SetBloom(true, 0.8f, 0.5f);
+    p.SetSoftParticles(true, 24.0f);
     p.BeginFrame(80, 40);
     fbos = gFake.deleteFboCalls;
     rbos = gFake.deleteRboCalls;
@@ -639,18 +767,27 @@ void TestPostProcess() {
     const int progs = gFake.deleteProgramCalls;
     const int vaos = gFake.deleteVaoCalls;
     p.Shutdown();
-    CHECK(gFake.deleteFboCalls == fbos + 6);      // scene, resolve, 2 bloom, copy, RT
-    CHECK(gFake.deleteRboCalls == rbos + 4);      // MS color, MS depth, copy, RT depth
-    CHECK(gFake.deleteTexturesCalls == texs + 6); // resolve, 2 bloom, RT, white, black cube
-    CHECK(gFake.deleteProgramCalls == progs + 5 && gFake.deleteVaoCalls == vaos + 2); // stock, PBR, 3 post
+    CHECK(gFake.deleteFboCalls == fbos + 9);      // scene, resolve, 2 bloom, ui, depthResolve, copy, 2 RTs
+    CHECK(gFake.deleteRboCalls == rbos + 6);      // MS color, MS depth, ui depth, copy, 2 RT depths
+    CHECK(gFake.deleteTexturesCalls == texs + 9); // resolve, 2 bloom, ui, depthResolve, 2 RTs, white, black cube
+    CHECK(gFake.deleteProgramCalls == progs + 6 && gFake.deleteVaoCalls == vaos + 2); // stock, PBR, soft, 3 post
 
-    // Environment variables, and fallback to FBO 0 when the buffers cannot be created.
+    // Environment variables (including Phase 3.3), fallback to FBO 0 when buffers fail, and
+    // re-evaluation of failedConfig_ when color-grading requirement changes.
     setenv("URGL_MSAA", "4", 1);
     setenv("URGL_BLOOM", "1", 1);
+    setenv("URGL_TONEMAP", "2", 1);
+    setenv("URGL_EXPOSURE", "1.5", 1);
+    setenv("URGL_SOFT_PARTICLES", "1", 1);
+    setenv("URGL_SOFT_PARTICLE_DEPTH", "40", 1);
     UrGLBackend e(&Quiet);
     CHECK(e.Init(&FakeProc));
     unsetenv("URGL_MSAA");
     unsetenv("URGL_BLOOM");
+    unsetenv("URGL_TONEMAP");
+    unsetenv("URGL_EXPOSURE");
+    unsetenv("URGL_SOFT_PARTICLES");
+    unsetenv("URGL_SOFT_PARTICLE_DEPTH");
     int ms = gFake.msStorageCalls;
     e.BeginFrame(64, 32);
     CHECK(gFake.boundFbo != 0 && gFake.msStorageCalls == ms + 2);
@@ -664,7 +801,11 @@ void TestPostProcess() {
     draws = gFake.drawArraysCalls;
     e.EndFrame();
     CHECK(gFake.drawArraysCalls == draws);
+    // Changing grading requirement (identity -> non-identity) must retry target creation.
     gFake.failFbo = false;
+    e.SetColorCorrection(0.5f, 0.5f, 1.5f);
+    e.BeginFrame(64, 32);
+    CHECK(gFake.boundFbo != 0);
     e.Shutdown();
 }
 

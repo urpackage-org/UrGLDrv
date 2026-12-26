@@ -1726,6 +1726,7 @@ urgl::MaterialDesc TranslateMaterial(urgl::UrGLBackend& backend, urgl::SidecarSt
     } else if (IsMat(base, MT_ParticleMaterial, &UParticleMaterialClass)) {
         desc.mode = urgl::MaterialMode::Simple;
         desc.useVertexColor = true;
+        desc.softParticle = true;
         UMaterial* bitmapMat = ReadOffset<UMaterial*>(base, kUParticleMaterialBitmapMaterialOffset);
         if (bitmapMat) {
             ResolveStage(backend, bitmapMat, viewport, timeSeconds, &rootMod, desc.stages[0],

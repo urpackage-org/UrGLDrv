@@ -198,6 +198,14 @@ void ParseConfigIni(std::string_view text, Config& config) {
             ParseIniBool(value, config.ambientIbl);
         } else if (key == "bicubiclightmaps") {
             ParseIniBool(value, config.bicubicLightmaps);
+        } else if (key == "tonemap") {
+            if (ParseInt(value, n) && n >= 0 && n <= 2) config.toneMap = n;
+        } else if (key == "exposure") {
+            if (ParseFloat(value, f)) config.exposure = std::clamp(f, 0.1f, 8.0f);
+        } else if (key == "softparticles") {
+            ParseIniBool(value, config.softParticles);
+        } else if (key == "softparticledepth") {
+            if (ParseFloat(value, f)) config.softParticleDepth = std::clamp(f, 1.0f, 256.0f);
         }
     }
 }
@@ -231,6 +239,20 @@ void ApplyConfigEnv(Config& config, EnvFn env) {
     if (const auto v = get("URGL_AMBIENT_IBL"); !v.empty()) config.ambientIbl = EnvValueEnables(v);
     if (const auto v = get("URGL_BICUBIC_LIGHTMAPS"); !v.empty())
         config.bicubicLightmaps = EnvValueEnables(v);
+    if (const auto v = get("URGL_TONEMAP"); !v.empty()) {
+        int n = 0;
+        if (ParseInt(v, n) && n >= 0 && n <= 2) config.toneMap = n;
+    }
+    if (const auto v = get("URGL_EXPOSURE"); !v.empty()) {
+        float f = 0.0f;
+        if (ParseFloat(v, f)) config.exposure = std::clamp(f, 0.1f, 8.0f);
+    }
+    if (const auto v = get("URGL_SOFT_PARTICLES"); !v.empty())
+        config.softParticles = EnvValueEnables(v);
+    if (const auto v = get("URGL_SOFT_PARTICLE_DEPTH"); !v.empty()) {
+        float f = 0.0f;
+        if (ParseFloat(v, f)) config.softParticleDepth = std::clamp(f, 1.0f, 256.0f);
+    }
 }
 
 Config LoadConfig(const std::vector<fs::path>& iniFiles, EnvFn env) {

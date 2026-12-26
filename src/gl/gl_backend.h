@@ -74,12 +74,16 @@ public:
     // Drains queued GL debug messages and logs the optional FPS summary (no GL calls).
     void FlushDiagnostics();
     bool Ready() const { return ready_; }
+    bool TracingDraws() const { return traceDraws_ && frameCounter_ == traceFrame_; }
+    void TraceNote(const char* note) const;
 
     // Post-processing settings. They survive Init() and take effect at the next BeginFrame().
     // Stock UT2004 identity is brightness 0.5, contrast 0.5, gamma 1.0.
     void SetColorCorrection(float brightness, float contrast, float gamma);
     void SetMsaaSamples(int samples); // <= 1 disables MSAA
     void SetBloom(bool enable, float threshold, float intensity);
+    void SetToneMap(int mode, float exposure); // 0 = off, 1 = ACES, 2 = AgX
+    void SetSoftParticles(bool enable, float depth);
     // Clamped to 1..16 and the driver limit; takes effect at the next Init().
     void SetAnisotropy(int level);
     void SetSidecarPbr(bool enable) { sidecarPbr_ = enable; }
@@ -91,8 +95,16 @@ public:
     void SetSkinScatter(bool enable);
     void SetAmbientIbl(bool enable);
     void SetBicubicLightmaps(bool enable);
-    // MSAA, bloom, anisotropy, sidecar PBR/diffuse, and shading toggles. VSync belongs to the adapter.
+    // MSAA, bloom, tone mapping, soft particles, anisotropy, sidecar PBR/diffuse, and shading toggles.
+    // VSync belongs to the adapter.
     void ApplyConfig(const Config& config);
+
+    // Marks the end of 3D HDR rendering and transitions to the LDR UI/HUD phase (idempotent).
+    void BeginUiPhase();
+    bool InUiPhase() const { return uiPhase_; }
+    bool HasPerspectiveDraw() const { return hasPerspectiveDraw_; }
+    // Child scene nodes (e.g. UT99 skyboxes/portals) disable screen-space depth effects.
+    void SetAoEligible(bool eligible) { aoEligible_ = eligible; }
 
     void Resize(int w, int h);
     void BeginFrame(int w, int h);
@@ -176,6 +188,7 @@ public:
     int Height() const { return height_; }
     GLuint ShaderHandle() const { return shader_.Handle(); }
     GLuint PbrShaderHandle() const { return pbrShader_.Handle(); }
+    GLuint SoftShaderHandle() const { return softShader_.Handle(); }
     GLuint ActiveProgramHandle() const { return glState_.program; }
 
 private:
@@ -220,6 +233,7 @@ private:
         int zBias = 0;
         bool blendEnabled = false;
         BlendMode blendMode = BlendMode::Overwrite;
+        bool blendHdrScene = false;
         bool colorMask = true;
         bool stencilEnabled = false;
         StencilDesc stencil{};
@@ -236,6 +250,24 @@ private:
         GLuint boundFbo = 0;
     };
 
+    struct SceneTargetConfig {
+        int width = 0;
+        int height = 0;
+        int samples = 0;
+        bool hdr = false;
+        bool bloom = false;
+        bool needDepthTex = false;
+        bool needUi = false;
+        bool needGrade = false;
+
+        bool operator==(const SceneTargetConfig& o) const {
+            return width == o.width && height == o.height && samples == o.samples &&
+                   hdr == o.hdr && bloom == o.bloom && needDepthTex == o.needDepthTex &&
+                   needUi == o.needUi && needGrade == o.needGrade;
+        }
+        bool operator!=(const SceneTargetConfig& o) const { return !(*this == o); }
+    };
+
     // Offscreen scene buffer used instead of FBO 0 when post-processing is needed.
     struct SceneTargets {
         GLuint fbo = 0;
@@ -243,9 +275,9 @@ private:
         GLuint depthRbo = 0;
         GLuint resolveFbo = 0; // MSAA only
         GLuint colorTex = 0;   // single-sample color that the post pass reads
-        int requestedSamples = 0;
         bool multisampled = false;
-        bool hdr = false;
+        SceneTargetConfig requested{};
+        SceneTargetConfig active{};
     };
 
     struct BloomTargets {
@@ -253,6 +285,19 @@ private:
         GLuint tex[2]{};
         int width = 0;
         int height = 0;
+    };
+
+    // LDR UI/HUD target populated by BeginUiPhase() so HUD never gets bloomed or tone-mapped.
+    struct UiTarget {
+        GLuint fbo = 0;
+        GLuint colorTex = 0;
+        GLuint depthRbo = 0;
+    };
+
+    // Resolved single-sample D24S8 depth texture read by soft particles (and Phase 3.4 GTAO/SSR).
+    struct DepthResolveTarget {
+        GLuint fbo = 0;
+        GLuint tex = 0;
     };
 
     static constexpr std::size_t kDynVboInitialCapacity = 8u * 1024u * 1024u;
@@ -264,12 +309,19 @@ private:
     bool InitPipelineObjects();
     void DestroyPipelineObjects();
     void DestroyCopyTarget();
-    GLuint DefaultFramebuffer() const { return scene_.fbo; } // 0 on the fast path
+    GLuint DefaultFramebuffer() const { return (uiPhase_ && ui_.fbo) ? ui_.fbo : scene_.fbo; }
     void PrepareSceneTargets();
-    bool CreateSceneTargets(int samples, bool hdr);
+    bool CreateSceneTargets(const SceneTargetConfig& cfg);
     GLuint CreateColorTexture(int w, int h, GLenum internalFormat);
+    GLuint CreateDepthTexture(int w, int h);
     void DestroySceneTargets();
-    void CompositeScene(GLuint dstFbo);
+    void RestoreDrawState();
+    void CompositeFromScene(GLuint dstFbo, bool applyGrade);
+    void GradeTexture(GLuint dstFbo, GLuint srcTex);
+    void CheckUiPhaseTransition();
+    bool WillUsePbr() const;
+    bool IsSoftParticleEligible(bool wantPbr) const;
+    void PrepareSoftDepth();
     void DestroyRenderTarget(RenderTargetEntry& rt);
     void ForgetTextureHandle(GLuint handle);
     GLuint LookupTextureInfo(std::uint64_t cacheId, bool* outIsCubemap, int* outSamplerIdx) const;
@@ -305,6 +357,13 @@ private:
     std::chrono::steady_clock::time_point fpsLast_{};
     double fpsSeconds_ = 0.0, fpsMinMs_ = 0.0, fpsMaxMs_ = 0.0;
 
+    // URGL_TRACE_DRAWS=1 (single-frame draw trace on frame URGL_TRACE_FRAME, default 30)
+    bool traceDraws_ = false;
+    std::uint64_t traceFrame_ = 30;
+    std::uint64_t frameCounter_ = 0;
+    std::uint32_t traceDrawIndex_ = 0;
+    void TraceDraw(const char* kind, int count);
+
     int anisotropy_ = 8;
     bool sidecarPbr_ = true;
     bool sidecarDiffuse_ = true;
@@ -329,17 +388,27 @@ private:
     int maxSamples_ = 0;
     bool bloomEnabled_ = false;
     float bloomThreshold_ = 0.8f, bloomIntensity_ = 0.5f;
+    int toneMapMode_ = 0;
+    float exposure_ = 1.0f;
+    bool softParticles_ = false;
+    float softParticleDepth_ = 24.0f;
     SceneTargets scene_{};
     BloomTargets bloomTargets_{};
+    UiTarget ui_{};
+    DepthResolveTarget depthResolve_{};
     PostPrograms post_{};
     GLuint postVao_ = 0;
+    bool uiPhase_ = false;
+    bool hasPerspectiveDraw_ = false;
+    bool softDepthValid_ = false;
+    bool aoEligible_ = true;
     // Last configuration that could not be created, so it is not retried every frame.
     bool sceneFailed_ = false;
-    int failedSamples_ = 0;
-    bool failedHdr_ = false;
+    SceneTargetConfig failedConfig_{};
 
     ShaderProgram shader_;
     ShaderProgram pbrShader_;
+    ShaderProgram softShader_;
     GLuint vao_ = 0;
     GLuint dynVbo_[2]{};
     int dynVboIndex_ = 0;

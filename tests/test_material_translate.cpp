@@ -632,6 +632,24 @@ void TestSidecarDiffuseAlphaAndMasks(UrGLBackend& backend) {
     std::filesystem::remove_all(dir, ec);
 }
 
+void TestParticleMaterialSoftFlag(UrGLBackend& backend, SidecarStore& sidecars) {
+    FakeTexture tex{};
+    tex.cacheId = 0x6001;
+    StubMat bmp = MakeTexture(tex);
+
+    MaterialDesc normalDesc = TranslateMaterial(backend, sidecars, bmp.Ptr(), nullptr, 0.0f, false);
+    CHECK(!normalDesc.softParticle);
+
+    StubMat pm(gBaseVtbl, MT_ParticleMaterial, gStubUParticleMaterialClass);
+    WriteOffset<UMaterial*>(pm.mem, kUParticleMaterialBitmapMaterialOffset, bmp.Ptr());
+    WriteOffset<INT>(pm.mem, kUParticleMaterialBlendingOffset, 3); // PTDS_Translucent -> Additive
+    WriteOffset<UBOOL>(pm.mem, kUParticleMaterialZTestOffset, 1);
+    WriteOffset<UBOOL>(pm.mem, kUParticleMaterialZWriteOffset, 0);
+    MaterialDesc pDesc = TranslateMaterial(backend, sidecars, pm.Ptr(), nullptr, 0.0f, false);
+    CHECK(pDesc.softParticle);
+    CHECK(pDesc.zTest && !pDesc.zWrite && pDesc.blendMode == BlendMode::Additive);
+}
+
 } // namespace
 
 int main() {
@@ -650,6 +668,7 @@ int main() {
     TestSimpleOpacityExprOverride(backend, sidecars);
     TestTextureFlagsAndBlendModes(backend, sidecars);
     TestSidecarDiffuseAlphaAndMasks(backend);
+    TestParticleMaterialSoftFlag(backend, sidecars);
 
     backend.Shutdown();
     if (failures) return 1;

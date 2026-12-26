@@ -1075,8 +1075,16 @@ void DeviceSetSceneNode(UUrGLRenderDevice* self, FSceneNode* frame) {
         }
         DeviceState& s = *self->Device;
         if (!s.backend.Ready()) return;
+        if (s.backend.TracingDraws()) {
+            char buf[192];
+            std::snprintf(buf, sizeof(buf), "UT99 SetSceneNode parent=%d rec=%d vp=%d,%d,%dx%d",
+                          frame->Parent != nullptr ? 1 : 0, frame->Recursion, frame->XB, frame->YB,
+                          frame->X, frame->Y);
+            s.backend.TraceNote(buf);
+        }
 
         s.backend.SetViewport(frame->XB, frame->YB, frame->X, frame->Y);
+        s.backend.SetAoEligible(frame->Parent == nullptr);
         const float zNear = 0.5f;
         const float zFar = 131072.0f;
         const float sx = frame->Proj.Z / frame->FX2;
@@ -1154,6 +1162,8 @@ void DeviceEndFlash(UUrGLRenderDevice* self) {
         DeviceState& s = *self->Device;
         if (!s.frameActive || !s.flashPending) return;
         s.flashPending = false;
+        s.backend.TraceNote("UT99 EndFlash");
+        s.backend.BeginUiPhase();
 
         const bool doScale = std::fabs(s.flashScale.X - 0.5f) > 1e-3f ||
                              std::fabs(s.flashScale.Y - 0.5f) > 1e-3f ||
@@ -1565,6 +1575,7 @@ void EmitTileRun(DeviceState& s, const FSceneNode* frame, const FTextureInfo& in
     mat.useVertexFog = hasFog;
     mat.zTest = (Z > 1.01f);
     mat.zWrite = false;
+    mat.softParticle = (Z > 1.01f);
     ConfigureBlendFromPolyFlags(polyFlags, mat);
     mat.stages[0].texCacheId = texKey;
     mat.stages[0].isValid = true;
@@ -1572,6 +1583,15 @@ void EmitTileRun(DeviceState& s, const FSceneNode* frame, const FTextureInfo& in
 
     s.backend.SetLighting(false, false, false, 0, false);
     s.backend.SetMaterial(mat);
+    if (s.backend.TracingDraws()) {
+        char buf[192];
+        std::snprintf(buf, sizeof(buf),
+                      "UT99 Tile Z=%.3f n=%d flags=0x%08x transl=%d masked=%d alpha=%d high=%d parent=%d",
+                      Z, numTiles, polyFlags, (polyFlags & PF_Translucent) ? 1 : 0,
+                      (polyFlags & PF_Masked) ? 1 : 0, (polyFlags & PF_AlphaBlend) ? 1 : 0,
+                      (polyFlags & PF_Highlighted) ? 1 : 0, frame->Parent != nullptr ? 1 : 0);
+        s.backend.TraceNote(buf);
+    }
     EmitDynamicAndDraw(s, urgl::PrimitiveType::TriangleList, numTiles * 2);
 }
 
@@ -1580,6 +1600,11 @@ void EmitTileList(DeviceState& s, const FSceneNode* frame, const FTextureInfo& i
                   const FPlane& fog, DWORD polyFlags) {
     if (!frame || !tiles || numTiles <= 0 || !s.backend.Ready()) return;
     if (polyFlags & PF_Invisible) return;
+    // Fallback UI transition when EndFlash is missing or late; coronas use PF_Translucent and
+    // world sprites use Z > 1.01f.
+    if (Z <= 1.01f && !(polyFlags & PF_Translucent) && s.backend.HasPerspectiveDraw()) {
+        s.backend.BeginUiPhase();
+    }
 
     const bool canClamp = (info.USize > 0 && info.VSize > 0);
     const float maxU = static_cast<float>(info.USize);

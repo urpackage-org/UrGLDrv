@@ -756,13 +756,51 @@ void TestRenderTarget(UrGLBackend& b) {
     EXPECT_PIXEL(img, 32, 52, 255, 0, 255, __LINE__);
 }
 
+Mat4 MakePerspectiveZ(bool positiveZ, float zNear, float zFar) {
+    Mat4 p{};
+    p.m[0] = 1.0f;
+    p.m[5] = 1.0f;
+    const float A = (zFar + zNear) / (zFar - zNear);
+    const float C = (-2.0f * zFar * zNear) / (zFar - zNear);
+    if (positiveZ) {
+        p.m[10] = A;
+        p.m[11] = 1.0f;
+        p.m[14] = C;
+        p.m[15] = 0.0f;
+    } else {
+        p.m[10] = -A;
+        p.m[11] = -1.0f;
+        p.m[14] = C;
+        p.m[15] = 0.0f;
+    }
+    return p;
+}
+
+// D3D-style [0,1] clip-Z perspective matrix (as UT2004 submits to CameraToScreen).
+Mat4 MakeD3DPerspectiveZ(float zNear, float zFar) {
+    Mat4 p{};
+    p.m[0] = 1.0f;
+    p.m[5] = 1.0f;
+    p.m[10] = zFar / (zFar - zNear);
+    p.m[11] = 1.0f;
+    p.m[14] = (-zFar * zNear) / (zFar - zNear);
+    p.m[15] = 0.0f;
+    return p;
+}
+
 void TestPostProcess(UrGLBackend& b) {
-    const auto square = [&b] {
+    const auto square = [&b](bool perspective = false) {
         Begin(b, 0, 0, 0);
-        QuadDesc q;
-        q.x0 = q.y0 = -0.25f;
-        q.x1 = q.y1 = 0.25f;
-        DrawQuad(b, q);
+        if (perspective) {
+            b.SetTransform(TransformType::CameraToScreen, MakePerspectiveZ(true, 1.0f, 100.0f));
+            QuadDesc q{-0.5f, -0.5f, 0.5f, 0.5f, 2.0f, kWhite};
+            DrawQuad(b, q);
+        } else {
+            QuadDesc q;
+            q.x0 = q.y0 = -0.25f;
+            q.x1 = q.y1 = 0.25f;
+            DrawQuad(b, q);
+        }
     };
     // Partially covered pixels along a slanted edge only exist with multisampling.
     const auto edgePixels = [&b] {
@@ -789,7 +827,7 @@ void TestPostProcess(UrGLBackend& b) {
     b.SetMsaaSamples(4);
     CHECK(edgePixels() > 0);
     b.SetBloom(true, 0.7f, 0.8f);
-    square();
+    square(true);
     const Image mid = Read(b); // composited on demand
     b.EndFrame();
     // Wipe default FBO 0 after EndFrame() so ReadPixels must return the saved copy, not FBO 0.
@@ -1171,6 +1209,342 @@ void TestPhase32Shading(UrGLBackend& b) {
     b.SetPom(false, 0.035f);
 }
 
+void TestPhase33HdrAndHud(UrGLBackend& b) {
+    // 1. HDR unclamping: a 2.0 lit surface must be strictly brighter than a 1.0 surface under
+    //    both ACES (mode 1) and AgX (mode 2), and Exposure must scale luminance.
+    const auto renderHdrPair = [&](int mode, float exposure) {
+        b.SetToneMap(mode, exposure);
+        b.SetBloom(false, 0.8f, 0.5f);
+        b.SetColorCorrection(0.5f, 0.5f, 1.0f);
+        b.SetMsaaSamples(0);
+        b.SetSoftParticles(false, 24.0f);
+        Begin(b, 0, 0, 0);
+        b.SetTransform(TransformType::CameraToScreen, MakePerspectiveZ(true, 1.0f, 1000.0f));
+        // Left half: ambient 0.5 * mod2X = 1.0. Right half: ambient 1.0 * mod2X = 2.0 (HDR!).
+        MaterialDesc m = Flat(BlendMode::Overwrite);
+        m.modulateLighting2X = true;
+        m.useVertexColor = false;
+        b.SetMaterial(m);
+
+        b.SetAmbientLight({0.5f, 0.5f, 0.5f, 1.0f});
+        b.SetLighting(false, true, true, 0, false);
+        QuadDesc left{-100.0f, -100.0f, 0.0f, 100.0f, 50.0f, kWhite};
+        DrawQuad(b, left);
+
+        b.SetAmbientLight({1.0f, 1.0f, 1.0f, 1.0f});
+        QuadDesc right{0.0f, -100.0f, 100.0f, 100.0f, 50.0f, kWhite};
+        DrawQuad(b, right);
+
+        b.EndFrame();
+        return Read(b);
+    };
+
+    const Image aces1 = renderHdrPair(1, 1.0f);
+    const Image agx1 = renderHdrPair(2, 1.0f);
+    const Image acesHi = renderHdrPair(1, 2.5f);
+    const Image acesLo = renderHdrPair(1, 0.4f);
+
+    // 2.0 HDR right side must exceed 1.0 LDR left side under both ACES and AgX.
+    CHECK(aces1.At(48, 32).r > aces1.At(16, 32).r + 10);
+    CHECK(agx1.At(48, 32).r > agx1.At(16, 32).r + 10);
+    // AgX produces valid in-range non-zero output.
+    CHECK(agx1.At(16, 32).r > 100 && agx1.At(16, 32).r < 240);
+    CHECK(agx1.At(48, 32).r > 150 && agx1.At(48, 32).r <= 255);
+    // Exposure scales luminance.
+    CHECK(acesHi.At(16, 32).r > acesLo.At(16, 32).r + 40);
+
+    // 2. Clean HUD separation + affine heuristic + ReadPixels in all 3 phases.
+    for (int mode : {1, 2}) {
+        b.SetToneMap(mode, 1.0f);
+        b.SetBloom(true, 0.8f, 0.8f);
+        b.SetColorCorrection(0.5f, 0.5f, 1.0f);
+        Begin(b, 0, 0, 0);
+        b.SetTransform(TransformType::CameraToScreen, MakePerspectiveZ(true, 1.0f, 1000.0f));
+        MaterialDesc sceneMat = Flat(BlendMode::Overwrite);
+        sceneMat.modulateLighting2X = true;
+        b.SetMaterial(sceneMat);
+        b.SetAmbientLight({1.0f, 1.0f, 1.0f, 1.0f});
+        b.SetLighting(false, true, true, 0, false);
+        QuadDesc brightScene{-100.0f, -100.0f, 100.0f, 100.0f, 50.0f, kWhite};
+        DrawQuad(b, brightScene);
+        CHECK(b.HasPerspectiveDraw() && !b.InUiPhase());
+
+        // Affine Invisible (skybox portal) and Additive/Translucent/Brighten (corona/spark)
+        // must NOT enter the UI phase early.
+        b.SetTransform(TransformType::CameraToScreen, Mat4::Identity());
+        b.SetLighting(false, false, false, 0, false);
+        for (BlendMode bm : {BlendMode::Invisible, BlendMode::Additive, BlendMode::Translucent,
+                             BlendMode::Brighten}) {
+            b.SetMaterial(Flat(bm));
+            QuadDesc q{-0.2f, -0.2f, 0.2f, 0.2f, 0.0f, 0xff202020u};
+            DrawQuad(b, q);
+            CHECK(!b.InUiPhase());
+        }
+
+        // ReadPixels BEFORE UI phase must work and must NOT trigger UI phase.
+        const Image preUi = Read(b);
+        CHECK(!b.InUiPhase());
+        CHECK(preUi.At(32, 32).r > 150);
+
+        // Affine AlphaBlend/Overwrite HUD quad MUST trigger UI phase and preserve exact color
+        // (un-tonemapped, un-bloomed).
+        b.SetMaterial(Flat(BlendMode::Overwrite));
+        QuadDesc hud{-0.5f, -0.5f, 0.5f, 0.5f, 0.0f, 0xff8040c0u}; // R=128, G=64, B=192
+        DrawQuad(b, hud);
+        CHECK(b.InUiPhase());
+
+        // ReadPixels DURING UI phase must show exact HUD color.
+        const Image midUi = Read(b);
+        EXPECT_PIXEL(midUi, 32, 32, 128, 64, 192, __LINE__, 2);
+
+        // EndFrame + ReadPixels AFTER present must preserve exact HUD color.
+        b.EndFrame();
+        const Image postPresent = Read(b);
+        EXPECT_PIXEL(postPresent, 32, 32, 128, 64, 192, __LINE__, 2);
+    }
+
+    // 3. User gamma still applies to HUD pixels in UI phase.
+    b.SetToneMap(1, 1.0f);
+    b.SetBloom(true, 0.8f, 0.5f);
+    b.SetColorCorrection(0.5f, 0.5f, 2.0f);
+    Begin(b, 0, 0, 0);
+    b.SetTransform(TransformType::CameraToScreen, MakePerspectiveZ(true, 1.0f, 1000.0f));
+    DrawQuad(b, QuadDesc{-100.0f, -100.0f, 100.0f, 100.0f, 50.0f, kWhite});
+    b.SetTransform(TransformType::CameraToScreen, Mat4::Identity());
+    b.SetMaterial(Flat(BlendMode::Overwrite));
+    DrawQuad(b, QuadDesc{-0.5f, -0.5f, 0.5f, 0.5f, 0.0f, 0xff404040u}); // 64/255 ~= 0.25 -> sqrt(0.25)=0.5 -> ~128
+    CHECK(b.InUiPhase());
+    b.EndFrame();
+    EXPECT_PIXEL(Read(b), 32, 32, 128, 128, 128, __LINE__, 4);
+
+    // 4. Menu-only frame (0 perspective draws) skips both tone mapping and bloom.
+    for (int mode : {1, 2}) {
+        b.SetToneMap(mode, 1.5f);
+        b.SetBloom(true, 0.5f, 1.0f);
+        b.SetColorCorrection(0.5f, 0.5f, 1.0f);
+        Begin(b, 0, 0, 0);
+        // Affine-only draw: white center square + colored lower strip; no perspective draw.
+        b.SetMaterial(Flat(BlendMode::Overwrite));
+        DrawQuad(b, QuadDesc{-0.25f, -0.25f, 0.25f, 0.25f, 0.0f, kWhite});
+        DrawQuad(b, QuadDesc{-1.0f, -1.0f, 1.0f, -0.5f, 0.0f, 0xff8040c0u});
+        CHECK(!b.HasPerspectiveDraw());
+        b.EndFrame();
+        const Image menuImg = Read(b);
+        // No bloom halo outside the white square.
+        EXPECT_PIXEL(menuImg, 42, 32, 0, 0, 0, __LINE__, 1);
+        // Exact un-tonemapped color preserved in lower strip (y=56 is bottom in top-down Read()).
+        EXPECT_PIXEL(menuImg, 32, 56, 128, 64, 192, __LINE__, 2);
+    }
+
+    // 5. BlendMode::Translucent over a >1.0 HDR surface must NOT darken it (switches to additive
+    //    in HDR scene, and restores LDR screen blend cleanly in UI phase).
+    {
+        b.SetToneMap(1, 1.0f);
+        b.SetBloom(false, 0.8f, 0.5f);
+        b.SetColorCorrection(0.5f, 0.5f, 1.0f);
+        Begin(b, 0, 0, 0);
+        b.SetTransform(TransformType::CameraToScreen, MakePerspectiveZ(true, 1.0f, 1000.0f));
+        MaterialDesc bgMat = Flat(BlendMode::Overwrite);
+        bgMat.modulateLighting2X = true;
+        bgMat.useVertexColor = false;
+        b.SetMaterial(bgMat);
+        b.SetAmbientLight({1.0f, 1.0f, 1.0f, 1.0f});
+        b.SetLighting(false, true, true, 0, false); // outputs 2.0 HDR across full viewport
+        DrawQuad(b, QuadDesc{-100.0f, -100.0f, 100.0f, 100.0f, 50.0f, kWhite});
+
+        // Draw Translucent 0.5 gray over right half only: must brighten (>2.0 -> 2.5), never darken!
+        b.SetLighting(false, false, false, 0, false);
+        b.SetMaterial(Flat(BlendMode::Translucent));
+        DrawQuad(b, QuadDesc{0.0f, -100.0f, 100.0f, 100.0f, 40.0f, 0xff808080u});
+        b.EndFrame();
+        const Image hdrTr = Read(b);
+        CHECK(hdrTr.At(48, 32).r > hdrTr.At(16, 32).r);
+    }
+
+    // 6. Linear-space bloom + ACES / AgX stays finite and well-behaved (even at extreme settings)
+    //    and produces a clean linear glow without gamma-squared exaggeration or NaN corruption.
+    for (int mode : {1, 2}) {
+        const auto renderBloomScene = [&](bool bloomOn, float intensity, float exposure) {
+            b.SetToneMap(mode, exposure);
+            b.SetBloom(bloomOn, 0.8f, intensity);
+            b.SetColorCorrection(0.5f, 0.5f, 1.0f);
+            Begin(b, 0, 0, 0);
+            b.SetTransform(TransformType::CameraToScreen, MakePerspectiveZ(true, 1.0f, 100.0f));
+            MaterialDesc m = Flat(BlendMode::Overwrite);
+            m.modulateLighting2X = true;
+            m.useVertexColor = false;
+            b.SetMaterial(m);
+            b.SetAmbientLight({1.0f, 1.0f, 1.0f, 1.0f});
+            b.SetLighting(false, true, true, 0, false); // 2.0 HDR square in center
+            DrawQuad(b, QuadDesc{-0.5f, -0.5f, 0.5f, 0.5f, 2.0f, kWhite});
+            b.EndFrame();
+            return Read(b);
+        };
+        const Image noBloom = renderBloomScene(false, 0.0f, 1.0f);
+        const Image withBloom = renderBloomScene(true, 0.8f, 1.0f);
+        const Image extreme = renderBloomScene(true, 999.0f, 8.0f); // clamped intensity + max exposure
+        // No bloom -> adjacent black pixel stays 0; with linear bloom -> visible glow halo.
+        CHECK(noBloom.At(42, 32).r == 0);
+        CHECK(withBloom.At(42, 32).r > 15 && withBloom.At(42, 32).r < 250);
+        // Extreme finite HDR + bloom + exposure stays bright and finite (NaN would zero/corrupt).
+        CHECK(extreme.At(32, 32).r > 200 && extreme.At(42, 32).r > 50);
+    }
+
+    // 7. Resize + toggle back to neutral fast path cleanly.
+    b.BeginFrame(32, 32);
+    b.EndFrame();
+    b.SetToneMap(0, 1.0f);
+    b.SetBloom(false, 0.8f, 0.5f);
+    b.SetColorCorrection(0.5f, 0.5f, 1.0f);
+    b.SetMsaaSamples(0);
+    b.SetSoftParticles(false, 24.0f);
+    Begin(b, 0, 0, 255);
+    DrawQuad(b, QuadDesc{-0.5f, -0.5f, 0.5f, 0.5f, 0.0f, kRed});
+    b.EndFrame();
+    EXPECT_PIXEL(Read(b), 32, 32, 255, 0, 0, __LINE__, 1);
+    EXPECT_PIXEL(Read(b), 2, 2, 0, 0, 255, __LINE__, 1);
+}
+
+void TestPhase33SoftParticles(UrGLBackend& b) {
+    for (int msaa : {0, 4}) {
+        for (bool positiveZ : {true, false}) {
+            const float sign = positiveZ ? 1.0f : -1.0f;
+            b.SetMsaaSamples(msaa);
+            b.SetBloom(false, 0.8f, 0.5f);
+            b.SetToneMap(0, 1.0f);
+            b.SetColorCorrection(0.5f, 0.5f, 1.0f);
+            b.SetSoftParticles(true, 24.0f);
+
+            Begin(b, 0, 0, 0);
+            b.SetTransform(TransformType::CameraToScreen, MakePerspectiveZ(positiveZ, 1.0f, 1000.0f));
+
+            // Opaque dark-blue wall on left half (x < 0) at |z| = 100; right half is cleared sky.
+            MaterialDesc wallMat = Flat(BlendMode::Overwrite);
+            wallMat.zTest = true;
+            wallMat.zWrite = true;
+            b.SetMaterial(wallMat);
+            DrawQuad(b, QuadDesc{-200.0f, -200.0f, 0.0f, 200.0f, sign * 100.0f, 0xff000040u});
+
+            // Soft additive red particle at |z| = 99 (delta = 1 << 24) across full width.
+            MaterialDesc partMat = Flat(BlendMode::Additive);
+            partMat.zTest = true;
+            partMat.zWrite = false;
+            partMat.softParticle = true;
+            b.SetMaterial(partMat);
+            DrawQuad(b, QuadDesc{-200.0f, -200.0f, 200.0f, 200.0f, sign * 99.0f, 0xffff0000u});
+            CHECK(b.ActiveProgramHandle() == b.SoftShaderHandle());
+
+            b.EndFrame();
+            const Image nearImg = Read(b);
+            // Near the wall (left half): red is strongly faded out (smoothstep(1/24) ~= 0.005 -> ~1/255).
+            CHECK(nearImg.At(16, 32).r < 15);
+            CHECK(Near(nearImg.At(16, 32).b, 64, 3));
+            // Over cleared sky (right half): red is full brightness (untouched!).
+            EXPECT_PIXEL(nearImg, 48, 32, 255, 0, 0, __LINE__, 3);
+
+            // Far in front of wall (|z| = 50, delta = 50 > 24): full brightness on BOTH halves.
+            Begin(b, 0, 0, 0);
+            b.SetTransform(TransformType::CameraToScreen, MakePerspectiveZ(positiveZ, 1.0f, 1000.0f));
+            b.SetMaterial(wallMat);
+            DrawQuad(b, QuadDesc{-200.0f, -200.0f, 0.0f, 200.0f, sign * 100.0f, 0xff000040u});
+            b.SetMaterial(partMat);
+            DrawQuad(b, QuadDesc{-200.0f, -200.0f, 200.0f, 200.0f, sign * 50.0f, 0xffff0000u});
+            b.EndFrame();
+            const Image farImg = Read(b);
+            EXPECT_PIXEL(farImg, 16, 32, 255, 0, 64, __LINE__, 3);
+            EXPECT_PIXEL(farImg, 48, 32, 255, 0, 0, __LINE__, 3);
+
+            // AlphaBlend soft particle near wall also fades cleanly via alpha.
+            Begin(b, 0, 0, 0);
+            b.SetTransform(TransformType::CameraToScreen, MakePerspectiveZ(positiveZ, 1.0f, 1000.0f));
+            b.SetMaterial(wallMat);
+            DrawQuad(b, QuadDesc{-200.0f, -200.0f, 0.0f, 200.0f, sign * 100.0f, 0xff000080u});
+            MaterialDesc alphaPart = partMat;
+            alphaPart.blendMode = BlendMode::AlphaBlend;
+            b.SetMaterial(alphaPart);
+            DrawQuad(b, QuadDesc{-200.0f, -200.0f, 200.0f, 200.0f, sign * 99.0f, 0xff00ff00u});
+            b.EndFrame();
+            const Image alphaImg = Read(b);
+            CHECK(alphaImg.At(16, 32).g < 15 && Near(alphaImg.At(16, 32).b, 128, 5));
+            EXPECT_PIXEL(alphaImg, 48, 32, 0, 255, 0, __LINE__, 3);
+
+            // Non-soft / opaque / HUD draws remain completely untouched near the wall.
+            Begin(b, 0, 0, 0);
+            b.SetTransform(TransformType::CameraToScreen, MakePerspectiveZ(positiveZ, 1.0f, 1000.0f));
+            b.SetMaterial(wallMat);
+            DrawQuad(b, QuadDesc{-200.0f, -200.0f, 0.0f, 200.0f, sign * 100.0f, 0xff000040u});
+            MaterialDesc nonSoft = partMat;
+            nonSoft.softParticle = false;
+            b.SetMaterial(nonSoft);
+            DrawQuad(b, QuadDesc{-200.0f, -200.0f, 200.0f, 200.0f, sign * 99.0f, 0xffff0000u});
+            CHECK(b.ActiveProgramHandle() == b.ShaderHandle());
+            b.EndFrame();
+            EXPECT_PIXEL(Read(b), 16, 32, 255, 0, 64, __LINE__, 3);
+        }
+    }
+
+    // D3D-style [0,1] clip-Z projection matrix (matching UT2004) + interleaved opaque zWrite
+    // invalidation + affine exclusion.
+    b.SetMsaaSamples(0);
+    b.SetBloom(false, 0.8f, 0.5f);
+    b.SetToneMap(0, 1.0f);
+    b.SetColorCorrection(0.5f, 0.5f, 1.0f);
+    b.SetSoftParticles(true, 24.0f);
+    {
+        const Mat4 d3dProj = MakeD3DPerspectiveZ(1.0f, 1000.0f);
+        MaterialDesc wallMat = Flat(BlendMode::Overwrite);
+        wallMat.zTest = true;
+        wallMat.zWrite = true;
+        MaterialDesc partMat = Flat(BlendMode::Additive);
+        partMat.zTest = true;
+        partMat.zWrite = false;
+        partMat.softParticle = true;
+
+        // 1. D3D-style projection: fades near wall (left half) and stays full over sky (right).
+        Begin(b, 0, 0, 0);
+        b.SetTransform(TransformType::CameraToScreen, d3dProj);
+        b.SetMaterial(wallMat);
+        DrawQuad(b, QuadDesc{-200.0f, -200.0f, 0.0f, 200.0f, 100.0f, 0xff000040u});
+        b.SetMaterial(partMat);
+        DrawQuad(b, QuadDesc{-200.0f, -200.0f, 200.0f, 200.0f, 99.0f, 0xffff0000u});
+        CHECK(b.ActiveProgramHandle() == b.SoftShaderHandle());
+        b.EndFrame();
+        const Image d3dNear = Read(b);
+        CHECK(d3dNear.At(16, 32).r < 15 && Near(d3dNear.At(16, 32).b, 64, 3));
+        EXPECT_PIXEL(d3dNear, 48, 32, 255, 0, 0, __LINE__, 3);
+
+        // 2. Interleaved opaque zWrite draw invalidates cached soft-particle depth snapshot so a
+        //    second soft particle fades against the newly drawn right-half wall.
+        Begin(b, 0, 0, 0);
+        b.SetTransform(TransformType::CameraToScreen, d3dProj);
+        b.SetMaterial(wallMat);
+        DrawQuad(b, QuadDesc{-200.0f, -200.0f, 0.0f, 200.0f, 100.0f, 0xff000040u});
+        // First soft particle populates softDepthValid_ while right half is still cleared sky.
+        b.SetMaterial(partMat);
+        DrawQuad(b, QuadDesc{-200.0f, -200.0f, 0.0f, 200.0f, 99.0f, 0xff00ff00u});
+        // Interleaved opaque wall on the right half writes depth -> must invalidate snapshot!
+        b.SetMaterial(wallMat);
+        DrawQuad(b, QuadDesc{0.0f, -200.0f, 200.0f, 200.0f, 100.0f, 0xff000040u});
+        // Second soft particle on the right half at z=99 must fade against the new right wall.
+        b.SetMaterial(partMat);
+        DrawQuad(b, QuadDesc{0.0f, -200.0f, 200.0f, 200.0f, 99.0f, 0xffff0000u});
+        b.EndFrame();
+        const Image inter = Read(b);
+        CHECK(inter.At(48, 32).r < 15 && Near(inter.At(48, 32).b, 64, 3));
+
+        // 3. Affine draw with softParticle=true is excluded from soft-particle shader.
+        Begin(b, 0, 0, 0);
+        b.SetTransform(TransformType::CameraToScreen, Mat4::Identity());
+        b.SetMaterial(partMat);
+        DrawQuad(b, QuadDesc{-0.5f, -0.5f, 0.5f, 0.5f, 0.0f, 0xffff0000u});
+        CHECK(b.ActiveProgramHandle() == b.ShaderHandle());
+        b.EndFrame();
+    }
+
+    b.SetMsaaSamples(0);
+    b.SetSoftParticles(false, 24.0f);
+}
+
 } // namespace
 
 int main() {
@@ -1179,7 +1553,9 @@ int main() {
     for (const char* name : {"URGL_MSAA", "URGL_BLOOM", "URGL_ANISOTROPY", "URGL_SIDECAR_PBR",
                              "URGL_SIDECAR_DIFFUSE", "URGL_POM", "URGL_POM_SCALE",
                              "URGL_SPECULAR_AA", "URGL_SKIN_SCATTER", "URGL_AMBIENT_IBL",
-                             "URGL_BICUBIC_LIGHTMAPS", "URGL_FPS_LOG"}) {
+                             "URGL_BICUBIC_LIGHTMAPS", "URGL_TONEMAP", "URGL_EXPOSURE",
+                             "URGL_SOFT_PARTICLES", "URGL_SOFT_PARTICLE_DEPTH",
+                             "URGL_TRACE_DRAWS", "URGL_FPS_LOG"}) {
         unsetenv(name);
     }
 
@@ -1217,6 +1593,8 @@ int main() {
                           {"dynamic PBR", TestDynamicPbr},
                           {"baked PBR", TestBakedPbr},
                           {"phase 3.2 shading", TestPhase32Shading},
+                          {"phase 3.3 HDR and HUD", TestPhase33HdrAndHud},
+                          {"phase 3.3 soft particles", TestPhase33SoftParticles},
                           {"combiner tree", TestCombinerTree},
                           {"render target", TestRenderTarget},
                           {"post process", TestPostProcess},

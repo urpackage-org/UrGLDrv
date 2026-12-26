@@ -11,6 +11,7 @@ import tempfile
 EXPECTED_PROGRAMS = [
     ("kVertexShaderSrc", "kFragmentShaderSrc", ()),
     ("kVertexShaderSrc", "kFragmentShaderSrc", ("URGL_PBR",)),
+    ("kVertexShaderSrc", "kFragmentShaderSrc", ("URGL_SOFT",)),
     ("kPostVertexShaderSrc", "kCompositeFragmentShaderSrc", ()),
     ("kPostVertexShaderSrc", "kBrightFragmentShaderSrc", ()),
     ("kPostVertexShaderSrc", "kBlurFragmentShaderSrc", ()),

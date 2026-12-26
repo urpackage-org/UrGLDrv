@@ -217,6 +217,31 @@ void UrGLBackend::FlushDiagnostics() {
     LogFpsSummary();
 }
 
+void UrGLBackend::TraceNote(const char* note) const {
+    if (!TracingDraws() || !note) return;
+    Log("UrGLDrv: trace: %s", note);
+}
+
+void UrGLBackend::TraceDraw(const char* kind, int count) {
+    if (!TracingDraws()) return;
+    const Mat4 mv = Mat4::Multiply(state_.model, state_.view);
+    const Mat4 mvp = Mat4::Multiply(mv, state_.proj);
+    const bool affineMvp = std::fabs(mvp.m[3]) < 1e-5f && std::fabs(mvp.m[7]) < 1e-5f &&
+                           std::fabs(mvp.m[11]) < 1e-5f;
+    const bool perspProj = std::fabs(state_.proj.m[3]) >= 1e-5f ||
+                           std::fabs(state_.proj.m[7]) >= 1e-5f ||
+                           std::fabs(state_.proj.m[11]) >= 1e-5f;
+    const Vec3 eye = ComputeCamWorldPos(state_.view);
+    const MaterialDesc& m = state_.material;
+    Log("UrGLDrv: trace: #%u %s n=%d off=%d aff=%d persp=%d blend=%d zT=%d zW=%d mode=%d "
+        "vp=%d,%d,%dx%d proj=[%.3f,%.3f,%.3f,%.3f|%.3f,%.3f] eye=(%.0f,%.0f,%.0f)",
+        traceDrawIndex_++, kind, count, state_.offscreenTarget ? 1 : 0, affineMvp ? 1 : 0,
+        perspProj ? 1 : 0, static_cast<int>(m.blendMode), m.zTest ? 1 : 0, m.zWrite ? 1 : 0,
+        static_cast<int>(m.mode), state_.viewport.x, state_.viewport.y, state_.viewport.w,
+        state_.viewport.h, state_.proj.m[0], state_.proj.m[5], state_.proj.m[10],
+        state_.proj.m[11], state_.proj.m[14], state_.proj.m[15], eye.x, eye.y, eye.z);
+}
+
 void UrGLBackend::SetAnisotropy(int level) {
     anisotropy_ = std::clamp(level, 1, 16);
 }
@@ -247,9 +272,22 @@ void UrGLBackend::SetBicubicLightmaps(bool enable) {
     objectLightDirty_ = true;
 }
 
+void UrGLBackend::SetToneMap(int mode, float exposure) {
+    toneMapMode_ = std::clamp(mode, 0, 2);
+    if (std::isfinite(exposure)) exposure_ = std::clamp(exposure, 0.1f, 8.0f);
+}
+
+void UrGLBackend::SetSoftParticles(bool enable, float depth) {
+    softParticles_ = enable;
+    if (std::isfinite(depth)) softParticleDepth_ = std::clamp(depth, 1.0f, 256.0f);
+    materialDirty_ = true;
+}
+
 void UrGLBackend::ApplyConfig(const Config& config) {
     SetMsaaSamples(config.msaa);
     SetBloom(config.bloom, bloomThreshold_, bloomIntensity_);
+    SetToneMap(config.toneMap, config.exposure);
+    SetSoftParticles(config.softParticles, config.softParticleDepth);
     SetAnisotropy(config.anisotropy);
     SetSidecarPbr(config.sidecarPbr);
     SetSidecarDiffuse(config.sidecarDiffuse);
@@ -274,9 +312,12 @@ bool UrGLBackend::HasGLExtension(const char* name) const {
 }
 
 bool UrGLBackend::InitPipelineObjects() {
-    if (!shader_.Init(gl_, log_, false)) return false;
-    if (!pbrShader_.Init(gl_, log_, true)) {
+    if (!shader_.Init(gl_, log_, false, false)) return false;
+    if (!pbrShader_.Init(gl_, log_, true, false)) {
         Log("UrGLDrv: PBR shader init failed; falling back to stock shader");
+    }
+    if (!softShader_.Init(gl_, log_, false, true)) {
+        Log("UrGLDrv: soft-particle shader init failed; soft particles disabled");
     }
 
     gl_.GenVertexArrays(1, &vao_);
@@ -436,6 +477,7 @@ bool UrGLBackend::InitPipelineObjects() {
 void UrGLBackend::DestroyPipelineObjects() {
     shader_.Destroy(gl_);
     pbrShader_.Destroy(gl_);
+    softShader_.Destroy(gl_);
     bool anySampler = false;
     for (GLuint s : samplers_) anySampler = anySampler || (s != 0);
     if (anySampler) {
@@ -505,10 +547,17 @@ bool UrGLBackend::Init(GetProcFn getProc) {
     presented_ = false;
     scene_ = SceneTargets{};
     bloomTargets_ = BloomTargets{};
+    ui_ = UiTarget{};
+    depthResolve_ = DepthResolveTarget{};
     post_ = PostPrograms{};
     postVao_ = 0;
+    uiPhase_ = false;
+    hasPerspectiveDraw_ = false;
+    softDepthValid_ = false;
+    aoEligible_ = true;
     maxSamples_ = 0;
     sceneFailed_ = false;
+    failedConfig_ = SceneTargetConfig{};
     // Drop stale handles from any lost context without calling glDelete*.
     vboCache_.clear();
     iboCache_.clear();
@@ -516,6 +565,7 @@ bool UrGLBackend::Init(GetProcFn getProc) {
     rtCache_.clear();
     shader_.Reset();
     pbrShader_.Reset();
+    softShader_.Reset();
     vao_ = 0;
     dynVbo_[0] = dynVbo_[1] = 0;
     dynVboIndex_ = 0;
@@ -566,6 +616,13 @@ bool UrGLBackend::Init(GetProcFn getProc) {
 
     debugEnabled_ = EnvFlagSet("URGL_GL_DEBUG");
     fpsLog_ = EnvFlagSet("URGL_FPS_LOG");
+    traceDraws_ = EnvFlagSet("URGL_TRACE_DRAWS");
+    if (const char* tf = std::getenv("URGL_TRACE_FRAME"); tf && *tf) {
+        const long long parsed = std::atoll(tf);
+        if (parsed > 0) traceFrame_ = static_cast<std::uint64_t>(parsed);
+    }
+    frameCounter_ = 0;
+    traceDrawIndex_ = 0;
     if (debugEnabled_) {
         gl_.Enable(GL_DEBUG_OUTPUT);
         gl_.DebugMessageCallback(&UrGLBackend::DebugCallback, this);
@@ -586,6 +643,10 @@ bool UrGLBackend::Init(GetProcFn getProc) {
         Config envCfg;
         envCfg.msaa = msaaSamples_;
         envCfg.bloom = bloomEnabled_;
+        envCfg.toneMap = toneMapMode_;
+        envCfg.exposure = exposure_;
+        envCfg.softParticles = softParticles_;
+        envCfg.softParticleDepth = softParticleDepth_;
         envCfg.anisotropy = anisotropy_;
         envCfg.sidecarPbr = sidecarPbr_;
         envCfg.sidecarDiffuse = sidecarDiffuse_;
@@ -598,6 +659,8 @@ bool UrGLBackend::Init(GetProcFn getProc) {
         ApplyConfigEnv(envCfg);
         SetMsaaSamples(envCfg.msaa);
         SetBloom(envCfg.bloom, bloomThreshold_, bloomIntensity_);
+        SetToneMap(envCfg.toneMap, envCfg.exposure);
+        SetSoftParticles(envCfg.softParticles, envCfg.softParticleDepth);
         SetSidecarPbr(envCfg.sidecarPbr);
         SetSidecarDiffuse(envCfg.sidecarDiffuse);
         SetPom(envCfg.pom, envCfg.pomScale);
@@ -623,8 +686,8 @@ void UrGLBackend::SetMsaaSamples(int samples) {
 
 void UrGLBackend::SetBloom(bool enable, float threshold, float intensity) {
     bloomEnabled_ = enable;
-    if (std::isfinite(threshold)) bloomThreshold_ = std::max(threshold, 0.0f);
-    if (std::isfinite(intensity)) bloomIntensity_ = std::max(intensity, 0.0f);
+    if (std::isfinite(threshold)) bloomThreshold_ = std::clamp(threshold, 0.0f, 16.0f);
+    if (std::isfinite(intensity)) bloomIntensity_ = std::clamp(intensity, 0.0f, 4.0f);
 }
 
 GLuint UrGLBackend::CreateColorTexture(int w, int h, GLenum internalFormat) {
@@ -646,12 +709,30 @@ GLuint UrGLBackend::CreateColorTexture(int w, int h, GLenum internalFormat) {
     return tex;
 }
 
-bool UrGLBackend::CreateSceneTargets(int samples, bool hdr) {
-    const GLenum colorFormat = hdr ? GL_RGBA16F : GL_RGBA8;
+GLuint UrGLBackend::CreateDepthTexture(int w, int h) {
+    GLuint tex = 0;
+    gl_.GenTextures(1, &tex);
+    gl_.BindTexture(GL_TEXTURE_2D, tex);
+    gl_.TexImage2D(GL_TEXTURE_2D, 0, static_cast<GLint>(GL_DEPTH24_STENCIL8), w, h, 0,
+                   GL_DEPTH_STENCIL, GL_UNSIGNED_INT_24_8, nullptr);
+    gl_.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    gl_.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    gl_.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    gl_.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    gl_.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, 0);
+    gl_.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
+    gl_.BindTexture(GL_TEXTURE_2D, 0);
+    if (glState_.activeTexUnit < glState_.boundTex2D.size())
+        glState_.boundTex2D[glState_.activeTexUnit] = 0;
+    return tex;
+}
+
+bool UrGLBackend::CreateSceneTargets(const SceneTargetConfig& cfg) {
+    const GLenum colorFormat = cfg.hdr ? GL_RGBA16F : GL_RGBA8;
     const auto complete = [this] {
         return gl_.CheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
     };
-    const auto makeRbo = [this, samples](GLenum format) {
+    const auto makeRbo = [this](GLenum format, int samples) {
         GLuint rbo = 0;
         gl_.GenRenderbuffers(1, &rbo);
         gl_.BindRenderbuffer(GL_RENDERBUFFER, rbo);
@@ -673,13 +754,13 @@ bool UrGLBackend::CreateSceneTargets(int samples, bool hdr) {
     };
 
     bool ok = true;
-    scene_.multisampled = samples > 1;
-    scene_.hdr = hdr;
+    scene_.multisampled = cfg.samples > 1;
+    scene_.active = cfg;
     scene_.colorTex = CreateColorTexture(width_, height_, colorFormat);
     if (scene_.multisampled) {
         scene_.resolveFbo = makeTextureFbo(scene_.colorTex);
         ok = complete();
-        scene_.colorRbo = makeRbo(colorFormat);
+        scene_.colorRbo = makeRbo(colorFormat, cfg.samples);
         gl_.GenFramebuffers(1, &scene_.fbo);
         gl_.BindFramebuffer(GL_FRAMEBUFFER, scene_.fbo);
         glState_.fboValid = false;
@@ -688,25 +769,24 @@ bool UrGLBackend::CreateSceneTargets(int samples, bool hdr) {
     } else {
         scene_.fbo = makeTextureFbo(scene_.colorTex);
     }
-    scene_.depthRbo = makeRbo(GL_DEPTH24_STENCIL8);
+    scene_.depthRbo = makeRbo(GL_DEPTH24_STENCIL8, cfg.samples);
     gl_.FramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER,
                                 scene_.depthRbo);
     ok = ok && complete();
 
+    gl_.Disable(GL_SCISSOR_TEST);
+    gl_.ColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    gl_.DepthMask(GL_TRUE);
+    gl_.StencilMask(~0u);
+    gl_.ClearDepthf(1.0f);
+    gl_.ClearStencil(0);
+    gl_.ClearColor(0.0f, 0.0f, 0.0f, 1.0f);
     if (ok) {
         // New storage is undefined: clear it once.
-        gl_.Disable(GL_SCISSOR_TEST);
-        gl_.ColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-        gl_.DepthMask(GL_TRUE);
-        gl_.StencilMask(~0u);
-        gl_.ClearDepthf(1.0f);
-        gl_.ClearStencil(0);
-        gl_.ClearColor(0.0f, 0.0f, 0.0f, 1.0f);
         gl_.Clear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
-        gl_.Enable(GL_SCISSOR_TEST);
     }
 
-    if (ok && hdr) {
+    if (ok && cfg.bloom) {
         bloomTargets_.width = std::max(1, width_ / 2);
         bloomTargets_.height = std::max(1, height_ / 2);
         for (int i = 0; i < 2 && ok; ++i) {
@@ -716,12 +796,41 @@ bool UrGLBackend::CreateSceneTargets(int samples, bool hdr) {
             ok = complete();
         }
     }
+
+    if (ok && cfg.needUi) {
+        ui_.colorTex = CreateColorTexture(width_, height_, GL_RGBA8);
+        ui_.fbo = makeTextureFbo(ui_.colorTex);
+        ui_.depthRbo = makeRbo(GL_DEPTH24_STENCIL8, 0);
+        gl_.FramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER,
+                                    ui_.depthRbo);
+        ok = complete();
+        if (ok) {
+            gl_.Clear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+        }
+    }
+
+    if (ok && cfg.needDepthTex) {
+        depthResolve_.tex = CreateDepthTexture(width_, height_);
+        gl_.GenFramebuffers(1, &depthResolve_.fbo);
+        gl_.BindFramebuffer(GL_FRAMEBUFFER, depthResolve_.fbo);
+        glState_.fboValid = false;
+        gl_.FramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_TEXTURE_2D,
+                                 depthResolve_.tex, 0);
+        ok = complete();
+        if (ok) {
+            gl_.Clear(GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+        }
+    }
+
+    gl_.Enable(GL_SCISSOR_TEST);
     gl_.BindFramebuffer(GL_FRAMEBUFFER, 0);
     glState_.fboValid = false;
+    glState_.valid = false;
 
     if (!ok) {
-        Log("UrGLDrv: scene buffer incomplete (%dx%d, %d samples, hdr %d)", width_, height_,
-            samples, hdr ? 1 : 0);
+        Log("UrGLDrv: scene buffer incomplete (%dx%d, %d samples, hdr %d, bloom %d, depth %d, ui %d)",
+            width_, height_, cfg.samples, cfg.hdr ? 1 : 0, cfg.bloom ? 1 : 0,
+            cfg.needDepthTex ? 1 : 0, cfg.needUi ? 1 : 0);
         DestroySceneTargets();
     }
     return ok;
@@ -730,29 +839,57 @@ bool UrGLBackend::CreateSceneTargets(int samples, bool hdr) {
 void UrGLBackend::PrepareSceneTargets() {
     int samples = std::min(msaaSamples_, maxSamples_);
     if (samples <= 1) samples = 0;
+    const bool hdr = bloomEnabled_ || (toneMapMode_ != 0);
+    const bool needUi = hdr;
+    const bool needDepthTex = softParticles_ && (softShader_.Handle() != 0);
     const bool gradeIsIdentity = std::fabs(brightness_ - 0.5f) < 1e-4f &&
                                  std::fabs(contrast_ - 0.5f) < 1e-4f &&
                                  std::fabs(gamma_ - 1.0f) < 1e-4f;
-    if (width_ <= 0 || height_ <= 0 || (!samples && !bloomEnabled_ && gradeIsIdentity)) {
+    const bool needGrade = !gradeIsIdentity;
+    if (width_ <= 0 || height_ <= 0 ||
+        (!samples && !bloomEnabled_ && toneMapMode_ == 0 && !needDepthTex && !needGrade)) {
         DestroySceneTargets();
         return;
     }
-    if (scene_.fbo && scene_.requestedSamples == samples && scene_.hdr == bloomEnabled_) return;
+
+    const SceneTargetConfig desired{width_, height_, samples, hdr, bloomEnabled_, needDepthTex,
+                                    needUi, needGrade};
+    if (scene_.fbo && scene_.requested == desired) return;
     DestroySceneTargets();
-    if (sceneFailed_ && failedSamples_ == samples && failedHdr_ == bloomEnabled_) return;
+    if (sceneFailed_ && failedConfig_ == desired) return;
 
     bool ok = post_.composite != 0 || post_.Init(gl_, log_);
     if (ok) {
         if (!postVao_) gl_.GenVertexArrays(1, &postVao_);
-        ok = CreateSceneTargets(samples, bloomEnabled_) ||
-             (samples && CreateSceneTargets(0, bloomEnabled_));
+        // Fallback order: full -> drop soft depth -> drop MSAA -> drop HDR -> direct FBO 0.
+        SceneTargetConfig attempt = desired;
+        ok = CreateSceneTargets(attempt);
+        if (!ok && attempt.needDepthTex) {
+            attempt.needDepthTex = false;
+            if (attempt.samples || attempt.hdr || attempt.needGrade) {
+                ok = CreateSceneTargets(attempt);
+            }
+        }
+        if (!ok && attempt.samples > 0) {
+            attempt.samples = 0;
+            if (attempt.hdr || attempt.needGrade) {
+                ok = CreateSceneTargets(attempt);
+            }
+        }
+        if (!ok && attempt.hdr) {
+            attempt.hdr = false;
+            attempt.bloom = false;
+            attempt.needUi = false;
+            if (attempt.needGrade) {
+                ok = CreateSceneTargets(attempt);
+            }
+        }
     }
     sceneFailed_ = !ok;
     if (ok) {
-        scene_.requestedSamples = samples;
+        scene_.requested = desired;
     } else {
-        failedSamples_ = samples;
-        failedHdr_ = bloomEnabled_;
+        failedConfig_ = desired;
         Log("UrGLDrv: post-processing unavailable, rendering directly");
     }
 }
@@ -786,11 +923,39 @@ void UrGLBackend::DestroySceneTargets() {
         delFbo(bloomTargets_.fbo[i]);
         delTex(bloomTargets_.tex[i]);
     }
+    delFbo(ui_.fbo);
+    delRbo(ui_.depthRbo);
+    delTex(ui_.colorTex);
+    delFbo(depthResolve_.fbo);
+    delTex(depthResolve_.tex);
     scene_ = SceneTargets{};
     bloomTargets_ = BloomTargets{};
+    ui_ = UiTarget{};
+    depthResolve_ = DepthResolveTarget{};
+    softDepthValid_ = false;
 }
 
-void UrGLBackend::CompositeScene(GLuint dstFbo) {
+void UrGLBackend::RestoreDrawState() {
+    // Unbind post-pass textures (avoids feedback loops) and force the draw path to reapply state.
+    for (GLuint u = 0; u < 2; ++u) {
+        gl_.ActiveTexture(GL_TEXTURE0 + u);
+        gl_.BindTexture(GL_TEXTURE_2D, whiteTex2D_);
+        glState_.boundTex2D[u] = whiteTex2D_;
+        glState_.boundSampler[u] = samplers_[4];
+    }
+    glState_.activeTexUnit = 1;
+    gl_.UseProgram(0);
+    gl_.BindVertexArray(vao_);
+    glState_.vaoBound = true; // vao_ keeps its own attribute and element bindings
+    glState_.programBound = false;
+    glState_.valid = false;
+    glState_.fboValid = false; // blits and post passes bound framebuffers directly
+    gl_.Enable(GL_SCISSOR_TEST);
+    ApplyActiveFramebuffer();
+    ApplyViewport();
+}
+
+void UrGLBackend::CompositeFromScene(GLuint dstFbo, bool applyGrade) {
     gl_.Disable(GL_SCISSOR_TEST); // also affects blits
     gl_.Disable(GL_DEPTH_TEST);
     gl_.Disable(GL_STENCIL_TEST);
@@ -811,8 +976,8 @@ void UrGLBackend::CompositeScene(GLuint dstFbo) {
     gl_.BindSampler(0, samplers_[4]);
     gl_.BindSampler(1, samplers_[4]);
 
-    const auto pass = [this](GLuint fbo, int w, int h, GLuint program, GLuint source,
-                             const GLfloat (&params)[4]) {
+    const auto pass1 = [this](GLuint fbo, int w, int h, GLuint program, GLuint source,
+                              const GLfloat (&params)[4]) {
         gl_.BindFramebuffer(GL_FRAMEBUFFER, fbo);
         gl_.Viewport(0, 0, w, h);
         gl_.UseProgram(program);
@@ -822,40 +987,169 @@ void UrGLBackend::CompositeScene(GLuint dstFbo) {
         gl_.DrawArrays(GL_TRIANGLES, 0, 3);
     };
 
+    const bool hasScene = hasPerspectiveDraw_;
+    const int effToneMode = (hasScene && scene_.active.hdr) ? toneMapMode_ : 0;
     GLuint bloomTex = whiteTex2D_;
     float intensity = 0.0f;
-    if (bloomEnabled_ && bloomTargets_.fbo[0]) {
+    if (hasScene && scene_.active.bloom && bloomTargets_.fbo[0]) {
         const BloomTargets& bt = bloomTargets_;
-        const GLfloat threshold[4] = {bloomThreshold_, 0.0f, 0.0f, 0.0f};
+        const GLfloat threshold[4] = {bloomThreshold_, effToneMode != 0 ? 1.0f : 0.0f, 0.0f, 0.0f};
         const GLfloat stepX[4] = {1.0f / static_cast<float>(bt.width), 0.0f, 0.0f, 0.0f};
         const GLfloat stepY[4] = {0.0f, 1.0f / static_cast<float>(bt.height), 0.0f, 0.0f};
-        pass(bt.fbo[0], bt.width, bt.height, post_.bright, scene_.colorTex, threshold);
-        pass(bt.fbo[1], bt.width, bt.height, post_.blur, bt.tex[0], stepX);
-        pass(bt.fbo[0], bt.width, bt.height, post_.blur, bt.tex[1], stepY);
+        pass1(bt.fbo[0], bt.width, bt.height, post_.bright, scene_.colorTex, threshold);
+        pass1(bt.fbo[1], bt.width, bt.height, post_.blur, bt.tex[0], stepX);
+        pass1(bt.fbo[0], bt.width, bt.height, post_.blur, bt.tex[1], stepY);
         bloomTex = bt.tex[0];
-        intensity = bloomIntensity_;
+        intensity = std::clamp(bloomIntensity_, 0.0f, 4.0f);
     }
 
     gl_.ActiveTexture(GL_TEXTURE0 + 1);
     gl_.BindTexture(GL_TEXTURE_2D, bloomTex);
-    const GLfloat grade[4] = {brightness_, contrast_, gamma_, intensity};
-    pass(dstFbo, width_, height_, post_.composite, scene_.colorTex, grade);
+    gl_.ActiveTexture(GL_TEXTURE0);
+    gl_.BindTexture(GL_TEXTURE_2D, scene_.colorTex);
+    const GLfloat params[8] = {
+        applyGrade ? brightness_ : 0.5f,
+        applyGrade ? contrast_ : 0.5f,
+        applyGrade ? gamma_ : 1.0f,
+        intensity,
+        static_cast<float>(effToneMode),
+        exposure_,
+        0.0f,
+        0.0f,
+    };
+    gl_.BindFramebuffer(GL_FRAMEBUFFER, dstFbo);
+    gl_.Viewport(0, 0, width_, height_);
+    gl_.UseProgram(post_.composite);
+    gl_.Uniform4fv(0, 2, params);
+    gl_.DrawArrays(GL_TRIANGLES, 0, 3);
+}
 
-    // Unbind the post textures (avoids feedback loops) and make the draw path reapply state.
-    for (GLuint u = 0; u < 2; ++u) {
-        gl_.ActiveTexture(GL_TEXTURE0 + u);
-        gl_.BindTexture(GL_TEXTURE_2D, whiteTex2D_);
-        glState_.boundTex2D[u] = whiteTex2D_;
-        glState_.boundSampler[u] = samplers_[4];
+void UrGLBackend::GradeTexture(GLuint dstFbo, GLuint srcTex) {
+    gl_.Disable(GL_SCISSOR_TEST);
+    gl_.Disable(GL_DEPTH_TEST);
+    gl_.Disable(GL_STENCIL_TEST);
+    gl_.Disable(GL_BLEND);
+    gl_.Disable(GL_CULL_FACE);
+    gl_.Disable(GL_CLIP_DISTANCE0);
+    gl_.PolygonMode(GL_FRONT_AND_BACK, GL_FILL);
+    gl_.ColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+
+    gl_.BindVertexArray(postVao_);
+    gl_.BindSampler(0, samplers_[4]);
+    gl_.BindSampler(1, samplers_[4]);
+    gl_.ActiveTexture(GL_TEXTURE0 + 1);
+    gl_.BindTexture(GL_TEXTURE_2D, whiteTex2D_);
+    gl_.ActiveTexture(GL_TEXTURE0);
+    gl_.BindTexture(GL_TEXTURE_2D, srcTex);
+
+    const GLfloat params[8] = {
+        brightness_, contrast_, gamma_, 0.0f,
+        0.0f,        1.0f,      0.0f,   0.0f,
+    };
+    gl_.BindFramebuffer(GL_FRAMEBUFFER, dstFbo);
+    gl_.Viewport(0, 0, width_, height_);
+    gl_.UseProgram(post_.composite);
+    gl_.Uniform4fv(0, 2, params);
+    gl_.DrawArrays(GL_TRIANGLES, 0, 3);
+}
+
+void UrGLBackend::BeginUiPhase() {
+    if (!ready_ || uiPhase_ || state_.offscreenTarget || !scene_.fbo || !ui_.fbo) return;
+    if (TracingDraws()) TraceNote("BeginUiPhase");
+    CompositeFromScene(ui_.fbo, /*applyGrade=*/false);
+    // Preserve resolved depth/stencil for depth-tested UI elements and 3D menu previews.
+    gl_.BindFramebuffer(GL_READ_FRAMEBUFFER, scene_.fbo);
+    gl_.BindFramebuffer(GL_DRAW_FRAMEBUFFER, ui_.fbo);
+    gl_.BlitFramebuffer(0, 0, width_, height_, 0, 0, width_, height_,
+                        GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT, GL_NEAREST);
+    uiPhase_ = true;
+    softDepthValid_ = false;
+    viewFogDirty_ = true;
+    materialDirty_ = true;
+    RestoreDrawState();
+}
+
+void UrGLBackend::CheckUiPhaseTransition() {
+    if (state_.offscreenTarget) return;
+    const Mat4 mv = Mat4::Multiply(state_.model, state_.view);
+    const Mat4 mvp = Mat4::Multiply(mv, state_.proj);
+    const bool affineMvp = std::fabs(mvp.m[3]) < 1e-5f && std::fabs(mvp.m[7]) < 1e-5f &&
+                           std::fabs(mvp.m[11]) < 1e-5f;
+    if (!affineMvp) {
+        hasPerspectiveDraw_ = true;
+        return;
     }
-    glState_.activeTexUnit = 1;
-    gl_.UseProgram(0);
-    gl_.BindVertexArray(vao_);
-    glState_.vaoBound = true; // vao_ keeps its own attribute and element bindings
-    glState_.programBound = false;
-    glState_.valid = false;
-    glState_.fboValid = false; // the blit and passes above bound framebuffers directly
+    if (!hasPerspectiveDraw_ || uiPhase_ || !ui_.fbo) return;
+    const BlendMode b = state_.material.blendMode;
+    // Skybox portal stencil/depth quads (Invisible) and additive/screen sprites (coronas,
+    // muzzle flashes) must not prematurely end the 3D HDR phase.
+    if (b == BlendMode::Invisible || b == BlendMode::Translucent ||
+        b == BlendMode::Brighten || b == BlendMode::Additive) {
+        return;
+    }
+    BeginUiPhase();
+}
+
+bool UrGLBackend::WillUsePbr() const {
+    if (!pbrShader_.Handle()) return false;
+    const MaterialDesc& mat = state_.material;
+    const std::int32_t effMode = state_.lightingOnly
+        ? static_cast<std::int32_t>(MaterialMode::LightingOnly)
+        : static_cast<std::int32_t>(mat.mode);
+    if (!(effMode <= 2 || effMode == 4)) return false;
+    if (mat.hasPbrOrm) return true;
+    if (mat.hasNormalMap && mat.normalMapCacheId) {
+        bool isCube = false;
+        const GLuint tex = LookupTextureInfo(mat.normalMapCacheId, &isCube, nullptr);
+        if (tex && !isCube) return true;
+    }
+    return false;
+}
+
+bool UrGLBackend::IsSoftParticleEligible(bool wantPbr) const {
+    if (!softParticles_ || !depthResolve_.tex || !softShader_.Handle()) return false;
+    if (state_.offscreenTarget || uiPhase_ || !aoEligible_) return false;
+    if (wantPbr) return false;
+    const MaterialDesc& m = state_.material;
+    if (!m.softParticle || !m.zTest || m.zWrite) return false;
+    const Mat4 mv = Mat4::Multiply(state_.model, state_.view);
+    const Mat4 mvp = Mat4::Multiply(mv, state_.proj);
+    const bool affineMvp = std::fabs(mvp.m[3]) < 1e-5f && std::fabs(mvp.m[7]) < 1e-5f &&
+                           std::fabs(mvp.m[11]) < 1e-5f;
+    if (affineMvp) return false;
+    switch (m.blendMode) {
+    case BlendMode::AlphaBlend:
+    case BlendMode::AlphaModulate:
+    case BlendMode::Translucent:
+    case BlendMode::Brighten:
+    case BlendMode::Premultiplied:
+    case BlendMode::Additive:
+        return true;
+    default:
+        return false;
+    }
+}
+
+void UrGLBackend::PrepareSoftDepth() {
+    if (softDepthValid_ || !IsSoftParticleEligible(WillUsePbr())) return;
+    if (!scene_.fbo || !depthResolve_.fbo || !depthResolve_.tex) return;
+    if (glState_.boundTex2D[kSoftDepthTexUnit] == depthResolve_.tex) {
+        if (glState_.activeTexUnit != kSoftDepthTexUnit) {
+            gl_.ActiveTexture(GL_TEXTURE0 + kSoftDepthTexUnit);
+            glState_.activeTexUnit = kSoftDepthTexUnit;
+        }
+        gl_.BindTexture(GL_TEXTURE_2D, whiteTex2D_);
+        glState_.boundTex2D[kSoftDepthTexUnit] = whiteTex2D_;
+    }
+    gl_.Disable(GL_SCISSOR_TEST);
+    gl_.BindFramebuffer(GL_READ_FRAMEBUFFER, scene_.fbo);
+    gl_.BindFramebuffer(GL_DRAW_FRAMEBUFFER, depthResolve_.fbo);
+    gl_.BlitFramebuffer(0, 0, width_, height_, 0, 0, width_, height_,
+                        GL_DEPTH_BUFFER_BIT, GL_NEAREST);
+    gl_.BindFramebuffer(GL_FRAMEBUFFER, DefaultFramebuffer());
+    glState_.fboValid = false;
     gl_.Enable(GL_SCISSOR_TEST);
+    softDepthValid_ = true;
 }
 
 void UrGLBackend::DestroyCopyTarget() {
@@ -942,7 +1236,17 @@ void UrGLBackend::Resize(int w, int h) {
 
 void UrGLBackend::BeginFrame(int w, int h) {
     Resize(w, h);
+    ++frameCounter_;
+    traceDrawIndex_ = 0;
+    if (TracingDraws()) {
+        Log("UrGLDrv: trace: === BeginFrame %llu (%dx%d) ===",
+            static_cast<unsigned long long>(frameCounter_), width_, height_);
+    }
     presented_ = false;
+    uiPhase_ = false;
+    hasPerspectiveDraw_ = false;
+    softDepthValid_ = false;
+    aoEligible_ = true;
     stack_.clear();
     overflow_ = 0;
     state_ = RenderState{};
@@ -1055,6 +1359,11 @@ void UrGLBackend::Clear(bool useColor, float r, float g, float b, float a, bool 
                         float depth, bool useStencil, std::uint32_t stencil) {
     if (!ready_) return;
     if (state_.offscreenTarget && state_.renderTargetCacheId == 0) return;
+    if (TracingDraws()) {
+        Log("UrGLDrv: trace: Clear(c=%d d=%d s=%d off=%d vp=%d,%d,%dx%d)", useColor ? 1 : 0,
+            useDepth ? 1 : 0, useStencil ? 1 : 0, state_.offscreenTarget ? 1 : 0,
+            state_.viewport.x, state_.viewport.y, state_.viewport.w, state_.viewport.h);
+    }
     ApplyActiveFramebuffer();
     GLbitfield mask = 0;
     if (useColor) {
@@ -1066,6 +1375,7 @@ void UrGLBackend::Clear(bool useColor, float r, float g, float b, float a, bool 
         mask |= GL_COLOR_BUFFER_BIT;
     }
     if (useDepth) {
+        if (!state_.offscreenTarget) softDepthValid_ = false;
         if (!glState_.valid || !glState_.depthMask) {
             gl_.DepthMask(GL_TRUE);
             glState_.depthMask = true;
@@ -1086,8 +1396,18 @@ void UrGLBackend::Clear(bool useColor, float r, float g, float b, float a, bool 
 
 void UrGLBackend::EndFrame() {
     if (ready_ && scene_.fbo) {
-        CompositeScene(0);
-        ApplyViewport();
+        if (ui_.fbo) {
+            if (!uiPhase_) {
+                const bool savedOffscreen = state_.offscreenTarget;
+                state_.offscreenTarget = false;
+                BeginUiPhase();
+                state_.offscreenTarget = savedOffscreen;
+            }
+            GradeTexture(0, ui_.colorTex);
+        } else {
+            CompositeFromScene(0, /*applyGrade=*/true);
+        }
+        RestoreDrawState();
     }
     if (ready_ && copyFbo_) {
         gl_.Disable(GL_SCISSOR_TEST); // blits are scissored too
@@ -1112,7 +1432,14 @@ void UrGLBackend::ReadPixels(int w, int h, std::uint8_t* out_bgra, bool flipped)
 
     // Mid-frame on the scene path the image is not in FBO 0 yet: composite it on demand.
     const bool composite = !presented_ && scene_.fbo;
-    if (composite) CompositeScene(copyFbo_);
+    if (composite) {
+        if (ui_.fbo && uiPhase_) {
+            GradeTexture(copyFbo_, ui_.colorTex);
+        } else {
+            CompositeFromScene(copyFbo_, /*applyGrade=*/true);
+        }
+        RestoreDrawState();
+    }
     gl_.BindFramebuffer(GL_FRAMEBUFFER, 0);
     // After a swap the back buffer is undefined (often black): use the saved copy.
     if ((presented_ || composite) && copyFbo_)
@@ -1149,8 +1476,10 @@ void UrGLBackend::PopState() {
         return;
     }
     if (stack_.empty()) return;
+    const bool prevOffscreen = state_.offscreenTarget;
     state_ = stack_.back();
     stack_.pop_back();
+    if (prevOffscreen != state_.offscreenTarget) softDepthValid_ = false;
     viewFogDirty_ = objectLightDirty_ = materialDirty_ = true;
     ApplyActiveFramebuffer();
     ApplyViewport();
@@ -1783,6 +2112,8 @@ bool UrGLBackend::EnsureRenderTarget(std::uint64_t cacheId, std::int32_t width,
 
 bool UrGLBackend::SetRenderTarget(std::uint64_t cacheId, std::int32_t width, std::int32_t height) {
     viewFogDirty_ = true;
+    materialDirty_ = true;
+    softDepthValid_ = false;
     if (!cacheId) {
         state_.offscreenTarget = false;
         state_.renderTargetCacheId = 0;
@@ -1961,6 +2292,9 @@ void UrGLBackend::ApplyRenderState() {
         gl_.DepthMask(mat.zWrite ? GL_TRUE : GL_FALSE);
         glState_.depthMask = mat.zWrite;
     }
+    if (mat.zWrite && !state_.offscreenTarget && !uiPhase_) {
+        softDepthValid_ = false;
+    }
 
     // ZBias polygon offset.
     const bool polyOffsetEnabled = (state_.zBias != 0);
@@ -1997,7 +2331,9 @@ void UrGLBackend::ApplyRenderState() {
         }
         glState_.blendEnabled = blendEnabled;
     }
-    if (blendEnabled && (!valid || glState_.blendMode != mat.blendMode)) {
+    const bool hdrScene = scene_.active.hdr && !state_.offscreenTarget && !uiPhase_;
+    if (blendEnabled &&
+        (!valid || glState_.blendMode != mat.blendMode || glState_.blendHdrScene != hdrScene)) {
         switch (mat.blendMode) {
         case BlendMode::Modulate:
             gl_.BlendFuncSeparate(GL_DST_COLOR, GL_SRC_COLOR, GL_DST_ALPHA, GL_SRC_ALPHA);
@@ -2012,8 +2348,13 @@ void UrGLBackend::ApplyRenderState() {
                                   GL_ONE_MINUS_SRC_ALPHA);
             break;
         case BlendMode::Translucent:
-            // Screen blend: UT99 PF_Translucent, UT2004 FB_Translucent / PTDS_Brighten / OB_Brighten.
-            gl_.BlendFuncSeparate(GL_ONE, GL_ONE_MINUS_SRC_COLOR, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+            if (hdrScene) {
+                // Screen blend (ONE, ONE_MINUS_SRC_COLOR) darkens HDR dst > 1.0; use additive in HDR.
+                gl_.BlendFuncSeparate(GL_ONE, GL_ONE, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+            } else {
+                // Screen blend: UT99 PF_Translucent, UT2004 FB_Translucent / PTDS_Brighten / OB_Brighten.
+                gl_.BlendFuncSeparate(GL_ONE, GL_ONE_MINUS_SRC_COLOR, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+            }
             break;
         case BlendMode::Darken:
             gl_.BlendFuncSeparate(GL_ZERO, GL_ONE_MINUS_SRC_COLOR, GL_ZERO, GL_ONE);
@@ -2034,6 +2375,7 @@ void UrGLBackend::ApplyRenderState() {
             break;
         }
         glState_.blendMode = mat.blendMode;
+        glState_.blendHdrScene = hdrScene;
     }
 
     // Stencil.
@@ -2260,8 +2602,23 @@ void UrGLBackend::BindTexturesAndUniforms(bool hasColor, bool hasUV1) {
         ? static_cast<std::int32_t>(MaterialMode::LightingOnly)
         : static_cast<std::int32_t>(mat.mode);
     const bool wantPbr = (hasNormalMap || pbrBits) && (effMode <= 2 || effMode == 4);
-    const GLuint targetProg =
-        (wantPbr && pbrShader_.Handle()) ? pbrShader_.Handle() : shader_.Handle();
+    const bool usePbr = wantPbr && (pbrShader_.Handle() != 0);
+    const bool useSoft = IsSoftParticleEligible(usePbr);
+    GLuint targetProg = shader_.Handle();
+    if (usePbr) {
+        targetProg = pbrShader_.Handle();
+    } else if (useSoft) {
+        targetProg = softShader_.Handle();
+        if (glState_.boundTex2D[kSoftDepthTexUnit] != depthResolve_.tex) {
+            setActiveUnit(kSoftDepthTexUnit);
+            gl_.BindTexture(GL_TEXTURE_2D, depthResolve_.tex);
+            glState_.boundTex2D[kSoftDepthTexUnit] = depthResolve_.tex;
+        }
+        if (glState_.boundSampler[kSoftDepthTexUnit] != 0) {
+            gl_.BindSampler(kSoftDepthTexUnit, 0);
+            glState_.boundSampler[kSoftDepthTexUnit] = 0;
+        }
+    }
     if (!glState_.programBound || glState_.program != targetProg) {
         gl_.UseProgram(targetProg);
         glState_.program = targetProg;
@@ -2305,6 +2662,7 @@ void UrGLBackend::BindTexturesAndUniforms(bool hasColor, bool hasUV1) {
         ubo.viewFlags[0] = state_.offscreenTarget ? 1 : 0;
         ubo.viewFlags[1] = state_.fog.enabled ? 1 : 0;
         ubo.viewFlags[2] = state_.clipPlaneEnabled ? 1 : 0;
+        ubo.viewFlags[3] = (scene_.active.hdr && !state_.offscreenTarget && !uiPhase_) ? 1 : 0;
         ubo.clipPlane[0] = state_.clipPlane[0];
         ubo.clipPlane[1] = state_.clipPlane[1];
         ubo.clipPlane[2] = state_.clipPlane[2];
@@ -2390,8 +2748,10 @@ void UrGLBackend::BindTexturesAndUniforms(bool hasColor, bool hasUV1) {
         }
     }
     const std::int32_t useVertCol = (mat.useVertexColor && hasColor) ? 1 : 0;
+    const float effSoftDepth = useSoft ? softParticleDepth_ : 0.0f;
     if (materialDirty_ || !materialUploaded_ || stageMetaChanged ||
-        lastMaterial_.matFlags0[0] != effMode || lastMaterial_.matFlags0[3] != useVertCol) {
+        lastMaterial_.matFlags0[0] != effMode || lastMaterial_.matFlags0[3] != useVertCol ||
+        lastMaterial_.fxParams2[0] != effSoftDepth) {
         MaterialUBO ubo{};
         for (std::size_t i = 0; i < kMaxTexStages; ++i) {
             const TexStageDesc& stage = mat.stages[i];
@@ -2480,6 +2840,7 @@ void UrGLBackend::BindTexturesAndUniforms(bool hasColor, bool hasUV1) {
         ubo.fxParams[1] = mat.detailUsesTexCoord ? mat.detailScaleV : 0.0f;
         ubo.fxParams[2] = skinScatter_ ? 0.35f : 0.0f;
         ubo.fxParams[3] = (ambientIbl_ && hasRm && isLit) ? 1.0f : 0.0f;
+        ubo.fxParams2[0] = effSoftDepth;
         if (!materialUploaded_ || std::memcmp(&ubo, &lastMaterial_, sizeof(ubo)) != 0) {
             gl_.BindBuffer(GL_UNIFORM_BUFFER, uboMaterial_);
             gl_.BufferSubData(GL_UNIFORM_BUFFER, 0, static_cast<GLsizeiptr>(sizeof(ubo)), &ubo);
@@ -2504,7 +2865,10 @@ void UrGLBackend::DrawPrimitive(PrimitiveType type, std::int32_t firstIndex,
     GLsizei indexCount = 0;
     if (!MapPrimitive(type, numPrimitives, &glMode, &indexCount)) return;
 
+    CheckUiPhaseTransition();
+    PrepareSoftDepth();
     ApplyActiveFramebuffer();
+    TraceDraw("Prim", numPrimitives);
     ApplyRenderState();
 
     bool hasColor = false;
@@ -2574,7 +2938,10 @@ void UrGLBackend::DrawDynQuads(std::int32_t numQuads, std::int32_t vertexStride,
     addComp(0x20u, VertexAttribFunc::TexCoord1, VertexAttribType::Float2, 8);
     if (sb.attribCount == 0) return;
 
+    CheckUiPhaseTransition();
+    PrepareSoftDepth();
     ApplyActiveFramebuffer();
+    TraceDraw("DynQ", clampedQuads);
     ApplyRenderState();
 
     bool hasColor = false;
@@ -2594,7 +2961,10 @@ void UrGLBackend::DrawQuads(std::int32_t firstVertex, std::int32_t numQuads) {
     const std::int32_t clampedQuads =
         std::min<std::int32_t>(numQuads, static_cast<std::int32_t>(kMaxQuads));
 
+    CheckUiPhaseTransition();
+    PrepareSoftDepth();
     ApplyActiveFramebuffer();
+    TraceDraw("Quads", clampedQuads);
     ApplyRenderState();
 
     bool hasColor = false;

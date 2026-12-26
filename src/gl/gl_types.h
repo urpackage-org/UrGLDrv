@@ -198,6 +198,7 @@ constexpr std::uint32_t kDetailTexUnit = 6;
 constexpr std::uint32_t kLightmapTexUnit = 7;
 constexpr std::uint32_t kCubeTexUnitBase = 8;
 constexpr std::uint32_t kNormalMapTexUnit = 14;
+constexpr std::uint32_t kSoftDepthTexUnit = kNormalMapTexUnit; // borrowed by URGL_SOFT (stock-based)
 constexpr std::uint32_t kPbrOrmTexUnit = 15;
 constexpr std::uint32_t kTexUnitCount = 16;
 
@@ -290,6 +291,7 @@ struct MaterialDesc {
     bool detailUsesTexCoord = false; // sample uDetailTex from vStageUV[4].xy instead of diffuseUV*detailScale
     bool ue1BakedPbr = false; // UE1 CPU-lit surface/mesh with sidecar normal/ORM PBR
     bool unlit = false; // explicitly unlit surface (suppresses Ambient IBL)
+    bool softParticle = false; // eligible for depth-faded soft particle shader (URGL_SOFT)
     bool modulateLighting2X = true;
     bool useVertexColor = true;
     bool exprUsesVertexColorRgb = false;

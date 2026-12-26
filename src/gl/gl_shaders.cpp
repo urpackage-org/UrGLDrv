@@ -84,6 +84,7 @@ layout(std140, binding = 2) uniform MaterialBlock {
     ivec4 uExprRefs;
     ivec4 uCombineInfo;
     vec4 uFxParams;
+    vec4 uFxParams2;
 };
 
 out float gl_ClipDistance[1];
@@ -211,6 +212,8 @@ uniform sampler2D uDetailTex;
 #ifdef URGL_PBR
 uniform sampler2D uNormalMapTex;
 uniform sampler2D uPbrOrmTex; // R = AO, G = roughness, B = metallic, A = height
+#elif defined(URGL_SOFT)
+layout(binding = 14) uniform sampler2D uSceneDepth;
 #endif
 
 layout(std140, binding = 0) uniform ViewFogBlock {
@@ -259,7 +262,8 @@ layout(std140, binding = 2) uniform MaterialBlock {
     vec4 uExtraConstColors[4];
     ivec4 uExprRefs;    // diffuse, specular, selfIllum, combiner
     ivec4 uCombineInfo; // numCombineNodes, legacySlotMask, vcFlags, flags
-    vec4 uFxParams;     // x = POM scale, y = reserved, z = skin wrap, w = IBL strength
+    vec4 uFxParams;     // x = POM scale, y = detailScaleV (UT99 POM), z = skin wrap, w = IBL strength
+    vec4 uFxParams2;    // x = softParticleDepth (0 = off), yzw = reserved
 };
 
 #define uNumCombineNodes uCombineInfo.x
@@ -769,7 +773,7 @@ vec3 computePbrLighting(vec3 n, vec3 nGeo, vec3 albedo, float roughness, float m
 #endif
 
 // Applies UE1 FogMap or per-vertex fog using the same blend-mode rules as distance fog.
-vec3 applyLayeredFog(vec3 rgb, float alpha, int blendMode, vec4 fog) {
+vec3 applyLayeredFog(vec3 rgb, float alpha, int blendMode, vec4 fog, float hi) {
     float fogA = clamp(fog.a, 0.0, 1.0);
     if (blendMode == 4 || blendMode == 5 || blendMode == 6 || blendMode == 9) {
         return rgb * (1.0 - fogA);
@@ -778,10 +782,27 @@ vec3 applyLayeredFog(vec3 rgb, float alpha, int blendMode, vec4 fog) {
         return mix(rgb, vec3(0.5), fogA);
     }
     if (blendMode == 8 || blendMode == 3) {
-        return clamp(rgb * (1.0 - fogA) + fog.rgb * alpha, 0.0, 1.0);
+        return clamp(rgb * (1.0 - fogA) + fog.rgb * alpha, 0.0, hi);
     }
-    return clamp(rgb * (1.0 - fogA) + fog.rgb, 0.0, 1.0);
+    return clamp(rgb * (1.0 - fogA) + fog.rgb, 0.0, hi);
 }
+
+#ifdef URGL_SOFT
+float softFade() {
+    float softDepth = uFxParams2.x;
+    if (softDepth <= 0.0) return 1.0;
+    ivec2 depthSize = textureSize(uSceneDepth, 0);
+    if (depthSize.x <= 0 || depthSize.y <= 0) return 1.0;
+    ivec2 coord = clamp(ivec2(gl_FragCoord.xy), ivec2(0), depthSize - ivec2(1));
+    float d = texelFetch(uSceneDepth, coord, 0).r;
+    if (d >= 0.999999) return 1.0;
+    float ndc = d * 2.0 - 1.0;
+    float denom = ndc * uProj[2][3] - uProj[2][2];
+    if (abs(denom) <= 1e-7) return 1.0;
+    float z = (uProj[3][2] - ndc * uProj[3][3]) / denom;
+    return smoothstep(0.0, 1.0, clamp((abs(z) - vFogDepth) / softDepth, 0.0, 1.0));
+}
+#endif
 
 )GLSL" R"GLSL(
 void main() {
@@ -975,15 +996,16 @@ void main() {
         discard;
     }
 
-    outColor = clamp(outColor, 0.0, 1.0);
+    float hi = (uViewFlags.w != 0 && (blendMode == 0 || blendMode == 2)) ? 16.0 : 1.0;
+    outColor = vec4(clamp(outColor.rgb, 0.0, hi), clamp(outColor.a, 0.0, 1.0));
 
     // UE1 per-surface FogMap (stage 3) and per-vertex Gouraud/Tile fog (vSpecular).
     if ((uCombineInfo.w & 2) != 0) {
         vec4 fm = SAMPLE_STAGE(3, 1.0);
-        outColor.rgb = applyLayeredFog(outColor.rgb, outColor.a, blendMode, fm);
+        outColor.rgb = applyLayeredFog(outColor.rgb, outColor.a, blendMode, fm, hi);
     }
     if ((uCombineInfo.w & 4) != 0) {
-        outColor.rgb = applyLayeredFog(outColor.rgb, outColor.a, blendMode, vSpecular);
+        outColor.rgb = applyLayeredFog(outColor.rgb, outColor.a, blendMode, vSpecular, hi);
     }
 
     if (fogEnabled != 0) {
@@ -999,6 +1021,15 @@ void main() {
         }
         outColor.rgb = mix(outColor.rgb, fogRgb, fogFactor);
     }
+
+#ifdef URGL_SOFT
+    float k = softFade();
+    if (blendMode == 3 || blendMode == 4 || blendMode == 8 || blendMode == 9) {
+        outColor *= k;
+    } else {
+        outColor.a *= k;
+    }
+#endif
 
     fragColor = outColor;
 }
@@ -1016,7 +1047,7 @@ void main() {
 }
 )GLSL";
 
-// Stock UT2004 Brightness/Contrast/Gamma, with optional additive bloom applied first.
+// Stock UT2004 Brightness/Contrast/Gamma, with optional additive bloom and ACES/AgX tone mapping.
 const char* kCompositeFragmentShaderSrc = R"GLSL(
 #version 430 core
 
@@ -1024,23 +1055,78 @@ layout(location = 0) in vec2 vUV;
 layout(location = 0) out vec4 fragColor;
 layout(binding = 0) uniform sampler2D uScene;
 layout(binding = 1) uniform sampler2D uBloom;
-layout(location = 0) uniform vec4 uParams; // brightness, contrast, gamma, bloomIntensity
+// uParams[0]: brightness, contrast, gamma, bloomIntensity
+// uParams[1]: toneMapMode (0=off, 1=ACES, 2=AgX), exposure, reserved, reserved
+layout(location = 0) uniform vec4 uParams[2];
 
 // NaN/Inf from an HDR target would smear through bloom and tone math.
-vec3 sanitizeHdr(vec3 c) {
+vec3 sanitizeNonNeg(vec3 c, float hi) {
     c = mix(c, vec3(0.0), isnan(c));
     c = mix(c, vec3(0.0), isinf(c));
-    return clamp(c, 0.0, 16.0);
+    return clamp(c, vec3(0.0), vec3(hi));
+}
+
+// Minimal AgX tone mapping (Benjamin Wrensch / IOLITE, MIT License; based on Troy Sobotka's AgX).
+// Takes linear scene-referred RGB and returns display-encoded RGB in [0, 1].
+vec3 agxDefaultContrastApprox(vec3 x) {
+    vec3 x2 = x * x;
+    vec3 x4 = x2 * x2;
+    return + 15.5     * x4 * x2
+           - 40.14    * x4 * x
+           + 31.96    * x4
+           - 6.868    * x2 * x
+           + 0.4298   * x2
+           + 0.1191   * x
+           - 0.00232;
+}
+
+vec3 agxToneMap(vec3 val) {
+    const mat3 agxMat = mat3(
+        0.842479062253094, 0.0423282422610123, 0.0423756549057051,
+        0.0784335999999992, 0.878468636469772, 0.0784336,
+        0.0792237451477643, 0.0791661274605434, 0.879142973793104);
+    const mat3 agxMatInv = mat3(
+        1.19687900512017, -0.0528968517574562, -0.0529716355144438,
+        -0.0980208811401368, 1.15190312990417, -0.0980434501171241,
+        -0.0990297440797205, -0.0989611768448433, 1.15107367264116);
+    const float minEv = -12.47393;
+    const float maxEv = 4.026069;
+
+    val = agxMat * max(val, vec3(0.0));
+    val = clamp(log2(max(val, vec3(1e-10))), minEv, maxEv);
+    val = (val - minEv) / (maxEv - minEv);
+    val = clamp(agxDefaultContrastApprox(val), 0.0, 1.0);
+    return clamp(agxMatInv * val, 0.0, 1.0);
 }
 
 void main() {
-    float uBrightness = uParams.x;
-    float uContrast = uParams.y;
-    float uGamma = uParams.z;
+    float uBrightness = uParams[0].x;
+    float uContrast = uParams[0].y;
+    float uGamma = uParams[0].z;
+    float uBloomIntensity = clamp(uParams[0].w, 0.0, 4.0);
+    int toneMode = int(uParams[1].x + 0.5);
+    float exposure = max(uParams[1].y, 0.0);
 
-    vec3 rgb = sanitizeHdr(texture(uScene, vUV).rgb);
-    if (uParams.w > 0.0) rgb += sanitizeHdr(texture(uBloom, vUV).rgb) * uParams.w;
-    rgb = clamp(rgb, 0.0, 1.0);
+    vec3 rgb = sanitizeNonNeg(texture(uScene, vUV).rgb, 16.0);
+    if (toneMode == 0) {
+        if (uBloomIntensity > 0.0) {
+            rgb += sanitizeNonNeg(texture(uBloom, vUV).rgb, 16.0) * uBloomIntensity;
+        }
+        rgb = clamp(rgb, 0.0, 1.0);
+    } else {
+        vec3 lin = pow(max(rgb, vec3(0.0)), vec3(2.2));
+        if (uBloomIntensity > 0.0) {
+            lin += sanitizeNonNeg(texture(uBloom, vUV).rgb, 64.0) * uBloomIntensity;
+        }
+        vec3 x = clamp(lin * exposure, vec3(0.0), vec3(64.0));
+        if (toneMode == 1) {
+            x = (x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14);
+            rgb = pow(clamp(x, 0.0, 1.0), vec3(1.0 / 2.2));
+        } else if (toneMode == 2) {
+            rgb = agxToneMap(x);
+        }
+        rgb = clamp(rgb, 0.0, 1.0);
+    }
 
     float C = mix(0.25, 1.75, uContrast);
     rgb = clamp((rgb - 0.5) * C + uBrightness, 0.0, 1.0);
@@ -1055,18 +1141,23 @@ const char* kBrightFragmentShaderSrc = R"GLSL(
 layout(location = 0) in vec2 vUV;
 layout(location = 0) out vec4 fragColor;
 layout(binding = 0) uniform sampler2D uScene;
-layout(location = 0) uniform vec4 uParams; // x = threshold
+layout(location = 0) uniform vec4 uParams; // x = threshold, y = linearize (0 or 1)
 
-vec3 sanitizeHdr(vec3 c) {
+vec3 sanitizeNonNeg(vec3 c, float hi) {
     c = mix(c, vec3(0.0), isnan(c));
     c = mix(c, vec3(0.0), isinf(c));
-    return clamp(c, 0.0, 16.0);
+    return clamp(c, vec3(0.0), vec3(hi));
 }
 
 void main() {
-    vec3 rgb = sanitizeHdr(texture(uScene, vUV).rgb);
+    vec3 rgb = sanitizeNonNeg(texture(uScene, vUV).rgb, 16.0);
+    float threshold = max(uParams.x, 0.0);
+    if (uParams.y > 0.5) {
+        rgb = min(pow(max(rgb, vec3(0.0)), vec3(2.2)), vec3(64.0));
+        threshold = pow(threshold, 2.2);
+    }
     float peak = max(rgb.r, max(rgb.g, rgb.b));
-    float keep = max(peak - uParams.x, 0.0) / max(peak, 1e-4);
+    float keep = max(peak - threshold, 0.0) / max(peak, 1e-4);
     fragColor = vec4(rgb * keep, 1.0);
 }
 )GLSL";
@@ -1197,21 +1288,22 @@ void PostPrograms::Destroy(const GLApi& gl) {
     }
 }
 
-bool ShaderProgram::Init(const GLApi& gl, LogFn log, bool pbr) {
+bool ShaderProgram::Init(const GLApi& gl, LogFn log, bool pbr, bool soft) {
     Destroy(gl);
 
     std::string fsPatched;
     const char* fsSource = kFragmentShaderSrc;
-    if (pbr) {
+    if (pbr || soft) {
         const char* nl = std::strchr(kFragmentShaderSrc, '\n');
         // Skip any leading newline before #version, then find the end of the #version line.
         const char* ver = std::strstr(kFragmentShaderSrc, "#version");
         if (ver) nl = std::strchr(ver, '\n');
         if (nl) {
             const std::size_t prefixLen = static_cast<std::size_t>((nl - kFragmentShaderSrc) + 1);
-            fsPatched.reserve(std::strlen(kFragmentShaderSrc) + 32);
+            fsPatched.reserve(std::strlen(kFragmentShaderSrc) + 64);
             fsPatched.append(kFragmentShaderSrc, prefixLen);
-            fsPatched.append("#define URGL_PBR 1\n");
+            if (pbr) fsPatched.append("#define URGL_PBR 1\n");
+            else if (soft) fsPatched.append("#define URGL_SOFT 1\n");
             fsPatched.append(kFragmentShaderSrc + prefixLen);
             fsSource = fsPatched.c_str();
         }

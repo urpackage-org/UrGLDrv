@@ -14,7 +14,7 @@ struct alignas(16) ViewFogUBO {
     float camWorldPos[4]{};
     float fogParams[4]{}; // x = fogStart, y = fogEnd
     float fogColor[4]{};
-    std::int32_t viewFlags[4]{}; // x = flipY, y = fogEnabled, z = clipPlaneEnabled
+    std::int32_t viewFlags[4]{}; // x = flipY, y = fogEnabled, z = clipPlaneEnabled, w = hdrScene
     float clipPlane[4]{};        // camera-space clip plane: dot(camPos.xyz, xyz) - w >= 0
     float upDir[4]{0.0f, 0.0f, 1.0f, 0.35f}; // xyz = world up in lighting space, w = reserved
 };
@@ -62,11 +62,13 @@ struct alignas(16) MaterialUBO {
     std::int32_t exprRefs[4]{};    // x = diffuse, y = specular, z = selfIllum, w = combiner
     std::int32_t combineInfo[4]{}; // x = numCombineNodes, y = legacySlotMask, z = vcFlags, w = flags
     float fxParams[4]{};           // x = POM scale, y = detailScaleV (UT99 POM), z = skin wrap, w = IBL strength
+    float fxParams2[4]{};          // x = softParticleDepth (0 = off), yzw = reserved
 };
 static_assert(offsetof(MaterialUBO, matFlags3) == 736);
 static_assert(offsetof(MaterialUBO, combineInfo) == 1104);
 static_assert(offsetof(MaterialUBO, fxParams) == 1120);
-static_assert(sizeof(MaterialUBO) == 1136);
+static_assert(offsetof(MaterialUBO, fxParams2) == 1136);
+static_assert(sizeof(MaterialUBO) == 1152);
 
 struct UberUniforms {
     GLint tex2D[kMaxTexStages]{};
@@ -85,7 +87,7 @@ public:
     static GLuint BuildProgram(const GLApi& gl, const char* vsSource, const char* fsSource,
                                LogFn log);
 
-    bool Init(const GLApi& gl, LogFn log, bool pbr = false);
+    bool Init(const GLApi& gl, LogFn log, bool pbr = false, bool soft = false);
     void Destroy(const GLApi& gl);
     void Reset();
 
@@ -101,10 +103,11 @@ private:
 };
 
 // Fullscreen-triangle post-process programs. Samplers use fixed bindings (0 = source,
-// 1 = bloom) and each program takes one vec4 of parameters at location 0:
-//   composite: brightness, contrast, gamma, bloomIntensity
-//   bright:    threshold
-//   blur:      texel step (x, y)
+// 1 = bloom) and parameters live at location 0:
+//   composite: uParams[0] = (brightness, contrast, gamma, bloomIntensity)
+//              uParams[1] = (toneMapMode, exposure, 0, 0)
+//   bright:    uParams = (threshold, linearize, 0, 0)
+//   blur:      uParams = (texelStep.x, texelStep.y, 0, 0)
 struct PostPrograms {
     GLuint composite = 0;
     GLuint bright = 0;

@@ -21,6 +21,10 @@ struct Config {
     bool skinScatter = true;
     bool ambientIbl = false;
     bool bicubicLightmaps = true;
+    int toneMap = 0;                 // 0 = off, 1 = ACES filmic, 2 = AgX minimal fit
+    float exposure = 1.0f;           // 0.1..8.0 (applied when toneMap != 0)
+    bool softParticles = false;      // depth-faded particle intersections
+    float softParticleDepth = 24.0f; // 1.0..256.0 world/view units
 };
 
 // Same contract as std::getenv; replaceable so tests need not touch the process environment.

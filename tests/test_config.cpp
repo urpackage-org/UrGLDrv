@@ -34,24 +34,33 @@ void TestParse() {
     Config c;
     CHECK(c.msaa == 0 && !c.bloom && !c.vsync && c.anisotropy == 8 && c.sidecarPbr &&
           c.sidecarDiffuse && !c.pom && c.pomScale > 0.034f && c.pomScale < 0.036f &&
-          c.specularAA && c.skinScatter && !c.ambientIbl && c.bicubicLightmaps);
+          c.specularAA && c.skinScatter && !c.ambientIbl && c.bicubicLightmaps &&
+          c.toneMap == 0 && c.exposure > 0.99f && c.exposure < 1.01f && !c.softParticles &&
+          c.softParticleDepth > 23.9f && c.softParticleDepth < 24.1f);
 
     ParseConfigIni("\xEF\xBB\xBF[Engine.Engine]\r\nMSAA=8\r\n[ urgldrv.URGLRENDERDEVICE ]\r\n"
                    "; comment\r\nMSAA = 4\r\nBloom=True\r\nUseVSync=1\r\nAnisotropy=16\r\n"
                    "SidecarPBR=false\r\nSidecarDiffuse=false\r\nPOM=true\r\nPOMScale=0.05\r\n"
                    "SpecularAA=0\r\nSkinScatter=false\r\nAmbientIBL=1\r\n"
-                   "BicubicLightmaps=false\r\n[Other]\r\nMSAA=2\r\n",
+                   "BicubicLightmaps=false\r\nToneMap=2\r\nExposure=1.75\r\n"
+                   "SoftParticles=true\r\nSoftParticleDepth=48.5\r\n[Other]\r\nMSAA=2\r\n",
                    c);
     CHECK(c.msaa == 4 && c.bloom && c.vsync && c.anisotropy == 16 && !c.sidecarPbr &&
           !c.sidecarDiffuse && c.pom && c.pomScale > 0.049f && c.pomScale < 0.051f &&
-          !c.specularAA && !c.skinScatter && c.ambientIbl && !c.bicubicLightmaps);
+          !c.specularAA && !c.skinScatter && c.ambientIbl && !c.bicubicLightmaps &&
+          c.toneMap == 2 && c.exposure > 1.74f && c.exposure < 1.76f && c.softParticles &&
+          c.softParticleDepth > 48.4f && c.softParticleDepth < 48.6f);
 
-    // Invalid values leave the current setting alone; out-of-range POMScale clamps to [0, 0.1].
+    // Invalid values leave the current setting alone; out-of-range floats clamp to bounds.
     ParseConfigIni("[UrGLDrv.UrGLRenderDevice]\nMSAA=3\nBloom=maybe\nAnisotropy=17\n"
-                   "Anisotropy=0\nAnisotropy=4x\nPOMScale=nan\nPOMScale=9.0\n",
+                   "Anisotropy=0\nAnisotropy=4x\nPOMScale=nan\nPOMScale=9.0\n"
+                   "ToneMap=3\nToneMap=-1\nToneMap=aces\nExposure=nan\nExposure=20.0\n"
+                   "SoftParticles=maybe\nSoftParticleDepth=inf\nSoftParticleDepth=0.25\n",
                    c);
     CHECK(c.msaa == 4 && c.bloom && c.anisotropy == 16 && c.pomScale > 0.099f &&
-          c.pomScale <= 0.1001f);
+          c.pomScale <= 0.1001f && c.toneMap == 2 && c.exposure > 7.99f &&
+          c.exposure <= 8.001f && c.softParticles && c.softParticleDepth >= 0.999f &&
+          c.softParticleDepth <= 1.001f);
 
     std::string wide = "\xFF\xFE";
     for (const char ch : std::string("[UrGLDrv.UrGLRenderDevice]\r\nMSAA=8\r\n")) {
@@ -111,6 +120,22 @@ void TestEnv() {
     gEnv = {{"URGL_POM_SCALE", "notanumber"}};
     ApplyConfigEnv(c, &FakeEnv);
     CHECK(c.pomScale == 0.0f);
+
+    // Phase 3.3 env overrides.
+    gEnv = {{"URGL_TONEMAP", "1"}, {"URGL_EXPOSURE", "2.5"},
+            {"URGL_SOFT_PARTICLES", "true"}, {"URGL_SOFT_PARTICLE_DEPTH", "64"}};
+    ApplyConfigEnv(c, &FakeEnv);
+    CHECK(c.toneMap == 1 && c.exposure > 2.49f && c.exposure < 2.51f &&
+          c.softParticles && c.softParticleDepth > 63.9f && c.softParticleDepth < 64.1f);
+    gEnv = {{"URGL_TONEMAP", "9"}, {"URGL_EXPOSURE", "0.01"},
+            {"URGL_SOFT_PARTICLES", "0"}, {"URGL_SOFT_PARTICLE_DEPTH", "999"}};
+    ApplyConfigEnv(c, &FakeEnv);
+    CHECK(c.toneMap == 1 && c.exposure >= 0.099f && c.exposure <= 0.101f &&
+          !c.softParticles && c.softParticleDepth >= 255.9f && c.softParticleDepth <= 256.1f);
+    gEnv = {{"URGL_TONEMAP", "2"}, {"URGL_EXPOSURE", "bad"}, {"URGL_SOFT_PARTICLE_DEPTH", "bad"}};
+    ApplyConfigEnv(c, &FakeEnv);
+    CHECK(c.toneMap == 2 && c.exposure >= 0.099f && c.exposure <= 0.101f &&
+          c.softParticleDepth >= 255.9f && c.softParticleDepth <= 256.1f);
 }
 
 void TestLoad(const fs::path& dir) {

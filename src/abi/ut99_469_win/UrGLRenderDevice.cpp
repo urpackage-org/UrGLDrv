@@ -1086,6 +1086,7 @@ void URGL_HOOK DeviceSetSceneNode(UUrGLRenderDevice* self URGL_EDX_COMMA FSceneN
         if (!s.backend.Ready()) return;
 
         s.backend.SetViewport(frame->XB, frame->YB, frame->X, frame->Y);
+        s.backend.SetAoEligible(frame->Parent == nullptr);
         const float zNear = 0.5f;
         const float zFar = 131072.0f;
         const float sx = frame->Proj.Z / frame->FX2;
@@ -1164,6 +1165,7 @@ void URGL_HOOK DeviceLock(UUrGLRenderDevice* self URGL_EDX_COMMA FPlaneParam fla
 void DoEndFlash(DeviceState& s) {
     if (!s.frameActive || !s.flashPending) return;
     s.flashPending = false;
+    s.backend.BeginUiPhase();
 
     const bool doScale = std::fabs(s.flashScale.X - 0.5f) > 1e-3f ||
                          std::fabs(s.flashScale.Y - 0.5f) > 1e-3f ||
@@ -1583,6 +1585,7 @@ void EmitTileRun(DeviceState& s, const FSceneNode* frame, const FTextureInfo& in
     mat.useVertexFog = hasFog;
     mat.zTest = (Z > 1.01f);
     mat.zWrite = false;
+    mat.softParticle = (Z > 1.01f);
     ConfigureBlendFromPolyFlags(polyFlags, mat);
     mat.stages[0].texCacheId = texKey;
     mat.stages[0].isValid = true;
@@ -1598,6 +1601,11 @@ void EmitTileList(DeviceState& s, const FSceneNode* frame, const FTextureInfo& i
                   const FPlane& fog, DWORD polyFlags) {
     if (!frame || !tiles || numTiles <= 0 || !s.backend.Ready()) return;
     if (polyFlags & PF_Invisible) return;
+    // Fallback UI transition when EndFlash is missing or late; coronas use PF_Translucent and
+    // world sprites use Z > 1.01f.
+    if (Z <= 1.01f && !(polyFlags & PF_Translucent) && s.backend.HasPerspectiveDraw()) {
+        s.backend.BeginUiPhase();
+    }
 
     const bool canClamp = (info.USize > 0 && info.VSize > 0);
     const float maxU = static_cast<float>(info.USize);
