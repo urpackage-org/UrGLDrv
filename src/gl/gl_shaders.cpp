@@ -28,7 +28,7 @@ layout(location = 0) in vec3 aPos;
 layout(location = 1) in vec3 aNormal;
 layout(location = 2) in vec4 aColor;
 layout(location = 3) in vec4 aSpecular;
-layout(location = 4) in vec2 aTexCoord0;
+layout(location = 4) in vec3 aTexCoord0;
 layout(location = 5) in vec2 aTexCoord1;
 layout(location = 6) in vec2 aTexCoord2;
 layout(location = 7) in vec2 aTexCoord3;
@@ -71,7 +71,8 @@ layout(std140, binding = 2) uniform MaterialBlock {
     ivec4 uTexCoordSource[2];
     ivec4 uTexValid[2];
     ivec4 uTexIsCube[2];
-    ivec4 uTexProjected[2];
+    ivec4 uTexProjected;
+    ivec4 uExprRefs2;
     ivec4 uTexHasConst[2];
     ivec4 uMatFlags0;
     ivec4 uMatFlags1;
@@ -113,11 +114,11 @@ int getPackedInt(ivec4 v0, ivec4 v1, int idx) {
 
 vec3 safeNormalize(vec3 v, vec3 fallback) {
     float lenSq = dot(v, v);
-    return (lenSq > 1e-8) ? (v * inversesqrt(lenSq)) : fallback;
+    return (lenSq > 1e-8 && !isinf(lenSq)) ? (v * inversesqrt(lenSq)) : fallback;
 }
 
 vec2 getUV(int idx) {
-    if (idx == 0) return aTexCoord0;
+    if (idx == 0) return aTexCoord0.xy;
     if (idx == 1) return aTexCoord1;
     if (idx == 2) return aTexCoord2;
     if (idx == 3) return aTexCoord3;
@@ -125,7 +126,7 @@ vec2 getUV(int idx) {
     if (idx == 5) return aTexCoord5;
     if (idx == 6) return aTexCoord6;
     if (idx == 7) return aTexCoord7;
-    return aTexCoord0;
+    return aTexCoord0.xy;
 }
 
 void main() {
@@ -177,8 +178,10 @@ void main() {
             coord = vec4(worldPos.xyz, 1.0);
         } else {
             // TCS_NoChange (13) / default
-            coord = vec4(aTexCoord0, 1.0, 0.0);
+            coord = vec4(aTexCoord0.xy, 1.0, 0.0);
         }
+        if (uObjectFlags.z != 0 && (src == 0 || src == 13))
+            coord = vec4(aTexCoord0.xyz, 1.0);
         vStageUV[i] = uTexMatrix[i] * coord;
     }
 
@@ -187,8 +190,8 @@ void main() {
     vWorldNormal = worldNormal;
     vColor = aColor;
     vSpecular = aSpecular;
-    vLightUV = (uObjectFlags.x != 0) ? aTexCoord1 : aTexCoord0;
-    vBaseUV = aTexCoord0;
+    vLightUV = (uObjectFlags.x != 0) ? aTexCoord1 : aTexCoord0.xy;
+    vBaseUV = aTexCoord0.xy;
     vFogDepth = abs(camPos.z);
 }
 )GLSL";
@@ -251,7 +254,8 @@ layout(std140, binding = 2) uniform MaterialBlock {
     ivec4 uTexCoordSource[2];
     ivec4 uTexValid[2];
     ivec4 uTexIsCube[2];
-    ivec4 uTexProjected[2];
+    ivec4 uTexProjected;
+    ivec4 uExprRefs2;
     ivec4 uTexHasConst[2];
     ivec4 uMatFlags0;
     ivec4 uMatFlags1;
@@ -294,26 +298,30 @@ int getPackedInt(ivec4 v0, ivec4 v1, int idx) {
 #define STAGE_VALID(idx) getPackedInt(uTexValid[0], uTexValid[1], (idx))
 #define STAGE_HAS_CONST(idx) getPackedInt(uTexHasConst[0], uTexHasConst[1], (idx))
 #define STAGE_IS_CUBE(idx) getPackedInt(uTexIsCube[0], uTexIsCube[1], (idx))
-#define STAGE_PROJECTED(idx) getPackedInt(uTexProjected[0], uTexProjected[1], (idx))
+#define STAGE_PROJECTED(idx) ((uTexProjected.x >> (idx)) & 1)
+
+float projectiveDivisor(int idx, vec4 coord) {
+    if (STAGE_PROJECTED(idx) == 0) return 1.0;
+    int count = (uTexProjected.y >> (4 * idx)) & 15;
+    float q = (count == 3) ? coord.z : coord.w;
+    if (count != 3 && count != 4 && !(abs(q) > 1e-6)) q = coord.z;
+    return (abs(q) > 1e-6 && !isinf(q)) ? q : 1.0;
+}
 
 vec4 sampleStageLiteral(sampler2D s2d, samplerCube scube, int valid, int hasConst, vec4 constCol,
-                        int isCube, int projected, vec4 coord, float uvScale) {
+                        int isCube, int idx, vec4 coord, float uvScale) {
     if (valid == 0) return (hasConst != 0) ? constCol : vec4(1.0);
     if (isCube != 0) {
         vec3 dir = coord.xyz;
         return (dot(dir, dir) > 1e-8) ? texture(scube, dir) : vec4(0.0, 0.0, 0.0, 1.0);
     }
-    vec2 uv = coord.xy;
-    if (projected != 0) {
-        if (abs(coord.w) > 1e-6) uv = coord.xy / coord.w;
-        else if (abs(coord.z) > 1e-6) uv = coord.xy / coord.z;
-    }
+    vec2 uv = coord.xy / projectiveDivisor(idx, coord);
     return texture(s2d, uv * uvScale);
 }
 
 vec3 safeNormalize(vec3 v, vec3 fallback) {
     float lenSq = dot(v, v);
-    return (lenSq > 1e-8) ? (v * inversesqrt(lenSq)) : fallback;
+    return (lenSq > 1e-8 && !isinf(lenSq)) ? (v * inversesqrt(lenSq)) : fallback;
 }
 
 #ifdef URGL_PBR
@@ -348,9 +356,7 @@ vec4 stageCoord(int idx, vec4 interpolated) {
              uTexMatrix[idx] == uTexMatrix[0]);
         if (matchesStage0) {
             if (STAGE_PROJECTED(idx) != 0) {
-                float q = (abs(interpolated.w) > 1e-6)
-                    ? interpolated.w
-                    : ((abs(interpolated.z) > 1e-6) ? interpolated.z : 1.0);
+                float q = projectiveDivisor(idx, interpolated);
                 return vec4(interpolated.xy + gPomDelta * q, interpolated.zw);
             }
             return vec4(interpolated.xy + gPomDelta, interpolated.zw);
@@ -366,7 +372,7 @@ vec4 stageCoord(int idx, vec4 interpolated) {
 
 #define SAMPLE_STAGE(idx, scale) \
     sampleStageLiteral(uTex2D[idx], uTexCube[idx], STAGE_VALID(idx), STAGE_HAS_CONST(idx), \
-                       uTexConstColor[idx], STAGE_IS_CUBE(idx), STAGE_PROJECTED(idx), \
+                       uTexConstColor[idx], STAGE_IS_CUBE(idx), (idx), \
                        stageCoord((idx), vStageUV[idx]), (scale))
 
 // UT2004 UCombiner math, shared by Combiner mode and the node list.
@@ -449,11 +455,7 @@ vec3 applyDetail(vec3 rgb) {
 #endif
     } else {
         vec4 coord = vStageUV[0];
-        vec2 uv = coord.xy;
-        if (STAGE_PROJECTED(0) != 0) {
-            if (abs(coord.w) > 1e-6) uv = coord.xy / coord.w;
-            else if (abs(coord.z) > 1e-6) uv = coord.xy / coord.z;
-        }
+        vec2 uv = coord.xy / projectiveDivisor(0, coord);
         detailUv = uv * uMatParams.y;
 #ifdef URGL_PBR
         detailUv += gPomDelta * uMatParams.y;
@@ -498,6 +500,12 @@ vec3 sampleLightmap(vec2 uv) {
     return mix(mix(c00, c10, s1.x), mix(c01, c11, s1.x), s1.y);
 }
 
+float spotAttenuation(int i, vec3 ldir) {
+    if (!(uLightDir[i].w > 0.0)) return 1.0;
+    float spotDot = dot(-ldir, safeNormalize(uLightDir[i].xyz, vec3(0.0, 0.0, 1.0)));
+    return (spotDot >= uLightDir[i].w) ? pow(max(spotDot, 0.0), 2.0) : 0.0;
+}
+
 vec3 computeLighting() {
     int mode = uMatFlags0.x;
     int useVertexColor = uMatFlags0.w;
@@ -522,20 +530,19 @@ vec3 computeLighting() {
     }
 
     if (useDynamicLighting != 0) {
-        vec3 n = (dot(vWorldNormal, vWorldNormal) > 1e-8)
-            ? normalize(vWorldNormal)
-            : vec3(0.0, 0.0, 1.0);
+        vec3 n = safeNormalize(vWorldNormal, vec3(0.0, 0.0, 1.0));
         for (int i = 0; i < 8; ++i) {
             if (getPackedInt(uLightEnabled[0], uLightEnabled[1], i) == 0) continue;
             int lightType = getPackedInt(uLightDirectional[0], uLightDirectional[1], i);
             if (lightType == 1) {
                 vec3 d = uLightDir[i].xyz;
-                vec3 ldir = (dot(d, d) > 1e-8) ? normalize(-d) : vec3(0.0, 0.0, 1.0);
+                vec3 ldir = safeNormalize(-d, vec3(0.0, 0.0, 1.0));
                 float ndl = max(dot(n, ldir), 0.0);
                 lighting += uLightColor[i].rgb * ndl;
             } else {
                 vec3 toLight = uLightPos[i].xyz - vWorldPos;
                 float dist = length(toLight);
+                if (!(dist >= 0.0) || isinf(dist)) continue;
                 float radius = uLightPos[i].w;
                 if (radius > 0.0 && (lightType == 2 || dist < radius)) {
                     vec3 ldir = (dist > 1e-5) ? (toLight / dist) : vec3(0.0, 0.0, 1.0);
@@ -544,6 +551,7 @@ vec3 computeLighting() {
                     float atten = (lightType == 2)
                         ? (1.0 / (1.0 + 8.0 * t * t))
                         : (2.0 * (1.0 - 3.0 * t * t + 2.0 * t * t * t));
+                    atten *= spotAttenuation(i, ldir);
                     lighting += uLightColor[i].rgb * (ndl * atten);
                 }
             }
@@ -563,11 +571,7 @@ vec3 computeLighting() {
 
 vec2 diffuseUV() {
     vec4 coord = vStageUV[0];
-    if (STAGE_PROJECTED(0) != 0) {
-        if (abs(coord.w) > 1e-6) return coord.xy / coord.w;
-        if (abs(coord.z) > 1e-6) return coord.xy / coord.z;
-    }
-    return coord.xy;
+    return coord.xy / projectiveDivisor(0, coord);
 }
 
 vec3 decodeNormalSample(vec3 s) {
@@ -749,6 +753,7 @@ vec3 computePbrLighting(vec3 n, vec3 nGeo, vec3 albedo, float roughness, float m
             } else {
                 vec3 toLight = uLightPos[i].xyz - vWorldPos;
                 float dist = length(toLight);
+                if (!(dist >= 0.0) || isinf(dist)) continue;
                 float radius = uLightPos[i].w;
                 if (!(radius > 0.0 && (lightType == 2 || dist < radius))) continue;
                 ldir = (dist > 1e-5) ? (toLight / dist) : vec3(0.0, 0.0, 1.0);
@@ -756,6 +761,7 @@ vec3 computePbrLighting(vec3 n, vec3 nGeo, vec3 albedo, float roughness, float m
                 atten = (lightType == 2)
                     ? (1.0 / (1.0 + 8.0 * t * t))
                     : (2.0 * (1.0 - 3.0 * t * t + 2.0 * t * t * t));
+                atten *= spotAttenuation(i, ldir);
             }
             float ndl = dot(n, ldir);
             float nl = max(ndl, 0.0);
@@ -857,10 +863,10 @@ void main() {
 #endif
 #ifdef URGL_PBR
     vec3 pbrSpec = vec3(0.0);
-    bool pbr = (uMatFlags3.y != 0 || uMatFlags3.z != 0) && (mode <= 2 || mode == 4);
+    bool pbr = (uMatFlags3.y != 0 || uMatFlags3.z != 0) && (mode <= 2 || mode == 5);
     if (!pbr) {
         runCombineNodes();
-        lighting = computeLighting();
+        lighting = (mode == 4) ? vec3(1.0) : computeLighting();
     } else {
         vec3 nVert = safeNormalize(vWorldNormal, vec3(0.0, 0.0, 1.0));
         // Compute all screen-space derivatives unconditionally in uniform control flow.
@@ -987,7 +993,7 @@ void main() {
     }
 #else
     runCombineNodes();
-    lighting = computeLighting();
+    lighting = (mode == 4) ? vec3(1.0) : computeLighting();
 #endif
     float vertAlpha = (useVertexColor != 0 && (uCombineInfo.z & 2) == 0) ? vColor.a : 1.0;
     vec4 outColor = vec4(1.0);
@@ -1008,11 +1014,13 @@ void main() {
         if (uSpecularExprRef >= 0) spec = EvalOperand(uSpecularExprRef).rgb;
         else if (hasSlot(2)) spec = SAMPLE_STAGE(2, 1.0).rgb;
         float specMask = hasSlot(3) ? SAMPLE_STAGE(3, 1.0).a : 1.0;
+        if (uExprRefs2.x >= 0) specMask = EvalOperand(uExprRefs2.x).a;
         bool lit4 = uSelfIllumExprRef >= 0 || hasSlot(4);
         vec3 selfIllum = vec3(0.0);
         if (uSelfIllumExprRef >= 0) selfIllum = EvalOperand(uSelfIllumExprRef).rgb;
         else if (hasSlot(4)) selfIllum = SAMPLE_STAGE(4, 1.0).rgb;
         float selfIllumMask = lit4 ? (hasSlot(5) ? SAMPLE_STAGE(5, 1.0).a : 1.0) : 0.0;
+        if (uExprRefs2.y >= 0) selfIllumMask = EvalOperand(uExprRefs2.y).a;
         vec3 base = applyDetail(diff.rgb);
         vec3 specTerm = spec * specMask
             * ((modulateSpecular2X != 0) ? 2.0 : 1.0)
@@ -1042,9 +1050,21 @@ void main() {
     } else if (mode == 3) {
         outColor = vec4(lighting, 1.0);
     } else if (mode == 4) {
+        vec4 proj = SAMPLE_STAGE(0, 1.0);
+        float gradVal = STAGE_VALID(1) != 0 ? SAMPLE_STAGE(1, 1.0).r : 1.0;
+        float fade = clamp(vertAlpha * gradVal, 0.0, 1.0);
+        if (STAGE_PROJECTED(0) != 0 && !(vStageUV[0].z > 0.0)) fade = 0.0;
+        cutAlpha = proj.a;
+        if (blendMode == 1)
+            outColor = vec4(mix(vec3(0.5), proj.rgb, fade), 1.0);
+        else if (blendMode == 3 || blendMode == 4 || blendMode == 9)
+            outColor = vec4(proj.rgb * fade, 1.0);
+        else
+            outColor = vec4(proj.rgb, proj.a * fade);
+    } else if (mode == 5) {
         // Terrain: stage[0] diffuse with vStageUV[0], stage[1] alpha weight with aTexCoord0.
         vec4 diff = SAMPLE_STAGE(0, 1.0);
-        float alpha = (STAGE_VALID(1) != 0) ? texture(uTex2D[1], vBaseUV).a : diff.a;
+        float alpha = (STAGE_VALID(1) != 0 && STAGE_IS_CUBE(1) == 0) ? texture(uTex2D[1], vBaseUV).a : diff.a;
         vec3 terrainRgb = diff.rgb * lighting;
         if (STAGE_VALID(4) != 0 && uFxParams2.y > 0.0) {
             terrainRgb += SAMPLE_STAGE(4, 1.0).rgb * uFxParams2.y;
@@ -1065,11 +1085,11 @@ void main() {
 #endif
     outColor *= uColorModTint * uGlobalColor;
 
-    if (alphaTest != 0 && outColor.a <= alphaRef) { // stock: glAlphaFunc(GL_GREATER)
+    if (alphaTest != 0 && !(outColor.a > alphaRef)) { // stock: glAlphaFunc(GL_GREATER)
         discard;
     }
     float alphaCutout = uMatParams.z;
-    if (alphaCutout > 0.0 && cutAlpha < alphaCutout) {
+    if (alphaCutout > 0.0 && !(cutAlpha > alphaCutout)) {
         discard;
     }
 
@@ -1287,6 +1307,11 @@ layout(location = 4) uniform vec4 uParams; // x = radius, y = fullW, z = fullH
 const float kPi = 3.14159265359;
 const float kHalfPi = 1.57079632679;
 
+vec3 safeNormalize(vec3 v, vec3 fallback) {
+    float lenSq = dot(v, v);
+    return (lenSq > 1e-8 && !isinf(lenSq)) ? (v * inversesqrt(lenSq)) : fallback;
+}
+
 vec3 viewPosFromDepth(vec2 uv, float d) {
     float ndcZ = d * 2.0 - 1.0;
     float denom = ndcZ * uP[2][3] - uP[2][2];
@@ -1353,7 +1378,7 @@ void main() {
 
     vec3 n = cross(dx, dy);
     float nLenSq = dot(n, n);
-    if (nLenSq <= 1e-12) {
+    if (!(nLenSq > 1e-12) || isinf(nLenSq)) {
         fragColor = vec4(1.0, linZ, 0.0, 1.0);
         return;
     }
@@ -1367,7 +1392,7 @@ void main() {
         return;
     }
 
-    vec3 V = normalize(-pos);
+    vec3 V = safeNormalize(-pos, vec3(0.0, 0.0, 1.0));
     float signX = (uP[0][0] >= 0.0) ? 1.0 : -1.0;
     float signY = (uP[1][1] >= 0.0) ? 1.0 : -1.0;
 
@@ -1383,7 +1408,7 @@ void main() {
         vec3 sliceDir = vec3(omega.x * signX, omega.y * signY, 0.0);
         vec3 orthoDir = sliceDir - dot(sliceDir, V) * V;
         float orthoLenSq = dot(orthoDir, orthoDir);
-        if (orthoLenSq <= 1e-8) {
+        if (!(orthoLenSq > 1e-8) || isinf(orthoLenSq)) {
             aoSum += 1.0;
             flatSum += 1.0;
             continue;
@@ -1601,6 +1626,11 @@ layout(binding = 2) uniform sampler2D uGbuf;
 layout(location = 0) uniform mat4 uP;
 layout(location = 4) uniform vec4 uParams; // x = maxDist, y = maxRoughness, z = strength
 
+vec3 safeNormalize(vec3 v, vec3 fallback) {
+    float lenSq = dot(v, v);
+    return (lenSq > 1e-8 && !isinf(lenSq)) ? (v * inversesqrt(lenSq)) : fallback;
+}
+
 vec3 viewPos(vec2 uv) {
     float d = textureLod(uDepth, uv, 0.0).r;
     float ndcZ = d * 2.0 - 1.0;
@@ -1619,7 +1649,7 @@ vec3 octDecode(vec2 e) {
     vec3 n = vec3(e, 1.0 - abs(e.x) - abs(e.y));
     float t = max(-n.z, 0.0);
     n.xy += vec2(n.x >= 0.0 ? -t : t, n.y >= 0.0 ? -t : t);
-    return normalize(n);
+    return safeNormalize(n, vec3(0.0, 0.0, 1.0));
 }
 
 // >0 when the ray point q is behind the stored depth surface at its projected screen UV.
@@ -1640,7 +1670,7 @@ void main() {
 
     vec3 p = viewPos(vUV);
     vec3 n = octDecode(g.rg);
-    vec3 I = normalize(p);
+    vec3 I = safeNormalize(p, vec3(0.0, 0.0, -1.0));
     vec3 R = reflect(I, n);
     vec3 o = p + n * max(1.0, abs(p.z) * 0.002);
 
@@ -1853,47 +1883,37 @@ GLuint ShaderProgram::BuildProgram(const GLApi& gl, const char* vsSource, const 
     return prog;
 }
 
-bool PostPrograms::Init(const GLApi& gl, ShaderProgram::LogFn log) {
-    Destroy(gl);
-    composite = ShaderProgram::BuildProgram(gl, kPostVertexShaderSrc, kCompositeFragmentShaderSrc,
-                                            log);
-    bright = ShaderProgram::BuildProgram(gl, kPostVertexShaderSrc, kBrightFragmentShaderSrc, log);
-    blur = ShaderProgram::BuildProgram(gl, kPostVertexShaderSrc, kBlurFragmentShaderSrc, log);
-    if (!(composite && bright && blur)) {
-        Destroy(gl);
-        return false;
+void PostPrograms::Ensure(const GLApi& gl, ShaderProgram::LogFn log, Feature feature) {
+    const unsigned bit = 1u << static_cast<unsigned>(feature);
+    if (attempted & bit) return; // A failed link must not stall every subsequent frame.
+    attempted |= bit;
+    const auto build = [&](const char* fs) {
+        return ShaderProgram::BuildProgram(gl, kPostVertexShaderSrc, fs, log);
+    };
+    switch (feature) {
+    case Feature::Composite: composite = build(kCompositeFragmentShaderSrc); break;
+    case Feature::Bloom:
+        bright = build(kBrightFragmentShaderSrc);
+        if (bright) blur = build(kBlurFragmentShaderSrc);
+        break;
+    case Feature::Gtao:
+        gtao = build(kGtaoFragmentShaderSrc);
+        if (gtao) gtaoBlur = build(kGtaoBlurFragmentShaderSrc);
+        if (gtaoBlur) gtaoApply = build(kGtaoApplyFragmentShaderSrc);
+        break;
+    case Feature::Ssr:
+        ssrTrace = build(kSsrTraceFragmentShaderSrc);
+        if (ssrTrace) ssrApply = build(kSsrApplyFragmentShaderSrc);
+        break;
+    case Feature::SsrResolve: ssrResolve = build(kSsrResolveFragmentShaderSrc); break;
+    case Feature::DepthResolve: depthResolve = build(kDepthResolveFragmentShaderSrc); break;
+    case Feature::Fxaa: fxaa = build(kFxaaFragmentShaderSrc); break;
+    case Feature::Cas: cas = build(kCasFragmentShaderSrc); break;
     }
-    gtao = ShaderProgram::BuildProgram(gl, kPostVertexShaderSrc, kGtaoFragmentShaderSrc, log);
-    gtaoBlur =
-        ShaderProgram::BuildProgram(gl, kPostVertexShaderSrc, kGtaoBlurFragmentShaderSrc, log);
-    gtaoApply =
-        ShaderProgram::BuildProgram(gl, kPostVertexShaderSrc, kGtaoApplyFragmentShaderSrc, log);
-    if (!(gtao && gtaoBlur && gtaoApply)) {
-        for (GLuint* prog : {&gtao, &gtaoBlur, &gtaoApply}) {
-            if (*prog) gl.DeleteProgram(*prog);
-            *prog = 0;
-        }
-    }
-    depthResolve = ShaderProgram::BuildProgram(gl, kPostVertexShaderSrc,
-                                               kDepthResolveFragmentShaderSrc, log);
-    ssrResolve =
-        ShaderProgram::BuildProgram(gl, kPostVertexShaderSrc, kSsrResolveFragmentShaderSrc, log);
-    ssrTrace =
-        ShaderProgram::BuildProgram(gl, kPostVertexShaderSrc, kSsrTraceFragmentShaderSrc, log);
-    ssrApply =
-        ShaderProgram::BuildProgram(gl, kPostVertexShaderSrc, kSsrApplyFragmentShaderSrc, log);
-    if (!(ssrResolve && ssrTrace && ssrApply)) {
-        for (GLuint* prog : {&ssrResolve, &ssrTrace, &ssrApply}) {
-            if (*prog) gl.DeleteProgram(*prog);
-            *prog = 0;
-        }
-    }
-    fxaa = ShaderProgram::BuildProgram(gl, kPostVertexShaderSrc, kFxaaFragmentShaderSrc, log);
-    cas = ShaderProgram::BuildProgram(gl, kPostVertexShaderSrc, kCasFragmentShaderSrc, log);
-    return true;
 }
 
 void PostPrograms::Destroy(const GLApi& gl) {
+    attempted = 0;
     for (GLuint* prog : {&composite, &bright, &blur, &gtao, &gtaoBlur, &gtaoApply, &depthResolve,
                          &ssrResolve, &ssrTrace, &ssrApply, &fxaa, &cas}) {
         if (*prog) gl.DeleteProgram(*prog);

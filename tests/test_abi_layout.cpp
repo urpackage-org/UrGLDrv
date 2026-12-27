@@ -119,9 +119,14 @@ FakeGLState gFake;
 
 void Noop() {}
 const GLubyte* FakeGetString(GLenum) { return reinterpret_cast<const GLubyte*>("fake"); }
-const GLubyte* FakeGetStringi(GLenum, GLuint) { return nullptr; }
+const GLubyte* FakeGetStringi(GLenum name, GLuint index) {
+    if (name == GL_EXTENSIONS && index == 0) {
+        return reinterpret_cast<const GLubyte*>("GL_EXT_texture_compression_s3tc");
+    }
+    return nullptr;
+}
 void FakeGetIntegerv(GLenum name, GLint* out) {
-    *out = name == GL_MAJOR_VERSION ? 4 : name == GL_MAX_SAMPLES ? 8 : name == GL_NUM_EXTENSIONS ? 0 : 6;
+    *out = name == GL_MAJOR_VERSION ? 4 : name == GL_MAX_SAMPLES ? 8 : name == GL_NUM_EXTENSIONS ? 1 : 6;
 }
 void FakeGetFloatv(GLenum, GLfloat* out) { *out = 0.0f; }
 GLenum FakeCheckFramebufferStatus(GLenum) {
@@ -437,6 +442,35 @@ static_assert(kUClientContrastOffset == 0xc8);
 static_assert(kUClientGammaOffset == 0xcc);
 static_assert(kUTextureDetailOffset == 0x90);
 static_assert(kUTextureDetailScaleOffset == 0x98);
+
+// URenderDevice capability flags and material/actor offsets (v3374 Linux x86_64).
+static_assert(kRenderDeviceSupportsCubemapsOffset == 0x78);
+static_assert(kRenderDeviceSupportsZTrickOffset == 0x7c);
+static_assert(kRenderDeviceSupportsRenderTargetsOffset == 0x80);
+static_assert(kRenderDeviceSupportsAuxRenderTargetsOffset == 0x84);
+static_assert(kRenderDeviceSupportsNpotOffset == 0x88);
+static_assert(kRenderDeviceSupportsNpotOffset + sizeof(UBOOL) <= kRenderDeviceSize);
+static_assert(kUProjectorMaterialGradientMatrixOffset == 0xcc);
+static_assert(kUProjectorMaterialGradientMatrixOffset ==
+              kUProjectorMaterialMatrixOffset + sizeof(FMatrix));
+static_assert(kUProjectorMaterialGradientMatrixOffset + sizeof(FMatrix) ==
+              kUProjectorMaterialFlagsOffset);
+static_assert(kActorLightConeOffset == 0x5e);
+static_assert(kUMaterialFallbackMaterialOffset == 0x50);
+
+void TestWriteOffset() {
+    alignas(8) BYTE device[kRenderDeviceSize]{};
+    WriteOffset(device, kRenderDeviceSupportsZTrickOffset, UBOOL{1});
+    CHECK(ReadOffset<UBOOL>(device, kRenderDeviceSupportsZTrickOffset) == 1);
+    CHECK(ReadOffset<UBOOL>(device, kRenderDeviceSupportsCubemapsOffset) == 0);
+    CHECK(ReadOffset<UBOOL>(device, kRenderDeviceSupportsRenderTargetsOffset) == 0);
+
+    // Unaligned destinations work, and a null base is ignored.
+    WriteOffset(device, 1, DWORD{0x11223344u});
+    CHECK(ReadOffset<DWORD>(device, 1) == 0x11223344u);
+    CHECK(device[0] == 0 && device[5] == 0);
+    WriteOffset(nullptr, 0, UBOOL{1});
+}
 
 // ViewFogBlock std140 layout: mat4 = 64 bytes, vec4/ivec4 = 16 bytes.
 static_assert(alignof(ViewFogUBO) == 16);
@@ -1201,10 +1235,11 @@ int main() {
     b.ResolveRenderTarget(0x505);
     CHECK(b.SetRenderTarget(0, 0, 0));
     CHECK(!b.State().offscreenTarget && gFake.boundFbo == 0);
-    CHECK(b.State().viewport.x == 0 && b.State().viewport.y == 0 &&
-          b.State().viewport.w == 4 && b.State().viewport.h == 10);
-    CHECK(gFake.viewportArgs[0] == 0 && gFake.viewportArgs[1] == 0 &&
-          gFake.viewportArgs[2] == 4 && gFake.viewportArgs[3] == 10);
+    // Restores the saved main sub-viewport rather than clobbering to full window size.
+    CHECK(b.State().viewport.x == 1 && b.State().viewport.y == 2 &&
+          b.State().viewport.w == 3 && b.State().viewport.h == 4);
+    CHECK(gFake.viewportArgs[0] == 1 && gFake.viewportArgs[1] == 4 &&
+          gFake.viewportArgs[2] == 3 && gFake.viewportArgs[3] == 4);
 
     // Draw calls: indexed DrawPrimitive, non-indexed DrawPrimitive, DrawQuads, DrawDynQuads.
     StreamLayout layout{};
@@ -1481,11 +1516,12 @@ int main() {
     CHECK(gFake.bindTextureCalls == rtRebindBefore + 2 && gFake.lastBoundTex2DUnit[0] == rtTex1 &&
           gFake.lastBoundTex2DUnit[1] == auxTex);
 
-    // (5) Wrapping the dynamic VBO rotates to the second VBO handle instead of overwriting the first.
+    // (5) Wrapping the triple-buffered dynamic VBO rotates through all 3 handles before reusing slot 0.
     const std::vector<std::uint8_t> halfRing(4608u * 1024u, 0x5au); // 4.5 MiB
     std::int32_t dynOff1 = -1;
     std::int32_t dynOff2 = -1;
     std::int32_t dynOff3 = -1;
+    std::int32_t dynOff4 = -1;
     const GLuint dynH1 = b.UploadDynamicVertexBuffer(halfRing.data(), halfRing.size(), &dynOff1);
     CHECK(dynH1 != 0 && dynOff1 >= 0);
     const int wrapOrphansBefore = gFake.dynVboOrphanCalls;
@@ -1494,8 +1530,12 @@ int main() {
           gFake.lastArraySubDataBuffer == dynH2 &&
           gFake.dynVboOrphanCalls == wrapOrphansBefore + 1);
     const GLuint dynH3 = b.UploadDynamicVertexBuffer(halfRing.data(), halfRing.size(), &dynOff3);
-    CHECK(dynH3 == dynH1 && dynOff3 == 0 && gFake.lastArraySubDataBuffer == dynH1 &&
+    CHECK(dynH3 != 0 && dynH3 != dynH1 && dynH3 != dynH2 && dynOff3 == 0 &&
+          gFake.lastArraySubDataBuffer == dynH3 &&
           gFake.dynVboOrphanCalls == wrapOrphansBefore + 2);
+    const GLuint dynH4 = b.UploadDynamicVertexBuffer(halfRing.data(), halfRing.size(), &dynOff4);
+    CHECK(dynH4 == dynH1 && dynOff4 == 0 && gFake.lastArraySubDataBuffer == dynH1 &&
+          gFake.dynVboOrphanCalls == wrapOrphansBefore + 3);
 
     // Context re-init clears caches and resets handles without calling glDelete*.
     CHECK(b.UploadVertexBuffer(0x808, 1, verts, sizeof(verts)) != 0);
@@ -1520,6 +1560,7 @@ int main() {
 
     TestPostProcess();
     TestDetailAndNormalMap();
+    TestWriteOffset();
 
     if (failures) return 1;
     std::printf("all checks passed\n");

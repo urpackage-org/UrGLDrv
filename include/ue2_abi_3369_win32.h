@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <type_traits>
 
 using BYTE = std::uint8_t;
 using SBYTE = std::int8_t;
@@ -180,6 +181,12 @@ constexpr std::size_t kRenderDeviceSize = 0xbc;
 constexpr std::size_t kUClassSize = 0x524;
 constexpr std::size_t kUClassStorage = 0x600; // a little slack; Core owns the layout
 
+// URenderDevice capability flags (UBOOL) the engine reads straight from the object.
+constexpr std::size_t kRenderDeviceSupportsCubemapsOffset = 0x4c;
+constexpr std::size_t kRenderDeviceSupportsZTrickOffset = 0x50;
+constexpr std::size_t kRenderDeviceSupportsRenderTargetsOffset = 0x54;
+constexpr std::size_t kRenderDeviceSupportsAuxRenderTargetsOffset = 0x58;
+
 struct UObject {
     BYTE Opaque[kUObjectSize];
 };
@@ -222,6 +229,7 @@ constexpr std::size_t kViewportSizeYOffset = 0x98;
 constexpr std::size_t kViewportResizeSlot = 34;
 constexpr std::size_t kViewportGetWindowSlot = 40;
 constexpr std::size_t kActorLightEffectOffset = 0x2d;
+constexpr std::size_t kActorLightConeOffset = 0x3a;
 constexpr std::size_t kActorLevelOffset = 0x94;
 constexpr std::size_t kLevelTimeSecondsOffset = 0x424;
 
@@ -238,6 +246,7 @@ constexpr std::size_t kUTextureFlagsOffset = 0x88; // bit 0 bMasked, 1 bAlphaTex
 
 constexpr std::size_t kUObjectClassOffset = 0x28;
 constexpr std::size_t kUClassSuperClassOffset = 0x2c;
+constexpr std::size_t kUMaterialFallbackMaterialOffset = 0x2c; // UMaterial*
 constexpr std::size_t kUMaterialTypeOffset = 0x3c;
 
 constexpr std::size_t kUMaterialPreSetMaterialSlot = 31;
@@ -307,6 +316,7 @@ constexpr std::size_t kUProjectorMaterialBaseMaterialOffset = 0x4c;
 constexpr std::size_t kUProjectorMaterialMaterialBlendingOffset = 0x50;
 constexpr std::size_t kUProjectorMaterialFrameBufferBlendingOffset = 0x51;
 constexpr std::size_t kUProjectorMaterialMatrixOffset = 0x54;
+constexpr std::size_t kUProjectorMaterialGradientMatrixOffset = 0x94;
 constexpr std::size_t kUProjectorMaterialFlagsOffset = 0xd4;
 
 // --- Runtime imports ---------------------------------------------------------
@@ -371,6 +381,13 @@ inline T ReadOffset(const void* base, std::size_t offset) {
     T value{};
     if (base) std::memcpy(&value, static_cast<const BYTE*>(base) + offset, sizeof(T));
     return value;
+}
+
+// The constraint also lets this win over a test's own unconstrained WriteOffset found by ADL.
+template <typename T>
+    requires std::is_trivially_copyable_v<T>
+inline void WriteOffset(void* base, std::size_t offset, const T& value) {
+    if (base) std::memcpy(static_cast<BYTE*>(base) + offset, &value, sizeof(T));
 }
 
 inline void* VTableSlot(const void* obj, std::size_t slot) {

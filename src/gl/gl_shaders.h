@@ -26,9 +26,9 @@ struct alignas(16) ObjectLightUBO {
     float ambientColor[4]{};
     float globalColor[4]{};
     std::int32_t lightFlags[4]{};  // x = useStatic, y = useDynamic, z = mod2X, w = hasLightmap
-    std::int32_t objectFlags[4]{}; // x = lightmapUVSlot, y = bicubicLightmaps
+    std::int32_t objectFlags[4]{}; // x = lightmapUVSlot, y = bicubicLightmaps, z = Float3 UV0
     float lightPos[kMaxLights][4]{};
-    float lightDir[kMaxLights][4]{};
+    float lightDir[kMaxLights][4]{}; // xyz = direction, w = spotlight cosine cutoff
     float lightColor[kMaxLights][4]{};
     std::int32_t lightEnabled[2][4]{};
     std::int32_t lightDirectional[2][4]{};
@@ -47,7 +47,9 @@ struct alignas(16) MaterialUBO {
     std::int32_t texCoordSource[2][4]{};
     std::int32_t texValid[2][4]{};
     std::int32_t texIsCube[2][4]{};
-    std::int32_t texProjected[2][4]{};
+    // Pack projection flags and counts to keep subsequent std140 offsets stable.
+    std::int32_t texProjected[4]{}; // x = stage mask, y = 4 bits per coordinate count
+    std::int32_t exprRefs2[4]{-1, -1, -1, -1}; // x = specMaskExpr, y = selfIllumMaskExpr
     std::int32_t texHasConst[2][4]{};
     std::int32_t matFlags0[4]{}; // x = mode, y = blendMode, z = alphaTest, w = useVertexColor
     std::int32_t matFlags1[4]{}; // x = useConstantColor, y = combineOp, z = alphaOp, w = invertMask
@@ -65,12 +67,13 @@ struct alignas(16) MaterialUBO {
     float fxParams2[4]{0.0f, 1.0f, 0.0f, 0.0f}; // x = softParticleDepth (0 = off), y = emissiveScale, zw = reserved
     float rimParams[4]{0.0f, 0.0f, 0.0f, 3.0f}; // xyz = rimColor * rimStrength, w = rimPower
 };
+static_assert(offsetof(MaterialUBO, exprRefs2) == 640);
 static_assert(offsetof(MaterialUBO, matFlags3) == 736);
 static_assert(offsetof(MaterialUBO, combineInfo) == 1104);
 static_assert(offsetof(MaterialUBO, fxParams) == 1120);
 static_assert(offsetof(MaterialUBO, fxParams2) == 1136);
 static_assert(offsetof(MaterialUBO, rimParams) == 1152);
-static_assert(sizeof(MaterialUBO) == 1168);
+static_assert(sizeof(MaterialUBO) == 73 * 16);
 
 struct UberUniforms {
     GLint tex2D[kMaxTexStages]{};
@@ -133,7 +136,9 @@ struct PostPrograms {
     GLuint fxaa = 0;
     GLuint cas = 0;
 
-    bool Init(const GLApi& gl, ShaderProgram::LogFn log);
+    enum class Feature { Composite, Bloom, Gtao, Ssr, SsrResolve, DepthResolve, Fxaa, Cas };
+    unsigned attempted = 0;
+    void Ensure(const GLApi& gl, ShaderProgram::LogFn log, Feature feature);
     void Destroy(const GLApi& gl);
 };
 

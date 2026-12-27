@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <type_traits>
 
 using BYTE = std::uint8_t;
 using SBYTE = std::int8_t;
@@ -181,6 +182,13 @@ constexpr std::size_t kRenderDeviceSize = 0xe8;
 constexpr std::size_t kUClassSize = 0x9c0;
 constexpr std::size_t kUClassStorage = 0xa00; // a little slack; Core owns the layout
 
+// URenderDevice capability flags (UBOOL) the engine reads straight from the object.
+constexpr std::size_t kRenderDeviceSupportsCubemapsOffset = 0x78;
+constexpr std::size_t kRenderDeviceSupportsZTrickOffset = 0x7c;
+constexpr std::size_t kRenderDeviceSupportsRenderTargetsOffset = 0x80;
+constexpr std::size_t kRenderDeviceSupportsAuxRenderTargetsOffset = 0x84;
+constexpr std::size_t kRenderDeviceSupportsNpotOffset = 0x88;
+
 struct UObject {
     alignas(8) BYTE Opaque[kUObjectSize];
 };
@@ -227,6 +235,7 @@ constexpr std::size_t kViewportIsFullscreenSlot = 30;
 constexpr std::size_t kViewportResizeSlot = 31;
 constexpr std::size_t kViewportGetWindowSlot = 37;
 constexpr std::size_t kActorLightEffectOffset = 0x51;
+constexpr std::size_t kActorLightConeOffset = 0x5e;
 constexpr std::size_t kActorLevelOffset = 0xe8;
 constexpr std::size_t kLevelTimeSecondsOffset = 0x564;
 
@@ -244,6 +253,7 @@ constexpr std::size_t kUTextureDetailScaleOffset = 0xa0;
 constexpr std::size_t kUTextureFlagsOffset = 0xd0; // bit 0 bMasked, 1 bAlphaTexture, 2 bTwoSided
 constexpr std::size_t kUTextureMipsOffset = 0x108;
 
+constexpr std::size_t kUMaterialFallbackMaterialOffset = 0x50; // UMaterial*
 constexpr std::size_t kUMaterialTypeOffset = 0x68;
 
 constexpr std::size_t kUMaterialPreSetMaterialSlot = 28;
@@ -313,6 +323,8 @@ constexpr std::size_t kUProjectorMaterialBaseMaterialOffset = 0x88;
 constexpr std::size_t kUProjectorMaterialMaterialBlendingOffset = 0x90;
 constexpr std::size_t kUProjectorMaterialFrameBufferBlendingOffset = 0x91;
 constexpr std::size_t kUProjectorMaterialMatrixOffset = 0x94;
+// TODO(verify before use): 0xcc lies inside Matrix (0x94..0xd3) here; this layout implies 0xd4.
+constexpr std::size_t kUProjectorMaterialGradientMatrixOffset = 0xcc;
 constexpr std::size_t kUProjectorMaterialFlagsOffset = 0x114;
 
 // --- Runtime imports ---------------------------------------------------------
@@ -377,6 +389,13 @@ inline T ReadOffset(const void* base, std::size_t offset) {
     T value{};
     if (base) std::memcpy(&value, static_cast<const BYTE*>(base) + offset, sizeof(T));
     return value;
+}
+
+// The constraint also lets this win over a test's own unconstrained WriteOffset found by ADL.
+template <typename T>
+    requires std::is_trivially_copyable_v<T>
+inline void WriteOffset(void* base, std::size_t offset, const T& value) {
+    if (base) std::memcpy(static_cast<BYTE*>(base) + offset, &value, sizeof(T));
 }
 
 inline void* VTableSlot(const void* obj, std::size_t slot) {

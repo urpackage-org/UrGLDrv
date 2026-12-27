@@ -11,6 +11,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <new>
+#include <string>
+#include <utility>
 #include <vector>
 
 #include "../../../include/ue2_abi_3369_win32.h"
@@ -368,7 +370,9 @@ struct DeviceState {
     // Invalidations that arrived while the context could not be bound.
     bool pendingFlushAll = false;
     std::vector<std::uint64_t> pendingFlushIds;
-    FRenderCaps caps{1, 14, 1, 1}; // one terrain layer per pass (matches MaterialMode::Terrain)
+    // One terrain layer per pass (matches MaterialMode::Terrain). No pixel shaders, so
+    // UHardwareShader uses its FallbackMaterial instead of drawing vertex color.
+    FRenderCaps caps{1, 0, 1, 1};
 };
 
 constexpr std::size_t kMaxPendingFlushIds = 256;
@@ -411,6 +415,16 @@ static_assert(sizeof(UUrGLRenderDevice) == 0xc0);
 DeviceState& StateOf(UUrGLRenderDevice* self) {
     if (!self->Device) self->Device = new DeviceState();
     return *self->Device;
+}
+
+// URenderDevice capability flags; the render target ones need a live GL context.
+void SetRenderDeviceCaps(UUrGLRenderDevice* self, bool hasGl) {
+    const UBOOL yes = 1;
+    WriteOffset(self, kRenderDeviceSupportsCubemapsOffset, yes);
+    WriteOffset(self, kRenderDeviceSupportsZTrickOffset, yes);
+    if (!hasGl) return;
+    WriteOffset(self, kRenderDeviceSupportsRenderTargetsOffset, yes);
+    WriteOffset(self, kRenderDeviceSupportsAuxRenderTargetsOffset, yes);
 }
 
 int ViewportInt(UViewport* viewport, std::size_t offset) {
@@ -479,6 +493,7 @@ void CleanupDevice(UUrGLRenderDevice* self) {
 // --- URenderDevice slots ----------------------------------------------------
 UBOOL __fastcall DeviceInit(UUrGLRenderDevice* self, void*) {
     StateOf(self);
+    SetRenderDeviceCaps(self, false);
     Log("UrGLDrv: Init (v3369 Win32: OpenGL 4.3+ Core draw pipeline)");
     return 1;
 }
@@ -516,6 +531,7 @@ UBOOL __fastcall DeviceSetRes(UUrGLRenderDevice* self, void*, UViewport* viewpor
     }
     s.backend.Resize(ViewportInt(viewport, kViewportSizeXOffset),
                      ViewportInt(viewport, kViewportSizeYOffset));
+    SetRenderDeviceCaps(self, true);
     if (gImports.isOpenGL) *gImports.isOpenGL = 1;
     if (gImports.isPixomatic) *gImports.isPixomatic = 0;
     return 1;
@@ -668,9 +684,61 @@ FRenderCaps* __fastcall DeviceGetRenderCaps(UUrGLRenderDevice* self, void*) {
     return &StateOf(self).caps;
 }
 
-UBOOL __fastcall DeviceExec(void* /*execThis, i.e. device + 0x2c*/, void*, const TCHAR*,
-                            FOutputDevice*) {
-    return 0;
+// Like UE2's ParseCommand(&cmd, "GETRES"): leading blanks, any case, whole word.
+bool IsGetResCommand(const TCHAR* cmd) {
+    if (!cmd) return false;
+    while (*cmd == L' ' || *cmd == L'\t') ++cmd;
+    for (const char* word = "GETRES"; *word; ++word, ++cmd) {
+        const TCHAR c = (*cmd >= L'a' && *cmd <= L'z') ? static_cast<TCHAR>(*cmd - L'a' + L'A')
+                                                       : *cmd;
+        if (c != static_cast<TCHAR>(*word)) return false;
+    }
+    const bool longerWord = (*cmd >= L'a' && *cmd <= L'z') || (*cmd >= L'A' && *cmd <= L'Z') ||
+                            (*cmd >= L'0' && *cmd <= L'9') || *cmd == L'_';
+    return !longerWord;
+}
+
+// Unique 32-bit resolutions of the current display, smallest first, as "WxH WxH ...".
+// EnumDisplaySettingsW is looked up at runtime: this file cannot include <windows.h>.
+std::wstring DisplayResolutions() {
+    using EnumFn = int(__stdcall*)(const wchar_t*, DWORD, void*);
+    const auto enumerate = reinterpret_cast<EnumFn>(
+        urgl_win32::FindExport(L"user32.dll", "EnumDisplaySettingsW"));
+    if (!enumerate) return {};
+
+    // DEVMODEW layout: size and the offsets of dmSize, dmBitsPerPel, dmPelsWidth/Height.
+    constexpr WORD kDevModeSize = 220;
+    constexpr std::size_t kSizeOffset = 68, kBitsOffset = 168, kWidthOffset = 172,
+                          kHeightOffset = 176;
+    std::vector<std::pair<DWORD, DWORD>> sizes;
+    for (DWORD i = 0; i < 4096; ++i) {
+        alignas(4) BYTE mode[kDevModeSize]{};
+        WriteOffset(mode, kSizeOffset, kDevModeSize);
+        if (!enumerate(nullptr, i, mode)) break;
+        if (ReadOffset<DWORD>(mode, kBitsOffset) != 32) continue;
+        sizes.emplace_back(ReadOffset<DWORD>(mode, kWidthOffset),
+                           ReadOffset<DWORD>(mode, kHeightOffset));
+    }
+    std::sort(sizes.begin(), sizes.end());
+    sizes.erase(std::unique(sizes.begin(), sizes.end()), sizes.end());
+
+    std::wstring out;
+    for (const auto& [w, h] : sizes) {
+        if (!w || !h) continue;
+        const std::wstring entry = std::to_wstring(w) + L'x' + std::to_wstring(h);
+        if (out.size() + entry.size() + 1 > 4000) break; // Logf formats into a fixed buffer
+        if (!out.empty()) out += L' ';
+        out += entry;
+    }
+    return out;
+}
+
+// Only GETRES is ours; returning 0 leaves every other command to the engine.
+UBOOL __fastcall DeviceExec(void* /*execThis, i.e. device + 0x2c*/, void*, const TCHAR* cmd,
+                            FOutputDevice* ar) {
+    if (!IsGetResCommand(cmd)) return 0;
+    if (ar && gImports.logf) gImports.logf(ar, L"%s", DisplayResolutions().c_str());
+    return 1;
 }
 
 // --- vtable and class registration ------------------------------------------

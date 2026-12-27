@@ -30,7 +30,7 @@ struct Color4f {
 
     constexpr std::uint32_t ToBGRA() const {
         const auto ch = [](float v) -> std::uint32_t {
-            if (v <= 0.0f) return 0u;
+            if (!(v > 0.0f)) return 0u;
             if (v >= 1.0f) return 255u;
             return static_cast<std::uint32_t>(v * 255.0f + 0.5f);
         };
@@ -191,6 +191,7 @@ struct LightDesc {
     Vec3 direction{0.0f, 0.0f, -1.0f};
     Vec3 color{};
     float radius = 0.0f;
+    float spotCosCutoff = 0.0f;
 };
 
 constexpr std::size_t kMaxTexStages = 6;
@@ -213,6 +214,7 @@ struct TexStageDesc {
     Color4f constColor{1.0f, 1.0f, 1.0f, 1.0f};
     std::int32_t coordSource = 0; // 0..7 UV0..7, 8..15 generated cam/world coords
     bool projected = false;
+    std::uint8_t texCoordCount = 2;
     Mat4 texMatrix = Mat4::Identity();
 };
 
@@ -221,7 +223,8 @@ enum class MaterialMode : std::uint8_t {
     Shader = 1,
     Combiner = 2,
     LightingOnly = 3,
-    Terrain = 4,
+    Projector = 4,
+    Terrain = 5,
 };
 
 enum class BlendMode : std::uint8_t {
@@ -354,6 +357,8 @@ struct MaterialDesc {
     std::int32_t specularExprRef = kExprUnused;
     std::int32_t selfIllumExprRef = kExprUnused;
     std::int32_t combinerExprRef = kExprUnused;
+    std::int32_t specMaskExpr = -1;
+    std::int32_t selfIllumMaskExpr = -1;
     std::uint32_t legacySlotMask = (1u << kMaxTexStages) - 1u;
 };
 
