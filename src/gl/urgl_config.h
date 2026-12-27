@@ -21,7 +21,7 @@ struct Config {
     bool skinScatter = true;
     bool ambientIbl = false;
     bool bicubicLightmaps = true;
-    int toneMap = 0;                 // 0 = off, 1 = ACES filmic, 2 = AgX minimal fit
+    int toneMap = 0;                 // 0 = off, 1 = ACES filmic, 2 = AgX minimal fit, 3 = Neutral HDR
     float exposure = 1.0f;           // 0.1..8.0 (applied when toneMap != 0)
     bool softParticles = false;      // depth-faded particle intersections
     float softParticleDepth = 24.0f; // 1.0..256.0 world/view units
@@ -32,6 +32,8 @@ struct Config {
     float ssrStrength = 1.0f;        // 0.0..1.0
     bool fxaa = false;               // HUD-protected FXAA
     float sharpen = 0.0f;            // 0.0..1.0 AMD FidelityFX CAS (0 = off)
+    float bloomThreshold = 0.8f;     // 0.0..16.0
+    float bloomIntensity = 0.5f;     // 0.0..4.0
 };
 
 // Same contract as std::getenv; replaceable so tests need not touch the process environment.

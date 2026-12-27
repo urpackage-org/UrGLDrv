@@ -82,7 +82,7 @@ public:
     void SetColorCorrection(float brightness, float contrast, float gamma);
     void SetMsaaSamples(int samples); // <= 1 disables MSAA
     void SetBloom(bool enable, float threshold, float intensity);
-    void SetToneMap(int mode, float exposure); // 0 = off, 1 = ACES, 2 = AgX
+    void SetToneMap(int mode, float exposure); // 0 = off, 1 = ACES, 2 = AgX, 3 = Neutral
     void SetSoftParticles(bool enable, float depth);
     void SetGtao(bool enable, float strength, float radius);
     void SetSsr(bool enable, float strength);
@@ -369,7 +369,8 @@ private:
     void ClearSceneGbuf();
     void ResolveSceneDepth();
     void RunSegmentPostPasses(GLuint applyFbo, GLuint traceColorTex, bool resolveColorBeforeSsr,
-                              bool runGtao, bool runSsr, const Mat4& proj);
+                              bool runGtao, bool runSsr, const Mat4& proj,
+                              bool depthAlreadyResolved = false);
     bool EnsureReadbackHdrTarget(GLenum format);
     bool EnsureReadbackLdrTarget();
     void FlushSegmentEffects(bool endingInDepthClear);
@@ -388,9 +389,10 @@ private:
                              TexFormat* outFormat = nullptr) const;
     void ApplyActiveFramebuffer();
     void ApplyViewport();
-    void ApplyRenderState();
-    bool BindVertexLayout(const StreamLayout& layout, bool* outHasColor, bool* outHasUV1);
-    void BindTexturesAndUniforms(bool hasColor, bool hasUV1);
+    void ApplyRenderState(bool writeGbuf = false);
+    bool BindVertexLayout(const StreamLayout& layout, bool* outHasColor, bool* outHasUV1,
+                          bool* outHasUV0Z = nullptr);
+    bool BindTexturesAndUniforms(bool hasColor, bool hasUV1, bool hasUV0Z = false);
     void BindElementArray(GLuint ibo);
     static void URGL_APIENTRY DebugCallback(GLenum, GLenum, GLuint, GLenum, GLsizei,
                                             const GLchar*, const void*);
@@ -443,6 +445,7 @@ private:
     int width_ = 0, height_ = 0;
     GLuint copyFbo_ = 0, copyRbo_ = 0;
     bool presented_ = false;
+    bool presentedFromUiFbo_ = false;
 
     float brightness_ = 0.5f, contrast_ = 0.5f, gamma_ = 1.0f;
     int msaaSamples_ = 0;
@@ -487,6 +490,8 @@ private:
     bool segmentHasIneligible_ = false;
     bool segmentProjMismatch_ = false;
     bool segmentHasSsrCandidate_ = false;
+    bool gbufDirty_ = false;
+    bool sceneColorResolved_ = false;
     Mat4 segmentProj_ = Mat4::Identity();
     Vec3 segmentEye_{};
     bool hasFrameEye_ = false;

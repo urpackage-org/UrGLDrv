@@ -231,6 +231,7 @@ struct ModifierAccum {
     bool fbAlphaTest = false;
     std::uint8_t fbAlphaRef = 0;
     bool fbTwoSided = false;
+    bool overlayFromFinalBlend = false;
 
     bool hasColorMod = false;
     urgl::Color4f colorModTint{1.0f, 1.0f, 1.0f, 1.0f};
@@ -246,6 +247,21 @@ struct ModifierAccum {
     bool projected = false;
     urgl::Mat4 texMatrix = urgl::Mat4::Identity();
 };
+
+bool ReadObjectPackage(const void* obj, std::string& outPkg);
+
+bool AsciiEqualsIgnoreCase(const std::string& a, const char* b) {
+    if (!b) return false;
+    std::size_t i = 0;
+    for (; i < a.size() && b[i] != '\0'; ++i) {
+        const auto ca = static_cast<unsigned char>(a[i]);
+        const auto cb = static_cast<unsigned char>(b[i]);
+        const unsigned char la = (ca >= 'A' && ca <= 'Z') ? static_cast<unsigned char>(ca + 32) : ca;
+        const unsigned char lb = (cb >= 'A' && cb <= 'Z') ? static_cast<unsigned char>(cb + 32) : cb;
+        if (la != lb) return false;
+    }
+    return i == a.size() && b[i] == '\0';
+}
 
 UMaterial* UnwrapModifiers(UMaterial* root, float timeSeconds, ModifierAccum& mod) {
     std::array<UMaterial*, kMaxUnwrapDepth> visited{};
@@ -273,6 +289,15 @@ UMaterial* UnwrapModifiers(UMaterial* root, float timeSeconds, ModifierAccum& mo
                 mod.fbTwoSided = (flags & 0x08u) != 0;
                 mod.fbAlphaRef = ReadOffset<BYTE>(cur, kUFinalBlendAlphaRefOffset);
                 mod.hasFinalBlend = true;
+            }
+            // Engine ApplyOverlayMaterial wraps OverlayShader in a Transient UFinalBlend
+            // with FallbackMaterial pointing to the mesh's original BaseMat.
+            if (!mod.overlayFromFinalBlend &&
+                ReadOffset<UMaterial*>(cur, kUMaterialFallbackMaterialOffset) != nullptr) {
+                std::string fbPkg;
+                if (ReadObjectPackage(cur, fbPkg) && AsciiEqualsIgnoreCase(fbPkg, "Transient")) {
+                    mod.overlayFromFinalBlend = true;
+                }
             }
             cur = ReadOffset<UMaterial*>(cur, kUModifierMaterialOffset);
             continue;
@@ -652,11 +677,10 @@ bool ReadObjectName(const void* obj, std::string& out) {
     return false;
 }
 
-// The package is the top-most Outer. Both strings are empty on failure.
-bool ReadObjectPackageAndName(const void* obj, std::string& outPkg, std::string& outName) {
+// The package is the top-most Outer. Empty on failure.
+bool ReadObjectPackage(const void* obj, std::string& outPkg) {
     constexpr int kMaxOuterHops = 16;
     outPkg.clear();
-    outName.clear();
     if (!obj) return false;
 
     std::array<const void*, kMaxOuterHops + 1> seen{};
@@ -671,10 +695,64 @@ bool ReadObjectPackageAndName(const void* obj, std::string& outPkg, std::string&
     }
     if (top == obj || ReadOffset<const void*>(top, kUObjectOuterOffset) != nullptr) return false;
 
-    if (ReadObjectName(top, outPkg) && ReadObjectName(obj, outName)) return true;
+    return ReadObjectName(top, outPkg);
+}
+
+bool ReadObjectPackageAndName(const void* obj, std::string& outPkg, std::string& outName) {
+    outPkg.clear();
+    outName.clear();
+    if (ReadObjectPackage(obj, outPkg) && ReadObjectName(obj, outName)) return true;
     outPkg.clear();
     outName.clear();
     return false;
+}
+
+// Matches Engine.so ApplyOverlayMaterial (0x571a20..0x571deb): walking BaseMat through
+// UFinalBlend->Material / UShader->Diffuse / UCombiner->Material1 produces OverlayShader->Diffuse
+// and stores BaseMat in FallbackMaterial.
+bool OverlayDiffuseMatchesFallback(UMaterial* diffuseMat, UMaterial* fallback) {
+    if (!diffuseMat || !fallback) return false;
+    std::array<UMaterial*, kMaxUnwrapDepth> visited{};
+    int visitedCount = 0;
+    UMaterial* cur = fallback;
+    while (cur && visitedCount < kMaxUnwrapDepth) {
+        if (cur == diffuseMat) return true;
+        if (VisitedContains(visited, visitedCount, cur)) break;
+        visited[visitedCount++] = cur;
+        if (IsMat(cur, MT_FinalBlend, &UFinalBlendClass)) {
+            cur = ReadOffset<UMaterial*>(cur, kUModifierMaterialOffset);
+        } else if (IsMat(cur, MT_Shader, &UShaderClass)) {
+            cur = ReadOffset<UMaterial*>(cur, kUShaderDiffuseOffset);
+        } else if (IsMat(cur, MT_Combiner, &UCombinerClass)) {
+            cur = ReadOffset<UMaterial*>(cur, kUCombinerMaterial1Offset);
+        } else {
+            break;
+        }
+    }
+    return false;
+}
+
+// Detects overlay UShaders populated at runtime by Engine ApplyOverlayMaterial
+// (PlayerShieldSh, LightningHit, LinkHit, WeaponUDamageShader, PlayerTrans*, mod overlays)
+// without matching normal authored shaders that declare a FallbackMaterial.
+bool IsOverlayShader(UMaterial* shader, UMaterial* diffuseMat, UMaterial* specMat,
+                     bool specMaskIsConst, bool overlayFromFinalBlend) {
+    if (overlayFromFinalBlend) return true;
+    if (!shader || !diffuseMat || !specMat) return false;
+    UMaterial* fallback = ReadOffset<UMaterial*>(shader, kUMaterialFallbackMaterialOffset);
+    if (!fallback || fallback == shader) return false;
+    if (!OverlayDiffuseMatchesFallback(diffuseMat, fallback)) return false;
+    if (IsMat(fallback, MT_Shader, &UShaderClass)) {
+        return ReadOffset<UMaterial*>(fallback, kUShaderSpecularOffset) != specMat;
+    }
+    if (IsMat(fallback, MT_FinalBlend, &UFinalBlendClass)) return true;
+    std::string shPkg;
+    std::string fbPkg;
+    if (ReadObjectPackage(shader, shPkg) && ReadObjectPackage(fallback, fbPkg) &&
+        shPkg != fbPkg) {
+        return true;
+    }
+    return specMaskIsConst;
 }
 
 std::unordered_set<std::uint64_t> gWarnedAspectIds;
@@ -826,7 +904,7 @@ bool IsPlainStaticTexture(const ResolvedBitmap& bitmap) {
 bool ApplySidecarPbr(urgl::UrGLBackend& backend, urgl::SidecarStore& sidecars,
                      const ResolvedBitmap& bitmap, bool defaultCutout, bool keepBlend,
                      urgl::MaterialDesc& desc, SidecarState& outState,
-                     bool allowEmissive = true) {
+                     bool allowEmissive = true, bool allowEmissiveOverride = true) {
     outState = SidecarState{};
     outState.bitmap = bitmap;
     outState.origStage0 = desc.stages[0];
@@ -894,8 +972,8 @@ bool ApplySidecarPbr(urgl::UrGLBackend& backend, urgl::SidecarStore& sidecars,
                 (desc.mode == urgl::MaterialMode::Simple &&
                  !desc.stages[4].isValid && !desc.stages[4].hasConstColor &&
                  !desc.stages[5].isValid && !desc.stages[5].hasConstColor);
-            const bool overrideEmissive =
-                desc.emissiveOverride && side.emissiveId != 0 && canOverrideEmissive;
+            const bool overrideEmissive = allowEmissiveOverride && desc.emissiveOverride &&
+                                          side.emissiveId != 0 && canOverrideEmissive;
             if (side.emissiveId && !desc.useConstantColor &&
                 (overrideEmissive ||
                  (allowEmissive && desc.mode != urgl::MaterialMode::Combiner &&
@@ -1629,9 +1707,14 @@ urgl::MaterialDesc TranslateMaterial(urgl::UrGLBackend& backend, urgl::SidecarSt
             ReadOffset<UMaterial*>(base, kUShaderDetailOffset) != nullptr && desc.hasNormalMap &&
             (desc.stages[1].isValid || opacityExpr) && !rootMod.opacityOverride &&
             (outBlend == OB_Normal || outBlend == OB_Masked);
+        const bool isOverlayShader =
+            IsOverlayShader(base, diffuseMat, specMat, desc.stages[3].hasConstColor,
+                            rootMod.overlayFromFinalBlend);
+        desc.preserveSpecularOverlay = isOverlayShader;
         SidecarState sideState{};
-        iniAlphaCutout = ApplySidecarPbr(backend, sidecars, diffuse, hairCutout,
-                                         rootMod.colorModAlphaBlend, desc, sideState, !selfExpr);
+        iniAlphaCutout =
+            ApplySidecarPbr(backend, sidecars, diffuse, hairCutout, rootMod.colorModAlphaBlend,
+                            desc, sideState, !selfExpr && !isOverlayShader, !isOverlayShader);
         const bool hasSidecarDiff = sideState.wantDiff && sideState.side &&
                                     sideState.side->diffuseId != 0 &&
                                     IsPlainStaticTexture(sideState.bitmap);
@@ -1642,7 +1725,7 @@ urgl::MaterialDesc TranslateMaterial(urgl::UrGLBackend& backend, urgl::SidecarSt
         const bool hasActiveSelfIllum =
             selfExpr || desc.stages[4].isValid || desc.stages[4].hasConstColor;
         const bool canFoldDiffTint =
-            !hasActiveSelfIllum && !(hasOpacity && diffMod.colorModTint.a < 1.0f);
+            !hasActiveSelfIllum && !isOverlayShader && !(hasOpacity && diffMod.colorModTint.a < 1.0f);
         const bool replaceCombiner =
             desc.mode == urgl::MaterialMode::Shader && desc.pbrReplaceCombiner &&
             (desc.hasNormalMap || desc.hasPbrOrm || desc.hasPbrRm || hasSidecarDiff);
@@ -1650,17 +1733,20 @@ urgl::MaterialDesc TranslateMaterial(urgl::UrGLBackend& backend, urgl::SidecarSt
             replaceCombiner && diffExpr && diffIsCombiner &&
             (!diffMod.hasColorMod || canFoldDiffTint) &&
             !CombinerHasTintOrVertexColor(diffBase, timeSeconds);
+        const bool replaceSpec = replaceCombiner && !isOverlayShader;
         if (replaceDiff && diffMod.hasColorMod) {
             desc.colorModTint = MultiplyColor(desc.colorModTint, diffMod.colorModTint);
             desc.twoSided = desc.twoSided || diffMod.colorModTwoSided;
         }
         if (replaceCombiner) {
             if (replaceDiff) desc.diffuseExprRef = urgl::kExprUnused;
-            desc.specularExprRef = urgl::kExprUnused;
+            if (replaceSpec) {
+                desc.specularExprRef = urgl::kExprUnused;
+                desc.stages[2] = urgl::TexStageDesc{};
+                desc.stages[3] = urgl::TexStageDesc{};
+            }
             for (urgl::CombineNode& n : desc.combineNodes) n = urgl::CombineNode{};
             desc.numCombineNodes = 0;
-            desc.stages[2] = urgl::TexStageDesc{};
-            desc.stages[3] = urgl::TexStageDesc{};
             std::uint32_t used = 0;
             for (std::size_t i = 0; i < urgl::kMaxTexStages; ++i) {
                 if (desc.stages[i].isValid || desc.stages[i].hasConstColor) used |= 1u << i;
@@ -1668,9 +1754,10 @@ urgl::MaterialDesc TranslateMaterial(urgl::UrGLBackend& backend, urgl::SidecarSt
             desc.legacySlotMask = used;
         }
         const bool effDiffExpr = diffExpr && !replaceDiff;
-        const bool effSpecExpr = specExpr && !replaceCombiner;
+        const bool effSpecExpr = specExpr && !replaceSpec;
         const bool effSelfExpr =
-            selfExpr && !(desc.emissiveOverride && sideState.side && sideState.side->emissiveId);
+            selfExpr && !(!isOverlayShader && desc.emissiveOverride && sideState.side &&
+                          sideState.side->emissiveId);
 
         // Reserve slot 1 before expression compilation when fixed diffuse needs original alpha.
         if (!effDiffExpr && !opacityExpr && (effSpecExpr || effSelfExpr) &&
@@ -1931,37 +2018,65 @@ urgl::MaterialDesc TranslateMaterial(urgl::UrGLBackend& backend, urgl::SidecarSt
         desc.zWrite = (ReadOffset<UBOOL>(base, kUParticleMaterialZWriteOffset) != 0);
     } else if (IsMat(base, MT_ProjectorMaterial, &UProjectorMaterialClass)) {
         // Verified against OpenGLDrv.so SetProjectorMaterial:
-        // Projected is +0x78 (Gradient is +0x70), FrameBufferBlending is +0x89,
-        // Matrix is +0x8c (64B unaligned), flags are +0x10c (bit 0 bProjected, bit 6 bTwoSided).
-        // Vertex shader multiplies worldPos by uTexMatrix[0] for TCS_ProjectorCoords (12),
-        // matching row-vector v_local * LocalToWorld * Matrix.
+        // Gradient is +0x70, Projected is +0x78, FrameBufferBlending is +0x89,
+        // Matrix is +0x8c, GradientMatrix is +0xcc (64B unaligned), Flags is +0x10c
+        // (bit 0 bProjected, bit 2 bGradient, bit 4 bNoFade, bit 5 bStaticProjector, bit 6 bTwoSided).
+        UMaterial* gradientMat =
+            ReadOffset<UMaterial*>(base, kUProjectorMaterialGradientOffset);
         UMaterial* projectedMat =
             ReadOffset<UMaterial*>(base, kUProjectorMaterialProjectedOffset);
         const BYTE fbBlend =
             ReadOffset<BYTE>(base, kUProjectorMaterialFrameBufferBlendingOffset);
         const FMatrix projMat = ReadOffset<FMatrix>(base, kUProjectorMaterialMatrixOffset);
+        const FMatrix gradMat =
+            ReadOffset<FMatrix>(base, kUProjectorMaterialGradientMatrixOffset);
         const DWORD projFlags = ReadOffset<DWORD>(base, kUProjectorMaterialFlagsOffset);
         const bool isProjected = (projFlags & 0x01u) != 0;
+        const bool hasGradient = (projFlags & 0x04u) != 0;
+        const bool noFade = (projFlags & 0x10u) != 0;
+        const bool isStaticProjector = (projFlags & 0x20u) != 0;
 
-        desc.mode = urgl::MaterialMode::Simple;
-        desc.useVertexColor = true;
+        desc.mode = urgl::MaterialMode::Projector;
+        desc.unlit = true;
+        desc.useVertexColor = isStaticProjector && !noFade;
         desc.zWrite = false;
         desc.zTest = true;
         desc.twoSided = desc.twoSided || ((projFlags & 0x40u) != 0);
         if (fbBlend == 2) desc.blendMode = urgl::BlendMode::AlphaBlend;
-        else if (fbBlend == 3) desc.blendMode = urgl::BlendMode::Translucent;
+        else if (fbBlend == 3) desc.blendMode = urgl::BlendMode::Additive;
         else desc.blendMode = urgl::BlendMode::Modulate;
 
         if (projectedMat) {
             ModifierAccum projMod{};
             projMod.hasTexMod = true;
-            projMod.coordSource = kTexCoordSourceProjectorCoords;
-            projMod.projected = isProjected;
-            std::memcpy(projMod.texMatrix.m, &projMat, sizeof(projMod.texMatrix.m));
+            if (isStaticProjector) {
+                // OpenGLDrv.so SetProjectorMaterial (0x30e2a) unconditionally enables projective
+                // UV division for bStaticProjector: static projector streams always pack (u*q,v*q,q)
+                // in TexCoord0 even when bProjected (bit 0) is cleared.
+                projMod.coordSource = 0;
+                projMod.projected = true;
+                projMod.texMatrix = urgl::Mat4::Identity();
+            } else {
+                projMod.coordSource = kTexCoordSourceProjectorCoords;
+                projMod.projected = isProjected;
+                std::memcpy(projMod.texMatrix.m, &projMat, sizeof(projMod.texMatrix.m));
+            }
             ResolveStage(backend, projectedMat, viewport, timeSeconds, &projMod, desc.stages[0],
                          nullptr, nullptr, nullptr);
-            desc.stages[0].coordSource = kTexCoordSourceProjectorCoords;
-            desc.stages[0].projected = isProjected;
+            desc.stages[0].coordSource =
+                isStaticProjector ? 0 : kTexCoordSourceProjectorCoords;
+            desc.stages[0].projected = isStaticProjector || isProjected;
+        }
+        if (!isStaticProjector && hasGradient && gradientMat) {
+            ModifierAccum gradMod{};
+            gradMod.hasTexMod = true;
+            gradMod.coordSource = kTexCoordSourceProjectorCoords;
+            gradMod.projected = false;
+            std::memcpy(gradMod.texMatrix.m, &gradMat, sizeof(gradMod.texMatrix.m));
+            ResolveStage(backend, gradientMat, viewport, timeSeconds, &gradMod, desc.stages[1],
+                         nullptr, nullptr, nullptr);
+            desc.stages[1].coordSource = kTexCoordSourceProjectorCoords;
+            desc.stages[1].projected = false;
         }
         if (!desc.stages[0].isValid && !desc.stages[0].hasConstColor) {
             desc.blendMode = urgl::BlendMode::Invisible;

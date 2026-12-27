@@ -48,11 +48,6 @@ constexpr std::size_t kStubMatSize = 0x180;
 constexpr std::size_t kStubExtraPtrOffset = 0x140;
 constexpr std::size_t kStubExtraColorOffset = 0x148;
 
-template <typename T>
-void WriteOffset(void* base, std::size_t offset, const T& value) {
-    std::memcpy(static_cast<BYTE*>(base) + offset, &value, sizeof(T));
-}
-
 bool Near(float a, float b) { return std::fabs(a - b) < 1e-4f; }
 
 // Minimal fake GL for UrGLBackend::Init and UploadTexture2D.
@@ -1096,6 +1091,215 @@ void TestV032MaterialFeatures(UrGLBackend& backend) {
     std::filesystem::remove_all(dir, ec);
 }
 
+void TestProjectorAndOverlayMaterials(UrGLBackend& backend) {
+    const auto dir = MakeTestDir("urgl-mat-v033-");
+    CHECK(!dir.empty());
+    WriteTga24(dir / "CharPkg" / "Body_D_D.tga", 4, 4, 180, 120, 80);
+    WriteTga24(dir / "CharPkg" / "Body_D_N.tga", 4, 4, 128, 128, 255);
+    WriteTga32(dir / "CharPkg" / "Body_D_ORM.tga", 4, 4, 255, 100, 200, 255);
+    WriteTga32(dir / "CharPkg" / "Body_D_E.tga", 4, 4, 0, 220, 255, 255);
+    const std::filesystem::path iniPath = dir / "UrGLDrv_Materials.ini";
+    const std::string iniText =
+        "[CharPkg.Body_D]\n"
+        "PbrReplaceCombiner=true\n"
+        "EmissiveOverride=true\n"
+        "EmissiveScale=2.5\n"
+        "SkinMaskInOrmAlpha=true\n";
+    {
+        std::FILE* f = std::fopen(iniPath.string().c_str(), "wb");
+        CHECK(f != nullptr);
+        if (f) {
+            CHECK(std::fwrite(iniText.data(), 1, iniText.size(), f) == iniText.size());
+            std::fclose(f);
+        }
+    }
+
+    auto makeName = [](const char* s) {
+        FakeNameEntry e{};
+        for (std::size_t i = 0; s[i] != '\0' && i < 63; ++i) e.text[i] = static_cast<TCHAR>(s[i]);
+        return e;
+    };
+    FakeNameEntry nCharPkg = makeName("CharPkg");
+    FakeNameEntry nBody = makeName("Body_D");
+    FakeNameEntry nTransient = makeName("Transient");
+    FakeNameEntry nXGame = makeName("XGameShaders");
+    FakeNameEntry nShield = makeName("PlayerShieldSh");
+    FakeNameEntry nMatPkg = makeName("CharMats");
+    FakeNameEntry nFb = makeName("FinalBlend0");
+    void* namePtrs[7] = {&nCharPkg, &nBody, &nTransient, &nXGame, &nShield, &nMatPkg, &nFb};
+    const FArray savedNames = gStubFNameNames;
+    gStubFNameNames = {namePtrs, 7, 7};
+
+    alignas(16) BYTE charPkgObj[kStubMatSize]{};
+    WriteOffset<INT>(charPkgObj, kUObjectNameOffset, 0);
+    alignas(16) BYTE transientPkgObj[kStubMatSize]{};
+    WriteOffset<INT>(transientPkgObj, kUObjectNameOffset, 2);
+    alignas(16) BYTE xgamePkgObj[kStubMatSize]{};
+    WriteOffset<INT>(xgamePkgObj, kUObjectNameOffset, 3);
+    alignas(16) BYTE matPkgObj[kStubMatSize]{};
+    WriteOffset<INT>(matPkgObj, kUObjectNameOffset, 5);
+
+    FakeTexture bodyTex{}, fakeSpecTex{}, shieldTex{}, gradTex{}, projTex{}, ovSiTex{};
+    bodyTex.cacheId = 0x8001;
+    fakeSpecTex.cacheId = 0x8002;
+    shieldTex.cacheId = 0x8003;
+    gradTex.cacheId = 0x8004;
+    projTex.cacheId = 0x8005;
+    ovSiTex.cacheId = 0x8006;
+
+    StubMat body = MakeTexture(bodyTex);
+    WriteOffset<void*>(body.mem, kUObjectOuterOffset, charPkgObj);
+    WriteOffset<INT>(body.mem, kUObjectNameOffset, 1);
+    StubMat fakeSpec = MakeTexture(fakeSpecTex);
+    StubMat shield = MakeTexture(shieldTex);
+    StubMat grad = MakeTexture(gradTex);
+    StubMat proj = MakeTexture(projTex);
+    StubMat ovSi = MakeTexture(ovSiTex);
+    StubMat overlayConst = MakeConstant(FColor{255, 255, 255, 255});
+
+    SidecarStore sidecars;
+    sidecars.Configure(dir, {iniPath});
+    backend.SetSidecarDiffuse(true);
+    backend.SetSidecarPbr(true);
+
+    // 1. UProjectorMaterial: dynamic projected shadow with Gradient + PB_Modulate.
+    StubMat dynProj(gBaseVtbl, MT_ProjectorMaterial, gStubUProjectorMaterialClass);
+    WriteOffset<UMaterial*>(dynProj.mem, kUProjectorMaterialGradientOffset, grad.Ptr());
+    WriteOffset<UMaterial*>(dynProj.mem, kUProjectorMaterialProjectedOffset, proj.Ptr());
+    WriteOffset<BYTE>(dynProj.mem, kUProjectorMaterialFrameBufferBlendingOffset, 1); // PB_Modulate
+    FMatrix pm{};
+    pm.Planes[0].X = 0.5f;
+    pm.Planes[1].Y = 0.5f;
+    pm.Planes[2].Z = 1.0f;
+    pm.Planes[3].Z = 64.0f;
+    pm.Planes[3].W = 1.0f;
+    WriteOffset<FMatrix>(dynProj.mem, kUProjectorMaterialMatrixOffset, pm);
+    FMatrix gm{};
+    gm.Planes[2].X = 0.005f;
+    gm.Planes[3].W = 1.0f;
+    WriteOffset<FMatrix>(dynProj.mem, kUProjectorMaterialGradientMatrixOffset, gm);
+    WriteOffset<DWORD>(dynProj.mem, kUProjectorMaterialFlagsOffset, 0x05u); // bProjected | bGradient
+    MaterialDesc dProj = TranslateMaterial(backend, sidecars, dynProj.Ptr(), nullptr, 0.0f, false);
+    CHECK(dProj.mode == MaterialMode::Projector);
+    CHECK(dProj.unlit && !dProj.useVertexColor && dProj.blendMode == BlendMode::Modulate);
+    CHECK(!dProj.zWrite && dProj.zTest);
+    CHECK(dProj.stages[0].isValid && dProj.stages[0].texCacheId == projTex.cacheId);
+    CHECK(dProj.stages[0].coordSource == kTexCoordSourceProjectorCoords && dProj.stages[0].projected);
+    CHECK(Near(dProj.stages[0].texMatrix.m[14], 64.0f));
+    CHECK(dProj.stages[1].isValid && dProj.stages[1].texCacheId == gradTex.cacheId);
+    CHECK(dProj.stages[1].coordSource == kTexCoordSourceProjectorCoords && !dProj.stages[1].projected);
+    CHECK(Near(dProj.stages[1].texMatrix.m[8], 0.005f));
+
+    // 2. UProjectorMaterial: PB_Add maps to Additive (GL_ONE, GL_ONE), not Translucent.
+    WriteOffset<BYTE>(dynProj.mem, kUProjectorMaterialFrameBufferBlendingOffset, 3); // PB_Add
+    MaterialDesc dAdd = TranslateMaterial(backend, sidecars, dynProj.Ptr(), nullptr, 0.0f, false);
+    CHECK(dAdd.mode == MaterialMode::Projector && dAdd.blendMode == BlendMode::Additive);
+
+    // 3. UProjectorMaterial: bStaticProjector uses stream 0 UVs, identity matrix, vertex fade,
+    // and ALWAYS enables projective UV division (matching OpenGLDrv.so 0x30e2a) even when
+    // bProjected (bit 0) is cleared, as UT2004 BSP ShadowProjector draws pass flags=0x20.
+    WriteOffset<BYTE>(dynProj.mem, kUProjectorMaterialFrameBufferBlendingOffset, 1);
+    WriteOffset<DWORD>(dynProj.mem, kUProjectorMaterialFlagsOffset, 0x20u); // bStaticProjector only (bProjected=0)
+    MaterialDesc dStatBsp = TranslateMaterial(backend, sidecars, dynProj.Ptr(), nullptr, 0.0f, false);
+    CHECK(dStatBsp.mode == MaterialMode::Projector && dStatBsp.useVertexColor);
+    CHECK(dStatBsp.stages[0].coordSource == 0 && dStatBsp.stages[0].projected);
+    CHECK(Near(dStatBsp.stages[0].texMatrix.m[0], 1.0f) && Near(dStatBsp.stages[0].texMatrix.m[14], 0.0f));
+    CHECK(!dStatBsp.stages[1].isValid);
+    WriteOffset<DWORD>(dynProj.mem, kUProjectorMaterialFlagsOffset, 0x25u); // bProjected | bGradient | bStaticProjector
+    MaterialDesc dStat = TranslateMaterial(backend, sidecars, dynProj.Ptr(), nullptr, 0.0f, false);
+    CHECK(dStat.mode == MaterialMode::Projector && dStat.useVertexColor);
+    CHECK(dStat.stages[0].coordSource == 0 && dStat.stages[0].projected);
+    CHECK(Near(dStat.stages[0].texMatrix.m[0], 1.0f) && Near(dStat.stages[0].texMatrix.m[14], 0.0f));
+    CHECK(!dStat.stages[1].isValid);
+    WriteOffset<DWORD>(dynProj.mem, kUProjectorMaterialFlagsOffset, 0x30u); // bStaticProjector | bNoFade
+    MaterialDesc dStatNoFade =
+        TranslateMaterial(backend, sidecars, dynProj.Ptr(), nullptr, 0.0f, false);
+    CHECK(!dStatNoFade.useVertexColor && dStatNoFade.stages[0].projected);
+
+    // 4. Normal character shader in a different mats package (UT3Mats_* -> UT3Tex_*) without
+    //    overlay wrapper still replaces fake specular via PbrReplaceCombiner=true.
+    StubMat diffComb = MakeCombiner(3, 3, body.Ptr(), fakeSpec.Ptr());
+    StubMat charSh = MakeShader(diffComb.Ptr(), nullptr, fakeSpec.Ptr(), body.Ptr(), nullptr);
+    WriteOffset<void*>(charSh.mem, kUObjectOuterOffset, matPkgObj);
+    WriteOffset<INT>(charSh.mem, kUObjectNameOffset, 1);
+    StubMat charFb = MakeFinalBlend(charSh.Ptr(), 0 /* FB_Overwrite */, 0x03u, 0);
+    WriteOffset<void*>(charFb.mem, kUObjectOuterOffset, matPkgObj);
+    WriteOffset<INT>(charFb.mem, kUObjectNameOffset, 6);
+    MaterialDesc charDesc = TranslateMaterial(backend, sidecars, charFb.Ptr(), nullptr, 0.0f, false);
+    CHECK(charDesc.mode == MaterialMode::Shader && !charDesc.preserveSpecularOverlay);
+    CHECK(charDesc.diffuseExprRef == kExprUnused);
+    CHECK(!charDesc.stages[2].isValid && !charDesc.stages[3].isValid);
+    CHECK(charDesc.stages[4].isValid && charDesc.stages[4].texCacheId >= kSidecarCacheIdBase);
+
+    // 5. ApplyOverlayMaterial Case A: Transient UFinalBlend wrapping PlayerShieldSh over charFb.
+    //    Must preserve Specular + SpecularityMask, keep clean PBR diffuse, bypass skin reflDamp,
+    //    and avoid EmissiveOverride masking holes over the shield.
+    StubMat shieldSh = MakeShader(diffComb.Ptr(), nullptr, shield.Ptr(), overlayConst.Ptr(), nullptr);
+    WriteOffset<void*>(shieldSh.mem, kUObjectOuterOffset, xgamePkgObj);
+    WriteOffset<INT>(shieldSh.mem, kUObjectNameOffset, 4);
+    StubMat transientFb = MakeFinalBlend(shieldSh.Ptr(), 0 /* FB_Overwrite */, 0x03u, 0);
+    WriteOffset<void*>(transientFb.mem, kUObjectOuterOffset, transientPkgObj);
+    WriteOffset<INT>(transientFb.mem, kUObjectNameOffset, 6);
+    WriteOffset<UMaterial*>(transientFb.mem, kUMaterialFallbackMaterialOffset, charFb.Ptr());
+    MaterialDesc ovFbDesc =
+        TranslateMaterial(backend, sidecars, transientFb.Ptr(), nullptr, 0.0f, false);
+    CHECK(ovFbDesc.mode == MaterialMode::Shader && ovFbDesc.preserveSpecularOverlay);
+    CHECK(ovFbDesc.diffuseExprRef == kExprUnused);
+    CHECK(ovFbDesc.stages[0].isValid && ovFbDesc.stages[0].texCacheId >= kSidecarCacheIdBase);
+    CHECK(ovFbDesc.stages[2].isValid && ovFbDesc.stages[2].texCacheId == shieldTex.cacheId);
+    CHECK(ovFbDesc.stages[3].hasConstColor);
+    CHECK((ovFbDesc.legacySlotMask & ((1u << 2) | (1u << 3))) == ((1u << 2) | (1u << 3)));
+    CHECK(!ovFbDesc.stages[4].isValid && !ovFbDesc.stages[5].isValid);
+
+    // 6. ApplyOverlayMaterial Case B: direct OverlayShader with FallbackMaterial = charSh (opaque base).
+    //    Also verify an overlay shader's own SelfIllumination is preserved against EmissiveOverride.
+    StubMat directOv = MakeShader(body.Ptr(), nullptr, shield.Ptr(), overlayConst.Ptr(), ovSi.Ptr());
+    WriteOffset<void*>(directOv.mem, kUObjectOuterOffset, xgamePkgObj);
+    WriteOffset<INT>(directOv.mem, kUObjectNameOffset, 4);
+    WriteOffset<UMaterial*>(directOv.mem, kUMaterialFallbackMaterialOffset, charSh.Ptr());
+    MaterialDesc ovDirectDesc =
+        TranslateMaterial(backend, sidecars, directOv.Ptr(), nullptr, 0.0f, false);
+    CHECK(ovDirectDesc.preserveSpecularOverlay);
+    CHECK(ovDirectDesc.stages[2].isValid && ovDirectDesc.stages[2].texCacheId == shieldTex.cacheId);
+    CHECK(ovDirectDesc.stages[3].hasConstColor);
+    CHECK(ovDirectDesc.stages[4].isValid && ovDirectDesc.stages[4].texCacheId == ovSiTex.cacheId);
+
+    // 7. ApplyOverlayMaterial Case C: direct OverlayShader over plain UTexture (cross-package fallback).
+    StubMat texOv = MakeShader(body.Ptr(), nullptr, shield.Ptr(), nullptr, nullptr);
+    WriteOffset<void*>(texOv.mem, kUObjectOuterOffset, xgamePkgObj);
+    WriteOffset<INT>(texOv.mem, kUObjectNameOffset, 4);
+    WriteOffset<UMaterial*>(texOv.mem, kUMaterialFallbackMaterialOffset, body.Ptr());
+    MaterialDesc ovTexDesc = TranslateMaterial(backend, sidecars, texOv.Ptr(), nullptr, 0.0f, false);
+    CHECK(ovTexDesc.preserveSpecularOverlay);
+    CHECK(ovTexDesc.stages[2].isValid && ovTexDesc.stages[2].texCacheId == shieldTex.cacheId);
+
+    // 8. Authored non-overlay UShaders that declare FallbackMaterial must NOT be misclassified
+    //    as overlays (both unrelated lower-detail fallback and same-package texture fallback).
+    StubMat authoredUnrelatedFb =
+        MakeShader(diffComb.Ptr(), nullptr, fakeSpec.Ptr(), body.Ptr(), nullptr);
+    WriteOffset<void*>(authoredUnrelatedFb.mem, kUObjectOuterOffset, matPkgObj);
+    WriteOffset<INT>(authoredUnrelatedFb.mem, kUObjectNameOffset, 1);
+    WriteOffset<UMaterial*>(authoredUnrelatedFb.mem, kUMaterialFallbackMaterialOffset,
+                            fakeSpec.Ptr());
+    MaterialDesc authUnrelDesc =
+        TranslateMaterial(backend, sidecars, authoredUnrelatedFb.Ptr(), nullptr, 0.0f, false);
+    CHECK(!authUnrelDesc.preserveSpecularOverlay);
+    CHECK(!authUnrelDesc.stages[2].isValid && !authUnrelDesc.stages[3].isValid);
+
+    StubMat authoredSamePkgFb = MakeShader(body.Ptr(), nullptr, fakeSpec.Ptr(), body.Ptr(), nullptr);
+    WriteOffset<void*>(authoredSamePkgFb.mem, kUObjectOuterOffset, charPkgObj);
+    WriteOffset<INT>(authoredSamePkgFb.mem, kUObjectNameOffset, 1);
+    WriteOffset<UMaterial*>(authoredSamePkgFb.mem, kUMaterialFallbackMaterialOffset, body.Ptr());
+    MaterialDesc authSameDesc =
+        TranslateMaterial(backend, sidecars, authoredSamePkgFb.Ptr(), nullptr, 0.0f, false);
+    CHECK(!authSameDesc.preserveSpecularOverlay);
+    CHECK(!authSameDesc.stages[2].isValid && !authSameDesc.stages[3].isValid);
+
+    gStubFNameNames = savedNames;
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}
+
 } // namespace
 
 int main() {
@@ -1116,6 +1320,7 @@ int main() {
     TestSidecarDiffuseAlphaAndMasks(backend);
     TestParticleMaterialSoftFlag(backend, sidecars);
     TestV032MaterialFeatures(backend);
+    TestProjectorAndOverlayMaterials(backend);
 
     backend.Shutdown();
     if (failures) return 1;

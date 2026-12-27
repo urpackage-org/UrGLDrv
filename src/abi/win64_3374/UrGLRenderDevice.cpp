@@ -474,9 +474,21 @@ void CleanupDevice(UUrGLRenderDevice* self) {
     self->Device = nullptr;
 }
 
+void SetRenderDeviceCaps(UUrGLRenderDevice* self, bool hasGl) {
+    // Match OpenGLDrv Init/SetRes so Engine enables cubemaps, NPOT, and FBO shadows.
+    const UBOOL yes = 1;
+    const UBOOL glCap = hasGl ? 1 : 0;
+    WriteOffset<UBOOL>(self, kRenderDeviceSupportsCubemapsOffset, yes);
+    WriteOffset<UBOOL>(self, kRenderDeviceSupportsZTrickOffset, yes);
+    WriteOffset<UBOOL>(self, kRenderDeviceSupportsRenderTargetsOffset, glCap);
+    WriteOffset<UBOOL>(self, kRenderDeviceSupportsAuxRenderTargetsOffset, glCap);
+    WriteOffset<UBOOL>(self, kRenderDeviceSupportsNpotOffset, glCap);
+}
+
 // --- URenderDevice slots ----------------------------------------------------
 UBOOL DeviceInit(UUrGLRenderDevice* self) {
     StateOf(self);
+    SetRenderDeviceCaps(self, false);
     Log("UrGLDrv: Init (v3374 Win64: OpenGL 4.3+ Core draw pipeline)");
     return 1;
 }
@@ -509,11 +521,13 @@ UBOOL DeviceSetRes(UUrGLRenderDevice* self, UViewport* viewport, INT newX, INT n
     void* window = ViewportWindow(viewport);
     if (!window || !EnsureContext(s, window)) {
         Log(window ? "UrGLDrv: SetRes failed" : "UrGLDrv: viewport has no window");
+        if (!s.gl.HasContext()) SetRenderDeviceCaps(self, false);
         urgl_win32::RollbackFullscreenState(&s, prevFullscreen);
         return 0;
     }
     s.backend.Resize(ViewportInt(viewport, kViewportSizeXOffset),
                      ViewportInt(viewport, kViewportSizeYOffset));
+    SetRenderDeviceCaps(self, true);
     if (gImports.isOpenGL) *gImports.isOpenGL = 1;
     if (gImports.isPixomatic) *gImports.isPixomatic = 0;
     return 1;

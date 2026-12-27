@@ -180,6 +180,10 @@ void ParseConfigIni(std::string_view text, Config& config) {
             if (ParseInt(value, n) && n >= 1 && n <= 16) config.anisotropy = n;
         } else if (key == "bloom") {
             ParseIniBool(value, config.bloom);
+        } else if (key == "bloomthreshold") {
+            if (ParseFloat(value, f)) config.bloomThreshold = std::clamp(f, 0.0f, 16.0f);
+        } else if (key == "bloomintensity") {
+            if (ParseFloat(value, f)) config.bloomIntensity = std::clamp(f, 0.0f, 4.0f);
         } else if (key == "usevsync") {
             ParseIniBool(value, config.vsync);
         } else if (key == "sidecarpbr") {
@@ -199,7 +203,7 @@ void ParseConfigIni(std::string_view text, Config& config) {
         } else if (key == "bicubiclightmaps") {
             ParseIniBool(value, config.bicubicLightmaps);
         } else if (key == "tonemap") {
-            if (ParseInt(value, n) && n >= 0 && n <= 2) config.toneMap = n;
+            if (ParseInt(value, n) && n >= 0 && n <= 3) config.toneMap = n;
         } else if (key == "exposure") {
             if (ParseFloat(value, f)) config.exposure = std::clamp(f, 0.1f, 8.0f);
         } else if (key == "softparticles") {
@@ -234,6 +238,14 @@ void ApplyConfigEnv(Config& config, EnvFn env) {
         if (ParseInt(v, n) && (n == 0 || n == 2 || n == 4 || n == 8)) config.msaa = n;
     }
     if (const auto v = get("URGL_BLOOM"); !v.empty()) config.bloom = EnvValueEnables(v);
+    if (const auto v = get("URGL_BLOOM_THRESHOLD"); !v.empty()) {
+        float f = 0.0f;
+        if (ParseFloat(v, f)) config.bloomThreshold = std::clamp(f, 0.0f, 16.0f);
+    }
+    if (const auto v = get("URGL_BLOOM_INTENSITY"); !v.empty()) {
+        float f = 0.0f;
+        if (ParseFloat(v, f)) config.bloomIntensity = std::clamp(f, 0.0f, 4.0f);
+    }
     if (const auto v = get("URGL_VSYNC"); !v.empty()) config.vsync = EnvValueEnables(v);
     if (const auto v = get("URGL_ANISOTROPY"); !v.empty()) {
         int n = 0;
@@ -255,7 +267,7 @@ void ApplyConfigEnv(Config& config, EnvFn env) {
         config.bicubicLightmaps = EnvValueEnables(v);
     if (const auto v = get("URGL_TONEMAP"); !v.empty()) {
         int n = 0;
-        if (ParseInt(v, n) && n >= 0 && n <= 2) config.toneMap = n;
+        if (ParseInt(v, n) && n >= 0 && n <= 3) config.toneMap = n;
     }
     if (const auto v = get("URGL_EXPOSURE"); !v.empty()) {
         float f = 0.0f;

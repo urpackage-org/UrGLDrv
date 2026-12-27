@@ -1858,6 +1858,7 @@ void TestPhase34Gtao(UrGLBackend& b) {
     resetAll();
 }
 
+
 void TestPhase34Ssr(UrGLBackend& b) {
     const auto resetAll = [&]() {
         b.SetMsaaSamples(0);
@@ -2065,6 +2066,7 @@ void TestPhase34Ssr(UrGLBackend& b) {
     resetAll();
 }
 
+
 void TestPhase34FxaaAndCas(UrGLBackend& b) {
     const auto resetAll = [&]() {
         b.SetMsaaSamples(0);
@@ -2187,6 +2189,7 @@ void TestPhase34FxaaAndCas(UrGLBackend& b) {
 
     resetAll();
 }
+
 
 void TestPhase34CombinedStress(UrGLBackend& b) {
     // Enable EVERY v0.3.0 feature simultaneously with MSAA 4x, draw scene + PBR + particle + HUD,
@@ -2617,6 +2620,7 @@ void TestReleaseGateAuditFixes(UrGLBackend& b) {
     resetAll();
 }
 
+
 void WriteBits128Gl(std::uint8_t blk[16], int bitPos, int count, std::uint32_t val) {
     for (int i = 0; i < count; ++i) {
         const int p = bitPos + i;
@@ -2935,12 +2939,647 @@ void TestV032PbrUpgrades(UrGLBackend& b) {
     CHECK(rimUnlit.r == rimUnlitBase.r && rimUnlit.g == rimUnlitBase.g && rimUnlit.b == rimUnlitBase.b);
 }
 
+void TestNeutralHdrAndPerfPasses(UrGLBackend& b) {
+    const auto resetAll = [&]() {
+        b.SetMsaaSamples(0);
+        b.SetBloom(false, 0.8f, 0.5f);
+        b.SetToneMap(0, 1.0f);
+        b.SetSoftParticles(false, 24.0f);
+        b.SetGtao(false, 0.75f, 24.0f);
+        b.SetSsr(false, 1.0f);
+        b.SetFxaa(false);
+        b.SetSharpen(0.0f);
+        b.SetAmbientIbl(false);
+        b.SetColorCorrection(0.5f, 0.5f, 1.0f);
+    };
+    const auto floorVert = [](float x, float y, float z, float u, float v) {
+        return Vertex{{x, y, z}, {0.0f, 1.0f, 0.0f}, kWhite, {u, v}};
+    };
+
+    // 1a. ToneMap=3 (Neutral HDR): SDR 0.25/0.50/0.75 match ToneMap=0 within +-1/255.
+    const auto renderSdrStrips = [&](int toneMode) {
+        resetAll();
+        b.SetToneMap(toneMode, 1.0f);
+        Begin(b, 0, 0, 0);
+        b.SetTransform(TransformType::CameraToScreen, MakePerspectiveZ(true, 1.0f, 1000.0f));
+        MaterialDesc m = Flat(BlendMode::Overwrite);
+        m.useVertexColor = false;
+        b.SetMaterial(m);
+        b.SetLighting(false, true, false, 0, false);
+
+        b.SetAmbientLight({0.25f, 0.25f, 0.25f, 1.0f});
+        DrawQuad(b, QuadDesc{-100.0f, -100.0f, -30.0f, 100.0f, 50.0f, kWhite});
+        b.SetAmbientLight({0.50f, 0.50f, 0.50f, 1.0f});
+        DrawQuad(b, QuadDesc{-30.0f, -100.0f, 30.0f, 100.0f, 50.0f, kWhite});
+        b.SetAmbientLight({0.75f, 0.75f, 0.75f, 1.0f});
+        DrawQuad(b, QuadDesc{30.0f, -100.0f, 100.0f, 100.0f, 50.0f, kWhite});
+
+        b.EndFrame();
+        return Read(b);
+    };
+    const Image sdrOff = renderSdrStrips(0);
+    const Image sdrNeutral = renderSdrStrips(3);
+    for (int x : {8, 32, 56}) {
+        const Rgb a = sdrOff.At(x, 32);
+        const Rgb c = sdrNeutral.At(x, 32);
+        CHECK(Near(a.r, c.r, 1) && Near(a.g, c.g, 1) && Near(a.b, c.b, 1));
+    }
+
+    // 1b. ToneMap=3: ModulateLighting2X diffuse 2.0 clamps to 1.0 and does NOT bloom at threshold 1.0.
+    {
+        resetAll();
+        b.SetToneMap(3, 1.0f);
+        b.SetBloom(true, 1.0f, 1.0f);
+        Begin(b, 0, 0, 0);
+        b.SetTransform(TransformType::CameraToScreen, MakePerspectiveZ(true, 1.0f, 100.0f));
+        MaterialDesc m = Flat(BlendMode::Overwrite);
+        m.modulateLighting2X = true;
+        m.useVertexColor = false;
+        b.SetMaterial(m);
+        b.SetAmbientLight({1.0f, 1.0f, 1.0f, 1.0f});
+        b.SetLighting(false, true, true, 0, false); // diffuse * 2.0 -> clamped to 1.0 in Neutral HDR
+        DrawQuad(b, QuadDesc{-0.5f, -0.5f, 0.5f, 0.5f, 2.0f, kWhite});
+        b.EndFrame();
+        const Image diffImg = Read(b);
+        CHECK(diffImg.At(32, 32).r > 200);
+        CHECK(diffImg.At(42, 32).r == 0); // zero false bloom halo on ordinary sunlit diffuse
+    }
+
+    // 1c. ToneMap=3: Emissive (emissiveScale=3.0) and PBR specular exceed 1.0, bloom cleanly,
+    //     and compress smoothly without NaN.
+    CHECK(UploadSolid(b, 9601, 20, 20, 20) != 0);
+    CHECK(UploadSolid(b, 9602, 255, 255, 255) != 0);
+    CHECK(UploadSolid(b, 9603, 128, 128, 255) != 0);
+    {
+        resetAll();
+        b.SetToneMap(3, 1.0f);
+        b.SetBloom(true, 1.0f, 0.8f);
+        Begin(b, 0, 0, 0);
+        b.SetTransform(TransformType::CameraToScreen, MakePerspectiveZ(true, 1.0f, 100.0f));
+        b.SetLighting(false, false, false, 0, false);
+        MaterialDesc m{};
+        m.mode = MaterialMode::Shader;
+        m.blendMode = BlendMode::Overwrite;
+        m.twoSided = true;
+        m.stages[0].texCacheId = 9601;
+        m.stages[0].isValid = true;
+        m.stages[4].texCacheId = 9602;
+        m.stages[4].isValid = true;
+        m.emissiveScale = 3.0f;
+        b.SetMaterial(m);
+        DrawQuad(b, QuadDesc{-0.5f, -0.5f, 0.5f, 0.5f, 2.0f, kWhite});
+        b.EndFrame();
+        const Image emImg = Read(b);
+        CHECK(emImg.At(32, 32).r > 235 && emImg.At(32, 32).r <= 255);
+        CHECK(emImg.At(42, 32).r > 15 && emImg.At(42, 32).r < 250);
+    }
+    {
+        resetAll();
+        b.SetToneMap(3, 1.0f);
+        b.SetBloom(true, 1.0f, 0.8f);
+        Begin(b, 0, 0, 0);
+        b.SetTransform(TransformType::CameraToScreen, MakePerspectiveZ(true, 1.0f, 100.0f));
+        b.SetLighting(true, false, false, 0, false);
+        LightDesc light;
+        light.enabled = true;
+        light.directional = true;
+        light.direction = Vec3{0.0f, 0.0f, 1.0f};
+        light.color = Vec3{0.5f, 0.5f, 0.5f};
+        b.SetLight(0, light);
+        MaterialDesc m = Textured(9602);
+        m.hasNormalMap = true;
+        m.normalMapCacheId = 9603;
+        m.hasPbrOrm = true;
+        m.ormChannels = 0;
+        m.hasPbrRm = true;
+        m.roughness = 0.45f;
+        m.metallic = 1.0f;
+        m.specularScale = 1.0f;
+        b.SetMaterial(m);
+        DrawQuad(b, QuadDesc{-0.5f, -0.5f, 0.5f, 0.5f, 2.0f, kWhite});
+        b.EndFrame();
+        const Image specImg = Read(b);
+        CHECK(specImg.At(32, 32).r > 235 && specImg.At(32, 32).r <= 255);
+        CHECK(specImg.At(42, 32).r > 15 && specImg.At(42, 32).r < 250);
+    }
+
+    // 2. Lazy SSR gbuf optimization: stock-only frame and normal-only PBR stay off MRT gbuf shaders;
+    //    glossy PBR activates gbuf and subsequent stock occluder zeros it (M1 parity).
+    CHECK(UploadSolid(b, 9604, 32, 32, 32) != 0);
+    {
+        resetAll();
+        b.SetSsr(true, 1.0f);
+        Begin(b, 0, 0, 0);
+        b.SetTransform(TransformType::CameraToScreen, MakePerspectiveZ(true, 1.0f, 1000.0f));
+        b.SetLighting(false, false, false, 0, false);
+
+        MaterialDesc stockWall = Flat(BlendMode::Overwrite);
+        stockWall.zTest = true;
+        stockWall.zWrite = true;
+        b.SetMaterial(stockWall);
+        DrawQuad(b, QuadDesc{-100.0f, -10.0f, 100.0f, 100.0f, 80.0f, kRed});
+        CHECK(b.ActiveProgramHandle() == b.ShaderHandle());
+
+        // Normal-only PBR (no roughness/metallic) before glossy PBR uses pbrShader_, not pbrSsrShader_.
+        MaterialDesc normOnly = Textured(9604);
+        normOnly.zTest = true;
+        normOnly.zWrite = true;
+        normOnly.hasNormalMap = true;
+        normOnly.normalMapCacheId = 9603;
+        normOnly.hasPbrOrm = false;
+        normOnly.hasPbrRm = false;
+        b.SetMaterial(normOnly);
+        DrawTriangles(b, {floorVert(-100.0f, -10.0f, 20.0f, 0.0f, 0.0f),
+                          floorVert( 100.0f, -10.0f, 20.0f, 1.0f, 0.0f),
+                          floorVert( 100.0f, -10.0f, 80.0f, 1.0f, 1.0f),
+                          floorVert(-100.0f, -10.0f, 20.0f, 0.0f, 0.0f),
+                          floorVert( 100.0f, -10.0f, 80.0f, 1.0f, 1.0f),
+                          floorVert(-100.0f, -10.0f, 80.0f, 0.0f, 1.0f)});
+        CHECK(b.ActiveProgramHandle() == b.PbrShaderHandle());
+
+        b.EndFrame();
+        const Image stockOnly = Read(b);
+        CHECK(Near(stockOnly.At(20, 44).r, stockOnly.At(20, 44).g, 2));
+    }
+    {
+        resetAll();
+        b.SetSsr(true, 1.0f);
+        Begin(b, 0, 0, 0);
+        b.SetTransform(TransformType::CameraToScreen, MakePerspectiveZ(true, 1.0f, 1000.0f));
+        b.SetLighting(false, false, false, 0, false);
+
+        MaterialDesc stockWall = Flat(BlendMode::Overwrite);
+        stockWall.zTest = true;
+        stockWall.zWrite = true;
+        b.SetMaterial(stockWall);
+        DrawQuad(b, QuadDesc{-100.0f, -10.0f, 100.0f, 100.0f, 80.0f, kRed});
+        CHECK(b.ActiveProgramHandle() == b.ShaderHandle()); // pre-PBR stock skips gbuf write
+
+        MaterialDesc floorMat = Textured(9604);
+        floorMat.zTest = true;
+        floorMat.zWrite = true;
+        floorMat.twoSided = true;
+        floorMat.hasPbrOrm = true;
+        floorMat.ormChannels = 0;
+        floorMat.hasPbrRm = true;
+        floorMat.roughness = 0.05f;
+        floorMat.metallic = 1.0f;
+        b.SetMaterial(floorMat);
+        DrawTriangles(b, {floorVert(-100.0f, -10.0f, 20.0f, 0.0f, 0.0f),
+                          floorVert( 100.0f, -10.0f, 20.0f, 1.0f, 0.0f),
+                          floorVert( 100.0f, -10.0f, 80.0f, 1.0f, 1.0f),
+                          floorVert(-100.0f, -10.0f, 20.0f, 0.0f, 0.0f),
+                          floorVert( 100.0f, -10.0f, 80.0f, 1.0f, 1.0f),
+                          floorVert(-100.0f, -10.0f, 80.0f, 0.0f, 1.0f)});
+        CHECK(b.ActiveProgramHandle() == b.PbrSsrShaderHandle());
+
+        // Occluder after glossy PBR must switch to stockSsrShader_ and zero gbuf on right half.
+        b.SetMaterial(stockWall);
+        DrawTriangles(b, {floorVert(  0.0f, -9.9f, 20.0f, 0.0f, 0.0f),
+                          floorVert(100.0f, -9.9f, 20.0f, 1.0f, 0.0f),
+                          floorVert(100.0f, -9.9f, 80.0f, 1.0f, 1.0f),
+                          floorVert(  0.0f, -9.9f, 20.0f, 0.0f, 0.0f),
+                          floorVert(100.0f, -9.9f, 80.0f, 1.0f, 1.0f),
+                          floorVert(  0.0f, -9.9f, 80.0f, 0.0f, 1.0f)});
+        CHECK(b.ActiveProgramHandle() == b.StockSsrShaderHandle());
+
+        b.EndFrame();
+        const Image lazySsr = Read(b);
+        CHECK(lazySsr.At(20, 44).r > lazySsr.At(20, 44).g + 40);
+        CHECK(Near(lazySsr.At(48, 44).r, lazySsr.At(48, 44).g, 2));
+    }
+
+    // 3. Final-segment resolved MSAA+GTAO+SSR + identity-grade ui_.fbo present + ReadPixels parity.
+    {
+        resetAll();
+        b.SetMsaaSamples(4);
+        b.SetGtao(true, 1.25f, 24.0f);
+        b.SetSsr(true, 1.0f);
+        b.SetToneMap(3, 1.0f);
+        b.SetBloom(true, 1.0f, 0.5f);
+        b.SetColorCorrection(0.5f, 0.5f, 1.0f); // identity grade -> Opt D fast blit + ui_.fbo read
+
+        Begin(b, 0, 0, 0);
+        b.SetTransform(TransformType::CameraToScreen, MakePerspectiveZ(true, 1.0f, 1000.0f));
+        b.SetLighting(false, false, false, 0, false);
+
+        MaterialDesc wallMat = Flat(BlendMode::Overwrite);
+        wallMat.zTest = true;
+        wallMat.zWrite = true;
+        b.SetMaterial(wallMat);
+        // Back wall (z=80) with red left-to-right base + protruding corner step on right (z=66).
+        DrawQuad(b, QuadDesc{-100.0f, -10.0f, 100.0f, 100.0f, 80.0f, 0xffd02020u});
+        DrawQuad(b, QuadDesc{   0.0f,   0.0f, 100.0f, 100.0f, 66.0f, 0xffc0c0c0u});
+
+        // Glossy metallic PBR floor at y=-10, z=20..80 reflecting the red back wall.
+        MaterialDesc floorMat = Textured(9604);
+        floorMat.zTest = true;
+        floorMat.zWrite = true;
+        floorMat.twoSided = true;
+        floorMat.hasPbrOrm = true;
+        floorMat.ormChannels = 0;
+        floorMat.hasPbrRm = true;
+        floorMat.roughness = 0.05f;
+        floorMat.metallic = 1.0f;
+        b.SetMaterial(floorMat);
+        DrawTriangles(b, {floorVert(-100.0f, -10.0f, 20.0f, 0.0f, 0.0f),
+                          floorVert( 100.0f, -10.0f, 20.0f, 1.0f, 0.0f),
+                          floorVert( 100.0f, -10.0f, 80.0f, 1.0f, 1.0f),
+                          floorVert(-100.0f, -10.0f, 20.0f, 0.0f, 0.0f),
+                          floorVert( 100.0f, -10.0f, 80.0f, 1.0f, 1.0f),
+                          floorVert(-100.0f, -10.0f, 80.0f, 0.0f, 1.0f)});
+
+        const Image midImg = Read(b);
+        CHECK(!b.InUiPhase());
+
+        // Affine HUD quad in top-left quadrant triggers BeginUiPhase (Opt C resolve+GTAO+SSR).
+        b.SetTransform(TransformType::CameraToScreen, Mat4::Identity());
+        b.SetMaterial(Flat(BlendMode::Overwrite));
+        DrawQuad(b, QuadDesc{-1.0f, 0.5f, -0.5f, 1.0f, 0.0f, 0xff8040c0u});
+        CHECK(b.InUiPhase());
+
+        b.EndFrame();
+        const Image postImg = Read(b);
+
+        // Read FBO 0 directly to confirm the Opt D identity blit matches ui_.fbo ReadPixels exactly.
+        Image fbo0Img;
+        gl.BindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+        gl.PixelStorei(GL_PACK_ALIGNMENT, 1);
+        gl.ReadPixels(0, 0, 64, 64, GL_BGRA, GL_UNSIGNED_BYTE, fbo0Img.bgra.data());
+        for (int y = 0; y < 32; ++y) {
+            std::uint8_t* top = fbo0Img.bgra.data() + static_cast<std::size_t>(y) * 64u * 4u;
+            std::uint8_t* bot =
+                fbo0Img.bgra.data() + static_cast<std::size_t>(63 - y) * 64u * 4u;
+            std::swap_ranges(top, top + 64u * 4u, bot);
+        }
+        for (std::size_t i = 3; i < fbo0Img.bgra.size(); i += 4) fbo0Img.bgra[i] = 0xff;
+        CHECK(postImg.bgra == fbo0Img.bgra);
+
+        // HUD exact color preserved; SSR + GTAO active and matching mid-frame ReadPixels.
+        EXPECT_PIXEL(postImg, 8, 8, 128, 64, 192, __LINE__, 2);
+        CHECK(postImg.At(20, 44).r > postImg.At(20, 44).g + 30);
+        CHECK(Near(postImg.At(20, 44).r, midImg.At(20, 44).r, 2));
+        CHECK(postImg.At(29, 20).r < postImg.At(20, 20).r - 10); // GTAO darkened corner step
+        CHECK(Near(postImg.At(29, 20).r, midImg.At(29, 20).r, 2));
+
+        // Follow-up frame with non-identity gamma must NOT reuse the ungraded ui_.fbo readback.
+        b.SetColorCorrection(0.5f, 0.5f, 2.0f);
+        Begin(b, 0, 0, 0);
+        b.SetTransform(TransformType::CameraToScreen, MakePerspectiveZ(true, 1.0f, 1000.0f));
+        DrawQuad(b, QuadDesc{-100.0f, -100.0f, 100.0f, 100.0f, 50.0f, kWhite});
+        b.SetTransform(TransformType::CameraToScreen, Mat4::Identity());
+        b.SetMaterial(Flat(BlendMode::Overwrite));
+        DrawQuad(b, QuadDesc{-0.5f, -0.5f, 0.5f, 0.5f, 0.0f, 0xff404040u});
+        b.EndFrame();
+        EXPECT_PIXEL(Read(b), 32, 32, 128, 128, 128, __LINE__, 4);
+        // Regression: a color Clear(a=1.0) on a clean gbuf must NOT leave stale SSR mask bits
+        // behind on plain stock surfaces drawn BEFORE the first glossy PBR draw in the segment.
+        b.SetColorCorrection(0.5f, 0.5f, 1.0f);
+        b.SetGtao(false, 0.75f, 24.0f);
+        b.SetBloom(false, 1.0f, 0.0f);
+        b.SetToneMap(0, 1.0f);
+        b.BeginFrame(64, 64);
+        b.SetViewport(0, 0, 64, 64);
+        b.SetTransform(TransformType::LocalToWorld, Mat4::Identity());
+        b.SetTransform(TransformType::WorldToCamera, Mat4::Identity());
+        b.SetTransform(TransformType::CameraToScreen, MakePerspectiveZ(true, 1.0f, 1000.0f));
+        b.SetLighting(false, false, false, 0, false);
+        // Clear with RGB encoding an upward normal + low roughness + alpha=1.0 (UT99-style clear).
+        b.Clear(true, 0.5f, 0.75f, 0.05f, 1.0f, true, 1.0f, false, 0);
+        b.SetMaterial(wallMat);
+        // Bright red upper wall + dark plain stock floor on the left half drawn BEFORE any PBR.
+        DrawQuad(b, QuadDesc{-100.0f, -10.0f, 100.0f, 100.0f, 80.0f, 0xffd02020u});
+        DrawTriangles(b, {floorVert(-100.0f, -10.0f, 20.0f, 0.0f, 0.0f),
+                          floorVert(  -2.0f, -10.0f, 20.0f, 1.0f, 0.0f),
+                          floorVert(  -2.0f, -10.0f, 80.0f, 1.0f, 1.0f),
+                          floorVert(-100.0f, -10.0f, 20.0f, 0.0f, 0.0f),
+                          floorVert(  -2.0f, -10.0f, 80.0f, 1.0f, 1.0f),
+                          floorVert(-100.0f, -10.0f, 80.0f, 0.0f, 1.0f)});
+        // Glossy PBR floor on the right half triggers SSR in this segment.
+        b.SetMaterial(floorMat);
+        DrawTriangles(b, {floorVert(  2.0f, -10.0f, 20.0f, 0.0f, 0.0f),
+                          floorVert(100.0f, -10.0f, 20.0f, 1.0f, 0.0f),
+                          floorVert(100.0f, -10.0f, 80.0f, 1.0f, 1.0f),
+                          floorVert(  2.0f, -10.0f, 20.0f, 0.0f, 0.0f),
+                          floorVert(100.0f, -10.0f, 80.0f, 1.0f, 1.0f),
+                          floorVert(  2.0f, -10.0f, 80.0f, 0.0f, 1.0f)});
+        b.EndFrame();
+        const Image preStockSsr = Read(b);
+        // Right half (glossy PBR) reflects red; left half (stock drawn before PBR) must stay gray.
+        CHECK(preStockSsr.At(48, 44).r > preStockSsr.At(48, 44).g + 30);
+        CHECK(Near(preStockSsr.At(16, 44).r, preStockSsr.At(16, 44).g, 4));
+    }
+
+    resetAll();
+}
+
+void TestProjectorAndOverlayParity(UrGLBackend& b) {
+    // 1. Projected shadow texture (dark center 64, neutral gray 128 border) projected with q = 100
+    //    in matrix column 2 (coord.z == 100, coord.w == 1). Verifies both SDR (ToneMap=0) and
+    //    Neutral HDR (ToneMap=3), unlit neutrality under dark ambient lighting, Gradient fade,
+    //    behind-projector clipping (coord.z <= 0), and 3D TexCoord0 static projector streams.
+    constexpr std::uint64_t kShadowTexId = 0x5501;
+    constexpr std::uint64_t kGradTexId = 0x5502;
+    constexpr std::uint64_t kSkinDiffId = 0x5503;
+    constexpr std::uint64_t kSkinNormId = 0x5504;
+    constexpr std::uint64_t kShieldTexId = 0x5505;
+    std::vector<std::uint8_t> shadowData(8 * 8 * 4);
+    for (int y = 0; y < 8; ++y) {
+        for (int x = 0; x < 8; ++x) {
+            const bool inside = (x >= 2 && x <= 5 && y >= 2 && y <= 5);
+            const std::uint8_t v = inside ? 64 : 128; // 0.25 shadow vs 0.5 neutral gray
+            const std::size_t idx = static_cast<std::size_t>(y * 8 + x) * 4;
+            shadowData[idx + 0] = v;
+            shadowData[idx + 1] = v;
+            shadowData[idx + 2] = v;
+            shadowData[idx + 3] = 255;
+        }
+    }
+    CHECK(Upload(b, kShadowTexId, 8, 8, TexFormat::RGBA8, shadowData.data(), shadowData.size()) != 0);
+
+    // Gradient: left half alpha=255 (full shadow), right half alpha=0 (faded to neutral 0.5).
+    std::vector<std::uint8_t> gradData(4 * 4 * 4);
+    for (int y = 0; y < 4; ++y) {
+        for (int x = 0; x < 4; ++x) {
+            const std::uint8_t a = (x < 2) ? 255 : 0;
+            const std::size_t idx = static_cast<std::size_t>(y * 4 + x) * 4;
+            gradData[idx + 0] = 255;
+            gradData[idx + 1] = 255;
+            gradData[idx + 2] = 255;
+            gradData[idx + 3] = a;
+        }
+    }
+    CHECK(Upload(b, kGradTexId, 4, 4, TexFormat::RGBA8, gradData.data(), gradData.size()) != 0);
+
+    for (int tm : {0, 3}) {
+        b.SetToneMap(tm, 1.0f);
+        b.SetBloom(false, 0.8f, 0.5f);
+        b.SetColorCorrection(0.5f, 0.5f, 1.0f);
+        Begin(b, 0, 0, 0);
+        b.SetTransform(TransformType::CameraToScreen, MakePerspectiveZ(true, 1.0f, 1000.0f));
+        b.SetTransform(TransformType::LocalToWorld, Mat4::Identity());
+        b.SetTransform(TransformType::WorldToCamera, Mat4::Identity());
+
+        // Bright gray floor (200/255) across the full view at z = 10.
+        MaterialDesc floorMat = Flat(BlendMode::Overwrite);
+        floorMat.zTest = true;
+        floorMat.zWrite = true;
+        b.SetMaterial(floorMat);
+        b.SetLighting(false, false, false, 0, false);
+        DrawQuad(b, QuadDesc{-20.0f, -20.0f, 20.0f, 20.0f, 10.0f, 0xffc8c8c8u});
+
+        // Turn on dark static lighting to verify MaterialMode::Projector stays unlit!
+        b.SetAmbientLight({0.05f, 0.05f, 0.05f, 1.0f});
+        b.SetLighting(false, true, false, 0, false);
+
+        // Project world (x, y) in [-10, 10] onto UV [0, 1] with q = 100 in column 2 (coord.w = 1):
+        // u*q = 5*x + 50, v*q = 5*y + 50, q = 100 -> (u, v) = (0.05*x + 0.5, 0.05*y + 0.5).
+        MaterialDesc projMat{};
+        projMat.mode = MaterialMode::Projector;
+        projMat.blendMode = BlendMode::Modulate;
+        projMat.unlit = true;
+        projMat.useVertexColor = false;
+        projMat.zTest = true;
+        projMat.zWrite = false;
+        projMat.twoSided = true;
+        projMat.stages[0].isValid = true;
+        projMat.stages[0].texCacheId = kShadowTexId;
+        projMat.stages[0].coordSource = 12; // TCS_ProjectorCoords
+        projMat.stages[0].projected = true;
+        projMat.stages[0].texMatrix = Mat4::Identity();
+        projMat.stages[0].texMatrix.m[0] = 5.0f;
+        projMat.stages[0].texMatrix.m[5] = 5.0f;
+        projMat.stages[0].texMatrix.m[10] = 0.0f;
+        projMat.stages[0].texMatrix.m[12] = 50.0f;
+        projMat.stages[0].texMatrix.m[13] = 50.0f;
+        projMat.stages[0].texMatrix.m[14] = 100.0f; // q = 100.0 while coord.w == 1.0
+        b.SetMaterial(projMat);
+        DrawQuad(b, QuadDesc{-20.0f, -20.0f, 20.0f, 20.0f, 10.0f, kWhite});
+        b.EndFrame();
+
+        const Image img = Read(b);
+        // Center (x=0, y=0 -> uv=0.5,0.5) must darken to ~50% of floor (200 * 2 * 0.25 = 100).
+        const Rgb center = img.At(32, 32);
+        const Rgb border = img.At(4, 4);
+        CHECK(center.r < 120 && center.r > 70);
+        // Border (outside shadow texel -> 0.5 neutral) stays ~200 (never darkened by ambient 0.05!).
+        CHECK(Near(border.r, 200, 6) && Near(border.g, 200, 6) && Near(border.b, 200, 6));
+        CHECK(static_cast<float>(center.r) / static_cast<float>(border.r) < 0.62f);
+
+        // Behind projector (q = -100): must neutralize to 0.5 so floor stays 200 everywhere!
+        Begin(b, 0, 0, 0);
+        b.SetTransform(TransformType::CameraToScreen, MakePerspectiveZ(true, 1.0f, 1000.0f));
+        b.SetMaterial(floorMat);
+        b.SetLighting(false, false, false, 0, false);
+        DrawQuad(b, QuadDesc{-20.0f, -20.0f, 20.0f, 20.0f, 10.0f, 0xffc8c8c8u});
+        projMat.stages[0].texMatrix.m[14] = -100.0f;
+        b.SetMaterial(projMat);
+        DrawQuad(b, QuadDesc{-20.0f, -20.0f, 20.0f, 20.0f, 10.0f, kWhite});
+        b.EndFrame();
+        EXPECT_PIXEL(Read(b), 32, 32, 200, 200, 200, __LINE__, 6);
+    }
+
+    // 2. Gradient stage fade: left half (x<0 -> u<0.5 -> alpha=1) darkens, right half (alpha=0) stays 200.
+    b.SetToneMap(0, 1.0f);
+    Begin(b, 0, 0, 0);
+    b.SetTransform(TransformType::CameraToScreen, MakePerspectiveZ(true, 1.0f, 1000.0f));
+    MaterialDesc floorMat = Flat(BlendMode::Overwrite);
+    floorMat.zTest = true;
+    floorMat.zWrite = true;
+    b.SetMaterial(floorMat);
+    b.SetLighting(false, false, false, 0, false);
+    DrawQuad(b, QuadDesc{-20.0f, -20.0f, 20.0f, 20.0f, 10.0f, 0xffc8c8c8u});
+
+    MaterialDesc gradProj{};
+    gradProj.mode = MaterialMode::Projector;
+    gradProj.blendMode = BlendMode::Modulate;
+    gradProj.unlit = true;
+    gradProj.useVertexColor = false;
+    gradProj.zTest = true;
+    gradProj.zWrite = false;
+    gradProj.twoSided = true;
+    gradProj.stages[0].isValid = true;
+    gradProj.stages[0].texCacheId = kShadowTexId;
+    gradProj.stages[0].coordSource = 12;
+    gradProj.stages[0].projected = true;
+    gradProj.stages[0].texMatrix = Mat4::Identity();
+    gradProj.stages[0].texMatrix.m[0] = 0.0f;
+    gradProj.stages[0].texMatrix.m[5] = 0.0f;
+    gradProj.stages[0].texMatrix.m[10] = 0.0f;
+    gradProj.stages[0].texMatrix.m[12] = 50.0f;
+    gradProj.stages[0].texMatrix.m[13] = 50.0f;
+    gradProj.stages[0].texMatrix.m[14] = 100.0f; // always samples center dark texel (0.5, 0.5)
+    gradProj.stages[1].isValid = true;
+    gradProj.stages[1].texCacheId = kGradTexId;
+    gradProj.stages[1].coordSource = 12;
+    gradProj.stages[1].projected = false;
+    gradProj.stages[1].texMatrix = Mat4::Identity();
+    gradProj.stages[1].texMatrix.m[0] = 0.05f;
+    gradProj.stages[1].texMatrix.m[12] = 0.5f; // u = 0.05*x + 0.5
+    b.SetMaterial(gradProj);
+    DrawQuad(b, QuadDesc{-20.0f, -20.0f, 20.0f, 20.0f, 10.0f, kWhite});
+    b.EndFrame();
+    const Image gradImg = Read(b);
+    CHECK(gradImg.At(16, 32).r < 120);
+    EXPECT_PIXEL(gradImg, 48, 32, 200, 200, 200, __LINE__, 6);
+
+    // 3. Static projector 3D TexCoord0 stream (u*q, v*q, q) + vertex alpha fade.
+    struct StaticProjVert {
+        float pos[3];
+        std::uint32_t color; // BGRA
+        float uvq[3];
+    };
+    Begin(b, 0, 0, 0);
+    b.SetTransform(TransformType::CameraToScreen, MakePerspectiveZ(true, 1.0f, 1000.0f));
+    b.SetMaterial(floorMat);
+    b.SetLighting(false, false, false, 0, false);
+    DrawQuad(b, QuadDesc{-20.0f, -20.0f, 20.0f, 20.0f, 10.0f, 0xffc8c8c8u});
+    MaterialDesc statProj{};
+    statProj.mode = MaterialMode::Projector;
+    statProj.blendMode = BlendMode::Modulate;
+    statProj.unlit = true;
+    statProj.useVertexColor = true;
+    statProj.zTest = true;
+    statProj.zWrite = false;
+    statProj.twoSided = true;
+    statProj.stages[0].isValid = true;
+    statProj.stages[0].texCacheId = kShadowTexId;
+    statProj.stages[0].coordSource = 0;
+    statProj.stages[0].projected = true;
+    statProj.stages[0].texMatrix = Mat4::Identity();
+    b.SetMaterial(statProj);
+    // Left half: alpha=255, uvq=(25, 25, 50) -> uv=(0.5, 0.5) (dark shadow).
+    // Right half: alpha=0 -> fades to neutral 0.5 (floor stays 200).
+    const StaticProjVert sv[12] = {
+        {{-20.0f,  20.0f, 10.0f}, 0xffffffffu, {25.0f, 25.0f, 50.0f}},
+        {{  0.0f,  20.0f, 10.0f}, 0xffffffffu, {25.0f, 25.0f, 50.0f}},
+        {{  0.0f, -20.0f, 10.0f}, 0xffffffffu, {25.0f, 25.0f, 50.0f}},
+        {{-20.0f,  20.0f, 10.0f}, 0xffffffffu, {25.0f, 25.0f, 50.0f}},
+        {{  0.0f, -20.0f, 10.0f}, 0xffffffffu, {25.0f, 25.0f, 50.0f}},
+        {{-20.0f, -20.0f, 10.0f}, 0xffffffffu, {25.0f, 25.0f, 50.0f}},
+        {{  0.0f,  20.0f, 10.0f}, 0x00ffffffu, {25.0f, 25.0f, 50.0f}},
+        {{ 20.0f,  20.0f, 10.0f}, 0x00ffffffu, {25.0f, 25.0f, 50.0f}},
+        {{ 20.0f, -20.0f, 10.0f}, 0x00ffffffu, {25.0f, 25.0f, 50.0f}},
+        {{  0.0f,  20.0f, 10.0f}, 0x00ffffffu, {25.0f, 25.0f, 50.0f}},
+        {{ 20.0f, -20.0f, 10.0f}, 0x00ffffffu, {25.0f, 25.0f, 50.0f}},
+        {{  0.0f, -20.0f, 10.0f}, 0x00ffffffu, {25.0f, 25.0f, 50.0f}},
+    };
+    std::int32_t svOff = 0;
+    const GLuint svVbo = b.UploadDynamicVertexBuffer(sv, sizeof(sv), &svOff);
+    CHECK(svVbo != 0);
+    StreamLayout svLayout{};
+    svLayout.streamCount = 1;
+    svLayout.streams[0].vbo = svVbo;
+    svLayout.streams[0].stride = static_cast<std::int32_t>(sizeof(StaticProjVert));
+    svLayout.streams[0].baseOffset = svOff;
+    svLayout.streams[0].attribCount = 3;
+    svLayout.streams[0].attribs[0] = {static_cast<std::uint8_t>(VertexAttribFunc::Position),
+                                      static_cast<std::uint8_t>(VertexAttribType::Float3), 0};
+    svLayout.streams[0].attribs[1] = {static_cast<std::uint8_t>(VertexAttribFunc::Diffuse),
+                                      static_cast<std::uint8_t>(VertexAttribType::Color),
+                                      static_cast<std::uint16_t>(offsetof(StaticProjVert, color))};
+    svLayout.streams[0].attribs[2] = {static_cast<std::uint8_t>(VertexAttribFunc::TexCoord0),
+                                      static_cast<std::uint8_t>(VertexAttribType::Float3),
+                                      static_cast<std::uint16_t>(offsetof(StaticProjVert, uvq))};
+    b.BindVertexStreams(svLayout);
+    b.BindIndexBuffer(0, 0, 2, 0);
+    b.DrawPrimitive(PrimitiveType::TriangleList, 0, 4, 0, 11);
+    b.EndFrame();
+    const Image statImg = Read(b);
+    CHECK(statImg.At(16, 32).r < 120);
+    EXPECT_PIXEL(statImg, 48, 32, 200, 200, 200, __LINE__, 6);
+
+    // 4. Overlay shader on PBR bare skin: preserveSpecularOverlay bypasses skin reflDamp (0.25)
+    //    so PlayerShieldSh/WeaponUDamageShader glow at full brightness across armor and skin.
+    CHECK(UploadSolid(b, kSkinDiffId, 40, 30, 25) != 0);
+    CHECK(UploadSolid(b, kSkinNormId, 128, 128, 255) != 0);
+    CHECK(UploadSolid(b, kShieldTexId, 240, 200, 0) != 0);
+    const auto renderSkinSpec = [&](bool preserveOverlay) {
+        b.SetToneMap(0, 1.0f);
+        Begin(b, 0, 0, 0);
+        b.SetTransform(TransformType::CameraToScreen, MakePerspectiveZ(true, 1.0f, 1000.0f));
+        b.SetAmbientLight({0.4f, 0.4f, 0.4f, 1.0f});
+        b.SetLighting(false, true, false, 0, false);
+        MaterialDesc m{};
+        m.mode = MaterialMode::Shader;
+        m.blendMode = BlendMode::Overwrite;
+        m.zTest = true;
+        m.zWrite = true;
+        m.twoSided = true;
+        m.hasNormalMap = true;
+        m.normalMapCacheId = kSkinNormId;
+        m.bareSkinMatte = true;
+        m.preserveSpecularOverlay = preserveOverlay;
+        m.stages[0].isValid = true;
+        m.stages[0].texCacheId = kSkinDiffId;
+        m.stages[2].isValid = true;
+        m.stages[2].texCacheId = kShieldTexId;
+        m.stages[3].hasConstColor = true;
+        m.stages[3].constColor = {1.0f, 1.0f, 1.0f, 1.0f};
+        b.SetMaterial(m);
+        DrawQuad(b, QuadDesc{-10.0f, -10.0f, 10.0f, 10.0f, 10.0f, kWhite});
+        b.EndFrame();
+        return Read(b).At(32, 32);
+    };
+    const Rgb damped = renderSkinSpec(false);
+    const Rgb fullOv = renderSkinSpec(true);
+    CHECK(damped.r < 110);
+    CHECK(fullOv.r > 230 && fullOv.g > 190);
+
+    // 5. Multi-pass pbrShader_ base + stock shader_ GL_LEQUAL overlay on identical tilted geometry
+    //    must pass depth test at every pixel (invariant gl_Position).
+    b.SetToneMap(0, 1.0f);
+    Begin(b, 0, 0, 0);
+    b.SetTransform(TransformType::CameraToScreen, MakePerspectiveZ(true, 1.0f, 1000.0f));
+    b.SetAmbientLight({0.3f, 0.3f, 0.3f, 1.0f});
+    b.SetLighting(false, true, false, 0, false);
+    const std::vector<Vertex> tilted = {
+        MakeVertex(-12.0f,  12.0f, 12.0f, kWhite, 0.0f, 0.0f),
+        MakeVertex( 12.0f,  12.0f, 27.5f, kWhite, 1.0f, 0.0f),
+        MakeVertex( 12.0f, -12.0f, 19.3f, kWhite, 1.0f, 1.0f),
+        MakeVertex(-12.0f,  12.0f, 12.0f, kWhite, 0.0f, 0.0f),
+        MakeVertex( 12.0f, -12.0f, 19.3f, kWhite, 1.0f, 1.0f),
+        MakeVertex(-12.0f, -12.0f,  9.7f, kWhite, 0.0f, 1.0f),
+    };
+    MaterialDesc pbrBase{};
+    pbrBase.mode = MaterialMode::Simple;
+    pbrBase.blendMode = BlendMode::Overwrite;
+    pbrBase.zTest = true;
+    pbrBase.zWrite = true;
+    pbrBase.twoSided = true;
+    pbrBase.hasNormalMap = true;
+    pbrBase.normalMapCacheId = kSkinNormId;
+    pbrBase.stages[0].isValid = true;
+    pbrBase.stages[0].texCacheId = kSkinDiffId;
+    b.SetMaterial(pbrBase);
+    DrawTriangles(b, tilted);
+
+    MaterialDesc stockOverlay = Flat(BlendMode::Additive);
+    stockOverlay.zTest = true;
+    stockOverlay.zWrite = false;
+    stockOverlay.useConstantColor = true;
+    stockOverlay.constantColor = {0.0f, 0.8f, 0.9f, 1.0f};
+    b.SetLighting(false, false, false, 0, false);
+    b.SetMaterial(stockOverlay);
+    DrawTriangles(b, tilted);
+    b.EndFrame();
+    const Image invImg = Read(b);
+    for (int y : {22, 32, 42}) {
+        for (int x : {22, 32, 42}) {
+            CHECK(invImg.At(x, y).g > 180 && invImg.At(x, y).b > 200);
+        }
+    }
+    b.SetLighting(false, false, false, 0, false);
+    b.SetTransform(TransformType::CameraToScreen, Mat4::Identity());
+}
+
 } // namespace
 
 int main() {
     setenv("URGL_GL_DEBUG", "1", 1);
     // Keep the caller's player settings from changing golden pixels.
-    for (const char* name : {"URGL_MSAA", "URGL_BLOOM", "URGL_ANISOTROPY", "URGL_SIDECAR_PBR",
+    for (const char* name : {"URGL_MSAA", "URGL_BLOOM", "URGL_BLOOM_THRESHOLD",
+                             "URGL_BLOOM_INTENSITY", "URGL_ANISOTROPY", "URGL_SIDECAR_PBR",
                              "URGL_SIDECAR_DIFFUSE", "URGL_POM", "URGL_POM_SCALE",
                              "URGL_SPECULAR_AA", "URGL_SKIN_SCATTER", "URGL_AMBIENT_IBL",
                              "URGL_BICUBIC_LIGHTMAPS", "URGL_TONEMAP", "URGL_EXPOSURE",
@@ -2994,6 +3633,8 @@ int main() {
                           {"release gate audit fixes", TestReleaseGateAuditFixes},
                           {"compressed sidecars and BC5 normal", TestCompressedSidecars},
                           {"v0.3.2 PBR upgrades", TestV032PbrUpgrades},
+                          {"neutral HDR and perf passes", TestNeutralHdrAndPerfPasses},
+                          {"projector and overlay parity", TestProjectorAndOverlayParity},
                           {"combiner tree", TestCombinerTree},
                           {"render target", TestRenderTarget},
                           {"post process", TestPostProcess},

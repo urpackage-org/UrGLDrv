@@ -84,6 +84,12 @@ def main() -> int:
         if re.search(r"(?m)^\s*#\s*extension\b", code):
             print(f"FAIL: {name} must not contain #extension directives", file=sys.stderr)
             return 1
+        if name == "kVertexShaderSrc" and not re.search(r"(?m)^\s*invariant\s+gl_Position\s*;", code):
+            print(
+                "FAIL: kVertexShaderSrc must declare 'invariant gl_Position;' for multi-pass PBR depth parity",
+                file=sys.stderr,
+            )
+            return 1
 
     failed = False
     compiled_variants = 0

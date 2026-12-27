@@ -1,6 +1,6 @@
 # UrGLDrv
 
-[![Release v0.3.2](https://img.shields.io/badge/release-v0.3.2-FFB61C?style=flat-square&labelColor=111111)](https://github.com/urpackage-org/UrGLDrv/releases)
+[![Release v0.3.3](https://img.shields.io/badge/release-v0.3.3-FFB61C?style=flat-square&labelColor=111111)](https://github.com/urpackage-org/UrGLDrv/releases)
 [![Bug Audit CI](https://github.com/urpackage-org/UrGLDrv/actions/workflows/bug-audit-ci.yml/badge.svg)](https://github.com/urpackage-org/UrGLDrv/actions/workflows/bug-audit-ci.yml)
 ![OpenGL 4.3+ Core](https://img.shields.io/badge/OpenGL-4.3%2B%20Core-26D9B8?style=flat-square&labelColor=111111)
 ![Games: UT2004 & UT99](https://img.shields.io/badge/games-UT2004%20%26%20UT99-3A7BD5?style=flat-square&labelColor=111111)
@@ -8,9 +8,9 @@
 
 An open-source OpenGL 4.3+ Core render device (`UrGLDrv.UrGLRenderDevice`) for Unreal Tournament 2004 and Unreal Tournament (1999).
 
-UrGLDrv drops in next to stock `OpenGLDrv` with zero external libraries and zero vendor-specific GL extensions. It keeps stock visual parity across maps and mods while adding optional modern rendering: split stock and PBR shaders, drop-in `.zip` and `.upbr` PBR texture packs, Parallax Occlusion Mapping, `GL_RGBA16F` HDR with ACES/AgX tone mapping and clean HUD separation, soft particles, GTAO contact shadows, screen-space reflections, FXAA, and AMD FidelityFX CAS sharpening. Original `.utx` and `.u` packages stay untouched, so online checksums remain valid.
+UrGLDrv drops in next to stock `OpenGLDrv` with zero external libraries and zero vendor-specific GL extensions. It keeps stock visual parity across maps and mods while adding optional modern rendering: split stock and PBR shaders, drop-in `.zip` and `.upbr` PBR texture packs, Parallax Occlusion Mapping, `GL_RGBA16F` HDR with Neutral/ACES/AgX tone mapping, tunable linear bloom, and clean HUD separation, soft particles, GTAO contact shadows, screen-space reflections, FXAA, and AMD FidelityFX CAS sharpening. Original `.utx` and `.u` packages stay untouched, so online checksums remain valid.
 
-> **Status (v0.3.2):**
+> **Status (v0.3.3):**
 > - UT2004: live-verified with 0 GL errors across all 3 targets: Linux x86_64 (OldUnreal v3374), Windows x86_64 (OldUnreal v3374), and Windows x86 (Retail / Steam v3369).
 > - UT99: live-verified with 0 GL errors across all 4 targets: OldUnreal v469f (Linux x86_64, Windows x86_64, Windows x86) and Classic Retail v436 (Windows x86), including UWindow menus, WarpZone portals, mirrors, F9 screenshots, and `TexturesPBR/` baked-light PBR.
 > - GPU support: requires OpenGL 4.3+ Core (AMD GCN+, NVIDIA GTX 400+, Intel Haswell HD 4200+ / Iris Xe / Arc). Uses standard OpenGL with zero vendor extensions and Khronos `glslangValidator`-verified GLSL 430 Core shaders (19 stages, 17 linked programs). Live-tested on AMD GPUs (Linux and Windows) and Mesa `llvmpipe`; NVIDIA and Intel feedback is welcome.
@@ -64,7 +64,7 @@ All shots below were captured live on Linux x86_64 (`AMD Radeon RX 9070 XT`, `UR
 - Split stock vs PBR shaders: stock geometry runs on a lean stock program, and neutral settings (`0.5 / 0.5 / 1.0` with post-processing off) bypass offscreen FBOs entirely.
 - Drop-in `.zip` and `.upbr` PBR texture packs with GPU compression: self-contained archive loader (built-in RFC 1951 Inflate + IEEE CRC-32, zero external dependencies) scans `TexturesPBR/` for `.zip`/`.upbr` packs with per-archive `UrGLDrv_Materials.ini`, single-file `_ORM`/`_ORMH` maps, and direct GPU compressed DDS upload (`BC4`/`BC5`/`BC7` and multi-mip `DXT1`/`DXT3`/`DXT5` with full mip chains and BC5 normal Z-reconstruction). Packs load alphabetically so later packs override earlier ones, while loose files and loose `UrGLDrv_Materials.ini` always override packs.
 - Surface and lighting upgrades: screen-space cotangent normal mapping, Cook-Torrance GGX specular, steep Parallax Occlusion Mapping (`POM`, `POMScale`), Kaplanyan-Hill geometric specular antialiasing (`SpecularAA`), soft skin wrap lighting on `BareSkinMatte=1` materials (`SkinScatter`), hemisphere ambient IBL fallback (`AmbientIBL`), 4-tap cubic B-spline lightmap filtering on single-chart lightmaps (`BicubicLightmaps`), normal-perturbed cubemap reflections, and alpha hair cutout.
-- True `GL_RGBA16F` HDR and clean HUD separation: unclamped 3D scene rendering, linear-space half-res Gaussian bloom (`Bloom`), selectable ACES (`ToneMap=1`) and AgX (`ToneMap=2`) filmic tone mapping with `Exposure`, and a separate LDR UI/HUD phase so menus, crosshairs, and HUD text never get bloomed, tone-mapped, or blurred.
+- True `GL_RGBA16F` HDR and clean HUD separation: unclamped 3D scene rendering, linear-space half-res Gaussian bloom (`Bloom`, `BloomThreshold`, `BloomIntensity`), selectable Neutral HDR (`ToneMap=3`), ACES (`ToneMap=1`), and AgX (`ToneMap=2`) tone mapping with `Exposure`, and a separate LDR UI/HUD phase so menus, crosshairs, and HUD text never get bloomed, tone-mapped, or blurred.
 - Depth effects, reflections, and post-process AA: configurable MSAA (`0`/`2`/`4`/`8`), depth-faded `SoftParticles` (`SoftParticleDepth`), half-res depth-based `GTAO` contact shadows (`GTAOStrength`, `GTAORadius`), half-res Screen-Space Reflections on low-roughness PBR surfaces (`SSR`, `SSRStrength`), HUD-protected `FXAA`, AMD FidelityFX CAS sharpening (`Sharpen`), and live Brightness/Contrast/Gamma grading.
 - Portable drop-in binaries: static C/C++ runtime on Windows (`/MT`, no Visual C++ Redistributable needed) and Linux (`-static-libstdc++ -static-libgcc`), reproducible stripped builds, and zero network or telemetry code.
 
@@ -169,13 +169,10 @@ Settings live under `[UrGLDrv.UrGLRenderDevice]` in `UrGLDrv.ini` (or `UT2004.in
 
 ### Recommended Modern Visuals preset
 
-Copy this into `System/UrGLDrv.ini` for a balanced modern look with HDR tone mapping, clean HUD separation, soft particles, contact shadows, and subtle sharpening:
+Copy this into `System/UrGLDrv.ini` for a balanced modern look with Neutral HDR tone mapping (`ToneMap=3`), tunable bloom, clean HUD separation, soft particles, contact shadows, and subtle sharpening:
 
 ```ini
 [UrGLDrv.UrGLRenderDevice]
-HighDetailActors=True
-SuperHighDetailActors=True
-DetailTextures=True
 MSAA=4
 Anisotropy=16
 SidecarPBR=True
@@ -186,9 +183,11 @@ SpecularAA=True
 SkinScatter=True
 AmbientIBL=True
 BicubicLightmaps=True
-ToneMap=1
+ToneMap=3
 Exposure=1.0
 Bloom=True
+BloomThreshold=0.8
+BloomIntensity=0.5
 SoftParticles=True
 SoftParticleDepth=24.0
 GTAO=True
@@ -200,7 +199,7 @@ FXAA=False
 Sharpen=0.25
 ```
 
-Set `ToneMap=2` if you prefer AgX over ACES filmic highlights, or set `MSAA=0` and `FXAA=True` on lighter GPUs.
+`ToneMap=3` (Neutral HDR) is the recommended HDR default for stock-matched midtones with smooth highlight rolloff; use `ToneMap=1` (ACES) or `ToneMap=2` (AgX) for filmic curves, or set `MSAA=0` and `FXAA=True` on lighter GPUs. Engine-level keys such as `HighDetailActors=True`, `SuperHighDetailActors=True`, and `DetailTextures=True` belong under `[UrGLDrv.UrGLRenderDevice]` in `UT2004.ini` (UE2 reads them there and `UrGLDrv.ini` ignores them).
 
 ### All configuration keys (`src/gl/urgl_config.h`)
 
@@ -208,6 +207,8 @@ Set `ToneMap=2` if you prefer AgX over ACES filmic highlights, or set `MSAA=0` a
 | :--- | :--- | :---: | :--- |
 | `MSAA` | `URGL_MSAA` | `0` | `0`, `2`, `4`, `8` (MSAA sample count). |
 | `Bloom` | `URGL_BLOOM` | `False` | `True`/`False` (half-res Gaussian bloom; runs in linear HDR when `ToneMap` > 0). |
+| `BloomThreshold` | `URGL_BLOOM_THRESHOLD` | `0.8` | `0.0` to `16.0` (bright-pass threshold for bloom extraction). |
+| `BloomIntensity` | `URGL_BLOOM_INTENSITY` | `0.5` | `0.0` to `4.0` (additive bloom strength). |
 | `UseVSync` | `URGL_VSYNC` | `False` | `True`/`False` (vertical sync). |
 | `Anisotropy` | `URGL_ANISOTROPY` | `8` | `1` to `16` (anisotropic filtering, clamped to driver max). |
 | `SidecarPBR` | `URGL_SIDECAR_PBR` | `True` | `True`/`False` (load `TexturesPBR/` sidecars, `.zip`/`.upbr` packs, and `UrGLDrv_Materials.ini`). |
@@ -218,8 +219,8 @@ Set `ToneMap=2` if you prefer AgX over ACES filmic highlights, or set `MSAA=0` a
 | `SkinScatter` | `URGL_SKIN_SCATTER` | `True` | `True`/`False` (soft skin wrap lighting on `BareSkinMatte=1` surfaces). |
 | `AmbientIBL` | `URGL_AMBIENT_IBL` | `False` | `True`/`False` (hemisphere ambient IBL fallback on lit PBR surfaces without cubemaps). |
 | `BicubicLightmaps` | `URGL_BICUBIC_LIGHTMAPS` | `True` | `True`/`False` (4-tap cubic B-spline lightmap filtering on single-chart lightmaps). |
-| `ToneMap` | `URGL_TONEMAP` | `0` | `0` (off), `1` (ACES filmic), `2` (AgX minimal fit). Enables `GL_RGBA16F` HDR scene + clean HUD separation. |
-| `Exposure` | `URGL_EXPOSURE` | `1.0` | `0.1` to `8.0` (linear exposure multiplier when `ToneMap` is `1` or `2`). |
+| `ToneMap` | `URGL_TONEMAP` | `0` | `0` (off), `1` (ACES filmic), `2` (AgX minimal fit), `3` (Neutral HDR; recommended default for HDR). Enables `GL_RGBA16F` HDR scene + clean HUD separation. |
+| `Exposure` | `URGL_EXPOSURE` | `1.0` | `0.1` to `8.0` (linear exposure multiplier when `ToneMap` > 0). |
 | `SoftParticles` | `URGL_SOFT_PARTICLES` | `False` | `True`/`False` (depth-faded soft particle intersections). |
 | `SoftParticleDepth` | `URGL_SOFT_PARTICLE_DEPTH` | `24.0` | `1.0` to `256.0` (fade distance in world/view units). |
 | `GTAO` | `URGL_GTAO` | `False` | `True`/`False` (half-res depth-based GTAO contact shadows). |
@@ -230,7 +231,7 @@ Set `ToneMap=2` if you prefer AgX over ACES filmic highlights, or set `MSAA=0` a
 | `FXAA` | `URGL_FXAA` | `False` | `True`/`False` (HUD-protected FXAA). |
 | `Sharpen` | `URGL_SHARPEN` | `0.0` | `0.0` to `1.0` (AMD FidelityFX CAS strength; `0.0` = off). |
 
-Engine-level keys such as `HighDetailActors=True`, `SuperHighDetailActors=True`, and `DetailTextures=True` are read by Unreal Engine itself under `[UrGLDrv.UrGLRenderDevice]`.
+Engine-level keys such as `HighDetailActors=True`, `SuperHighDetailActors=True`, and `DetailTextures=True` are read by Unreal Engine itself under `[UrGLDrv.UrGLRenderDevice]` in `UT2004.ini` (not `UrGLDrv.ini`).
 
 ### Diagnostic and path environment variables
 
@@ -307,6 +308,7 @@ UrGLDrv separates its platform-independent OpenGL 4.3+ Core backend (`src/gl/`) 
 - [x] v0.3.0: UT2004 parity fixes, split stock/PBR shaders, `.zip`/`.upbr` sidecar packs, `_D` diffuse replacement, `_H` POM, Kaplanyan-Hill Specular AA, Skin Scatter, Ambient IBL, Bicubic Lightmaps, `GL_RGBA16F` HDR + linear bloom + ACES/AgX tone mapping, clean HUD separation, soft particles, GTAO, SSR, FXAA, FidelityFX CAS, and full release audit.
 - [x] v0.3.1: Direct GPU compressed DDS upload (`BC4`/`BC5`/`BC7` and multi-mip `DXT1`/`DXT3`/`DXT5`, legacy FourCC + `DX10` extended headers + full mip chains), BC5 2-channel normal Z-reconstruction, exact Khronos BC7 per-texel alpha inspection, single-file `_ORM`/`_ORMH` sidecar maps, and `scripts/pack_upbr.py` packer.
 - [x] v0.3.2: Per-pixel skin mask in packed `_ORM` alpha (`SkinMaskInOrmAlpha`), guarded UE2 combiner replacement (`PBRReplaceCombiner`), emissive override and scaling (`EmissiveOverride`, `EmissiveScale`), Fresnel rim lighting (`RimColor`, `RimStrength`, `RimPower`), and cross-texture `_N`/`_ORM` map aliasing (`NormalFrom`, `OrmFrom`).
+- [x] v0.3.3: Neutral HDR tone mapping (`ToneMap=3`, recommended HDR default), configurable bloom (`BloomThreshold`, `BloomIntensity`), real-time `ShadowBitmapMaterial` + `BlobShadow` projector fixes across all UT2004 ABIs (`URenderDevice` render-target capabilities, projective `coord.z` UV division, unlit `UProjectorMaterial` gradient/static fading, and 3D `TexCoord0` streams), and PBR overlay shader preservation (`PlayerShieldSh`, `LightningHit`, `LinkHit`, `WeaponUDamageShader`, `PlayerTrans*`) with `invariant gl_Position` (Linux x64 and all 5 Windows MSVC DLLs built and verified).
 
 ## License
 

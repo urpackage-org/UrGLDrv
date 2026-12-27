@@ -14,7 +14,7 @@ struct alignas(16) ViewFogUBO {
     float camWorldPos[4]{};
     float fogParams[4]{}; // x = fogStart, y = fogEnd
     float fogColor[4]{};
-    std::int32_t viewFlags[4]{}; // x = flipY, y = fogEnabled, z = clipPlaneEnabled, w = hdrScene
+    std::int32_t viewFlags[4]{}; // x = flipY, y = fogEnabled, z = clipPlaneEnabled, w = hdrScene (0=LDR, 1=HDR, 2=NeutralHDR)
     float clipPlane[4]{};        // camera-space clip plane: dot(camPos.xyz, xyz) - w >= 0
     float upDir[4]{0.0f, 0.0f, 1.0f, 0.35f}; // xyz = world up in lighting space, w = SSR max roughness
 };

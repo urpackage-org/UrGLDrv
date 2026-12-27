@@ -222,6 +222,7 @@ enum class MaterialMode : std::uint8_t {
     Combiner = 2,
     LightingOnly = 3,
     Terrain = 4,
+    Projector = 5,
 };
 
 enum class BlendMode : std::uint8_t {
@@ -333,6 +334,7 @@ struct MaterialDesc {
     bool skinMaskInOrmAlpha = false;
     bool ormHasSkinMask = false; // true only when packed _ORM has real alpha channel (no _ORMH/_H/split)
     bool pbrReplaceCombiner = false;
+    bool preserveSpecularOverlay = false; // ApplyOverlayMaterial UShader: keep Specular unattenuated by skin reflDamp
     bool emissiveOverride = false;
     float emissiveScale = 1.0f;
     Vec3 rimColor{};

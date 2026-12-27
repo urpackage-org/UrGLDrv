@@ -181,6 +181,13 @@ constexpr std::size_t kRenderDeviceSize = 0xe8;
 constexpr std::size_t kUClassSize = 0x9c0;
 constexpr std::size_t kUClassStorage = 0xa00; // a little slack; Core owns the layout
 
+// URenderDevice capability flags (same 64-bit v3374 layout as Linux).
+constexpr std::size_t kRenderDeviceSupportsCubemapsOffset = 0x78;       // UBOOL
+constexpr std::size_t kRenderDeviceSupportsZTrickOffset = 0x7c;         // UBOOL
+constexpr std::size_t kRenderDeviceSupportsRenderTargetsOffset = 0x80;  // UBOOL
+constexpr std::size_t kRenderDeviceSupportsAuxRenderTargetsOffset = 0x84; // UBOOL
+constexpr std::size_t kRenderDeviceSupportsNpotOffset = 0x88;           // UBOOL (v3374 only)
+
 struct UObject {
     alignas(8) BYTE Opaque[kUObjectSize];
 };
@@ -244,6 +251,7 @@ constexpr std::size_t kUTextureDetailScaleOffset = 0xa0;
 constexpr std::size_t kUTextureFlagsOffset = 0xd0; // bit 0 bMasked, 1 bAlphaTexture, 2 bTwoSided
 constexpr std::size_t kUTextureMipsOffset = 0x108;
 
+constexpr std::size_t kUMaterialFallbackMaterialOffset = 0x50;
 constexpr std::size_t kUMaterialTypeOffset = 0x68;
 
 constexpr std::size_t kUMaterialPreSetMaterialSlot = 28;
@@ -313,6 +321,7 @@ constexpr std::size_t kUProjectorMaterialBaseMaterialOffset = 0x88;
 constexpr std::size_t kUProjectorMaterialMaterialBlendingOffset = 0x90;
 constexpr std::size_t kUProjectorMaterialFrameBufferBlendingOffset = 0x91;
 constexpr std::size_t kUProjectorMaterialMatrixOffset = 0x94;
+constexpr std::size_t kUProjectorMaterialGradientMatrixOffset = 0xd4;
 constexpr std::size_t kUProjectorMaterialFlagsOffset = 0x114;
 
 // --- Runtime imports ---------------------------------------------------------
@@ -377,6 +386,11 @@ inline T ReadOffset(const void* base, std::size_t offset) {
     T value{};
     if (base) std::memcpy(&value, static_cast<const BYTE*>(base) + offset, sizeof(T));
     return value;
+}
+
+template <typename T>
+inline void WriteOffset(void* base, std::size_t offset, const T& value) {
+    if (base) std::memcpy(static_cast<BYTE*>(base) + offset, &value, sizeof(T));
 }
 
 inline void* VTableSlot(const void* obj, std::size_t slot) {

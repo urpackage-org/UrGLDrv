@@ -51,6 +51,17 @@ static_assert(SLOT_Present == (win64 ? 36 : 39) && SLOT_Count == (win64 ? 40 : 4
 static_assert(kViewportResizeSlot == (win64 ? 31 : 34));
 static_assert(kViewportGetWindowSlot == (win64 ? 37 : 40));
 static_assert(kUMaterialPreSetMaterialSlot == (win64 ? 28 : 31));
+static_assert(kRenderDeviceSupportsCubemapsOffset == (win64 ? 0x78 : 0x4c));
+static_assert(kRenderDeviceSupportsZTrickOffset == (win64 ? 0x7c : 0x50));
+static_assert(kRenderDeviceSupportsRenderTargetsOffset == (win64 ? 0x80 : 0x54));
+static_assert(kRenderDeviceSupportsAuxRenderTargetsOffset == (win64 ? 0x84 : 0x58));
+static_assert(kRenderDeviceSupportsAuxRenderTargetsOffset + sizeof(UBOOL) <= kRenderDeviceSize);
+#if defined(_WIN64)
+static_assert(kRenderDeviceSupportsNpotOffset == 0x88);
+static_assert(kRenderDeviceSupportsNpotOffset + sizeof(UBOOL) <= kRenderDeviceSize);
+#endif
+static_assert(kUMaterialFallbackMaterialOffset == (win64 ? 0x50 : 0x2c));
+static_assert(kUProjectorMaterialGradientMatrixOffset == (win64 ? 0xd4 : 0x94));
 #endif
 
 #define CHECK(expr) do { if (!(expr)) { \

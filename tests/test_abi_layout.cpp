@@ -727,9 +727,11 @@ void TestPostProcess() {
     p.DrawPrimitive(PrimitiveType::TriangleList, 0, 1, 0, 2);
     CHECK(gFake.lastBlendSrcRGB == GL_ONE && gFake.lastBlendDstRGB == GL_ONE);
     int draws = gFake.drawArraysCalls;
+    int endBlits = gFake.blitCalls;
     gFake.compositeUniformCalls = 0;
     p.EndFrame();
-    CHECK(gFake.drawArraysCalls == draws + 5 && gFake.lastDrawArraysFbo == 0);
+    // Identity grade fast-blits ui_.fbo -> FBO 0 (4 fullscreen draws: bright + 2 blur + HDR->UI).
+    CHECK(gFake.drawArraysCalls == draws + 4 && gFake.blitCalls == endBlits + 2);
     CHECK(Near(gFake.firstCompositeParams[3], 0.5f)); // bloomIntensity active for 3D scene
 
     // Menu-only frame (0 perspective draws): skips bloom and tone mapping completely.
@@ -740,9 +742,10 @@ void TestPostProcess() {
     p.DrawPrimitive(PrimitiveType::TriangleList, 0, 1, 0, 2); // affine identity proj only
     CHECK(!p.HasPerspectiveDraw());
     draws = gFake.drawArraysCalls;
+    endBlits = gFake.blitCalls;
     gFake.compositeUniformCalls = 0;
     p.EndFrame();
-    CHECK(gFake.drawArraysCalls == draws + 2 && gFake.lastDrawArraysFbo == 0); // no bright/blur
+    CHECK(gFake.drawArraysCalls == draws + 1 && gFake.blitCalls == endBlits + 2); // no bright/blur, fast blit
     CHECK(Near(gFake.firstCompositeParams[3], 0.0f)); // bloom skipped on menu-only frame
     CHECK(Near(gFake.firstCompositeParams[4], 0.0f)); // toneMap skipped on menu-only frame
 
@@ -753,7 +756,9 @@ void TestPostProcess() {
     CHECK(gFake.boundFbo == 0 && gFake.deleteFboCalls == fbos + 4); // scene, 2 bloom, ui
 
     // ToneMap without Bloom: HDR scene + UI FBO, NO bloom targets.
+    // Non-identity gamma runs GradeTexture into FBO 0 (2 draws: HDR->UI, UI->FBO0).
     p.SetToneMap(1, 1.5f);
+    p.SetColorCorrection(0.5f, 0.5f, 1.2f);
     const int tmHdrBefore = gFake.colorTex16FCalls;
     p.BeginFrame(80, 40);
     CHECK(gFake.boundFbo != 0 && gFake.colorTex16FCalls == tmHdrBefore + 1);
@@ -766,6 +771,7 @@ void TestPostProcess() {
     p.EndFrame();
     CHECK(gFake.drawArraysCalls == draws + 2 && gFake.lastDrawArraysFbo == 0); // HDR->UI, UI->FBO0
     CHECK(Near(gFake.firstCompositeParams[4], 1.0f));
+    p.SetColorCorrection(0.5f, 0.5f, 1.0f);
     p.SetToneMap(0, 1.0f);
 
     // SoftParticles: creates depth-resolve FBO, rejects affine draws, selects URGL_SOFT on
@@ -823,8 +829,11 @@ void TestPostProcess() {
         const int clearBufsBefore = gFake.clearBufferfvCalls;
         p.BeginFrame(80, 40);
         CHECK(gFake.clearBufferfvCalls > clearBufsBefore);
+        const int clearBufsAfterCreate = gFake.clearBufferfvCalls;
+        // Lazy gbuf clear: Clear() masks off attachment 1 while clean and skips ClearBufferfv.
         p.Clear(true, 0, 0, 0, 1, true, 1, false, 0);
-        CHECK(gFake.clearBufferfvCalls > clearBufsBefore + 1);
+        CHECK(gFake.lastColorMask1 == GL_FALSE);
+        CHECK(gFake.clearBufferfvCalls == clearBufsAfterCreate);
 
         StreamLayout ssrLayout{};
         ssrLayout.streamCount = 1;
@@ -835,7 +844,8 @@ void TestPostProcess() {
                                            static_cast<std::uint8_t>(VertexAttribType::Float3), 0};
         p.BindVertexStreams(ssrLayout);
 
-        // Perspective draw at StateDepth() == 1 -> Overwrite+zWrite enables ColorMaski(1).
+        // Perspective draw at StateDepth() == 1: stock draw BEFORE any glossy PBR keeps
+        // ColorMaski(1) disabled and uses stock shader_.
         p.PushState();
         Mat4 persp = Mat4::Identity();
         persp.m[11] = 1.0f;
@@ -845,6 +855,21 @@ void TestPostProcess() {
         opMat.blendMode = BlendMode::Overwrite;
         opMat.zTest = true;
         opMat.zWrite = true;
+        p.SetMaterial(opMat);
+        p.DrawPrimitive(PrimitiveType::TriangleList, 0, 1, 0, 2);
+        CHECK(p.ActiveProgramHandle() == p.ShaderHandle());
+        CHECK(gFake.lastColorMask1 == GL_FALSE);
+
+        // Glossy PBR draw activates gbuf (pbrSsrShader_ + ColorMaski(1) = GL_TRUE).
+        MaterialDesc pbrMat = opMat;
+        pbrMat.hasPbrOrm = true;
+        pbrMat.hasPbrRm = true;
+        p.SetMaterial(pbrMat);
+        p.DrawPrimitive(PrimitiveType::TriangleList, 0, 1, 0, 2);
+        CHECK(p.ActiveProgramHandle() == p.PbrSsrShaderHandle());
+        CHECK(gFake.lastColorMask1 == GL_TRUE);
+
+        // Subsequent stock zWrite draw after glossy PBR uses stockSsrShader_ + ColorMaski(1)=TRUE.
         p.SetMaterial(opMat);
         p.DrawPrimitive(PrimitiveType::TriangleList, 0, 1, 0, 2);
         CHECK(p.ActiveProgramHandle() == p.StockSsrShaderHandle());
@@ -864,6 +889,7 @@ void TestPostProcess() {
         invMat.zWrite = true;
         p.SetMaterial(invMat);
         p.DrawPrimitive(PrimitiveType::TriangleList, 0, 1, 0, 2);
+        CHECK(p.ActiveProgramHandle() == p.StockSsrShaderHandle());
         CHECK(gFake.lastColorMask1 == GL_TRUE);
 
         // In-world affine sprite pushed deeper than perspective scope must NOT open UI phase early.
@@ -1445,6 +1471,38 @@ int main() {
     b.State().material.modulateLighting2X = true;
     b.DrawPrimitive(PrimitiveType::TriangleList, 0, 1, 0, 2);
     CHECK(gFake.lastObjectLight.lightFlags[2] == 1);
+
+    // (1b) 3D TexCoord0 stream sets ObjectLightUBO::objectFlags[2] and resets on 2D stream;
+    //      preserveSpecularOverlay sets bit 7 (128) in MaterialUBO::combineInfo[3].
+    static_assert(kRenderDeviceSupportsCubemapsOffset == 0x78);
+    static_assert(kRenderDeviceSupportsZTrickOffset == 0x7c);
+    static_assert(kRenderDeviceSupportsRenderTargetsOffset == 0x80);
+    static_assert(kRenderDeviceSupportsAuxRenderTargetsOffset == 0x84);
+    static_assert(kRenderDeviceSupportsNpotOffset == 0x88);
+    static_assert(kRenderDeviceSupportsNpotOffset + sizeof(UBOOL) <= kRenderDeviceSize);
+    static_assert(kUMaterialFallbackMaterialOffset == 0x50);
+    static_assert(kUProjectorMaterialGradientMatrixOffset == 0xcc);
+
+    StreamLayout uv3Layout = regLayout;
+    uv3Layout.streams[0].attribCount = 2;
+    uv3Layout.streams[0].attribs[0] = {static_cast<std::uint8_t>(VertexAttribFunc::Position),
+                                       static_cast<std::uint8_t>(VertexAttribType::Float3), 0};
+    uv3Layout.streams[0].attribs[1] = {static_cast<std::uint8_t>(VertexAttribFunc::TexCoord0),
+                                       static_cast<std::uint8_t>(VertexAttribType::Float3), 0};
+    b.BindVertexStreams(uv3Layout);
+    MaterialDesc ovMat{};
+    ovMat.preserveSpecularOverlay = true;
+    b.SetMaterial(ovMat);
+    b.DrawPrimitive(PrimitiveType::TriangleList, 0, 1, 0, 2);
+    CHECK(gFake.lastObjectLight.objectFlags[2] == 1);
+    CHECK((gFake.lastMaterial.combineInfo[3] & 128) != 0);
+
+    b.BindVertexStreams(regLayout);
+    ovMat.preserveSpecularOverlay = false;
+    b.SetMaterial(ovMat);
+    b.DrawPrimitive(PrimitiveType::TriangleList, 0, 1, 0, 2);
+    CHECK(gFake.lastObjectLight.objectFlags[2] == 0);
+    CHECK((gFake.lastMaterial.combineInfo[3] & 128) == 0);
 
     // (4) Resizing a render target forgets its old texture handle so a reused ID is rebound.
     CHECK(b.SetRenderTarget(0x555, 32, 32));

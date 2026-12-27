@@ -258,6 +258,14 @@ struct FDynamicLight {
 constexpr std::size_t kUObjectSize = 0x50;
 constexpr std::size_t kRenderDeviceSize = 0xe8;
 
+// URenderDevice capability flags verified against OpenGLDrv.so Init/SetRes and
+// Engine.so UShadowBitmapMaterial::Get (+0x80 enables dynamic shadow render targets).
+constexpr std::size_t kRenderDeviceSupportsCubemapsOffset = 0x78;       // UBOOL
+constexpr std::size_t kRenderDeviceSupportsZTrickOffset = 0x7c;         // UBOOL
+constexpr std::size_t kRenderDeviceSupportsRenderTargetsOffset = 0x80;  // UBOOL
+constexpr std::size_t kRenderDeviceSupportsAuxRenderTargetsOffset = 0x84; // UBOOL
+constexpr std::size_t kRenderDeviceSupportsNpotOffset = 0x88;           // UBOOL (v3374 only)
+
 struct UClass;
 
 struct UObject {
@@ -343,6 +351,7 @@ constexpr std::size_t kUTextureFlagsOffset = 0xc8; // bit 0 bMasked, 1 bAlphaTex
 // UObject / UClass / UMaterial verified v3374 Linux x86_64 RTTI & field offsets.
 constexpr std::size_t kUObjectClassOffset = 0x48;
 constexpr std::size_t kUClassSuperClassOffset = 0x50;
+constexpr std::size_t kUMaterialFallbackMaterialOffset = 0x50;
 constexpr std::size_t kUMaterialTypeOffset = 0x68;
 
 constexpr std::size_t kUMaterialPreSetMaterialSlot = 0xe8 / sizeof(void*);      // [29]
@@ -420,7 +429,8 @@ constexpr std::size_t kUProjectorMaterialBaseMaterialOffset = 0x80;
 constexpr std::size_t kUProjectorMaterialMaterialBlendingOffset = 0x88;
 constexpr std::size_t kUProjectorMaterialFrameBufferBlendingOffset = 0x89;
 constexpr std::size_t kUProjectorMaterialMatrixOffset = 0x8c;
-// bit 0: bProjected, bit 2: bGradient, bit 3: bBaseMaterial, bit 5: bStaticProjector, bit 6: bTwoSided
+constexpr std::size_t kUProjectorMaterialGradientMatrixOffset = 0xcc;
+// bit 0: bProjected, bit 2: bGradient, bit 3: bBaseMaterial, bit 4: bNoFade, bit 5: bStaticProjector, bit 6: bTwoSided
 constexpr std::size_t kUProjectorMaterialFlagsOffset = 0x10c;
 
 template <typename T>
@@ -428,6 +438,11 @@ inline T ReadOffset(const void* base, std::size_t offset) {
     T value{};
     if (base) std::memcpy(&value, static_cast<const BYTE*>(base) + offset, sizeof(T));
     return value;
+}
+
+template <typename T>
+inline void WriteOffset(void* base, std::size_t offset, const T& value) {
+    if (base) std::memcpy(static_cast<BYTE*>(base) + offset, &value, sizeof(T));
 }
 
 inline void* VTableSlot(const void* obj, std::size_t slot) {

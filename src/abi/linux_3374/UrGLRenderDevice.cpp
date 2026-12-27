@@ -539,9 +539,21 @@ void CleanupDevice(UUrGLRenderDevice* self) {
     self->Device = nullptr;
 }
 
+void SetRenderDeviceCaps(UUrGLRenderDevice* self, bool hasGl) {
+    // Match OpenGLDrv.so Init/SetRes so Engine enables cubemaps, NPOT, and FBO shadows.
+    const UBOOL yes = 1;
+    const UBOOL glCap = hasGl ? 1 : 0;
+    WriteOffset<UBOOL>(self, kRenderDeviceSupportsCubemapsOffset, yes);
+    WriteOffset<UBOOL>(self, kRenderDeviceSupportsZTrickOffset, yes);
+    WriteOffset<UBOOL>(self, kRenderDeviceSupportsRenderTargetsOffset, glCap);
+    WriteOffset<UBOOL>(self, kRenderDeviceSupportsAuxRenderTargetsOffset, glCap);
+    WriteOffset<UBOOL>(self, kRenderDeviceSupportsNpotOffset, glCap);
+}
+
 // --- URenderDevice slots ----------------------------------------------------
 UBOOL DeviceInit(UUrGLRenderDevice* self) {
     StateOf(self);
+    SetRenderDeviceCaps(self, false);
     Log("UrGLDrv: Init (UT2004 v3374 Linux: OpenGL 4.3+ Core draw pipeline)");
     return 1;
 }
@@ -594,17 +606,20 @@ UBOOL DeviceSetRes(UUrGLRenderDevice* self, UViewport* viewport, INT newX, INT n
         s.context = SDL_GL_CreateContext(window);
         if (!s.context) {
             Log(SDL_GetError());
+            SetRenderDeviceCaps(self, false);
             return 0;
         }
         s.window = window;
         if (!SDL_GL_MakeCurrent(window, s.context) || !s.backend.Init(&GetProc)) {
             DestroyContext(s);
+            SetRenderDeviceCaps(self, false);
             return 0;
         }
     }
     SDL_GL_SetSwapInterval(s.config.vsync ? 1 : 0);
     s.backend.Resize(ViewportInt(viewport, kViewportSizeXOffset),
                      ViewportInt(viewport, kViewportSizeYOffset));
+    SetRenderDeviceCaps(self, true);
     GIsOpenGL = 1;
     GIsPixomatic = 0;
     return 1;

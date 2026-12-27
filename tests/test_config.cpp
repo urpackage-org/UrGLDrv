@@ -39,38 +39,44 @@ void TestParse() {
           c.softParticleDepth > 23.9f && c.softParticleDepth < 24.1f && !c.gtao &&
           c.gtaoStrength > 0.74f && c.gtaoStrength < 0.76f && c.gtaoRadius > 23.9f &&
           c.gtaoRadius < 24.1f && !c.ssr && c.ssrStrength > 0.99f && c.ssrStrength < 1.01f &&
-          !c.fxaa && c.sharpen == 0.0f);
+          !c.fxaa && c.sharpen == 0.0f && c.bloomThreshold > 0.79f && c.bloomThreshold < 0.81f &&
+          c.bloomIntensity > 0.49f && c.bloomIntensity < 0.51f);
 
     ParseConfigIni("\xEF\xBB\xBF[Engine.Engine]\r\nMSAA=8\r\n[ urgldrv.URGLRENDERDEVICE ]\r\n"
-                   "; comment\r\nMSAA = 4\r\nBloom=True\r\nUseVSync=1\r\nAnisotropy=16\r\n"
+                   "; comment\r\nMSAA = 4\r\nBloom=True\r\nBloomThreshold=1.25\r\n"
+                   "BloomIntensity=0.35\r\nUseVSync=1\r\nAnisotropy=16\r\n"
                    "SidecarPBR=false\r\nSidecarDiffuse=false\r\nPOM=true\r\nPOMScale=0.05\r\n"
                    "SpecularAA=0\r\nSkinScatter=false\r\nAmbientIBL=1\r\n"
-                   "BicubicLightmaps=false\r\nToneMap=2\r\nExposure=1.75\r\n"
+                   "BicubicLightmaps=false\r\nToneMap=3\r\nExposure=1.75\r\n"
                    "SoftParticles=true\r\nSoftParticleDepth=48.5\r\n"
                    "GTAO=true\r\nGTAOStrength=1.2\r\nGTAORadius=36.0\r\n"
                    "SSR=1\r\nSSRStrength=0.65\r\nFXAA=true\r\nSharpen=0.45\r\n"
                    "[Other]\r\nMSAA=2\r\n",
                    c);
-    CHECK(c.msaa == 4 && c.bloom && c.vsync && c.anisotropy == 16 && !c.sidecarPbr &&
-          !c.sidecarDiffuse && c.pom && c.pomScale > 0.049f && c.pomScale < 0.051f &&
-          !c.specularAA && !c.skinScatter && c.ambientIbl && !c.bicubicLightmaps &&
-          c.toneMap == 2 && c.exposure > 1.74f && c.exposure < 1.76f && c.softParticles &&
-          c.softParticleDepth > 48.4f && c.softParticleDepth < 48.6f && c.gtao &&
-          c.gtaoStrength > 1.19f && c.gtaoStrength < 1.21f && c.gtaoRadius > 35.9f &&
+    CHECK(c.msaa == 4 && c.bloom && c.bloomThreshold > 1.24f && c.bloomThreshold < 1.26f &&
+          c.bloomIntensity > 0.34f && c.bloomIntensity < 0.36f && c.vsync && c.anisotropy == 16 &&
+          !c.sidecarPbr && !c.sidecarDiffuse && c.pom && c.pomScale > 0.049f &&
+          c.pomScale < 0.051f && !c.specularAA && !c.skinScatter && c.ambientIbl &&
+          !c.bicubicLightmaps && c.toneMap == 3 && c.exposure > 1.74f && c.exposure < 1.76f &&
+          c.softParticles && c.softParticleDepth > 48.4f && c.softParticleDepth < 48.6f &&
+          c.gtao && c.gtaoStrength > 1.19f && c.gtaoStrength < 1.21f && c.gtaoRadius > 35.9f &&
           c.gtaoRadius < 36.1f && c.ssr && c.ssrStrength > 0.64f && c.ssrStrength < 0.66f &&
           c.fxaa && c.sharpen > 0.44f && c.sharpen < 0.46f);
 
     // Invalid values leave the current setting alone; out-of-range floats clamp to bounds.
-    ParseConfigIni("[UrGLDrv.UrGLRenderDevice]\nMSAA=3\nBloom=maybe\nAnisotropy=17\n"
+    ParseConfigIni("[UrGLDrv.UrGLRenderDevice]\nMSAA=3\nBloom=maybe\n"
+                   "BloomThreshold=nan\nBloomThreshold=99.0\nBloomIntensity=inf\n"
+                   "BloomIntensity=9.0\nAnisotropy=17\n"
                    "Anisotropy=0\nAnisotropy=4x\nPOMScale=nan\nPOMScale=9.0\n"
-                   "ToneMap=3\nToneMap=-1\nToneMap=aces\nExposure=nan\nExposure=20.0\n"
+                   "ToneMap=4\nToneMap=-1\nToneMap=aces\nExposure=nan\nExposure=20.0\n"
                    "SoftParticles=maybe\nSoftParticleDepth=inf\nSoftParticleDepth=0.25\n"
                    "GTAO=maybe\nGTAOStrength=nan\nGTAOStrength=5.0\nGTAORadius=bad\n"
                    "GTAORadius=999.0\nSSR=nope\nSSRStrength=inf\nSSRStrength=-2.0\n"
                    "FXAA=maybe\nSharpen=nan\nSharpen=3.0\n",
                    c);
-    CHECK(c.msaa == 4 && c.bloom && c.anisotropy == 16 && c.pomScale > 0.099f &&
-          c.pomScale <= 0.1001f && c.toneMap == 2 && c.exposure > 7.99f &&
+    CHECK(c.msaa == 4 && c.bloom && c.bloomThreshold >= 15.99f && c.bloomThreshold <= 16.01f &&
+          c.bloomIntensity >= 3.99f && c.bloomIntensity <= 4.01f && c.anisotropy == 16 &&
+          c.pomScale > 0.099f && c.pomScale <= 0.1001f && c.toneMap == 3 && c.exposure > 7.99f &&
           c.exposure <= 8.001f && c.softParticles && c.softParticleDepth >= 0.999f &&
           c.softParticleDepth <= 1.001f && c.gtao && c.gtaoStrength >= 1.499f &&
           c.gtaoStrength <= 1.501f && c.gtaoRadius >= 255.9f && c.gtaoRadius <= 256.1f &&
@@ -146,10 +152,21 @@ void TestEnv() {
     ApplyConfigEnv(c, &FakeEnv);
     CHECK(c.toneMap == 1 && c.exposure >= 0.099f && c.exposure <= 0.101f &&
           !c.softParticles && c.softParticleDepth >= 255.9f && c.softParticleDepth <= 256.1f);
-    gEnv = {{"URGL_TONEMAP", "2"}, {"URGL_EXPOSURE", "bad"}, {"URGL_SOFT_PARTICLE_DEPTH", "bad"}};
+    gEnv = {{"URGL_TONEMAP", "3"}, {"URGL_EXPOSURE", "bad"}, {"URGL_SOFT_PARTICLE_DEPTH", "bad"},
+            {"URGL_BLOOM_THRESHOLD", "1.5"}, {"URGL_BLOOM_INTENSITY", "0.4"}};
     ApplyConfigEnv(c, &FakeEnv);
-    CHECK(c.toneMap == 2 && c.exposure >= 0.099f && c.exposure <= 0.101f &&
-          c.softParticleDepth >= 255.9f && c.softParticleDepth <= 256.1f);
+    CHECK(c.toneMap == 3 && c.exposure >= 0.099f && c.exposure <= 0.101f &&
+          c.softParticleDepth >= 255.9f && c.softParticleDepth <= 256.1f &&
+          c.bloomThreshold > 1.49f && c.bloomThreshold < 1.51f &&
+          c.bloomIntensity > 0.39f && c.bloomIntensity < 0.41f);
+    gEnv = {{"URGL_TONEMAP", "4"}, {"URGL_BLOOM_THRESHOLD", "-2.0"},
+            {"URGL_BLOOM_INTENSITY", "12.0"}};
+    ApplyConfigEnv(c, &FakeEnv);
+    CHECK(c.toneMap == 3 && c.bloomThreshold == 0.0f &&
+          c.bloomIntensity >= 3.99f && c.bloomIntensity <= 4.01f);
+    gEnv = {{"URGL_BLOOM_THRESHOLD", "bad"}, {"URGL_BLOOM_INTENSITY", "bad"}};
+    ApplyConfigEnv(c, &FakeEnv);
+    CHECK(c.bloomThreshold == 0.0f && c.bloomIntensity >= 3.99f && c.bloomIntensity <= 4.01f);
 
     // Phase 3.4 env overrides.
     gEnv = {{"URGL_GTAO", "1"},          {"URGL_GTAO_STRENGTH", "1.1"},

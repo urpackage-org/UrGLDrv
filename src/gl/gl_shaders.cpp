@@ -24,11 +24,13 @@ namespace {
 const char* kVertexShaderSrc = R"GLSL(
 #version 430 core
 
+invariant gl_Position;
+
 layout(location = 0) in vec3 aPos;
 layout(location = 1) in vec3 aNormal;
 layout(location = 2) in vec4 aColor;
 layout(location = 3) in vec4 aSpecular;
-layout(location = 4) in vec2 aTexCoord0;
+layout(location = 4) in vec3 aTexCoord0;
 layout(location = 5) in vec2 aTexCoord1;
 layout(location = 6) in vec2 aTexCoord2;
 layout(location = 7) in vec2 aTexCoord3;
@@ -117,7 +119,7 @@ vec3 safeNormalize(vec3 v, vec3 fallback) {
 }
 
 vec2 getUV(int idx) {
-    if (idx == 0) return aTexCoord0;
+    if (idx == 0) return aTexCoord0.xy;
     if (idx == 1) return aTexCoord1;
     if (idx == 2) return aTexCoord2;
     if (idx == 3) return aTexCoord3;
@@ -125,7 +127,7 @@ vec2 getUV(int idx) {
     if (idx == 5) return aTexCoord5;
     if (idx == 6) return aTexCoord6;
     if (idx == 7) return aTexCoord7;
-    return aTexCoord0;
+    return aTexCoord0.xy;
 }
 
 void main() {
@@ -153,7 +155,10 @@ void main() {
         int src = getPackedInt(uTexCoordSource[0], uTexCoordSource[1], i);
         int isCube = getPackedInt(uTexIsCube[0], uTexIsCube[1], i);
         vec4 coord;
-        if (src >= 0 && src <= 7) {
+        if (src == 0 && uObjectFlags.z != 0 && uMatFlags0.x == 5) {
+            // 3D TexCoord0 stream on MaterialMode::Projector (static projector U,V,Q): preserve .z divisor.
+            coord = vec4(aTexCoord0, 1.0);
+        } else if (src >= 0 && src <= 7) {
             // UE2 2D TexModifiers put translations in row 2 (M[2][0..1]), so place homogeneous 1 in z.
             coord = vec4(getUV(src), 1.0, 0.0);
         } else if (src == 8) {
@@ -177,7 +182,7 @@ void main() {
             coord = vec4(worldPos.xyz, 1.0);
         } else {
             // TCS_NoChange (13) / default
-            coord = vec4(aTexCoord0, 1.0, 0.0);
+            coord = vec4(aTexCoord0.xy, 1.0, 0.0);
         }
         vStageUV[i] = uTexMatrix[i] * coord;
     }
@@ -187,8 +192,8 @@ void main() {
     vWorldNormal = worldNormal;
     vColor = aColor;
     vSpecular = aSpecular;
-    vLightUV = (uObjectFlags.x != 0) ? aTexCoord1 : aTexCoord0;
-    vBaseUV = aTexCoord0;
+    vLightUV = (uObjectFlags.x != 0) ? aTexCoord1 : aTexCoord0.xy;
+    vBaseUV = aTexCoord0.xy;
     vFogDepth = abs(camPos.z);
 }
 )GLSL";
@@ -305,8 +310,8 @@ vec4 sampleStageLiteral(sampler2D s2d, samplerCube scube, int valid, int hasCons
     }
     vec2 uv = coord.xy;
     if (projected != 0) {
-        if (abs(coord.w) > 1e-6) uv = coord.xy / coord.w;
-        else if (abs(coord.z) > 1e-6) uv = coord.xy / coord.z;
+        // UE2 puts the projective divisor q in column 2 (coord.z); coord.w remains 1.0.
+        if (abs(coord.z) > 1e-6) uv = coord.xy / coord.z;
     }
     return texture(s2d, uv * uvScale);
 }
@@ -348,9 +353,7 @@ vec4 stageCoord(int idx, vec4 interpolated) {
              uTexMatrix[idx] == uTexMatrix[0]);
         if (matchesStage0) {
             if (STAGE_PROJECTED(idx) != 0) {
-                float q = (abs(interpolated.w) > 1e-6)
-                    ? interpolated.w
-                    : ((abs(interpolated.z) > 1e-6) ? interpolated.z : 1.0);
+                float q = (abs(interpolated.z) > 1e-6) ? interpolated.z : 1.0;
                 return vec4(interpolated.xy + gPomDelta * q, interpolated.zw);
             }
             return vec4(interpolated.xy + gPomDelta, interpolated.zw);
@@ -451,8 +454,7 @@ vec3 applyDetail(vec3 rgb) {
         vec4 coord = vStageUV[0];
         vec2 uv = coord.xy;
         if (STAGE_PROJECTED(0) != 0) {
-            if (abs(coord.w) > 1e-6) uv = coord.xy / coord.w;
-            else if (abs(coord.z) > 1e-6) uv = coord.xy / coord.z;
+            if (abs(coord.z) > 1e-6) uv = coord.xy / coord.z;
         }
         detailUv = uv * uMatParams.y;
 #ifdef URGL_PBR
@@ -564,7 +566,6 @@ vec3 computeLighting() {
 vec2 diffuseUV() {
     vec4 coord = vStageUV[0];
     if (STAGE_PROJECTED(0) != 0) {
-        if (abs(coord.w) > 1e-6) return coord.xy / coord.w;
         if (abs(coord.z) > 1e-6) return coord.xy / coord.z;
     }
     return coord.xy;
@@ -648,7 +649,7 @@ vec2 pomOffset(vec2 uv, vec2 gx, vec2 gy, vec3 n, vec3 T, vec3 B) {
 
 // Kaplanyan-Hill roughness variance clamping from precomputed first-order derivatives.
 float specAA(float r, float varN) {
-    float k = min(0.5 * max(varN, 0.0), 0.18);
+    float k = min(0.30 * max(varN, 0.0), 0.125);
     return pow(clamp(r * r * r * r + k, 0.0, 1.0), 0.25);
 }
 
@@ -860,7 +861,7 @@ void main() {
     bool pbr = (uMatFlags3.y != 0 || uMatFlags3.z != 0) && (mode <= 2 || mode == 4);
     if (!pbr) {
         runCombineNodes();
-        lighting = computeLighting();
+        lighting = (mode == 5) ? vec3(1.0) : computeLighting();
     } else {
         vec3 nVert = safeNormalize(vWorldNormal, vec3(0.0, 0.0, 1.0));
         // Compute all screen-space derivatives unconditionally in uniform control flow.
@@ -936,7 +937,9 @@ void main() {
             roughness = mix(roughness, max(roughness, 0.85), skinMask);
             metallic *= (1.0 - skinMask);
             specScale *= mix(1.0, 0.25, skinMask);
-            reflDamp = mix(1.0, 0.25, skinMask);
+            if ((uCombineInfo.w & 128) == 0) {
+                reflDamp = mix(1.0, 0.25, skinMask);
+            }
         }
         if ((uCombineInfo.w & 32) != 0) {
             roughness = specAA(roughness, normalVar);
@@ -969,8 +972,13 @@ void main() {
             vec3 V = safeNormalize(-vRelWorldPos, n);
             vec3 F = envBrdf(mix(vec3(0.04), albedo, metallic), roughness, max(dot(n, V), 1e-4));
             float band = mix(0.05, 0.5, roughness);
+            vec3 R = reflect(-V, n);
             vec3 env = mix(vec3(0.45, 0.40, 0.35), vec3(1.0, 1.05, 1.15),
-                           smoothstep(-band, band, dot(reflect(-V, n), uUpDir.xyz)));
+                           smoothstep(-band, band, dot(R, uUpDir.xyz)));
+            vec3 keyDir = safeNormalize(uUpDir.xyz * 0.85 + V * 0.35, uUpDir.xyz);
+            float lobe = pow(max(dot(R, keyDir), 0.0), mix(18.0, 2.0, roughness))
+                       * (1.0 - roughness) * 0.45;
+            env += vec3(1.0, 0.98, 0.95) * lobe;
             float level = max(dot(lighting, vec3(0.2126, 0.7152, 0.0722)), 0.12);
             pbrSpec += env * F * level * uFxParams.w * specScale * ao;
             lighting *= max(vec3(1.0) - F * uFxParams.w, vec3(0.0));
@@ -987,7 +995,7 @@ void main() {
     }
 #else
     runCombineNodes();
-    lighting = computeLighting();
+    lighting = (mode == 5) ? vec3(1.0) : computeLighting();
 #endif
     float vertAlpha = (useVertexColor != 0 && (uCombineInfo.z & 2) == 0) ? vColor.a : 1.0;
     vec4 outColor = vec4(1.0);
@@ -1000,7 +1008,9 @@ void main() {
         }
         float alpha = (STAGE_VALID(1) != 0 || STAGE_HAS_CONST(1) != 0) ? SAMPLE_STAGE(1, 1.0).a : base.a;
         cutAlpha = alpha;
-        outColor = vec4(applyDetail(base.rgb) * lighting, alpha * vertAlpha);
+        vec3 diffLit = applyDetail(base.rgb) * lighting;
+        if (uViewFlags.w == 2) diffLit = clamp(diffLit, 0.0, 1.0);
+        outColor = vec4(diffLit, alpha * vertAlpha);
     } else if (mode == 1) {
         vec4 diff = (useConstantColor != 0) ? uConstantColor : shaderDiffuse();
         float opac = hasSlot(1) ? SAMPLE_STAGE(1, 1.0).a : diff.a;
@@ -1018,7 +1028,9 @@ void main() {
             * ((modulateSpecular2X != 0) ? 2.0 : 1.0)
             * ((performLightingOnSpecular != 0) ? lighting : vec3(1.0))
             * reflDamp;
-        vec3 lit = base * lighting + specTerm;
+        vec3 diffLit = base * lighting;
+        if (uViewFlags.w == 2) diffLit = clamp(diffLit, 0.0, 1.0);
+        vec3 lit = diffLit + specTerm;
         cutAlpha = opac;
         float emMask = (uFxParams2.y > 0.0) ? clamp(selfIllumMask, 0.0, 1.0) : 0.0;
         if (emMask > 0.0) {
@@ -1038,7 +1050,9 @@ void main() {
         }
 
         cutAlpha = c.a;
-        outColor = vec4(c.rgb * lighting, c.a * vertAlpha);
+        vec3 diffLit = c.rgb * lighting;
+        if (uViewFlags.w == 2) diffLit = clamp(diffLit, 0.0, 1.0);
+        outColor = vec4(diffLit, c.a * vertAlpha);
     } else if (mode == 3) {
         outColor = vec4(lighting, 1.0);
     } else if (mode == 4) {
@@ -1046,11 +1060,35 @@ void main() {
         vec4 diff = SAMPLE_STAGE(0, 1.0);
         float alpha = (STAGE_VALID(1) != 0) ? texture(uTex2D[1], vBaseUV).a : diff.a;
         vec3 terrainRgb = diff.rgb * lighting;
+        if (uViewFlags.w == 2) terrainRgb = clamp(terrainRgb, 0.0, 1.0);
         if (STAGE_VALID(4) != 0 && uFxParams2.y > 0.0) {
             terrainRgb += SAMPLE_STAGE(4, 1.0).rgb * uFxParams2.y;
         }
         cutAlpha = alpha;
         outColor = vec4(terrainRgb, alpha);
+    } else if (mode == 5) {
+        // UProjectorMaterial: unlit projected texture (stage 0) with optional
+        // Gradient texture alpha (stage 1) and/or vertex alpha fade (useVertexColor).
+        vec4 proj = SAMPLE_STAGE(0, 1.0);
+        float fade = (useVertexColor != 0) ? vColor.a : 1.0;
+        if (STAGE_VALID(0) == 0 && STAGE_HAS_CONST(0) == 0) {
+            fade = 0.0;
+        }
+        if (STAGE_VALID(1) != 0) {
+            fade *= SAMPLE_STAGE(1, 1.0).a;
+        }
+        if (STAGE_PROJECTED(0) != 0 && vStageUV[0].z <= 1e-6) {
+            fade = 0.0;
+        }
+        fade = clamp(fade, 0.0, 1.0);
+        if (blendMode == 1) {
+            outColor = vec4(mix(vec3(0.5), proj.rgb * uColorModTint.rgb * uGlobalColor.rgb, fade), 1.0);
+        } else if (blendMode == 2) {
+            outColor = vec4(proj.rgb, proj.a * fade);
+        } else {
+            outColor = vec4(proj.rgb * fade, 1.0);
+        }
+        cutAlpha = outColor.a;
     } else {
         outColor = vec4(lighting, 1.0);
     }
@@ -1063,7 +1101,11 @@ void main() {
     }
     outColor.rgb += pbrSpec;
 #endif
-    outColor *= uColorModTint * uGlobalColor;
+    if (mode == 5 && blendMode == 1) {
+        outColor.a *= uColorModTint.a * uGlobalColor.a;
+    } else {
+        outColor *= uColorModTint * uGlobalColor;
+    }
 
     if (alphaTest != 0 && outColor.a <= alphaRef) { // stock: glAlphaFunc(GL_GREATER)
         discard;
@@ -1136,7 +1178,7 @@ layout(location = 0) out vec4 fragColor;
 layout(binding = 0) uniform sampler2D uScene;
 layout(binding = 1) uniform sampler2D uBloom;
 // uParams[0]: brightness, contrast, gamma, bloomIntensity
-// uParams[1]: toneMapMode (0=off, 1=ACES, 2=AgX), exposure, reserved, reserved
+// uParams[1]: toneMapMode (0=off, 1=ACES, 2=AgX, 3=Neutral), exposure, reserved, reserved
 // uParams[2]: bloom clip rect in framebuffer pixels (minX, minY, maxX, maxY)
 layout(location = 0) uniform vec4 uParams[3];
 
@@ -1186,6 +1228,21 @@ vec3 agxToneMap(vec3 val) {
     return clamp(agxMatInv * mapped, 0.0, 1.0);
 }
 
+// Stock-matched Neutral HDR rolloff: 1:1 passthrough up to knee (linear 0.72 ~= sRGB 0.86),
+// smooth C1 highlight compression above knee with gentle desaturation.
+vec3 neutralToneMap(vec3 x) {
+    const float knee = 0.72;
+    float peak = max(x.r, max(x.g, x.b));
+    if (peak > knee) {
+        float d = 1.0 - knee;
+        float newPeak = 1.0 - (d * d) / (peak + d - knee);
+        x *= (newPeak / peak);
+        float g = 1.0 / (1.0 + 0.15 * (peak - newPeak));
+        x = mix(vec3(newPeak), x, g);
+    }
+    return pow(clamp(x, 0.0, 1.0), vec3(1.0 / 2.2));
+}
+
 void main() {
     float uBrightness = uParams[0].x;
     float uContrast = uParams[0].y;
@@ -1216,6 +1273,8 @@ void main() {
             rgb = pow(clamp(x, 0.0, 1.0), vec3(1.0 / 2.2));
         } else if (toneMode == 2) {
             rgb = agxToneMap(x);
+        } else if (toneMode == 3) {
+            rgb = neutralToneMap(x);
         }
         rgb = clamp(rgb, 0.0, 1.0);
     }
@@ -1287,16 +1346,19 @@ layout(location = 4) uniform vec4 uParams; // x = radius, y = fullW, z = fullH
 const float kPi = 3.14159265359;
 const float kHalfPi = 1.57079632679;
 
-vec3 viewPosFromDepth(vec2 uv, float d) {
+float fastAcos(float x) {
+    float ax = abs(x);
+    float r = (-0.156583 * ax + 1.570796) * sqrt(max(1.0 - ax, 0.0));
+    return (x >= 0.0) ? r : (3.14159265 - r);
+}
+
+vec3 viewPosFromDepth(vec2 uv, float d, vec2 invPxy) {
     float ndcZ = d * 2.0 - 1.0;
     float denom = ndcZ * uP[2][3] - uP[2][2];
     float z = (abs(denom) > 1e-7) ? ((uP[3][2] - ndcZ * uP[3][3]) / denom) : 1e6;
     float w = uP[2][3] * z + uP[3][3];
     vec2 ndcXY = uv * 2.0 - 1.0;
-    float px = (abs(uP[0][0]) > 1e-7) ? uP[0][0] : 1.0;
-    float py = (abs(uP[1][1]) > 1e-7) ? uP[1][1] : 1.0;
-    vec2 xy = (ndcXY * w - vec2(uP[2][0], uP[2][1]) * z - vec2(uP[3][0], uP[3][1]))
-              / vec2(px, py);
+    vec2 xy = (ndcXY * w - vec2(uP[2][0], uP[2][1]) * z - vec2(uP[3][0], uP[3][1])) * invPxy;
     return vec3(xy, z);
 }
 
@@ -1312,7 +1374,11 @@ void main() {
         return;
     }
 
-    vec3 pos = viewPosFromDepth(baseUv, d);
+    float invPx = (abs(uP[0][0]) > 1e-7) ? (1.0 / uP[0][0]) : 1.0;
+    float invPy = (abs(uP[1][1]) > 1e-7) ? (1.0 / uP[1][1]) : 1.0;
+    vec2 invPxy = vec2(invPx, invPy);
+
+    vec3 pos = viewPosFromDepth(baseUv, d, invPxy);
     float rawZ = abs(pos.z);
     float linZ = (rawZ > 0.0 && rawZ < 60000.0) ? rawZ : 60000.0;
     if (!(linZ > 1e-3 && linZ < 4100.0)) {
@@ -1341,10 +1407,10 @@ void main() {
         return;
     }
 
-    vec3 posL = viewPosFromDepth(uvL, dL);
-    vec3 posR = viewPosFromDepth(uvR, dR);
-    vec3 posD = viewPosFromDepth(uvD, dD);
-    vec3 posU = viewPosFromDepth(uvU, dU);
+    vec3 posL = viewPosFromDepth(uvL, dL, invPxy);
+    vec3 posR = viewPosFromDepth(uvR, dR, invPxy);
+    vec3 posD = viewPosFromDepth(uvD, dD, invPxy);
+    vec3 posU = viewPosFromDepth(uvU, dU, invPxy);
 
     vec3 dx = (dR < 0.999999 && (dL >= 0.999999 || abs(posR.z - pos.z) < abs(pos.z - posL.z)))
         ? (posR - pos) : (pos - posL);
@@ -1361,6 +1427,7 @@ void main() {
     if (dot(n, pos) > 0.0) n = -n;
 
     float R = max(uParams.x, 1.0);
+    float R2 = R * R;
     float screenR = min(R * abs(uP[0][0]) * 0.5 * fullSize.x / max(linZ, 1e-3), 64.0);
     if (screenR < 1.5) {
         fragColor = vec4(1.0, linZ, 0.0, 1.0);
@@ -1398,7 +1465,7 @@ void main() {
             continue;
         }
         float cosGamma = clamp(dot(projN, V) / projNLen, -1.0, 1.0);
-        float gamma = (dot(projN, orthoDir) >= 0.0 ? 1.0 : -1.0) * acos(cosGamma);
+        float gamma = (dot(projN, orthoDir) >= 0.0 ? 1.0 : -1.0) * fastAcos(cosGamma);
         float sinGamma = sin(gamma);
 
         float maxCos1 = -1.0; // -omega side
@@ -1412,9 +1479,9 @@ void main() {
             if (uv1.x >= 0.0 && uv1.x <= 1.0 && uv1.y >= 0.0 && uv1.y <= 1.0) {
                 float sd1 = textureLod(uDepth, uv1, 0.0).r;
                 if (sd1 < 0.999999) {
-                    vec3 diff = viewPosFromDepth(uv1, sd1) - pos;
+                    vec3 diff = viewPosFromDepth(uv1, sd1, invPxy) - pos;
                     float lenSq = dot(diff, diff);
-                    if (lenSq > 1e-6 && lenSq < R * R) {
+                    if (lenSq > 1e-6 && lenSq < R2) {
                         float dist = sqrt(lenSq);
                         float falloff = smoothstep(R * 0.7, R, dist);
                         float c = dot(diff, V) / dist - 0.015;
@@ -1427,9 +1494,9 @@ void main() {
             if (uv2.x >= 0.0 && uv2.x <= 1.0 && uv2.y >= 0.0 && uv2.y <= 1.0) {
                 float sd2 = textureLod(uDepth, uv2, 0.0).r;
                 if (sd2 < 0.999999) {
-                    vec3 diff = viewPosFromDepth(uv2, sd2) - pos;
+                    vec3 diff = viewPosFromDepth(uv2, sd2, invPxy) - pos;
                     float lenSq = dot(diff, diff);
-                    if (lenSq > 1e-6 && lenSq < R * R) {
+                    if (lenSq > 1e-6 && lenSq < R2) {
                         float dist = sqrt(lenSq);
                         float falloff = smoothstep(R * 0.7, R, dist);
                         float c = dot(diff, V) / dist - 0.015;
@@ -1439,8 +1506,8 @@ void main() {
             }
         }
 
-        float h1 = clamp(-acos(clamp(maxCos1, -1.0, 1.0)), gamma - kHalfPi, gamma + kHalfPi);
-        float h2 = clamp( acos(clamp(maxCos2, -1.0, 1.0)), gamma - kHalfPi, gamma + kHalfPi);
+        float h1 = clamp(-fastAcos(clamp(maxCos1, -1.0, 1.0)), gamma - kHalfPi, gamma + kHalfPi);
+        float h2 = clamp( fastAcos(clamp(maxCos2, -1.0, 1.0)), gamma - kHalfPi, gamma + kHalfPi);
         float i1 = 0.25 * (cosGamma + 2.0 * h1 * sinGamma - cos(2.0 * h1 - gamma));
         float i2 = 0.25 * (cosGamma + 2.0 * h2 * sinGamma - cos(2.0 * h2 - gamma));
         float flatSlice = max(cosGamma + gamma * sinGamma, 1e-4);
