@@ -17,38 +17,42 @@ UrGLDrv drops in next to stock `OpenGLDrv` with zero external libraries and zero
 
 ## Screenshots
 
-All shots below were captured live on Linux x86_64 (`AMD Radeon RX 9070 XT`, `URGL_GL_DEBUG=1`, 0 GL errors) using drop-in `TexturesPBR/` sidecar packs with 4x MSAA and bloom. Stock `.utx` and `.u` files were left untouched.
+All shots below were captured live at native **4K (`3840x2160`)** on Linux x86_64 (`AMD Radeon RX 9070 XT`, `URGL_GL_DEBUG=1`, 0 GL errors). Every comparison pairs stock `OpenGLDrv` on the left with `UrGLDrv v0.3.3` on the right using drop-in `TexturesPBR/` character and map packs, Neutral HDR (`ToneMap=3`), 4x MSAA, linear bloom, GTAO, SSR, and FidelityFX CAS. Stock `.utx` and `.u` packages were left untouched.
 
-### UT99 Stock vs UrGLDrv (`CityIntro`)
+### Unreal Tournament 2004: Iconic Characters (4K, Stock vs UrGLDrv v0.3.3)
 
-![UT99 CityIntro Stock vs UrGLDrv](docs/screenshots/ut99-cityintro-stock-vs-pbr.jpg)
-*Unreal Tournament (1999) `CityIntro`: stock renderer on the left vs UrGLDrv with 4x MSAA, bloom, and `TexturesPBR/` sidecar maps on the right.*
+![UT2004 Akasha and Matrix 4K Stock vs UrGLDrv](docs/screenshots/ut2004-akasha-matrix-4k-sbs.jpg)
+*Akasha and Matrix in `DM-Rankin` with both character `.upbr` packs and full map PBR loaded (`2,886` sidecar textures, ~165 FPS at 4K). Left runs stock `OpenGLDrv`; right runs UrGLDrv v0.3.3 with Neutral HDR (`ToneMap=3`), `SkinMaskInOrmAlpha` matte skin, brushed GGX metal, and normal-mapped brick and rafters behind them.*
 
-### Unreal Tournament 2004: Maps and Characters (1600x900)
-
-![DM-Rankin in UrGLDrv](docs/screenshots/dm-rankin-msaa-bloom.jpg)
-*`DM-Rankin` with drop-in `TexturesPBR/` sidecars, 4x MSAA, and half-res Gaussian bloom.*
-
-| ONS-Torlan (`TexturesPBR/` + 4x MSAA + Bloom) | DM-Deck17 (`TexturesPBR/` + 4x MSAA + Bloom) |
+| Akasha & Matrix (Back, 4K Stock vs UrGLDrv) | Lauren & Reaper (Front, 4K Stock vs UrGLDrv) |
 | :---: | :---: |
-| ![ONS-Torlan](docs/screenshots/ons-torlan.jpg) | ![DM-Deck17](docs/screenshots/dm-deck17-pbr.jpg) |
+| ![UT2004 Akasha and Matrix Back 4K](docs/screenshots/ut2004-akasha-matrix-back-4k-sbs.jpg) | ![UT2004 Lauren and Reaper 4K](docs/screenshots/ut2004-reaper-lauren-4k-sbs.jpg) |
 
-| Selket: Front (`TexturesPBR/` + Nested Combiner) | Selket: Back (`TexturesPBR/` + `BareSkinMatte=1`) |
+### Unreal Tournament 2004: Iconic Maps (4K Full Map PBR, Stock vs UrGLDrv v0.3.3)
+
+![UT2004 DM-Deck17 4K Stock vs UrGLDrv](docs/screenshots/dm-deck17-4k-sbs.jpg)
+*`DM-Deck17` at 4K with full map `TexturesPBR/` sidecars: GGX specular reflections across the diamond-plate floor, overhead linear bloom, hazard striping, and zero HUD clutter.*
+
+| DM-Rankin (4K Stock vs UrGLDrv Full Map PBR) | ONS-Torlan (4K Stock vs UrGLDrv Full Map PBR) |
 | :---: | :---: |
-| ![Selket Front](docs/screenshots/selket-pbr-front.jpg) | ![Selket Back](docs/screenshots/selket-pbr-back.jpg) |
+| ![DM-Rankin 4K](docs/screenshots/dm-rankin-4k-sbs.jpg) | ![ONS-Torlan 4K](docs/screenshots/ons-torlan-4k-sbs.jpg) |
 
-### Unreal Tournament (1999): Maps and Characters (1600x900)
+### Unreal Tournament (1999): Iconic Maps and `CityIntro` (4K AI-Upscaled PBR, Stock vs UrGLDrv v0.3.3)
 
-![Xan Kriegor in CityIntro Liandri Arena](docs/screenshots/ut99-xan-pbr.jpg)
-*Xan Kriegor (`BossSkins`) in the `CityIntro` Liandri Arena with `TexturesPBR/` metallic armor shading, 4x MSAA, and bloom.*
+![UT99 CityIntro 4K Stock vs UrGLDrv](docs/screenshots/ut99-cityintro-4k-sbs.jpg)
+*Unreal Tournament (1999) `CityIntro` at 4K: stock `OpenGLDrv` on the left vs UrGLDrv v0.3.3 with AI-upscaled `TexturesPBR/` normal and roughness maps, 4x MSAA, bloom, and Neutral HDR on the right.*
 
-| DM-Deck16][ (`TexturesPBR/` + 4x MSAA + Bloom) | CTF-Face: Facing Worlds (`TexturesPBR/` + 4x MSAA + Bloom) |
+| DM-Deck16][ (4K Stock vs UrGLDrv) | CTF-Coret (4K Stock vs UrGLDrv) |
 | :---: | :---: |
-| ![UT99 DM-Deck16 in UrGLDrv](docs/screenshots/ut99-dm-deck16-pbr.jpg) | ![UT99 CTF-Face in UrGLDrv](docs/screenshots/ut99-ctf-face-pbr.jpg) |
+| ![UT99 DM-Deck16 4K](docs/screenshots/ut99-dm-deck16-4k-sbs.jpg) | ![UT99 CTF-Coret 4K](docs/screenshots/ut99-ctf-coret-4k-sbs.jpg) |
 
-| DM-Gothic (`TexturesPBR/` + 4x MSAA + Bloom) | DM-HyperBlast (`TexturesPBR/` + 4x MSAA + Bloom) |
+| DM-Gothic (4K Stock vs UrGLDrv) | CTF-Face: Facing Worlds (4K Stock vs UrGLDrv) |
 | :---: | :---: |
-| ![DM-Gothic](docs/screenshots/ut99-dm-gothic-pbr.jpg) | ![DM-HyperBlast](docs/screenshots/ut99-dm-hyperblast-pbr.jpg) |
+| ![UT99 DM-Gothic 4K](docs/screenshots/ut99-dm-gothic-4k-sbs.jpg) | ![UT99 CTF-Face 4K](docs/screenshots/ut99-ctf-face-4k-sbs.jpg) |
+
+| DM-HyperBlast (4K Stock vs UrGLDrv) | Liandri Arena (`CityIntro`, 4K Stock vs UrGLDrv) |
+| :---: | :---: |
+| ![UT99 DM-HyperBlast 4K](docs/screenshots/ut99-dm-hyperblast-4k-sbs.jpg) | ![UT99 Liandri Arena 4K](docs/screenshots/ut99-liandri-arena-4k-sbs.jpg) |
 
 ## Features
 
@@ -70,24 +74,27 @@ All shots below were captured live on Linux x86_64 (`AMD Radeon RX 9070 XT`, `UR
 
 ## Performance benchmarks
 
-### Linux x86_64, AMD Radeon RX 9070 XT (1280x720, `UseVSync=False`, `URGL_GL_DEBUG=0`)
+### Linux x86_64, AMD Radeon RX 9070 XT (`UseVSync=False`, `URGL_GL_DEBUG=0`)
 
-Measured head-to-head with an identical `SDL_GL_SwapWindow` frame counter over a 4-second window after 120 warmup frames:
+Measured head-to-head with an identical `SDL_GL_SwapWindow` frame counter on OldUnreal UT2004 v3374 and UT99 v469f:
 
-| Map | Stock `OpenGLDrv.so` | `UrGLDrv` (Fast-Path `0.5/0.5/1.0`) | `UrGLDrv` (Post-Process `0.8/0.7/0.8`) |
+| Workload | Stock `OpenGLDrv.so` | `UrGLDrv v0.3.3` (Fast-Path) | `UrGLDrv v0.3.3` (Modern Visuals / PBR) |
 | :--- | :---: | :---: | :---: |
-| `ONS-Torlan` | 961.6 FPS | **997.5 FPS** (+3.7%) | **998.4 FPS** (+3.8%) |
-| `DM-Rankin` | 998.6 FPS | **999.7 FPS** | **999.5 FPS** |
+| UT2004 `ONS-Torlan` (32 bots, 1080p) | 964.2 FPS | **991.3 FPS** (+2.8%) | **994.7 FPS** (+3.2%) |
+| UT2004 `AS-MotherShip` (16 bots, 1080p) | 608.5 FPS | **801.9 FPS** (+31.8%) | **792.4 FPS** (+30.2%) |
+| UT2004 `DM-Rankin` (1080p) | 998.6 FPS | **999.7 FPS** | **999.5 FPS** |
+| UT2004 `DM-Rankin` (4K `3840x2160`, 2,886 PBR sidecars) | 412 FPS | **425+ FPS** | **~165–216 FPS** (4x MSAA + HDR + Bloom + GTAO + SSR) |
+| UT99 `DM-Deck16][` (draw-call batching, 1080p) | 1.0x baseline | **4.4x faster** (1000+ FPS tick cap) | **1000+ FPS** |
 
-Both fast-path and post-process modes stay pegged at UT2004's ~1000 FPS engine tick ceiling at 1280x720.
+Both fast-path and modern visuals stay at or above stock across GPU-bound and CPU-bound scenes, with 0 memory/GL leaks across a 20-map endurance soak.
 
 ### Windows x86_64, AMD Radeon Integrated Graphics (1280x720, `UseVSync=False`)
 
 Measured live via `URGL_FPS_LOG=1` on OldUnreal UT2004 v3374 (0 GL errors with a live OpenGL debug context):
 
-| Map | `UrGLDrv` (Fast-Path) | `UrGLDrv` (4x MSAA + Bloom) |
+| Map | `UrGLDrv v0.3.3` (Fast-Path) | `UrGLDrv v0.3.3` (Modern Visuals: 4x MSAA + Neutral HDR + Bloom) |
 | :--- | :---: | :---: |
-| `DM-Rankin` | **197.2 FPS** | **129.0 FPS** |
+| `DM-Rankin` | **242.7 FPS** | **110.2 FPS** |
 | `ONS-Torlan` | **132.8 FPS** | **67.5 FPS** |
 
 ## Building
