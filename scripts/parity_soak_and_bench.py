@@ -95,6 +95,7 @@ def run_interactive_ut2004(
         (sys_dir / "User.ini").write_text(utxt, encoding="latin-1")
 
         log_path = out_dir / f"{name}.log"
+        log_path.unlink(missing_ok=True)
         timing_csv = out_dir / f"{name}_timing.csv"
         mem_csv = out_dir / f"{name}_mem.csv"
         dump_dir = out_dir / f"{name}_frames"
@@ -127,7 +128,13 @@ cmd = [
     "-ini=UT2004.ini", "-userini=User.ini", "-log={log_path}",
 ]
 p = subprocess.Popen(cmd, cwd=str(sys_dir))
-time.sleep(2.2)
+deadline = time.monotonic() + 15.0
+lp = Path({str(log_path)!r})
+while time.monotonic() < deadline and p.poll() is None:
+    if lp.is_file() and "Startup time:" in lp.read_text(encoding="latin-1", errors="replace"):
+        break
+    time.sleep(0.1)
+time.sleep(0.8)
 
 def focus_win():
     try:
