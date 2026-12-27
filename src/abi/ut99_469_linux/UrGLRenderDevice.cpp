@@ -1934,7 +1934,10 @@ void EmitTileList(DeviceState& s, const FSceneNode* frame, const FTextureInfo& i
     // Fallback UI transition when EndFlash is missing or late; coronas use PF_Translucent and
     // world sprites use Z > 1.01f.
     if (Z <= 1.01f && !(polyFlags & PF_Translucent) && !s.backend.InUiPhase()) {
-        if (s.batch.kind != BatchKind::None && s.batch.kind != BatchKind::Tile) FlushBatch(s);
+        if (s.batch.kind != DeviceState::BatchKind::None &&
+            s.batch.kind != DeviceState::BatchKind::Tile) {
+            FlushBatch(s);
+        }
         if (s.backend.HasPerspectiveDraw()) {
             FlushBatch(s);
             s.backend.BeginUiPhase();
