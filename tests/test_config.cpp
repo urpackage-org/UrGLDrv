@@ -40,7 +40,8 @@ void TestParse() {
           c.gtaoStrength > 0.74f && c.gtaoStrength < 0.76f && c.gtaoRadius > 23.9f &&
           c.gtaoRadius < 24.1f && !c.ssr && c.ssrStrength > 0.99f && c.ssrStrength < 1.01f &&
           !c.fxaa && c.sharpen == 0.0f && c.bloomThreshold > 0.79f && c.bloomThreshold < 0.81f &&
-          c.bloomIntensity > 0.49f && c.bloomIntensity < 0.51f);
+          c.bloomIntensity > 0.49f && c.bloomIntensity < 0.51f && !c.oneXBlending &&
+          c.detailMax == 2);
 
     ParseConfigIni("\xEF\xBB\xBF[Engine.Engine]\r\nMSAA=8\r\n[ urgldrv.URGLRENDERDEVICE ]\r\n"
                    "; comment\r\nMSAA = 4\r\nBloom=True\r\nBloomThreshold=1.25\r\n"
@@ -51,6 +52,7 @@ void TestParse() {
                    "SoftParticles=true\r\nSoftParticleDepth=48.5\r\n"
                    "GTAO=true\r\nGTAOStrength=1.2\r\nGTAORadius=36.0\r\n"
                    "SSR=1\r\nSSRStrength=0.65\r\nFXAA=true\r\nSharpen=0.45\r\n"
+                   "OneXBlending=true\r\nDetailMax=3\r\n"
                    "[Other]\r\nMSAA=2\r\n",
                    c);
     CHECK(c.msaa == 4 && c.bloom && c.bloomThreshold > 1.24f && c.bloomThreshold < 1.26f &&
@@ -61,7 +63,7 @@ void TestParse() {
           c.softParticles && c.softParticleDepth > 48.4f && c.softParticleDepth < 48.6f &&
           c.gtao && c.gtaoStrength > 1.19f && c.gtaoStrength < 1.21f && c.gtaoRadius > 35.9f &&
           c.gtaoRadius < 36.1f && c.ssr && c.ssrStrength > 0.64f && c.ssrStrength < 0.66f &&
-          c.fxaa && c.sharpen > 0.44f && c.sharpen < 0.46f);
+          c.fxaa && c.sharpen > 0.44f && c.sharpen < 0.46f && c.oneXBlending && c.detailMax == 3);
 
     // Invalid values leave the current setting alone; out-of-range floats clamp to bounds.
     ParseConfigIni("[UrGLDrv.UrGLRenderDevice]\nMSAA=3\nBloom=maybe\n"
@@ -72,7 +74,8 @@ void TestParse() {
                    "SoftParticles=maybe\nSoftParticleDepth=inf\nSoftParticleDepth=0.25\n"
                    "GTAO=maybe\nGTAOStrength=nan\nGTAOStrength=5.0\nGTAORadius=bad\n"
                    "GTAORadius=999.0\nSSR=nope\nSSRStrength=inf\nSSRStrength=-2.0\n"
-                   "FXAA=maybe\nSharpen=nan\nSharpen=3.0\n",
+                   "FXAA=maybe\nSharpen=nan\nSharpen=3.0\n"
+                   "OneXBlending=maybe\nDetailMax=0\nDetailMax=bad\n",
                    c);
     CHECK(c.msaa == 4 && c.bloom && c.bloomThreshold >= 15.99f && c.bloomThreshold <= 16.01f &&
           c.bloomIntensity >= 3.99f && c.bloomIntensity <= 4.01f && c.anisotropy == 16 &&
@@ -80,7 +83,8 @@ void TestParse() {
           c.exposure <= 8.001f && c.softParticles && c.softParticleDepth >= 0.999f &&
           c.softParticleDepth <= 1.001f && c.gtao && c.gtaoStrength >= 1.499f &&
           c.gtaoStrength <= 1.501f && c.gtaoRadius >= 255.9f && c.gtaoRadius <= 256.1f &&
-          c.ssr && c.ssrStrength == 0.0f && c.fxaa && c.sharpen >= 0.999f && c.sharpen <= 1.001f);
+          c.ssr && c.ssrStrength == 0.0f && c.fxaa && c.sharpen >= 0.999f && c.sharpen <= 1.001f &&
+          c.oneXBlending && c.detailMax == 1);
 
     std::string wide = "\xFF\xFE";
     for (const char ch : std::string("[UrGLDrv.UrGLRenderDevice]\r\nMSAA=8\r\n")) {
@@ -191,6 +195,20 @@ void TestEnv() {
     ApplyConfigEnv(c, &FakeEnv);
     CHECK(c.gtaoStrength == 0.0f && c.gtaoRadius >= 0.999f && c.gtaoRadius <= 1.001f &&
           c.ssrStrength >= 0.999f && c.sharpen == 0.0f);
+
+    // UE1 OneXBlending and DetailMax env overrides.
+    gEnv = {{"URGL_ONE_X_BLENDING", "1"}, {"URGL_DETAIL_MAX", "3"}};
+    ApplyConfigEnv(c, &FakeEnv);
+    CHECK(c.oneXBlending && c.detailMax == 3);
+    gEnv = {{"URGL_ONE_X_BLENDING", "off"}, {"URGL_DETAIL_MAX", "99"}};
+    ApplyConfigEnv(c, &FakeEnv);
+    CHECK(!c.oneXBlending && c.detailMax == 3);
+    gEnv = {{"URGL_DETAIL_MAX", "-5"}};
+    ApplyConfigEnv(c, &FakeEnv);
+    CHECK(c.detailMax == 1);
+    gEnv = {{"URGL_DETAIL_MAX", "bad"}};
+    ApplyConfigEnv(c, &FakeEnv);
+    CHECK(c.detailMax == 1);
 }
 
 void TestLoad(const fs::path& dir) {

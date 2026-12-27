@@ -12,6 +12,8 @@ namespace urgl {
 
 namespace {
 
+constexpr GLenum kGL_RG8 = 0x822B;
+
 struct GLTexFormatInfo {
     bool supported = false;
     bool compressed = false;
@@ -31,6 +33,8 @@ GLTexFormatInfo MapTexFormat(TexFormat fmt, bool hasS3tc) {
         return {true, false, GL_RGB8, GL_RGB, GL_UNSIGNED_BYTE, 0, 3, false};
     case TexFormat::L8:
         return {true, false, GL_R8, GL_RED, GL_UNSIGNED_BYTE, 0, 1, true};
+    case TexFormat::RG8:
+        return {true, false, kGL_RG8, GL_RG, GL_UNSIGNED_BYTE, 0, 2, false};
     case TexFormat::G16:
         return {true, false, GL_R16, GL_RED, GL_UNSIGNED_SHORT, 0, 2, true};
     case TexFormat::DXT1:
@@ -330,6 +334,10 @@ void UrGLBackend::SetSharpen(float amount) {
     if (std::isfinite(amount)) sharpen_ = std::clamp(amount, 0.0f, 1.0f);
 }
 
+void UrGLBackend::SetDetailMax(int octaves) {
+    detailMax_ = std::clamp(octaves, 1, 3);
+}
+
 void UrGLBackend::ApplyConfig(const Config& config) {
     SetMsaaSamples(config.msaa);
     SetBloom(config.bloom, config.bloomThreshold, config.bloomIntensity);
@@ -347,6 +355,8 @@ void UrGLBackend::ApplyConfig(const Config& config) {
     SetSkinScatter(config.skinScatter);
     SetAmbientIbl(config.ambientIbl);
     SetBicubicLightmaps(config.bicubicLightmaps);
+    SetOneXBlending(config.oneXBlending);
+    SetDetailMax(config.detailMax);
     configApplied_ = true;
 }
 
@@ -751,6 +761,8 @@ bool UrGLBackend::Init(GetProcFn getProc) {
         envCfg.skinScatter = skinScatter_;
         envCfg.ambientIbl = ambientIbl_;
         envCfg.bicubicLightmaps = bicubicLightmaps_;
+        envCfg.oneXBlending = oneXBlending_;
+        envCfg.detailMax = detailMax_;
         ApplyConfigEnv(envCfg);
         SetMsaaSamples(envCfg.msaa);
         SetBloom(envCfg.bloom, envCfg.bloomThreshold, envCfg.bloomIntensity);
@@ -767,6 +779,8 @@ bool UrGLBackend::Init(GetProcFn getProc) {
         SetSkinScatter(envCfg.skinScatter);
         SetAmbientIbl(envCfg.ambientIbl);
         SetBicubicLightmaps(envCfg.bicubicLightmaps);
+        SetOneXBlending(envCfg.oneXBlending);
+        SetDetailMax(envCfg.detailMax);
     }
     ready_ = true;
     return true;
@@ -2830,22 +2844,43 @@ GLuint UrGLBackend::UploadTexture2D(const TextureUploadDesc& desc) {
 }
 
 bool UrGLBackend::UpdateTextureRect(std::uint64_t cacheId, std::int32_t x, std::int32_t y,
-                                    std::int32_t w, std::int32_t h, const void* bgraData) {
-    if (!ready_ || !cacheId || !bgraData || x < 0 || y < 0 || w <= 0 || h <= 0) return false;
+                                    std::int32_t w, std::int32_t h, const void* pixelData) {
+    if (!ready_ || !cacheId || !pixelData || x < 0 || y < 0 || w <= 0 || h <= 0) return false;
     auto it = texCache_.find(cacheId);
     if (it == texCache_.end()) return false;
     const TextureEntry& entry = it->second;
-    if (!entry.handle || entry.isCubemap ||
-        (entry.format != TexFormat::RGBA8 && entry.format != TexFormat::RGB8)) {
+    if (!entry.handle || entry.isCubemap) return false;
+
+    GLenum pixelFormat = 0;
+    std::size_t bytesPerPixel = 0;
+    switch (entry.format) {
+    case TexFormat::RGBA8:
+    case TexFormat::RGB8:
+        pixelFormat = GL_BGRA;
+        bytesPerPixel = 4u;
+        break;
+    case TexFormat::L8:
+        pixelFormat = GL_RED;
+        bytesPerPixel = 1u;
+        break;
+    case TexFormat::RG8:
+        pixelFormat = GL_RG;
+        bytesPerPixel = 2u;
+        break;
+    default:
         return false;
     }
     if (x > entry.width || y > entry.height || w > entry.width - x || h > entry.height - y) {
         return false;
     }
+    std::size_t subBytes = 0;
+    if (!MinUncompressedMipSize(w, h, bytesPerPixel, &subBytes)) {
+        return false;
+    }
 
     gl_.PixelStorei(GL_UNPACK_ALIGNMENT, 1);
     gl_.BindTexture(GL_TEXTURE_2D, entry.handle);
-    gl_.TexSubImage2D(GL_TEXTURE_2D, 0, x, y, w, h, GL_BGRA, GL_UNSIGNED_BYTE, bgraData);
+    gl_.TexSubImage2D(GL_TEXTURE_2D, 0, x, y, w, h, pixelFormat, GL_UNSIGNED_BYTE, pixelData);
     if (entry.numMips > 1) gl_.GenerateMipmap(GL_TEXTURE_2D);
     gl_.BindTexture(GL_TEXTURE_2D, 0);
     if (glState_.activeTexUnit < glState_.boundTex2D.size())
@@ -3323,7 +3358,7 @@ void UrGLBackend::ApplyRenderState(bool writeGbuf) {
         glState_.polyOffsetEnabled = polyOffsetEnabled;
     }
     if (polyOffsetEnabled && (!valid || glState_.zBias != state_.zBias)) {
-        gl_.PolygonOffset(0.0f, -static_cast<GLfloat>(state_.zBias));
+        gl_.PolygonOffset(-1.0f, -static_cast<GLfloat>(state_.zBias));
         glState_.zBias = state_.zBias;
     }
 
@@ -3649,11 +3684,12 @@ bool UrGLBackend::BindTexturesAndUniforms(bool hasColor, bool hasUV1, bool hasUV
         }
         return 1;
     };
-    const std::int32_t hasDetail = bindExtra(mat.hasDetail, mat.detailCacheId, kDetailTexUnit);
+    const std::int32_t hasDetail = bindExtra(mat.hasDetail, mat.detailCacheId, kDetailTexUnit)
+        ? std::clamp(mat.detailOctaves, 1, 3) : 0;
     TexFormat normalFmt = TexFormat::RGBA8;
     std::int32_t hasNormalMap =
         bindExtra(mat.hasNormalMap, mat.normalMapCacheId, kNormalMapTexUnit, &normalFmt);
-    if (hasNormalMap && normalFmt == TexFormat::BC5) {
+    if (hasNormalMap && (normalFmt == TexFormat::BC5 || normalFmt == TexFormat::RG8)) {
         hasNormalMap = 2; // 2-channel RG normal map: reconstruct Z in shader
     }
     std::int32_t pbrBits = 0;
@@ -3767,7 +3803,8 @@ bool UrGLBackend::BindTexturesAndUniforms(bool hasColor, bool hasUV1, bool hasUV
     }
 
     // UBO 1: ObjectLightBlock
-    const std::int32_t mod2x = (state_.modulateLighting2X && mat.modulateLighting2X) ? 1 : 0;
+    const std::int32_t mod2x =
+        (!mat.unlit && state_.modulateLighting2X && mat.modulateLighting2X) ? 1 : 0;
     const std::int32_t hasLm = lmTex ? 1 : 0;
     const std::int32_t lmUvSlot = hasUV1 ? 1 : 0;
     const std::int32_t bicubicLm = (bicubicLightmaps_ && state_.allowBicubicLightmap) ? 1 : 0;

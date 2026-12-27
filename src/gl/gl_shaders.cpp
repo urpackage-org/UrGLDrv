@@ -454,14 +454,30 @@ vec4 shaderDiffuse() {
 }
 
 // Stock Modulate2X detail texture, fading out by 380 units of view depth.
+// UE1 (detailUsesTexCoord) supports up to 3 cascading octaves (scale/maxDist *= 4.223).
 vec3 applyDetail(vec3 rgb) {
     if (uMatFlags3.x == 0) return rgb;
     vec2 detailUv;
     if ((uCombineInfo.w & 8) != 0) {
-        detailUv = vStageUV[4].xy;
+        detailUv = vStageUV[5].xy;
 #ifdef URGL_PBR
         detailUv += gPomDelta * vec2(uMatParams.y, uFxParams.y);
 #endif
+        if (uMatFlags3.x > 1) {
+            int octaves = clamp(uMatFlags3.x, 1, 3);
+            float scale = 1.0;
+            float maxDist = 380.0;
+            for (int i = 0; i < octaves; ++i) {
+                float fade = clamp(1.0 - vFogDepth / maxDist, 0.0, 1.0);
+                if (fade > 0.0) {
+                    vec3 detail = texture(uDetailTex, detailUv * scale).rgb;
+                    rgb *= mix(vec3(1.0), detail * 2.0039, fade);
+                }
+                scale *= 4.223;
+                maxDist /= 4.223;
+            }
+            return rgb;
+        }
     } else {
         vec4 coord = vStageUV[0];
         vec2 uv = coord.xy / projectiveDivisor(0, coord);
@@ -670,11 +686,12 @@ float specAA(float r, float varN) {
 }
 
 // Karis analytic BRDF LUT fit for ambient hemisphere IBL.
-vec3 envBrdf(vec3 f0, float r, float nv) {
+vec3 envBrdf(vec3 f0, float r, float nv, vec3 albedo, float metallic) {
     vec4 rr = r * vec4(-1.0, -0.0275, -0.572, 0.022) + vec4(1.0, 0.0425, 1.04, -0.04);
     float a = min(rr.x * rr.x, exp2(-9.28 * nv)) * rr.x + rr.y;
     vec2 ab = vec2(-1.04, 1.04) * a + rr.zw;
-    return max(f0 * ab.x + ab.y, vec3(0.0));
+    vec3 abYColor = mix(vec3(1.0), clamp(albedo, vec3(0.0), vec3(1.0)), clamp(metallic, 0.0, 1.0));
+    return max(f0 * ab.x + abYColor * ab.y, vec3(0.0));
 }
 
 // Same light model as computeLighting(), plus GGX specular, skin wrap, and energy conservation.
@@ -791,7 +808,8 @@ vec3 computePbrLighting(vec3 n, vec3 nGeo, vec3 albedo, float roughness, float m
             vec3 f = f0 + (vec3(1.0) - f0) * pow(clamp(1.0 - vh, 0.0, 1.0), 5.0);
             vec3 diffNlWrap = vec3(nl) + (wlRaw - nl) * vec3(1.0, 0.6, 0.45);
             vec3 diffNl = mix(vec3(nl), diffNlWrap, skinMask);
-            lighting += uLightColor[i].rgb * atten * diffNl * (vec3(1.0) - f) * (1.0 - metallic);
+            float fLuma = clamp(dot(f, vec3(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
+            lighting += uLightColor[i].rgb * atten * diffNl * (1.0 - fLuma) * (1.0 - metallic);
             if (nl > 0.0) {
                 float d = nh * nh * (a2 - 1.0) + 1.0;
                 float dTimesPi = a2 / max(d * d, 1e-12);
@@ -831,7 +849,7 @@ vec3 applyLayeredFog(vec3 rgb, float alpha, int blendMode, vec4 fog, float hi) {
     if (blendMode == 1) {
         return mix(rgb, vec3(0.5), fogA);
     }
-    if (blendMode == 8 || blendMode == 3) {
+    if (blendMode == 8) {
         return clamp(rgb * (1.0 - fogA) + fog.rgb * alpha, 0.0, hi);
     }
     return clamp(rgb * (1.0 - fogA) + fog.rgb, 0.0, hi);
@@ -880,6 +898,7 @@ void main() {
 #endif
 #ifdef URGL_PBR
     vec3 pbrSpec = vec3(0.0);
+    vec3 pbrSpecExtra = vec3(0.0);
     bool pbr = (uMatFlags3.y != 0 || uMatFlags3.z != 0) && (mode <= 2 || mode == 4);
     if (!pbr) {
         runCombineNodes();
@@ -982,37 +1001,40 @@ void main() {
         else if (mode == 2 && uCombinerExprRef >= 0) albedo = EvalOperand(uCombinerExprRef).rgb;
         else albedo = SAMPLE_STAGE(0, 1.0).rgb;
         if (mode == 0 && (uCombineInfo.w & 1) != 0) {
-            albedo = clamp(albedo * SAMPLE_STAGE(2, 1.0).rgb * 2.0, 0.0, 1.0);
+            albedo = clamp(albedo * SAMPLE_STAGE(2, 1.0).rgb, 0.0, 1.0);
         }
         lighting = computePbrLighting(n, nGeo, albedo, roughness, metallic, skinMask, pbrSpec) * ao;
         pbrSpec *= specScale * ao;
 
         bool hasCube = any(notEqual(uTexValid[0] * uTexIsCube[0], ivec4(0))) ||
                        any(notEqual(uTexValid[1] * uTexIsCube[1], ivec4(0)));
+        bool isOverlay = (uCombineInfo.w & 128) != 0;
         bool isLit = (uLightFlags.x != 0 || uLightFlags.y != 0 || uLightFlags.w != 0 || (uCombineInfo.w & 16) != 0);
-        if (isLit && uFxParams.w > 0.0 && !hasCube && (blendMode == 0 || blendMode == 2)) {
+        if (isLit && !isOverlay && uFxParams.w > 0.0 && !hasCube && (blendMode == 0 || blendMode == 2)) {
             vec3 V = safeNormalize(-vRelWorldPos, n);
-            vec3 F = envBrdf(mix(vec3(0.04), albedo, metallic), roughness, max(dot(n, V), 1e-4));
+            vec3 F = envBrdf(mix(vec3(0.04), albedo, metallic), roughness, max(dot(n, V), 1e-4),
+                             albedo, metallic);
             float band = mix(0.05, 0.5, roughness);
             vec3 R = reflect(-V, n);
-            vec3 env = mix(vec3(0.45, 0.40, 0.35), vec3(1.0, 1.05, 1.15),
+            vec3 env = mix(vec3(0.45), vec3(1.0),
                            smoothstep(-band, band, dot(R, uUpDir.xyz)));
             vec3 keyDir = safeNormalize(uUpDir.xyz * 0.85 + V * 0.35, uUpDir.xyz);
             float lobe = pow(max(dot(R, keyDir), 0.0), mix(18.0, 2.0, roughness))
                        * (1.0 - roughness) * 0.45;
-            env += vec3(1.0, 0.98, 0.95) * lobe;
+            env += vec3(1.0) * lobe;
             float level = max(dot(lighting, vec3(0.2126, 0.7152, 0.0722)), 0.12);
-            pbrSpec += env * F * level * uFxParams.w * specScale * ao;
-            lighting *= max(vec3(1.0) - F * uFxParams.w, vec3(0.0));
+            pbrSpecExtra += env * F * level * uFxParams.w * specScale * ao;
+            float fLuma = clamp(dot(F, vec3(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
+            lighting *= max(1.0 - fLuma * uFxParams.w * min(specScale, 1.0), 0.0);
         }
-        if (isLit && (blendMode == 0 || blendMode == 2) && dot(uRimParams.xyz, vec3(1.0)) > 0.0) {
+        if (isLit && !isOverlay && (blendMode == 0 || blendMode == 2) && dot(uRimParams.xyz, vec3(1.0)) > 0.0) {
             vec3 V = safeNormalize(-vRelWorldPos, n);
             float nv = max(dot(n, V), 1e-4);
             // lighting already includes ao; keep ao applied once (including the dark-room floor).
             float luma = dot(lighting, vec3(0.2126, 0.7152, 0.0722));
             vec3 rimTerm = uRimParams.xyz * pow(clamp(1.0 - nv, 0.0, 1.0), uRimParams.w)
                          * max(luma, 0.05 * ao);
-            pbrSpec += rimTerm;
+            pbrSpecExtra += rimTerm;
         }
     }
 #else
@@ -1026,7 +1048,7 @@ void main() {
     if (mode == 0) {
         vec4 base = (useConstantColor != 0) ? uConstantColor : SAMPLE_STAGE(0, 1.0);
         if ((uCombineInfo.w & 1) != 0) {
-            base.rgb *= SAMPLE_STAGE(2, 1.0).rgb * 2.0;
+            base.rgb *= SAMPLE_STAGE(2, 1.0).rgb;
         }
         float alpha = (STAGE_VALID(1) != 0 || STAGE_HAS_CONST(1) != 0) ? SAMPLE_STAGE(1, 1.0).a : base.a;
         cutAlpha = alpha;
@@ -1119,15 +1141,24 @@ void main() {
     }
 
 #ifdef URGL_PBR
-    if (blendMode == 1 || blendMode == 5 || blendMode == 7) {
+    if (blendMode == 1 || blendMode == 4 || blendMode == 5 || blendMode == 7 || blendMode == 9) {
         pbrSpec = vec3(0.0);
+        pbrSpecExtra = vec3(0.0);
     } else if (blendMode == 8) {
-        pbrSpec *= clamp(outColor.a, 0.0, 1.0);
+        float premulA = clamp(outColor.a, 0.0, 1.0);
+        // ue1BakedPbr (uCombineInfo.w & 16) with no dynamic/baked lights takes baseLight from
+        // vColor.rgb, which is already premultiplied by vertex alpha on UT99 PF_Highlighted draws;
+        // still fade pbrSpec by texture/opacity alpha (cutAlpha) so transparent texels never glow.
+        bool bakedFromVertexColor = ((uCombineInfo.w & 16) != 0) &&
+            uLightFlags.y == 0 && uLightFlags.x == 0 && uLightFlags.w == 0 && mode != 3 &&
+            useVertexColor != 0 && (uCombineInfo.z & 1) == 0;
+        pbrSpec *= bakedFromVertexColor ? clamp(cutAlpha, 0.0, 1.0) : premulA;
+        pbrSpecExtra *= premulA;
     }
-    outColor.rgb += pbrSpec;
+    outColor.rgb += pbrSpec + pbrSpecExtra;
 #endif
     vec4 colorMod = uColorModTint * uGlobalColor;
-    if ((uCombineInfo.z & 4) != 0 && uLightFlags.z != 0) {
+    if ((uCombineInfo.z & 4) != 0 && uLightFlags.z != 0 && mode != 5) {
         colorMod.rgb *= 2.0;
     }
     if (mode == 5 && blendMode == 1) {
@@ -1770,7 +1801,8 @@ void main() {
             float finalDiff = behind(o + R * hi, uv);
             if (any(lessThan(uv, vec2(0.0))) || finalDiff <= 0.0 || finalDiff >= thickness) return;
             vec2 edge = smoothstep(vec2(0.0), vec2(0.1), min(uv, 1.0 - uv));
-            float f0 = (g.a > 0.8) ? 0.7 : 0.04;
+            float isMetal = (g.a > 0.8) ? 1.0 : 0.0;
+            float f0 = mix(0.04, 0.7, isMetal);
             float w = f0 + (1.0 - f0) * pow(1.0 - clamp(dot(-I, n), 0.0, 1.0), 5.0);
             w *= edge.x * edge.y * (1.0 - f)
                * (1.0 - smoothstep(0.5 * uParams.y, uParams.y, g.b))
@@ -1780,7 +1812,14 @@ void main() {
             vec3 col = textureLod(uColor, uv, 0.0).rgb;
             col = mix(col, vec3(0.0), isnan(col));
             col = mix(col, vec3(0.0), isinf(col));
-            outHit = vec4(clamp(col, 0.0, 16.0) * w, w);
+            col = clamp(col, 0.0, 16.0);
+            vec3 surfCol = textureLod(uColor, vUV, 0.0).rgb;
+            surfCol = mix(surfCol, vec3(0.0), isnan(surfCol));
+            surfCol = mix(surfCol, vec3(0.0), isinf(surfCol));
+            surfCol = clamp(surfCol, 0.0, 16.0);
+            float surfMax = max(max(surfCol.r, max(surfCol.g, surfCol.b)), 0.05);
+            vec3 metalTint = mix(vec3(1.0), clamp(surfCol / surfMax, vec3(0.0), vec3(1.0)), isMetal);
+            outHit = vec4(col * metalTint * w, w);
             return;
         }
         prev = t;

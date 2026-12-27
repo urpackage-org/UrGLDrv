@@ -123,11 +123,23 @@ enum ETextureFormat : INT {
     TEXF_BGRA8 = 0x05,
     TEXF_BC2 = 0x06,
     TEXF_BC3 = 0x07,
+    TEXF_BC4 = 0x08,
+    TEXF_BC5 = 0x0a,
+    TEXF_BC7 = 0x0c,
     TEXF_NODATA = 0x13,
     TEXF_BC1_PA = 0x1a,
+    TEXF_R8 = 0x1b,
+    TEXF_RG8 = 0x21,
+    TEXF_RGBA8_ = 0x2c,
 };
 
 #endif
+
+enum ELineFlags : DWORD {
+    LINE_None = 0,
+    LINE_Transparent = 1,
+    LINE_DepthCued = 2,
+};
 
 enum EPolyFlags : DWORD {
     PF_None = 0x00000000u,
@@ -149,6 +161,7 @@ enum EPolyFlags : DWORD {
     PF_AlphaBlend = PF_AlphaTexture,
     PF_Gouraud = 0x00200000u,
     PF_Unlit = 0x00400000u,
+    PF_Selected = 0x02000000u,
     PF_Portal = 0x04000000u,
     PF_Mirrored = 0x08000000u,
 #if defined(URGL_UT99_436)
@@ -355,9 +368,15 @@ struct URenderDeviceOldUnreal469 : URenderDevice {
 #if defined(_WIN64)
 constexpr std::size_t kUClassSize = 0x970; // 2416 bytes
 constexpr std::size_t kUObjectOuterOffset = 0x30;
+constexpr std::size_t kTextureRealtimeChangeCountOffset = 0x128;
 constexpr std::size_t kViewportSizeXOffset = 0xb8;
 constexpr std::size_t kViewportSizeYOffset = 0xbc;
 constexpr std::size_t kViewportColorBytesOffset = 0xc8;
+constexpr std::size_t kViewportHitTestingOffset = 0x114;
+constexpr std::size_t kViewportHitXOffset = 0x118;
+constexpr std::size_t kViewportHitYOffset = 0x11c;
+constexpr std::size_t kViewportHitXLOffset = 0x120;
+constexpr std::size_t kViewportHitYLOffset = 0x124;
 constexpr std::size_t kUClientBrightnessOffset = 0x98;
 #else
 constexpr std::size_t kUClassSize = 0x4f8; // 1272 bytes
@@ -366,8 +385,19 @@ constexpr std::size_t kViewportSizeXOffset = 0x70;
 constexpr std::size_t kViewportSizeYOffset = 0x74;
 #if defined(URGL_UT99_436)
 constexpr std::size_t kViewportColorBytesOffset = 0x78;
+constexpr std::size_t kViewportHitTestingOffset = 0xb8;
+constexpr std::size_t kViewportHitXOffset = 0xbc;
+constexpr std::size_t kViewportHitYOffset = 0xc0;
+constexpr std::size_t kViewportHitXLOffset = 0xc4;
+constexpr std::size_t kViewportHitYLOffset = 0xc8;
 #else
+constexpr std::size_t kTextureRealtimeChangeCountOffset = 0xc8;
 constexpr std::size_t kViewportColorBytesOffset = 0x80;
+constexpr std::size_t kViewportHitTestingOffset = 0xc0;
+constexpr std::size_t kViewportHitXOffset = 0xc4;
+constexpr std::size_t kViewportHitYOffset = 0xc8;
+constexpr std::size_t kViewportHitXLOffset = 0xcc;
+constexpr std::size_t kViewportHitYLOffset = 0xd0;
 #endif
 constexpr std::size_t kUClientBrightnessOffset = 0x70;
 #endif
@@ -425,7 +455,7 @@ constexpr std::size_t kViewportGetWindowSlot = 32;
 template <typename T>
 inline T ReadOffset(const void* base, std::size_t offset) {
     T value{};
-    std::memcpy(&value, static_cast<const BYTE*>(base) + offset, sizeof(T));
+    if (base) std::memcpy(&value, static_cast<const BYTE*>(base) + offset, sizeof(T));
     return value;
 }
 

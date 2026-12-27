@@ -103,8 +103,20 @@ enum ETextureFormat : INT {
     TEXF_BGRA8 = 0x05,
     TEXF_BC2 = 0x06,
     TEXF_BC3 = 0x07,
+    TEXF_BC4 = 0x08,
+    TEXF_BC5 = 0x0a,
+    TEXF_BC7 = 0x0c,
     TEXF_NODATA = 0x13,
     TEXF_BC1_PA = 0x1a,
+    TEXF_R8 = 0x1b,
+    TEXF_RG8 = 0x21,
+    TEXF_RGBA8_ = 0x2c,
+};
+
+enum ELineFlags : DWORD {
+    LINE_None = 0,
+    LINE_Transparent = 1,
+    LINE_DepthCued = 2,
 };
 
 enum EPolyFlags : DWORD {
@@ -122,6 +134,7 @@ enum EPolyFlags : DWORD {
     PF_AlphaBlend = PF_AlphaTexture,
     PF_Gouraud = 0x00200000u,
     PF_Unlit = 0x00400000u,
+    PF_Selected = 0x02000000u,
     PF_Portal = 0x04000000u,
     PF_Mirrored = 0x08000000u,
     PF_Highlighted = 0x10000000u, // premultiplied alpha blending in OldUnreal v469
@@ -389,11 +402,18 @@ constexpr int kVtExecOffsetToTop = 64;
 constexpr int kVtExecAddressPoint = 66;
 constexpr int kVtEntries = 67;
 
-// Verified UViewport / UClient offsets and USDLViewport vptr slots (from SDLDrv.so & UnCamera.h).
+// Verified UTexture / UViewport / UClient offsets and USDLViewport vptr slots
+// (from Engine.so, OpenGLDrv.so, SDLDrv.so & UnCamera.h).
 constexpr std::size_t kUObjectOuterOffset = 0x30;
+constexpr std::size_t kTextureRealtimeChangeCountOffset = 0x128;
 constexpr std::size_t kViewportSizeXOffset = 0xb8;
 constexpr std::size_t kViewportSizeYOffset = 0xbc;
 constexpr std::size_t kViewportColorBytesOffset = 0xc8;
+constexpr std::size_t kViewportHitTestingOffset = 0x114;
+constexpr std::size_t kViewportHitXOffset = 0x118;
+constexpr std::size_t kViewportHitYOffset = 0x11c;
+constexpr std::size_t kViewportHitXLOffset = 0x120;
+constexpr std::size_t kViewportHitYLOffset = 0x124;
 constexpr std::size_t kUClientBrightnessOffset = 0x98;
 constexpr std::size_t kViewportResizeSlot = 28;    // vptr + 0xe0
 constexpr std::size_t kViewportGetWindowSlot = 35; // vptr + 0x118

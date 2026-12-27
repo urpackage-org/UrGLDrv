@@ -746,13 +746,22 @@ bool OverlayDiffuseMatchesFallback(UMaterial* diffuseMat, UMaterial* fallback) {
 // Detects overlay UShaders populated at runtime by Engine ApplyOverlayMaterial
 // (PlayerShieldSh, LightningHit, LinkHit, WeaponUDamageShader, PlayerTrans*, mod overlays)
 // without matching normal authored shaders that declare a FallbackMaterial.
-bool IsOverlayShader(UMaterial* shader, UMaterial* diffuseMat, UMaterial* specMat,
-                     bool specMaskIsConst, bool overlayFromFinalBlend) {
+bool IsOverlayShader(UMaterial* shader, UMaterial* diffuseMat, UMaterial* opacityMat,
+                     UMaterial* specMat, UMaterial* selfIllumMat, bool specMaskIsConst,
+                     bool overlayFromFinalBlend) {
     if (overlayFromFinalBlend) return true;
-    if (!shader || !diffuseMat || !specMat) return false;
+    if (!shader || !diffuseMat) return false;
     UMaterial* fallback = ReadOffset<UMaterial*>(shader, kUMaterialFallbackMaterialOffset);
     if (!fallback || fallback == shader) return false;
     if (!OverlayDiffuseMatchesFallback(diffuseMat, fallback)) return false;
+    if (!specMat) {
+        if (!opacityMat && !selfIllumMat) return false;
+        std::string shPkg;
+        if (ReadObjectPackage(shader, shPkg) && AsciiEqualsIgnoreCase(shPkg, "Transient")) {
+            return true;
+        }
+        return IsMat(fallback, MT_FinalBlend, &UFinalBlendClass);
+    }
     if (IsMat(fallback, MT_Shader, &UShaderClass)) {
         return ReadOffset<UMaterial*>(fallback, kUShaderSpecularOffset) != specMat;
     }
@@ -1784,7 +1793,9 @@ urgl::MaterialDesc TranslateMaterial(urgl::UrGLBackend& backend, urgl::SidecarSt
             (desc.stages[1].isValid || opacityExpr) && !rootMod.opacityOverride &&
             (outBlend == OB_Normal || outBlend == OB_Masked);
         const bool isOverlayShader =
-            IsOverlayShader(base, diffuseMat, specMat, desc.stages[3].hasConstColor,
+            IsOverlayShader(base, diffuseMat,
+                            ReadOffset<UMaterial*>(base, kUShaderOpacityOffset), specMat,
+                            selfIllumMat, desc.stages[3].hasConstColor,
                             rootMod.overlayFromFinalBlend);
         desc.preserveSpecularOverlay = isOverlayShader;
         SidecarState sideState{};

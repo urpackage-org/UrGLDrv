@@ -1,6 +1,6 @@
 # UrGLDrv
 
-[![Release v0.3.3](https://img.shields.io/badge/release-v0.3.3-FFB61C?style=flat-square&labelColor=111111)](https://github.com/urpackage-org/UrGLDrv/releases)
+[![Release v0.3.4](https://img.shields.io/badge/release-v0.3.4-FFB61C?style=flat-square&labelColor=111111)](https://github.com/urpackage-org/UrGLDrv/releases)
 [![Bug Audit CI](https://github.com/urpackage-org/UrGLDrv/actions/workflows/bug-audit-ci.yml/badge.svg)](https://github.com/urpackage-org/UrGLDrv/actions/workflows/bug-audit-ci.yml)
 ![OpenGL 4.3+ Core](https://img.shields.io/badge/OpenGL-4.3%2B%20Core-26D9B8?style=flat-square&labelColor=111111)
 ![Games: UT2004 & UT99](https://img.shields.io/badge/games-UT2004%20%26%20UT99-3A7BD5?style=flat-square&labelColor=111111)
@@ -10,9 +10,9 @@ An open-source OpenGL 4.3+ Core render device (`UrGLDrv.UrGLRenderDevice`) for U
 
 UrGLDrv drops in next to stock `OpenGLDrv` with zero external libraries and zero vendor-specific GL extensions. It keeps stock visual parity across maps and mods while adding optional modern rendering: split stock and PBR shaders, drop-in `.zip` and `.upbr` PBR texture packs, Parallax Occlusion Mapping, `GL_RGBA16F` HDR with Neutral/ACES/AgX tone mapping, tunable linear bloom, and clean HUD separation, soft particles, GTAO contact shadows, screen-space reflections, FXAA, and AMD FidelityFX CAS sharpening. Original `.utx` and `.u` packages stay untouched, so online checksums remain valid.
 
-> **Status (v0.3.3):**
+> **Status (v0.3.4):**
 > - UT2004: live-verified with 0 GL errors across all 3 targets: Linux x86_64 (OldUnreal v3374), Windows x86_64 (OldUnreal v3374), and Windows x86 (Retail / Steam v3369).
-> - UT99: live-verified with 0 GL errors across all 4 targets: OldUnreal v469f (Linux x86_64, Windows x86_64, Windows x86) and Classic Retail v436 (Windows x86), including UWindow menus, WarpZone portals, mirrors, F9 screenshots, and `TexturesPBR/` baked-light PBR.
+> - UT99: live-verified with 0 GL errors across all 4 targets: OldUnreal v469f (Linux x86_64, Windows x86_64, Windows x86) and Classic Retail v436 (Windows x86), with measured stock renderer parity (`0.9999` SSIM on UWindow, `0.9836–0.9927` SSIM across 3D demo scenes; `OneXBlending`, multi-octave `DetailMax`, `MacroTexture` 1X, v469f `RealtimeChangeCount` / v436 `bRealtimeChanged`, `Brightness * 2.0` gamma, `TEXF_BC4`/`BC5`/`BC7`/`R8`/`RG8`/`RGBA8_`, `Draw2DLine`/`Draw2DPoint`, UnrealEd viewport/hit-picking), UWindow menus, WarpZone portals, mirrors, F9 screenshots, and `TexturesPBR/` baked-light PBR with `_E` emissive maps.
 > - GPU support: requires OpenGL 4.3+ Core (AMD GCN+, NVIDIA GTX 400+, Intel Haswell HD 4200+ / Iris Xe / Arc). Uses standard OpenGL with zero vendor extensions and Khronos `glslangValidator`-verified GLSL 430 Core shaders (19 stages, 17 linked programs). Live-tested on AMD GPUs (Linux and Windows) and Mesa `llvmpipe`; NVIDIA and Intel feedback is welcome.
 
 ## Screenshots
@@ -237,6 +237,8 @@ Sharpen=0.25
 | `SSRStrength` | `URGL_SSR_STRENGTH` | `1.0` | `0.0` to `1.0` (reflection intensity). |
 | `FXAA` | `URGL_FXAA` | `False` | `True`/`False` (HUD-protected FXAA). |
 | `Sharpen` | `URGL_SHARPEN` | `0.0` | `0.0` to `1.0` (AMD FidelityFX CAS strength; `0.0` = off). |
+| `OneXBlending` | `URGL_ONE_X_BLENDING` | `False` | `True`/`False` (UT99 1X lightmap/Gouraud blending without 2X overbright). |
+| `DetailMax` | `URGL_DETAIL_MAX` | `2` | `1` to `3` (UT99 multi-octave `DetailTexture` cascade depth). |
 
 Engine-level keys such as `HighDetailActors=True`, `SuperHighDetailActors=True`, and `DetailTextures=True` are read by Unreal Engine itself under `[UrGLDrv.UrGLRenderDevice]` in `UT2004.ini` (not `UrGLDrv.ini`).
 
@@ -316,6 +318,7 @@ UrGLDrv separates its platform-independent OpenGL 4.3+ Core backend (`src/gl/`) 
 - [x] v0.3.1: Direct GPU compressed DDS upload (`BC4`/`BC5`/`BC7` and multi-mip `DXT1`/`DXT3`/`DXT5`, legacy FourCC + `DX10` extended headers + full mip chains), BC5 2-channel normal Z-reconstruction, exact Khronos BC7 per-texel alpha inspection, single-file `_ORM`/`_ORMH` sidecar maps, and `scripts/pack_upbr.py` packer.
 - [x] v0.3.2: Per-pixel skin mask in packed `_ORM` alpha (`SkinMaskInOrmAlpha`), guarded UE2 combiner replacement (`PBRReplaceCombiner`), emissive override and scaling (`EmissiveOverride`, `EmissiveScale`), Fresnel rim lighting (`RimColor`, `RimStrength`, `RimPower`), and cross-texture `_N`/`_ORM` map aliasing (`NormalFrom`, `OrmFrom`).
 - [x] v0.3.3: Neutral HDR tone mapping (`ToneMap=3`, recommended HDR default), configurable bloom (`BloomThreshold`, `BloomIntensity`), real-time `ShadowBitmapMaterial` + `BlobShadow` projector fixes across all UT2004 ABIs (`URenderDevice` render-target capabilities, projective `coord.z` UV division, unlit `UProjectorMaterial` gradient/static fading, and 3D `TexCoord0` streams), and PBR overlay shader preservation (`PlayerShieldSh`, `LightningHit`, `LinkHit`, `WeaponUDamageShader`, `PlayerTrans*`) with `invariant gl_Position` (Linux x64 and all 5 Windows MSVC DLLs built and verified).
+- [x] v0.3.4: UT99 stock renderer parity (`0.9999` UWindow SSIM, `0.9836–0.9927` 3D demo SSIM) and UT2004 material/PBR parity — added `OneXBlending` (`URGL_ONE_X_BLENDING`), `DetailMax` (`URGL_DETAIL_MAX`, 1–3 octave `DetailTexture` cascade) and `_E` emissive sidecar support on UT99, `MacroTexture` 1X modulation, v469f `RealtimeChangeCount` (v436 `bRealtimeChanged`) dynamic/procedural texture refresh, `TEXF_P8` masked edge dilation, `TEXF_BGRA8_LM` bit-7 mask, `TEXF_BC4`/`BC5`/`BC7`/`R8`/`RG8`/`RGBA8_` texture format support, `PF_Unlit`/`PF_FlatShaded`/`PF_Selected` poly flags, `SyncViewportBrightness` stock `Brightness * 2.0` gamma curve, `Draw2DLine`/`Draw2DPoint` and sub-viewport sync, UnrealEd hit-picking (`PushHit`/`PopHit`), and expanded UT2004 runtime overlay `UShader` detection (`IsOverlayShader` for `Transient` and `UFinalBlend`-fallback `Opacity`/`SelfIllumination` overlays). All 7 Linux and Windows targets verified with 0 GL errors.
 
 ## License
 

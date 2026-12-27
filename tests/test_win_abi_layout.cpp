@@ -31,13 +31,26 @@ static_assert(offsetof(FSceneNode, NearClip) == (win64 ? 0x40 : 0x24));
 static_assert(offsetof(URenderDevice, Viewport) == (win64 ? 0x58 : 0x34));
 static_assert(SLOT_Init == 23 && SLOT_Lock == 27 && SLOT_DrawTile == 31 && SLOT_ReadPixels == 40);
 static_assert(kViewportResizeSlot == 25 && kViewportGetWindowSlot == 32);
+static_assert(PF_Selected == 0x02000000u);
+static_assert(LINE_None == 0 && LINE_Transparent == 1 && LINE_DepthCued == 2);
+static_assert(TEXF_BC4 == 0x08 && TEXF_BC5 == 0x0a && TEXF_BC7 == 0x0c &&
+              TEXF_R8 == 0x1b && TEXF_RG8 == 0x21 && TEXF_RGBA8_ == 0x2c);
 #if defined(URGL_UT99_436)
 static_assert(!win64 && SLOT_V436_Count == 53 && kViewportColorBytesOffset == 0x78);
+static_assert(kViewportHitTestingOffset == 0xb8 && kViewportHitXOffset == 0xbc &&
+              kViewportHitYOffset == 0xc0 && kViewportHitXLOffset == 0xc4 &&
+              kViewportHitYLOffset == 0xc8);
 static_assert(PF_AlphaTexture == 0);
 #else
 static_assert(sizeof(URenderDeviceOldUnreal469) == (win64 ? 0x570 : 0x540));
 static_assert(SLOT_UpdateTextureRect == 55 && SLOT_DrawTileList == 59 && SLOT_Count == 60);
 static_assert(kViewportColorBytesOffset == (win64 ? 0xc8 : 0x80) && PF_AlphaTexture == 0x20000);
+static_assert(kTextureRealtimeChangeCountOffset == (win64 ? 0x128 : 0xc8));
+static_assert(kViewportHitTestingOffset == (win64 ? 0x114 : 0xc0) &&
+              kViewportHitXOffset == (win64 ? 0x118 : 0xc4) &&
+              kViewportHitYOffset == (win64 ? 0x11c : 0xc8) &&
+              kViewportHitXLOffset == (win64 ? 0x120 : 0xcc) &&
+              kViewportHitYLOffset == (win64 ? 0x124 : 0xd0));
 #endif
 #else
 static_assert(sizeof(FMatrix) == 64 && sizeof(FRenderCaps) == 16);

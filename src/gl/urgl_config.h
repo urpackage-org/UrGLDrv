@@ -34,6 +34,8 @@ struct Config {
     float sharpen = 0.0f;            // 0.0..1.0 AMD FidelityFX CAS (0 = off)
     float bloomThreshold = 0.8f;     // 0.0..16.0
     float bloomIntensity = 0.5f;     // 0.0..4.0
+    bool oneXBlending = false;       // UE1 1X lightmap blending (no 2X boost)
+    int detailMax = 2;               // 1..3 UE1 detail texture cascade octaves
 };
 
 // Same contract as std::getenv; replaceable so tests need not touch the process environment.

@@ -151,6 +151,7 @@ enum class TexFormat : std::int32_t {
     BC4 = 12,
     BC5 = 13,
     BC7 = 14,
+    RG8 = 15,
 };
 
 enum class TexClamp : std::int32_t {
@@ -291,10 +292,10 @@ struct MaterialDesc {
     bool twoSided = false;
     bool wireframe = false;
     bool noSmooth = false; // GL_NEAREST sampling on stages 0..5 (UE1 PF_NoSmooth)
-    bool hasMacro = false; // UE1 MacroTexture in stages[2] (multiplied 2x over diffuse)
+    bool hasMacro = false; // UE1 MacroTexture in stages[2] (multiplied 1x over diffuse)
     bool hasFogMap = false; // UE1 FogMap in stages[3]
     bool useVertexFog = false; // UE1 per-vertex fog in aSpecular
-    bool detailUsesTexCoord = false; // sample uDetailTex from vStageUV[4].xy instead of diffuseUV*detailScale
+    bool detailUsesTexCoord = false; // sample uDetailTex from vStageUV[5].xy instead of diffuseUV*detailScale
     bool ue1BakedPbr = false; // UE1 CPU-lit surface/mesh with sidecar normal/ORM PBR
     bool unlit = false; // explicitly unlit surface (suppresses Ambient IBL)
     bool softParticle = false; // eligible for depth-faded soft particle shader (URGL_SOFT)
@@ -318,6 +319,7 @@ struct MaterialDesc {
     float detailScale = 8.0f;
     float detailScaleV = 0.0f;
     bool hasDetail = false;
+    int detailOctaves = 1; // 1..3 (UE1 multi-octave detail cascade; 1 keeps stock UT2004 behavior)
     std::uint64_t detailCacheId = 0;
     // Tangent-space normal map: a sidecar _N, or the detail slot when DetailScale == 1.0.
     bool hasNormalMap = false;

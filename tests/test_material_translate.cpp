@@ -1330,6 +1330,48 @@ void TestProjectorAndOverlayMaterials(UrGLBackend& backend) {
     CHECK(maskOvDesc.preserveSpecularOverlay);
     CHECK(maskOvDesc.specMaskExpr >= urgl::kExprNodeBase);
 
+    // 10. Opacity/SelfIllumination-only overlays (specMat == nullptr): detected only when
+    //     Transient or wrapping a UFinalBlend fallback, never for normal authored shaders.
+    StubMat siOvTransient = MakeShader(body.Ptr(), nullptr, nullptr, nullptr, ovSi.Ptr());
+    WriteOffset<void*>(siOvTransient.mem, kUObjectOuterOffset, transientPkgObj);
+    WriteOffset<INT>(siOvTransient.mem, kUObjectNameOffset, 4);
+    WriteOffset<UMaterial*>(siOvTransient.mem, kUMaterialFallbackMaterialOffset, charSh.Ptr());
+    MaterialDesc siOvTransDesc =
+        TranslateMaterial(backend, sidecars, siOvTransient.Ptr(), nullptr, 0.0f, false);
+    CHECK(siOvTransDesc.preserveSpecularOverlay);
+
+    StubMat opOvFb = MakeShader(body.Ptr(), ovSi.Ptr(), nullptr, nullptr, nullptr);
+    WriteOffset<void*>(opOvFb.mem, kUObjectOuterOffset, xgamePkgObj);
+    WriteOffset<INT>(opOvFb.mem, kUObjectNameOffset, 4);
+    WriteOffset<UMaterial*>(opOvFb.mem, kUMaterialFallbackMaterialOffset, charFb.Ptr());
+    MaterialDesc opOvFbDesc =
+        TranslateMaterial(backend, sidecars, opOvFb.Ptr(), nullptr, 0.0f, false);
+    CHECK(opOvFbDesc.preserveSpecularOverlay);
+
+    StubMat authoredSiNoSpec = MakeShader(body.Ptr(), nullptr, nullptr, nullptr, ovSi.Ptr());
+    WriteOffset<void*>(authoredSiNoSpec.mem, kUObjectOuterOffset, matPkgObj);
+    WriteOffset<INT>(authoredSiNoSpec.mem, kUObjectNameOffset, 1);
+    WriteOffset<UMaterial*>(authoredSiNoSpec.mem, kUMaterialFallbackMaterialOffset, charSh.Ptr());
+    MaterialDesc authSiNoSpecDesc =
+        TranslateMaterial(backend, sidecars, authoredSiNoSpec.Ptr(), nullptr, 0.0f, false);
+    CHECK(!authSiNoSpecDesc.preserveSpecularOverlay);
+
+    StubMat authoredBareFb = MakeShader(body.Ptr(), nullptr, nullptr, nullptr, nullptr);
+    WriteOffset<void*>(authoredBareFb.mem, kUObjectOuterOffset, matPkgObj);
+    WriteOffset<INT>(authoredBareFb.mem, kUObjectNameOffset, 1);
+    WriteOffset<UMaterial*>(authoredBareFb.mem, kUMaterialFallbackMaterialOffset, charFb.Ptr());
+    MaterialDesc authBareFbDesc =
+        TranslateMaterial(backend, sidecars, authoredBareFb.Ptr(), nullptr, 0.0f, false);
+    CHECK(!authBareFbDesc.preserveSpecularOverlay);
+
+    StubMat authoredSiTexFb = MakeShader(body.Ptr(), nullptr, nullptr, nullptr, ovSi.Ptr());
+    WriteOffset<void*>(authoredSiTexFb.mem, kUObjectOuterOffset, matPkgObj);
+    WriteOffset<INT>(authoredSiTexFb.mem, kUObjectNameOffset, 1);
+    WriteOffset<UMaterial*>(authoredSiTexFb.mem, kUMaterialFallbackMaterialOffset, body.Ptr());
+    MaterialDesc authSiTexFbDesc =
+        TranslateMaterial(backend, sidecars, authoredSiTexFb.Ptr(), nullptr, 0.0f, false);
+    CHECK(!authSiTexFbDesc.preserveSpecularOverlay);
+
     gStubFNameNames = savedNames;
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);

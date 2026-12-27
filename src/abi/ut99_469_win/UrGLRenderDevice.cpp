@@ -85,15 +85,52 @@ bool HasPaletteAlpha(const FColor* palette) {
     return false;
 }
 
+// Dilate RGB of opaque 8-neighbors into transparent (alpha == 0) texels while keeping alpha == 0
+// so bilinear filtering does not bleed black halos around masked cutouts.
+void DilateMaskedBGRA(BYTE* dst, INT width, INT height) {
+    if (!dst || width <= 0 || height <= 0) return;
+    const std::size_t w = static_cast<std::size_t>(width);
+    for (INT y = 0; y < height; ++y) {
+        const INT yMin = (y > 0) ? (y - 1) : 0;
+        const INT yMax = (y + 1 < height) ? (y + 1) : (height - 1);
+        for (INT x = 0; x < width; ++x) {
+            BYTE* px = dst + (static_cast<std::size_t>(y) * w + static_cast<std::size_t>(x)) * 4u;
+            if (px[3] != 0) continue;
+            const INT xMin = (x > 0) ? (x - 1) : 0;
+            const INT xMax = (x + 1 < width) ? (x + 1) : (width - 1);
+            unsigned sumB = 0, sumG = 0, sumR = 0, count = 0;
+            for (INT ny = yMin; ny <= yMax; ++ny) {
+                const std::size_t rowOff = static_cast<std::size_t>(ny) * w;
+                for (INT nx = xMin; nx <= xMax; ++nx) {
+                    if (nx == x && ny == y) continue;
+                    const BYTE* nb = dst + (rowOff + static_cast<std::size_t>(nx)) * 4u;
+                    if (nb[3] == 0) continue;
+                    sumB += nb[0];
+                    sumG += nb[1];
+                    sumR += nb[2];
+                    ++count;
+                }
+            }
+            if (count > 0) {
+                px[0] = static_cast<BYTE>((sumB + count / 2u) / count);
+                px[1] = static_cast<BYTE>((sumG + count / 2u) / count);
+                px[2] = static_cast<BYTE>((sumR + count / 2u) / count);
+                px[3] = 0;
+            }
+        }
+    }
+}
+
 // Full uploads and dirty rectangles must expand the same palette identically.
 struct P8Palette {
     const FColor* colors;
     bool hasAlpha;
     bool zeroIndex0;
+    bool dilateMasked;
 
     P8Palette(const FColor* palette, bool masked, bool preserveAlpha)
         : colors(palette), hasAlpha(preserveAlpha && HasPaletteAlpha(palette)),
-          zeroIndex0(masked || (preserveAlpha && !hasAlpha)) {}
+          zeroIndex0(masked || (preserveAlpha && !hasAlpha)), dilateMasked(masked) {}
 
     void Expand(const BYTE* src, BYTE* dst, std::size_t pixels) const {
         for (std::size_t i = 0; i < pixels; ++i, dst += 4) {
@@ -110,7 +147,446 @@ struct P8Palette {
             dst[3] = hasAlpha ? pal.A : 255;
         }
     }
+
+    void Expand2D(const BYTE* src, BYTE* dst, INT width, INT height) const {
+        if (!src || !dst || width <= 0 || height <= 0) return;
+        const std::size_t pixels =
+            static_cast<std::size_t>(width) * static_cast<std::size_t>(height);
+        Expand(src, dst, pixels);
+        if (dilateMasked) DilateMaskedBGRA(dst, width, height);
+    }
 };
+
+inline std::uint8_t ScaleLmChannel(std::uint8_t c, bool isFogMap) {
+    // Per UnTexFmt.h (TEXF_BGRA8_LM / TEXF_RGBA7): highest bit is ignored.
+    const unsigned v = static_cast<unsigned>(c) & 0x7Fu;
+    if (isFogMap) return static_cast<std::uint8_t>(std::min(255u, (v * 255u) / 127u));
+    return static_cast<std::uint8_t>(std::min(255u, v * 2u));
+}
+
+inline float DepthToNdcZ(float z) {
+    constexpr float zNear = 0.5f;
+    constexpr float zFar = 131072.0f;
+    constexpr float A = (zFar + zNear) / (zFar - zNear);
+    constexpr float C = (-2.0f * zFar * zNear) / (zFar - zNear);
+    if (!std::isfinite(z) || z <= zNear) return -1.0f;
+    const float cz = std::min(z, zFar);
+    return A + C / cz;
+}
+
+inline float NdcZToDepth(float ndcZ) {
+    constexpr double zNear = 0.5;
+    constexpr double zFar = 131072.0;
+    constexpr double A = (zFar + zNear) / (zFar - zNear);
+    constexpr double C = (-2.0 * zFar * zNear) / (zFar - zNear);
+    if (!std::isfinite(ndcZ) || ndcZ <= -1.0f) return static_cast<float>(zNear);
+    if (ndcZ >= 1.0f) return static_cast<float>(zFar);
+    const double denom = static_cast<double>(ndcZ) - A;
+    if (denom >= -1e-12) return static_cast<float>(zFar);
+    return static_cast<float>(std::clamp(C / denom, zNear, zFar));
+}
+
+bool ClipSegmentToBox(float x0, float y0, float x1, float y1, float bx0, float by0, float bx1,
+                      float by1, float& outT0, float& outT1) {
+    float t0 = 0.0f;
+    float t1 = 1.0f;
+    const float dx = x1 - x0;
+    const float dy = y1 - y0;
+    const auto clip = [&](float p, float q) -> bool {
+        if (p == 0.0f) return q >= 0.0f;
+        const float r = q / p;
+        if (p < 0.0f) {
+            if (r > t1) return false;
+            if (r > t0) t0 = r;
+        } else {
+            if (r < t0) return false;
+            if (r < t1) t1 = r;
+        }
+        return true;
+    };
+    if (!clip(-dx, x0 - bx0)) return false;
+    if (!clip(dx, bx1 - x0)) return false;
+    if (!clip(-dy, y0 - by0)) return false;
+    if (!clip(dy, by1 - y0)) return false;
+    outT0 = t0;
+    outT1 = t1;
+    return true;
+}
+
+struct PolyVert2D {
+    float x;
+    float y;
+    float invZ;
+};
+
+template <typename EvalFn>
+int ClipPoly3D(const FVector* in, int inCount, FVector* out, int maxOut, EvalFn eval) {
+    if (inCount < 3) return 0;
+    int outCount = 0;
+    for (int i = 0; i < inCount; ++i) {
+        const FVector& a = in[i];
+        const FVector& b = in[(i + 1 < inCount) ? (i + 1) : 0];
+        const float da = eval(a);
+        const float db = eval(b);
+        if (!std::isfinite(da) || !std::isfinite(db)) return 0;
+        const bool aIn = da >= 0.0f;
+        const bool bIn = db >= 0.0f;
+        if (aIn && outCount < maxOut) out[outCount++] = a;
+        if (aIn != bIn && outCount < maxOut) {
+            const float denom = da - db;
+            if (std::isfinite(denom) && std::fabs(denom) > 1e-12f) {
+                const float t = std::clamp(da / denom, 0.0f, 1.0f);
+                FVector pt{};
+                pt.X = a.X + (b.X - a.X) * t;
+                pt.Y = a.Y + (b.Y - a.Y) * t;
+                pt.Z = a.Z + (b.Z - a.Z) * t;
+                out[outCount++] = pt;
+            }
+        }
+    }
+    return outCount;
+}
+
+template <typename EvalFn>
+int ClipPoly2D(const PolyVert2D* in, int inCount, PolyVert2D* out, int maxOut, EvalFn eval) {
+    if (inCount < 3) return 0;
+    int outCount = 0;
+    for (int i = 0; i < inCount; ++i) {
+        const PolyVert2D& a = in[i];
+        const PolyVert2D& b = in[(i + 1 < inCount) ? (i + 1) : 0];
+        const float da = eval(a);
+        const float db = eval(b);
+        const bool aIn = da >= 0.0f;
+        const bool bIn = db >= 0.0f;
+        if (aIn && outCount < maxOut) out[outCount++] = a;
+        if (aIn != bIn && outCount < maxOut) {
+            const float denom = da - db;
+            if (std::isfinite(denom) && std::fabs(denom) > 1e-12f) {
+                const float t = std::clamp(da / denom, 0.0f, 1.0f);
+                out[outCount++] = {
+                    a.x + (b.x - a.x) * t,
+                    a.y + (b.y - a.y) * t,
+                    a.invZ + (b.invZ - a.invZ) * t,
+                };
+            }
+        }
+    }
+    return outCount;
+}
+
+// Bounds-checked software hit-testing for UnrealEd 2.2 viewports.
+struct HitTester {
+    bool active = false;
+    BYTE* hitData = nullptr;
+    INT* hitSize = nullptr;
+    INT hitCapacity = 0;
+    float minX = 0.0f;
+    float minY = 0.0f;
+    float maxX = 0.0f;
+    float maxY = 0.0f;
+    bool hitDetected = false;
+    float bestZ = std::numeric_limits<float>::infinity();
+    float pendingZ = std::numeric_limits<float>::infinity();
+    std::size_t rejectedDepth = 0;
+    std::vector<BYTE> stack;
+
+    void Begin(BYTE* data, INT* size, INT capacity, INT hitX, INT hitY, INT hitXL, INT hitYL) {
+        Reset();
+        if (!data || !size || capacity <= 0) return;
+        *size = 0;
+        active = true;
+        hitData = data;
+        hitSize = size;
+        hitCapacity = capacity;
+        const INT xl = std::max<INT>(hitXL, 1);
+        const INT yl = std::max<INT>(hitYL, 1);
+        minX = static_cast<float>(hitX);
+        minY = static_cast<float>(hitY);
+        maxX = static_cast<float>(hitX) + static_cast<float>(xl);
+        maxY = static_cast<float>(hitY) + static_cast<float>(yl);
+        bestZ = std::numeric_limits<float>::infinity();
+        pendingZ = std::numeric_limits<float>::infinity();
+        hitDetected = false;
+        rejectedDepth = 0;
+        stack.clear();
+    }
+
+    void Reset() {
+        active = false;
+        hitData = nullptr;
+        hitSize = nullptr;
+        hitCapacity = 0;
+        hitDetected = false;
+        bestZ = std::numeric_limits<float>::infinity();
+        pendingZ = std::numeric_limits<float>::infinity();
+        rejectedDepth = 0;
+        stack.clear();
+    }
+
+    void ClearZ() {
+        if (!active) return;
+        Commit(false);
+        bestZ = std::numeric_limits<float>::infinity();
+        pendingZ = std::numeric_limits<float>::infinity();
+        hitDetected = false;
+    }
+
+    void Commit(bool force) {
+        if (!active || !hitData || !hitSize || hitCapacity <= 0) return;
+        if (rejectedDepth > 0) {
+            hitDetected = false;
+            pendingZ = std::numeric_limits<float>::infinity();
+            return;
+        }
+        if (!force && !hitDetected) return;
+        if (stack.size() > static_cast<std::size_t>(hitCapacity)) {
+            hitDetected = false;
+            pendingZ = std::numeric_limits<float>::infinity();
+            return;
+        }
+        if (!stack.empty()) std::memcpy(hitData, stack.data(), stack.size());
+        *hitSize = static_cast<INT>(stack.size());
+        if (hitDetected) bestZ = std::min(bestZ, pendingZ);
+        hitDetected = false;
+        pendingZ = std::numeric_limits<float>::infinity();
+    }
+
+    void Push(const BYTE* data, INT count) {
+        if (!active || !data || count <= 0) return;
+        if (rejectedDepth > 0) {
+            ++rejectedDepth;
+            return;
+        }
+        Commit(false);
+        const std::size_t n = static_cast<std::size_t>(count);
+        constexpr std::size_t kMaxHitStackBytes = 1024u * 1024u;
+        if (n > kMaxHitStackBytes || stack.size() > kMaxHitStackBytes - n) {
+            ++rejectedDepth;
+            return;
+        }
+        stack.insert(stack.end(), data, data + n);
+    }
+
+    void Pop(INT count, UBOOL bForce) {
+        if (!active) return;
+        if (rejectedDepth > 0) {
+            if (count > 0) --rejectedDepth;
+            hitDetected = false;
+            pendingZ = std::numeric_limits<float>::infinity();
+            return;
+        }
+        Commit(bForce != 0);
+        if (count <= 0) return;
+        const std::size_t n = static_cast<std::size_t>(count);
+        if (n >= stack.size()) stack.clear();
+        else stack.resize(stack.size() - n);
+    }
+
+    void RecordHit(float z, bool depthTested) {
+        if (!active || rejectedDepth > 0) return;
+        if (!depthTested) {
+            hitDetected = true;
+            pendingZ = 0.0f;
+        } else if (std::isfinite(z) && z <= bestZ) {
+            hitDetected = true;
+            pendingZ = std::min(pendingZ, z);
+        }
+    }
+
+    bool EffectiveHitRect(const FSceneNode& frame, float& effMinX, float& effMinY,
+                          float& effMaxX, float& effMaxY) const {
+        if (frame.X <= 0 || frame.Y <= 0) return false;
+        const float vpMinX = static_cast<float>(frame.XB);
+        const float vpMinY = static_cast<float>(frame.YB);
+        const float vpMaxX = vpMinX + static_cast<float>(frame.X);
+        const float vpMaxY = vpMinY + static_cast<float>(frame.Y);
+        effMinX = std::max(minX, vpMinX);
+        effMinY = std::max(minY, vpMinY);
+        effMaxX = std::min(maxX, vpMaxX);
+        effMaxY = std::min(maxY, vpMaxY);
+        return effMinX < effMaxX && effMinY < effMaxY;
+    }
+
+    void TestRect(const FSceneNode& frame, float x0, float y0, float x1, float y1, float z,
+                  bool depthTested) {
+        if (!active || rejectedDepth > 0) return;
+        if (!std::isfinite(x0) || !std::isfinite(y0) || !std::isfinite(x1) || !std::isfinite(y1)) {
+            return;
+        }
+        float effMinX = 0.0f, effMinY = 0.0f, effMaxX = 0.0f, effMaxY = 0.0f;
+        if (!EffectiveHitRect(frame, effMinX, effMinY, effMaxX, effMaxY)) return;
+        const float rx0 = std::min(x0, x1);
+        const float rx1 = std::max(x0, x1);
+        const float ry0 = std::min(y0, y1);
+        const float ry1 = std::max(y0, y1);
+        if (rx0 < rx1 && ry0 < ry1 && rx1 > effMinX && rx0 < effMaxX && ry1 > effMinY &&
+            ry0 < effMaxY) {
+            RecordHit(z, depthTested);
+        }
+    }
+
+    void TestSegment(const FSceneNode& frame, float x0, float y0, float x1, float y1, float z0,
+                     float z1, bool depthTested) {
+        if (!active || rejectedDepth > 0) return;
+        if (!std::isfinite(x0) || !std::isfinite(y0) || !std::isfinite(x1) || !std::isfinite(y1)) {
+            return;
+        }
+        float effMinX = 0.0f, effMinY = 0.0f, effMaxX = 0.0f, effMaxY = 0.0f;
+        if (!EffectiveHitRect(frame, effMinX, effMinY, effMaxX, effMaxY)) return;
+        float t0 = 0.0f;
+        float t1 = 1.0f;
+        if (!ClipSegmentToBox(x0 + 0.5f, y0 + 0.5f, x1 + 0.5f, y1 + 0.5f, effMinX, effMinY,
+                              effMaxX, effMaxY, t0, t1)) {
+            return;
+        }
+        float z = 0.0f;
+        if (depthTested) {
+            const float ndcZ0 = DepthToNdcZ(z0);
+            const float ndcZ1 = DepthToNdcZ(z1);
+            const float ndcAtT0 = ndcZ0 + (ndcZ1 - ndcZ0) * t0;
+            const float ndcAtT1 = ndcZ0 + (ndcZ1 - ndcZ0) * t1;
+            z = NdcZToDepth(std::min(ndcAtT0, ndcAtT1));
+        }
+        RecordHit(z, depthTested);
+    }
+
+    void TestTriangle3D(const FSceneNode& frame, const FVector& p0, const FVector& p1,
+                        const FVector& p2) {
+        if (!active || rejectedDepth > 0) return;
+        if (!std::isfinite(frame.Proj.Z) || frame.Proj.Z <= 0.0f ||
+            !std::isfinite(frame.FX2) || !std::isfinite(frame.FY2)) {
+            return;
+        }
+        if (!std::isfinite(p0.X) || !std::isfinite(p0.Y) || !std::isfinite(p0.Z) ||
+            !std::isfinite(p1.X) || !std::isfinite(p1.Y) || !std::isfinite(p1.Z) ||
+            !std::isfinite(p2.X) || !std::isfinite(p2.Y) || !std::isfinite(p2.Z)) {
+            return;
+        }
+        float effMinX = 0.0f, effMinY = 0.0f, effMaxX = 0.0f, effMaxY = 0.0f;
+        if (!EffectiveHitRect(frame, effMinX, effMinY, effMaxX, effMaxY)) return;
+
+        constexpr float zNear = 0.5f;
+        constexpr float zFar = 131072.0f;
+        constexpr int kMaxClipVerts = 16;
+
+        FVector bufA[kMaxClipVerts]{};
+        FVector bufB[kMaxClipVerts]{};
+        bufA[0] = p0;
+        bufA[1] = p1;
+        bufA[2] = p2;
+        int n = 3;
+
+        // (a) Near plane: Z >= 0.5f
+        n = ClipPoly3D(bufA, n, bufB, kMaxClipVerts,
+                       [&](const FVector& v) { return v.Z - zNear; });
+        if (n < 3) return;
+
+        // (b) Far plane: Z <= 131072.0f
+        n = ClipPoly3D(bufB, n, bufA, kMaxClipVerts,
+                       [&](const FVector& v) { return zFar - v.Z; });
+        if (n < 3) return;
+
+        // (c) Optional NearClip plane matching SetSceneNode: dot(p, NearClip.XYZ) - W >= 0
+        const float ncLenSq = frame.NearClip.X * frame.NearClip.X +
+                              frame.NearClip.Y * frame.NearClip.Y +
+                              frame.NearClip.Z * frame.NearClip.Z;
+        const bool useClip = (ncLenSq > 1e-6f) && std::isfinite(ncLenSq) &&
+                             std::isfinite(frame.NearClip.W);
+        const FVector* clipped = bufA;
+        if (useClip) {
+            n = ClipPoly3D(bufA, n, bufB, kMaxClipVerts, [&](const FVector& v) {
+                return v.X * frame.NearClip.X + v.Y * frame.NearClip.Y + v.Z * frame.NearClip.Z -
+                       frame.NearClip.W;
+            });
+            if (n < 3) return;
+            clipped = bufB;
+        }
+
+        PolyVert2D polyA[kMaxClipVerts]{};
+        PolyVert2D polyB[kMaxClipVerts]{};
+        float polyMinX = std::numeric_limits<float>::infinity();
+        float polyMinY = std::numeric_limits<float>::infinity();
+        float polyMaxX = -std::numeric_limits<float>::infinity();
+        float polyMaxY = -std::numeric_limits<float>::infinity();
+        float minVertZ = std::numeric_limits<float>::infinity();
+        float maxVertZ = -std::numeric_limits<float>::infinity();
+        for (int i = 0; i < n; ++i) {
+            const float z = std::clamp(clipped[i].Z, zNear, zFar);
+            const float rz = 1.0f / z;
+            const float proj = frame.Proj.Z * rz;
+            const float sx = static_cast<float>(frame.XB) + frame.FX2 + clipped[i].X * proj;
+            const float sy = static_cast<float>(frame.YB) + frame.FY2 + clipped[i].Y * proj;
+            if (!std::isfinite(sx) || !std::isfinite(sy)) return;
+            polyA[i] = {sx, sy, rz};
+            polyMinX = std::min(polyMinX, sx);
+            polyMinY = std::min(polyMinY, sy);
+            polyMaxX = std::max(polyMaxX, sx);
+            polyMaxY = std::max(polyMaxY, sy);
+            minVertZ = std::min(minVertZ, z);
+            maxVertZ = std::max(maxVertZ, z);
+        }
+        if (polyMaxX <= effMinX || polyMinX >= effMaxX ||
+            polyMaxY <= effMinY || polyMinY >= effMaxY) {
+            return;
+        }
+
+        int count = ClipPoly2D(polyA, n, polyB, kMaxClipVerts,
+                               [&](const PolyVert2D& v) { return v.x - effMinX; });
+        if (count < 3) return;
+        count = ClipPoly2D(polyB, count, polyA, kMaxClipVerts,
+                           [&](const PolyVert2D& v) { return effMaxX - v.x; });
+        if (count < 3) return;
+        count = ClipPoly2D(polyA, count, polyB, kMaxClipVerts,
+                           [&](const PolyVert2D& v) { return v.y - effMinY; });
+        if (count < 3) return;
+        count = ClipPoly2D(polyB, count, polyA, kMaxClipVerts,
+                           [&](const PolyVert2D& v) { return effMaxY - v.y; });
+        if (count < 3) return;
+
+        float twiceArea = 0.0f;
+        for (int i = 1; i + 1 < count; ++i) {
+            const float ax = polyA[i].x - polyA[0].x;
+            const float ay = polyA[i].y - polyA[0].y;
+            const float bx = polyA[i + 1].x - polyA[0].x;
+            const float by = polyA[i + 1].y - polyA[0].y;
+            twiceArea += ax * by - ay * bx;
+        }
+        const float area = 0.5f * std::fabs(twiceArea);
+        if (!std::isfinite(area) || area <= 1e-6f) return;
+
+        float maxInvZ = 0.0f;
+        for (int i = 0; i < count; ++i) {
+            if (std::isfinite(polyA[i].invZ) && polyA[i].invZ > maxInvZ) {
+                maxInvZ = polyA[i].invZ;
+            }
+        }
+        if (maxInvZ <= 1e-9f) return;
+        const float hitZ = std::clamp(1.0f / maxInvZ, minVertZ, maxVertZ);
+        RecordHit(hitZ, true);
+    }
+};
+
+inline std::uint32_t PackBGRA(std::uint8_t b, std::uint8_t g, std::uint8_t r, std::uint8_t a) {
+    return static_cast<std::uint32_t>(b) | (static_cast<std::uint32_t>(g) << 8) |
+           (static_cast<std::uint32_t>(r) << 16) | (static_cast<std::uint32_t>(a) << 24);
+}
+
+inline std::uint32_t PackFlatDiffuse(FColor color, DWORD polyFlags) {
+    const bool premultiplied =
+        ((polyFlags & PF_Highlighted) != 0) && !(polyFlags & (PF_Translucent | PF_Modulated));
+    if (premultiplied) {
+        const unsigned a = color.A;
+        const auto mul = [a](BYTE c) -> std::uint8_t {
+            return static_cast<std::uint8_t>((static_cast<unsigned>(c) * a + 127u) / 255u);
+        };
+        return PackBGRA(mul(color.B), mul(color.G), mul(color.R), color.A);
+    }
+    const bool alphaBlend =
+        ((polyFlags & PF_AlphaBlend) != 0) &&
+        !(polyFlags & (PF_Translucent | PF_Modulated | PF_Highlighted));
+    const std::uint8_t flatA = alphaBlend ? color.A : 255u;
+    return PackBGRA(color.B, color.G, color.R, flatA);
+}
 
 constexpr std::uint64_t kMaskedP8Salt = 0x9e3779b97f4a7c15ULL;
 constexpr std::uint64_t kAlphaP8Salt = 0x517cc1b727220a95ULL;
@@ -223,6 +699,8 @@ static_assert(sizeof(UrGLVertex) == 72);
 struct TexMeta {
     std::int32_t revision = 0;
     std::uint64_t paletteCacheId = 0;
+    INT realtimeChangeRecord = 0;
+    bool hasRealtimeRecord = false;
     ETextureFormat format = TEXF_P8;
     std::int32_t width = 0;
     std::int32_t height = 0;
@@ -290,11 +768,6 @@ inline std::uint8_t FloatToByte(float v) {
     return static_cast<std::uint8_t>(Clamp01(v) * 255.0f + 0.5f);
 }
 
-inline std::uint32_t PackBGRA(std::uint8_t b, std::uint8_t g, std::uint8_t r, std::uint8_t a) {
-    return static_cast<std::uint32_t>(b) | (static_cast<std::uint32_t>(g) << 8) |
-           (static_cast<std::uint32_t>(r) << 16) | (static_cast<std::uint32_t>(a) << 24);
-}
-
 inline std::uint32_t PackPlaneBGRA(const FPlane& p, float alphaOverride = -1.0f) {
     const float a = alphaOverride >= 0.0f ? alphaOverride : p.W;
     return PackBGRA(FloatToByte(p.Z), FloatToByte(p.Y), FloatToByte(p.X), FloatToByte(a));
@@ -320,10 +793,12 @@ inline float SafeInvScale(FLOAT scale, INT size) {
 inline std::uint8_t Expand5(unsigned v) { return static_cast<std::uint8_t>((v << 3) | (v >> 2)); }
 inline std::uint8_t Expand6(unsigned v) { return static_cast<std::uint8_t>((v << 2) | (v >> 4)); }
 
-inline std::uint8_t ScaleLmChannel(std::uint8_t c, bool isFogMap) {
-    const unsigned v = std::min<unsigned>(c, 127u);
-    if (isFogMap) return static_cast<std::uint8_t>(std::min(255u, (v * 255u) / 127u));
-    return static_cast<std::uint8_t>(std::min(255u, v * 2u));
+void SyncViewport(urgl::UrGLBackend& backend, INT xb, INT yb, INT w, INT h) {
+    if (w <= 0 || h <= 0) return;
+    const urgl::Rect& cur = backend.State().viewport;
+    if (cur.x != xb || cur.y != yb || cur.w != w || cur.h != h) {
+        backend.SetViewport(xb, yb, w, h);
+    }
 }
 
 fs::path ModuleDir() {
@@ -423,8 +898,10 @@ struct DeviceState {
     int width = 0;
     int height = 0;
     std::unordered_map<std::uint64_t, TexMeta> texMeta;
+    std::unordered_map<std::uint64_t, bool> plainTextureClass;
     std::unordered_set<std::uint64_t> warnedAspectIds;
     std::unordered_set<std::uint64_t> realtimeChangedKeys;
+    HitTester hit;
     std::vector<UrGLVertex> vertScratch;
     std::vector<std::uint8_t> rectScratch;
     std::vector<std::vector<std::uint8_t>> mipScratch;
@@ -439,10 +916,13 @@ struct DeviceState {
         std::uint64_t fogKey = 0;
         std::uint64_t detKey = 0;
         DWORD polyFlags = 0;
+        std::int8_t zBias = 0;
         bool hud = false;
         bool clampUV = false;
         bool useOverbright = false;
         bool hasFog = false;
+        INT frameXB = 0;
+        INT frameYB = 0;
         INT frameX = 0;
         INT frameY = 0;
         float detailScale = 0.0f;
@@ -501,15 +981,55 @@ bool MapCompressedFormat(ETextureFormat fmt, urgl::TexFormat& outFmt, std::size_
         outFmt = urgl::TexFormat::DXT5;
         outBlockBytes = 16;
         return true;
+    case TEXF_BC4:
+        outFmt = urgl::TexFormat::BC4;
+        outBlockBytes = 8;
+        return true;
+    case TEXF_BC5:
+        outFmt = urgl::TexFormat::BC5;
+        outBlockBytes = 16;
+        return true;
+    case TEXF_BC7:
+        outFmt = urgl::TexFormat::BC7;
+        outBlockBytes = 16;
+        return true;
     default:
         return false;
     }
 }
 
-std::size_t CompressedMipBytes(INT w, INT h, std::size_t blockBytes) {
-    const std::size_t bw = static_cast<std::size_t>(std::max(1, (w + 3) / 4));
-    const std::size_t bh = static_cast<std::size_t>(std::max(1, (h + 3) / 4));
-    return bw * bh * blockBytes;
+bool SafeCompressedMipBytes(INT w, INT h, std::size_t blockBytes, std::size_t& outBytes) {
+    if (w <= 0 || h <= 0 || blockBytes == 0) return false;
+    const std::size_t bw = (static_cast<std::size_t>(w) + 3u) / 4u;
+    const std::size_t bh = (static_cast<std::size_t>(h) + 3u) / 4u;
+    const std::size_t maxSz = std::numeric_limits<std::size_t>::max();
+    if (bw > maxSz / bh) return false;
+    const std::size_t blocks = bw * bh;
+    if (blocks > maxSz / blockBytes) return false;
+    outBytes = blocks * blockBytes;
+    return true;
+}
+
+bool ReadRealtimeChangeCount(const FTextureInfo& info, INT& outCount) {
+#if !defined(URGL_UT99_436)
+    if (info.Texture) {
+        outCount = ReadOffset<INT>(info.Texture, kTextureRealtimeChangeCountOffset);
+        return true;
+    }
+#else
+    (void)info;
+#endif
+    outCount = 0;
+    return false;
+}
+
+bool NeedsRealtimeUpdate(const FTextureInfo& info, const TexMeta* existing) {
+    if (info.bRealtimeChanged != 0) return true;
+    INT current = 0;
+    if (existing && existing->hasRealtimeRecord && ReadRealtimeChangeCount(info, current)) {
+        return current != existing->realtimeChangeRecord;
+    }
+    return false;
 }
 
 int CollectSiblingKeys(const FTextureInfo& info, std::uint64_t (&out)[6]) {
@@ -530,7 +1050,9 @@ int CollectSiblingKeys(const FTextureInfo& info, std::uint64_t (&out)[6]) {
 void FlushBatch(DeviceState& s);
 
 std::uint64_t EnsureTexture(DeviceState& s, const FTextureInfo& infoConst, DWORD polyFlags,
-                            bool isLightmap, bool isFogMap, bool clampTile = false) {
+                            bool isLightmap, bool isFogMap, bool clampTile = false,
+                            bool* outRealtimeChanged = nullptr) {
+    if (outRealtimeChanged) *outRealtimeChanged = false;
     auto& info = const_cast<FTextureInfo&>(infoConst);
     if (!info.CacheID || info.NumMips <= 0 || !info.Mips[0]) return 0;
 
@@ -545,15 +1067,19 @@ std::uint64_t EnsureTexture(DeviceState& s, const FTextureInfo& infoConst, DWORD
     const auto existingIt = s.texMeta.find(glKey);
     const TexMeta* existing = (existingIt != s.texMeta.end()) ? &existingIt->second : nullptr;
     const std::int32_t prevRevision = existing ? existing->revision : 0;
-    const bool realtimeDirty = info.bRealtimeChanged != 0;
+    const INT mip0Width = (info.Mips[0]->USize > 0) ? info.Mips[0]->USize : info.USize;
+    const INT mip0Height = (info.Mips[0]->VSize > 0) ? info.Mips[0]->VSize : info.VSize;
+    const bool realtimeDirty = NeedsRealtimeUpdate(info, existing);
+    if (outRealtimeChanged) *outRealtimeChanged = realtimeDirty;
     const bool paletteDirty =
         existing && (info.Format == TEXF_P8) && (prevRevision > 0) &&
         (existing->paletteCacheId != static_cast<std::uint64_t>(info.PaletteCacheID));
     const bool roleDirty =
         existing && (prevRevision > 0) &&
-        (existing->isFogMap != isFogMap || existing->isLightmap != isLightmap ||
-         existing->masked != masked || existing->preserveAlpha != preserveAlpha ||
-         existing->clamped != clamp);
+        (existing->format != info.Format || existing->width != mip0Width ||
+         existing->height != mip0Height || existing->isFogMap != isFogMap ||
+         existing->isLightmap != isLightmap || existing->masked != masked ||
+         existing->preserveAlpha != preserveAlpha || existing->clamped != clamp);
 
     if (existing && !realtimeDirty && !paletteDirty && !roleDirty && !existing->stale &&
         prevRevision > 0 && s.backend.IsTextureCached(glKey, prevRevision)) {
@@ -578,8 +1104,11 @@ std::uint64_t EnsureTexture(DeviceState& s, const FTextureInfo& infoConst, DWORD
     std::size_t blockBytes = 0;
     const bool isCompressed = MapCompressedFormat(info.Format, compFmt, blockBytes);
 
+    const bool needsScratch =
+        info.Format == TEXF_P8 || info.Format == TEXF_BGRA8_LM ||
+        info.Format == TEXF_R5G6B5 || info.Format == TEXF_RGBA8_;
     s.mipScratch.clear();
-    if (!isCompressed && info.Format != TEXF_BGRA8 && info.Format != TEXF_RGB8) {
+    if (needsScratch) {
         s.mipScratch.resize(static_cast<std::size_t>(maxMips));
     }
 
@@ -600,23 +1129,46 @@ std::uint64_t EnsureTexture(DeviceState& s, const FTextureInfo& infoConst, DWORD
         dst.height = mip->VSize;
 
         if (isCompressed) {
+            std::size_t mipBytes = 0;
+            if (!SafeCompressedMipBytes(mip->USize, mip->VSize, blockBytes, mipBytes)) return 0;
             desc.format = compFmt;
             dst.data = mip->DataPtr;
-            dst.size = CompressedMipBytes(mip->USize, mip->VSize, blockBytes);
+            dst.size = mipBytes;
         } else if (info.Format == TEXF_BGRA8) {
             desc.format = urgl::TexFormat::RGBA8;
             dst.data = mip->DataPtr;
             dst.size = pixels * 4u;
+        } else if (info.Format == TEXF_RGBA8_) {
+            desc.format = urgl::TexFormat::RGBA8;
+            std::vector<std::uint8_t>& buf = s.mipScratch[static_cast<std::size_t>(m)];
+            buf.resize(pixels * 4u);
+            for (std::size_t i = 0; i < pixels; ++i) {
+                const std::uint8_t* src = mip->DataPtr + i * 4u;
+                buf[i * 4 + 0] = src[2];
+                buf[i * 4 + 1] = src[1];
+                buf[i * 4 + 2] = src[0];
+                buf[i * 4 + 3] = src[3];
+            }
+            dst.data = buf.data();
+            dst.size = buf.size();
         } else if (info.Format == TEXF_RGB8) {
             desc.format = urgl::TexFormat::RGB8;
             dst.data = mip->DataPtr;
             dst.size = pixels * 3u;
+        } else if (info.Format == TEXF_R8) {
+            desc.format = urgl::TexFormat::L8;
+            dst.data = mip->DataPtr;
+            dst.size = pixels;
+        } else if (info.Format == TEXF_RG8) {
+            desc.format = urgl::TexFormat::RG8;
+            dst.data = mip->DataPtr;
+            dst.size = pixels * 2u;
         } else if (info.Format == TEXF_P8) {
             if (!info.Palette) return 0;
             desc.format = urgl::TexFormat::RGBA8;
             std::vector<std::uint8_t>& buf = s.mipScratch[static_cast<std::size_t>(m)];
             buf.resize(pixels * 4u);
-            palette.Expand(mip->DataPtr, buf.data(), pixels);
+            palette.Expand2D(mip->DataPtr, buf.data(), mip->USize, mip->VSize);
             dst.data = buf.data();
             dst.size = buf.size();
         } else if (info.Format == TEXF_BGRA8_LM) {
@@ -663,6 +1215,7 @@ std::uint64_t EnsureTexture(DeviceState& s, const FTextureInfo& infoConst, DWORD
     TexMeta meta{};
     meta.revision = desc.revision;
     meta.paletteCacheId = static_cast<std::uint64_t>(info.PaletteCacheID);
+    meta.hasRealtimeRecord = ReadRealtimeChangeCount(info, meta.realtimeChangeRecord);
     meta.format = info.Format;
     meta.width = desc.width;
     meta.height = desc.height;
@@ -748,22 +1301,39 @@ void ApplySidecar(DeviceState& s, const FTextureInfo& info, std::uint64_t glKey,
         if (lost(side->diffuseId) || lost(side->normalId) || lost(side->ormId) ||
             lost(side->emissiveId)) {
             s.sidecars.Forget(glKey, true);
+            s.plainTextureClass.erase(glKey);
             side = nullptr;
         }
     }
+    bool isPlainTexture = false;
     if (!side) {
         TCHAR wideName[1024]{};
         const TCHAR* full =
             gImports.getFullName(reinterpret_cast<const UObject*>(info.Texture), wideName);
+        const std::string fullUtf8 = full ? WideToUtf8(full) : std::string{};
+        isPlainTexture = (fullUtf8.rfind("Texture ", 0) == 0);
+        s.plainTextureClass[glKey] = isPlainTexture;
         std::string pkg;
         std::string tex;
-        if (full) urgl::ParseUTextureFullName(WideToUtf8(full).c_str(), pkg, tex);
+        if (!fullUtf8.empty()) urgl::ParseUTextureFullName(fullUtf8.c_str(), pkg, tex);
         s.sidecars.SetS3tcUploadEnabled(s.backend.SupportsS3tc());
         side = &s.sidecars.Resolve(
             glKey, pkg, tex,
             [&s, clampMode](std::uint64_t id, const urgl::SidecarTextureData& data) {
                 return UploadSidecarTexture(s.backend, id, data, clampMode, clampMode);
             });
+    } else {
+        const auto clsIt = s.plainTextureClass.find(glKey);
+        if (clsIt != s.plainTextureClass.end()) {
+            isPlainTexture = clsIt->second;
+        } else {
+            TCHAR wideName[1024]{};
+            const TCHAR* full =
+                gImports.getFullName(reinterpret_cast<const UObject*>(info.Texture), wideName);
+            const std::string fullUtf8 = full ? WideToUtf8(full) : std::string{};
+            isPlainTexture = (fullUtf8.rfind("Texture ", 0) == 0);
+            s.plainTextureClass[glKey] = isPlainTexture;
+        }
     }
 
     const urgl::TexStageDesc origStage0 = mat.stages[0];
@@ -810,24 +1380,24 @@ void ApplySidecar(DeviceState& s, const FTextureInfo& info, std::uint64_t glKey,
             mat.alphaCutout = 0.5f;
         }
 
-        // Bind _E via Shader self-illumination slots when MacroTexture (stage 2) and DetailTexture
-        // (vStageUV[4]) are absent so UE1 multi-texture stage assignments do not conflict.
+        // Bind _E via Shader self-illumination stage 4 (mask from stage 4 alpha via
+        // selfIllumMaskExpr) so stage 5 stays free for UE1 DetailTexture UVs (vStageUV[5]).
         if (side->emissiveId && (polyFlags & PF_Modulated) == 0 && origStage0.isValid &&
-            !origStage0.isCubemap && !mat.hasMacro && !mat.hasDetail &&
-            !mat.stages[4].isValid && !mat.stages[4].hasConstColor &&
-            !mat.stages[5].isValid && !mat.stages[5].hasConstColor) {
+            !origStage0.isCubemap && !mat.hasMacro &&
+            !mat.stages[4].isValid && !mat.stages[4].hasConstColor) {
             mat.stages[4] = origStage0;
             mat.stages[4].texCacheId = side->emissiveId;
-            mat.stages[5] = mat.stages[4];
-            mat.legacySlotMask |= (1u << 4) | (1u << 5);
-            mat.legacySlotMask &= ~((1u << 2) | (1u << 3));
+            mat.selfIllumMaskExpr = urgl::kExprStageBase + 4;
+            mat.legacySlotMask |= (1u << 4);
+            mat.legacySlotMask &= ~((1u << 2) | (1u << 3) | (1u << 5));
             if (mat.mode == urgl::MaterialMode::Simple) mat.mode = urgl::MaterialMode::Shader;
         }
     }
 
-    // High-res diffuse replacement (_D): skip realtime/procedural textures; preserve alpha.
-    if (wantDiff && side->diffuseId && info.bRealtime == 0 && info.bParametric == 0 &&
-        !realtimeChanged && info.bRealtimeChanged == 0 &&
+    // High-res diffuse replacement (_D): require plain UTexture class and skip realtime/procedural
+    // textures (FireTexture/WaterTexture/WetTexture/IceTexture/WaveTexture/ScriptedTexture).
+    if (wantDiff && side->diffuseId && isPlainTexture && info.bRealtime == 0 &&
+        info.bParametric == 0 && !realtimeChanged && info.bRealtimeChanged == 0 &&
         s.realtimeChangedKeys.count(glKey) == 0 && origStage0.isValid && !origStage0.isCubemap) {
         if (AspectMismatch(info.USize, info.VSize, side->diffuseWidth, side->diffuseHeight) &&
             s.warnedAspectIds.insert(origStage0.texCacheId).second) {
@@ -889,6 +1459,7 @@ void FlushBatch(DeviceState& s) {
     }
 
     ScopedDrawState saved(s.backend, kind == DeviceState::BatchKind::Tile && b.hud);
+    SyncViewport(s.backend, b.frameXB, b.frameYB, b.frameX, b.frameY);
     if (kind == DeviceState::BatchKind::Tile) {
         if (b.hud) SetPixelProjectionDims(s.backend, b.frameX, b.frameY);
         s.backend.SetLighting(false, false, false, 0, false);
@@ -900,11 +1471,13 @@ void FlushBatch(DeviceState& s) {
             s.backend.SetLighting(false, false, false, 0, false);
         }
     } else if (kind == DeviceState::BatchKind::Complex) {
-        s.backend.SetLighting(false, b.lmKey != 0, true, b.lmKey, false);
+        s.backend.SetLighting(false, b.lmKey != 0, b.useOverbright, b.lmKey, false);
         if (b.lmKey != 0 && b.hasLmBounds) {
             s.backend.SetLightmapBounds(b.lmMinU, b.lmMinV, b.lmMaxU, b.lmMaxV);
         }
     }
+    const int effZBias = (kind == DeviceState::BatchKind::Gouraud) ? static_cast<int>(b.zBias) : 0;
+    s.backend.State().zBias = effZBias;
     s.backend.SetMaterial(b.mat);
     std::int32_t byteOffset = 0;
     const urgl::GLuint vbo = s.backend.UploadDynamicVertexBuffer(
@@ -915,6 +1488,7 @@ void FlushBatch(DeviceState& s) {
         s.backend.DrawPrimitive(urgl::PrimitiveType::TriangleList, 0, numTris, 0,
                                 static_cast<std::int32_t>(numVerts) - 1);
     }
+    if (effZBias != 0) s.backend.State().zBias = 0;
     b.verts.clear();
 }
 
@@ -936,8 +1510,8 @@ void SyncViewportBrightness(UViewport* viewport, urgl::UrGLBackend& backend) {
     if (!client) return;
     const FLOAT brightness = ReadOffset<FLOAT>(client, kUClientBrightnessOffset);
     if (!std::isfinite(brightness) || brightness < 0.0f || brightness > 4.0f) return;
-    // UT99 Brightness is a gamma slider (classic default 0.5 -> ~1.1, OldUnreal v469f default 1.0 -> ~1.5).
-    const float gamma = std::clamp(0.7f + brightness * 0.8f, 0.5f, 2.5f);
+    // UT99 Brightness maps to gamma = Brightness * 2.0 in stock OpenGLDrv (0.5 -> 1.0 identity).
+    const float gamma = std::clamp(brightness * 2.0f, 0.5f, 2.5f);
     backend.SetColorCorrection(0.5f, 0.5f, gamma);
 }
 
@@ -952,8 +1526,10 @@ void DestroyContext(DeviceState& s) {
     }
     s.sidecars.Clear();
     s.texMeta.clear();
+    s.plainTextureClass.clear();
     s.realtimeChangedKeys.clear();
     s.warnedAspectIds.clear();
+    s.hit.Reset();
     s.frameActive = false;
     s.flashPending = false;
     s.gl.Destroy();
@@ -1231,6 +1807,7 @@ void URGL_HOOK DeviceDestroy(UUrGLRenderDevice* self URGL_EDX) {
 
 void URGL_HOOK DeviceShutdownAfterError(UUrGLRenderDevice* self URGL_EDX) {
     if (self && self->Device) {
+        self->Device->hit.Reset();
         self->Device->frameActive = false;
         self->Device->flashPending = false;
     }
@@ -1275,6 +1852,7 @@ void URGL_HOOK DeviceFlush(UUrGLRenderDevice* self URGL_EDX_COMMA UBOOL /*allowP
             DestroyContext(s);
         }
         s.texMeta.clear();
+        s.plainTextureClass.clear();
         s.warnedAspectIds.clear();
         s.realtimeChangedKeys.clear();
         s.sidecars.Clear();
@@ -1293,8 +1871,16 @@ void URGL_HOOK DeviceSetSceneNode(UUrGLRenderDevice* self URGL_EDX_COMMA FSceneN
             return;
         }
         DeviceState& s = *self->Device;
+        if (s.hit.active) return;
         if (!s.backend.Ready()) return;
         FlushBatch(s);
+        if (s.backend.TracingDraws()) {
+            char buf[192];
+            std::snprintf(buf, sizeof(buf), "UT99 SetSceneNode parent=%d rec=%d vp=%d,%d,%dx%d",
+                          frame->Parent != nullptr ? 1 : 0, frame->Recursion, frame->XB, frame->YB,
+                          frame->X, frame->Y);
+            s.backend.TraceNote(buf);
+        }
 
         s.backend.SetViewport(frame->XB, frame->YB, frame->X, frame->Y);
         s.backend.SetAoEligible(frame->Parent == nullptr);
@@ -1344,11 +1930,28 @@ inline FPlane ToPlane(const FPlaneParam& p) { return FPlane{p.X, p.Y, p.Z, p.W};
 
 void URGL_HOOK DeviceLock(UUrGLRenderDevice* self URGL_EDX_COMMA FPlaneParam flashScale,
                           FPlaneParam flashFog, FPlaneParam screenClear, DWORD renderLockFlags,
-                          BYTE* /*hitData*/, INT* hitSize) {
+                          BYTE* hitData, INT* hitSize) {
+    const INT hitCap = hitSize ? *hitSize : 0;
     if (hitSize) *hitSize = 0;
     try {
         if (!self || !self->Viewport) return;
         DeviceState& s = StateOf(self);
+
+        const bool hitTesting =
+            (hitData != nullptr && hitSize != nullptr && hitCap > 0 &&
+             ViewportInt(self->Viewport, kViewportHitTestingOffset) != 0);
+        if (hitTesting) {
+            s.hit.Begin(hitData, hitSize, hitCap,
+                        ViewportInt(self->Viewport, kViewportHitXOffset),
+                        ViewportInt(self->Viewport, kViewportHitYOffset),
+                        ViewportInt(self->Viewport, kViewportHitXLOffset),
+                        ViewportInt(self->Viewport, kViewportHitYLOffset));
+            s.frameActive = true;
+            s.flashPending = false;
+            DiscardBatch(s);
+            return;
+        }
+        s.hit.Reset();
 
         SyncViewportBrightness(self->Viewport, s.backend);
         void* hwnd = ViewportWindow(self->Viewport);
@@ -1367,6 +1970,7 @@ void URGL_HOOK DeviceLock(UUrGLRenderDevice* self URGL_EDX_COMMA FPlaneParam fla
                         Clamp01(screenClear.Z), 1.0f, true, 1.0f, false, 0);
     } catch (...) {
         if (self && self->Device) {
+            self->Device->hit.Reset();
             self->Device->frameActive = false;
             self->Device->flashPending = false;
         }
@@ -1374,9 +1978,11 @@ void URGL_HOOK DeviceLock(UUrGLRenderDevice* self URGL_EDX_COMMA FPlaneParam fla
 }
 
 void DoEndFlash(DeviceState& s) {
+    if (s.hit.active) return;
     if (!s.frameActive || !s.flashPending) return;
     FlushBatch(s);
     s.flashPending = false;
+    s.backend.TraceNote("UT99 EndFlash");
     s.backend.BeginUiPhase();
 
     const bool doScale = std::fabs(s.flashScale.X - 0.5f) > 1e-3f ||
@@ -1443,6 +2049,12 @@ void URGL_HOOK DeviceUnlock(UUrGLRenderDevice* self URGL_EDX_COMMA UBOOL blit) {
     try {
         if (!self || !self->Device) return;
         DeviceState& s = *self->Device;
+        if (s.hit.active) {
+            s.hit.Reset();
+            s.frameActive = false;
+            s.flashPending = false;
+            return;
+        }
         if (!s.frameActive) return;
         if (!s.gl.MakeCurrent()) {
             DiscardBatch(s);
@@ -1460,6 +2072,7 @@ void URGL_HOOK DeviceUnlock(UUrGLRenderDevice* self URGL_EDX_COMMA UBOOL blit) {
         s.frameActive = false;
     } catch (...) {
         if (self && self->Device) {
+            self->Device->hit.Reset();
             self->Device->frameActive = false;
             self->Device->flashPending = false;
         }
@@ -1468,8 +2081,12 @@ void URGL_HOOK DeviceUnlock(UUrGLRenderDevice* self URGL_EDX_COMMA UBOOL blit) {
 
 void URGL_HOOK DeviceClearZ(UUrGLRenderDevice* self URGL_EDX_COMMA FSceneNode* frame) {
     try {
-        if (!self || !self->Device || !self->Device->backend.Ready() ||
-            !self->Device->gl.MakeCurrent()) {
+        if (!self || !self->Device) return;
+        if (self->Device->hit.active) {
+            self->Device->hit.ClearZ();
+            return;
+        }
+        if (!self->Device->backend.Ready() || !self->Device->gl.MakeCurrent()) {
             return;
         }
         FlushBatch(*self->Device);
@@ -1484,32 +2101,58 @@ void URGL_HOOK DeviceClearZ(UUrGLRenderDevice* self URGL_EDX_COMMA FSceneNode* f
 void URGL_HOOK DeviceDrawComplexSurface(UUrGLRenderDevice* self URGL_EDX_COMMA FSceneNode* frame,
                                         FSurfaceInfo& surface, FSurfaceFacet& facet) {
     try {
-        if (!self || !self->Device || !frame || !surface.Texture || !facet.Polys) return;
+        if (!self || !self->Device || !frame || !facet.Polys) return;
         DeviceState& s = *self->Device;
-        if (!s.backend.Ready()) return;
         const DWORD polyFlags = surface.PolyFlags;
         if (polyFlags & PF_Invisible) return;
+        if (s.hit.active) {
+            for (FSavedPoly* poly = facet.Polys; poly; poly = poly->Next) {
+                if (poly->NumPts < 3) continue;
+                const FVector& p0 = poly->Pts[0]->Point;
+                for (INT i = 1; i + 1 < poly->NumPts; ++i) {
+                    s.hit.TestTriangle3D(*frame, p0, poly->Pts[i]->Point, poly->Pts[i + 1]->Point);
+                }
+            }
+            return;
+        }
+        if (!s.backend.Ready()) return;
 
-        const bool realtimeChanged = (surface.Texture->bRealtimeChanged != 0);
-        const std::uint64_t texKey = EnsureTexture(s, *surface.Texture, polyFlags, false, false);
-        if (!texKey) return;
+        const bool flatShaded = (polyFlags & PF_FlatShaded) != 0;
+        const bool selected = (polyFlags & PF_Selected) != 0;
+        if (!surface.Texture && !flatShaded) return;
+
+        bool realtimeChanged = false;
+        std::uint64_t texKey = 0;
+        if (!flatShaded) {
+            texKey = EnsureTexture(s, *surface.Texture, polyFlags, false, false, false,
+                                   &realtimeChanged);
+            if (!texKey) return;
+        }
 
         const bool useLightmap = surface.LightMap && !(polyFlags & (PF_Unlit | PF_Modulated));
         const std::uint64_t lmKey =
             useLightmap ? EnsureTexture(s, *surface.LightMap, 0u, true, false) : 0u;
         const std::uint64_t macroKey =
-            UseMacro(surface) ? EnsureTexture(s, *surface.MacroTexture, 0u, false, false) : 0u;
-        const bool useFogMap = surface.FogMap && !(polyFlags & PF_Modulated);
+            (!flatShaded && UseMacro(surface))
+                ? EnsureTexture(s, *surface.MacroTexture, 0u, false, false)
+                : 0u;
+        // Allow FogMap on PF_Modulated so applyLayeredFog fades modulated surfaces toward 0.5.
+        const bool useFogMap = surface.FogMap != nullptr;
         const std::uint64_t fogKey =
             useFogMap ? EnsureTexture(s, *surface.FogMap, 0u, false, true) : 0u;
         const std::uint64_t detKey =
-            UseDetail(surface, self->DetailTextures != 0)
+            (!flatShaded && UseDetail(surface, self->DetailTextures != 0))
                 ? EnsureTexture(s, *surface.DetailTexture, 0u, false, false)
                 : 0u;
 
-        const FTextureInfo& tex = *surface.Texture;
-        const float invDiffU = SafeInvScale(tex.UScale, tex.USize);
-        const float invDiffV = SafeInvScale(tex.VScale, tex.VSize);
+        const float invDiffU =
+            (!flatShaded && surface.Texture)
+                ? SafeInvScale(surface.Texture->UScale, surface.Texture->USize)
+                : 0.0f;
+        const float invDiffV =
+            (!flatShaded && surface.Texture)
+                ? SafeInvScale(surface.Texture->VScale, surface.Texture->VSize)
+                : 0.0f;
         const float invLmU =
             lmKey ? SafeInvScale(surface.LightMap->UScale, surface.LightMap->USize) : 0.0f;
         const float invLmV =
@@ -1527,6 +2170,8 @@ void URGL_HOOK DeviceDrawComplexSurface(UUrGLRenderDevice* self URGL_EDX_COMMA F
         const float invDetV =
             detKey ? SafeInvScale(surface.DetailTexture->VScale, surface.DetailTexture->VSize) : 0.0f;
 
+        const std::uint32_t flatDiffuse = PackFlatDiffuse(surface.FlatColor, polyFlags);
+
         float lmMinU = std::numeric_limits<float>::infinity();
         float lmMinV = std::numeric_limits<float>::infinity();
         float lmMaxU = -std::numeric_limits<float>::infinity();
@@ -1539,14 +2184,17 @@ void URGL_HOOK DeviceDrawComplexSurface(UUrGLRenderDevice* self URGL_EDX_COMMA F
             v.norm[0] = facet.MapCoords.ZAxis.X;
             v.norm[1] = facet.MapCoords.ZAxis.Y;
             v.norm[2] = facet.MapCoords.ZAxis.Z;
-            v.diffuse = 0xffffffffu;
+            v.diffuse = flatShaded ? flatDiffuse : 0xffffffffu;
             v.specular = 0u;
 
             const FVector rel = SubVec(pt->Point, facet.MapCoords.Origin);
             const float u = DotVec(rel, facet.MapCoords.XAxis);
             const float vv = DotVec(rel, facet.MapCoords.YAxis);
-            v.uv0[0] = (u - tex.Pan.X) * invDiffU;
-            v.uv0[1] = (vv - tex.Pan.Y) * invDiffV;
+            if (!flatShaded && surface.Texture) {
+                const FTextureInfo& tex = *surface.Texture;
+                v.uv0[0] = (u - tex.Pan.X) * invDiffU;
+                v.uv0[1] = (vv - tex.Pan.Y) * invDiffV;
+            }
             if (lmKey) {
                 const FTextureInfo& lm = *surface.LightMap;
                 v.uv1[0] = (u - lm.Pan.X + 0.5f * lm.UScale) * invLmU;
@@ -1589,28 +2237,38 @@ void URGL_HOOK DeviceDrawComplexSurface(UUrGLRenderDevice* self URGL_EDX_COMMA F
         }
         if (addVerts == 0) return;
 
-        const bool allowComplexBatch = !realtimeChanged && (!lmKey || !s.backend.BicubicLightmaps());
+        const bool useOverbright = !s.backend.OneXBlending();
+        // Each surface has its own lightmap atlas sub-chart bounds for bicubic clamping, so
+        // lightmapped surfaces flush per-surface when BicubicLightmaps is enabled.
+        const bool allowComplexBatch =
+            !realtimeChanged && !selected && (!lmKey || !s.backend.BicubicLightmaps());
         auto& b = s.batch;
         const bool canAppend =
             allowComplexBatch && b.kind == DeviceState::BatchKind::Complex &&
             b.texKey == texKey && b.lmKey == lmKey && b.macroKey == macroKey &&
             b.fogKey == fogKey && b.detKey == detKey && b.polyFlags == polyFlags &&
-            b.detailScale == effDetScale && b.detailScaleV == effDetScaleV &&
+            b.useOverbright == useOverbright && b.frameXB == frame->XB && b.frameYB == frame->YB &&
+            b.frameX == frame->X && b.frameY == frame->Y && b.detailScale == effDetScale &&
+            b.detailScaleV == effDetScaleV &&
             (b.verts.size() + addVerts <= DeviceState::kMaxBatchVerts);
 
         if (!canAppend) {
             FlushBatch(s);
             urgl::MaterialDesc mat{};
             mat.mode = urgl::MaterialMode::Simple;
-            mat.useVertexColor = false;
-            mat.modulateLighting2X = true;
+            mat.useVertexColor = flatShaded;
+            mat.useConstantColor = flatShaded;
+            mat.constantColor = {1.0f, 1.0f, 1.0f, 1.0f};
+            mat.modulateLighting2X = useOverbright;
             mat.zTest = true;
             mat.zWrite = WritesDepth(polyFlags);
             ConfigureBlendFromPolyFlags(polyFlags, mat);
 
-            mat.stages[0].texCacheId = texKey;
-            mat.stages[0].isValid = true;
-            mat.stages[0].coordSource = 0;
+            if (!flatShaded) {
+                mat.stages[0].texCacheId = texKey;
+                mat.stages[0].isValid = true;
+                mat.stages[0].coordSource = 0;
+            }
 
             if (macroKey) {
                 mat.hasMacro = true;
@@ -1628,11 +2286,14 @@ void URGL_HOOK DeviceDrawComplexSurface(UUrGLRenderDevice* self URGL_EDX_COMMA F
                 mat.hasDetail = true;
                 mat.detailCacheId = detKey;
                 mat.detailUsesTexCoord = true;
+                mat.detailOctaves = s.backend.DetailMax();
                 mat.detailScale = effDetScale;
                 mat.detailScaleV = effDetScaleV;
-                mat.stages[4].coordSource = 4;
+                mat.stages[5].coordSource = 4;
             }
-            ApplySidecar(s, tex, texKey, polyFlags, mat, realtimeChanged);
+            if (!flatShaded && surface.Texture) {
+                ApplySidecar(s, *surface.Texture, texKey, polyFlags, mat, realtimeChanged);
+            }
 
             b.kind = DeviceState::BatchKind::Complex;
             b.texKey = texKey;
@@ -1641,6 +2302,12 @@ void URGL_HOOK DeviceDrawComplexSurface(UUrGLRenderDevice* self URGL_EDX_COMMA F
             b.fogKey = fogKey;
             b.detKey = detKey;
             b.polyFlags = polyFlags;
+            b.zBias = 0;
+            b.useOverbright = useOverbright;
+            b.frameXB = frame->XB;
+            b.frameYB = frame->YB;
+            b.frameX = frame->X;
+            b.frameY = frame->Y;
             b.detailScale = effDetScale;
             b.detailScaleV = effDetScaleV;
             b.hasLmBounds = false;
@@ -1658,6 +2325,9 @@ void URGL_HOOK DeviceDrawComplexSurface(UUrGLRenderDevice* self URGL_EDX_COMMA F
                 b.verts.push_back(makeVert(poly->Pts[i + 1]));
             }
         }
+        if (selected) {
+            s.vertScratch.assign(b.verts.begin(), b.verts.end());
+        }
         if (!allowComplexBatch) {
             if (lmKey != 0 && lmMinU <= lmMaxU && lmMinV <= lmMaxV) {
                 b.hasLmBounds = true;
@@ -1667,6 +2337,24 @@ void URGL_HOOK DeviceDrawComplexSurface(UUrGLRenderDevice* self URGL_EDX_COMMA F
                 b.lmMaxV = lmMaxV;
             }
             FlushBatch(s);
+        }
+        if (selected && s.vertScratch.size() >= 3u) {
+            ScopedDrawState saved(s.backend);
+            SyncViewport(s.backend, frame->XB, frame->YB, frame->X, frame->Y);
+            s.backend.SetLighting(false, false, false, 0, false);
+            s.backend.State().zBias = 1;
+            urgl::MaterialDesc selMat{};
+            selMat.mode = urgl::MaterialMode::Simple;
+            selMat.blendMode = urgl::BlendMode::AlphaBlend;
+            selMat.useConstantColor = true;
+            selMat.constantColor = {0.0f, 0.15f, 0.65f, 0.40f};
+            selMat.useVertexColor = false;
+            selMat.zTest = true;
+            selMat.zWrite = false;
+            selMat.twoSided = true;
+            s.backend.SetMaterial(selMat);
+            EmitDynamicAndDraw(s, urgl::PrimitiveType::TriangleList,
+                               static_cast<std::int32_t>(s.vertScratch.size() / 3u));
         }
     } catch (...) {
     }
@@ -1678,11 +2366,19 @@ void URGL_HOOK DeviceDrawGouraudPolygon(UUrGLRenderDevice* self URGL_EDX_COMMA F
     try {
         if (!self || !self->Device || !frame || !pts || numPts < 3) return;
         DeviceState& s = *self->Device;
-        if (!s.backend.Ready()) return;
         if (polyFlags & PF_Invisible) return;
+        if (s.hit.active) {
+            const FVector& p0 = pts[0]->Point;
+            for (int i = 1; i + 1 < numPts; ++i) {
+                s.hit.TestTriangle3D(*frame, p0, pts[i]->Point, pts[i + 1]->Point);
+            }
+            return;
+        }
+        if (!s.backend.Ready()) return;
 
-        const bool realtimeChanged = (info.bRealtimeChanged != 0);
-        const std::uint64_t texKey = EnsureTexture(s, info, polyFlags, false, false);
+        bool realtimeChanged = false;
+        const std::uint64_t texKey =
+            EnsureTexture(s, info, polyFlags, false, false, false, &realtimeChanged);
         if (!texKey) return;
 
         const float invU = SafeInvScale(info.UScale, info.USize);
@@ -1691,10 +2387,17 @@ void URGL_HOOK DeviceDrawGouraudPolygon(UUrGLRenderDevice* self URGL_EDX_COMMA F
         const bool unlit = (polyFlags & PF_Unlit) != 0;
         const bool highlighted =
             ((polyFlags & PF_Highlighted) != 0) && !(polyFlags & (PF_Translucent | PF_Modulated));
-        const bool alphaBlend = (polyFlags & PF_AlphaBlend) != 0;
-        const bool hasFog = ((polyFlags & PF_RenderFog) != 0) && !modulated;
+        const bool alphaBlend =
+            ((polyFlags & PF_AlphaBlend) != 0) &&
+            !(polyFlags & (PF_Translucent | PF_Modulated | PF_Highlighted));
+        // Allow VertexFog on PF_Modulated so applyLayeredFog fades modulated surfaces toward 0.5.
+        const bool hasFog = (polyFlags & PF_RenderFog) != 0;
 
-        const bool useOverbright = !modulated && !unlit;
+        const bool useOverbright = !modulated && !unlit && !s.backend.OneXBlending();
+        const bool zWrite = WritesDepth(polyFlags);
+        const std::int8_t zBias =
+            (!zWrite && (polyFlags & (PF_Modulated | PF_Translucent | PF_AlphaBlend)) != 0) ? 1 : 0;
+
         const auto makeVert = [&](const FTransTexture* pt) -> UrGLVertex {
             UrGLVertex v{};
             v.pos[0] = pt->Point.X;
@@ -1708,20 +2411,20 @@ void URGL_HOOK DeviceDrawGouraudPolygon(UUrGLRenderDevice* self URGL_EDX_COMMA F
             } else if (highlighted) {
                 const float a = (pt->Light.W > 0.0f) ? Clamp01(pt->Light.W) : 1.0f;
                 const float scale = useOverbright ? 0.5f : 1.0f;
-                const float r = unlit ? 1.0f : (pt->Light.X * scale);
-                const float g = unlit ? 1.0f : (pt->Light.Y * scale);
-                const float b = unlit ? 1.0f : (pt->Light.Z * scale);
+                const float r = pt->Light.X * scale;
+                const float g = pt->Light.Y * scale;
+                const float b = pt->Light.Z * scale;
                 v.diffuse = PackBGRA(FloatToByte(b * a), FloatToByte(g * a),
                                      FloatToByte(r * a), FloatToByte(a));
             } else {
                 const float alpha = alphaBlend ? pt->Light.W : 1.0f;
-                if (unlit) {
-                    v.diffuse = PackBGRA(255, 255, 255, FloatToByte(alpha));
-                } else {
-                    const FPlane half{pt->Light.X * 0.5f, pt->Light.Y * 0.5f,
-                                      pt->Light.Z * 0.5f, alpha};
-                    v.diffuse = PackPlaneBGRA(half, alpha);
-                }
+                // PF_Unlit and OneXBlending=True pack pt->Light at 1X (preserving ScaleGlow,
+                // AmbientGlow, actor fadeouts, and tinted shells). Lit OneXBlending=False packs
+                // pt->Light * 0.5 and doubles in shader (modulate2X) for [0..2.0] overbright.
+                const float scale = useOverbright ? 0.5f : 1.0f;
+                const FPlane scaled{pt->Light.X * scale, pt->Light.Y * scale,
+                                    pt->Light.Z * scale, alpha};
+                v.diffuse = PackPlaneBGRA(scaled, alpha);
             }
             v.specular = hasFog ? PackPlaneBGRA(pt->Fog) : 0u;
             v.uv0[0] = pt->U * invU;
@@ -1734,7 +2437,9 @@ void URGL_HOOK DeviceDrawGouraudPolygon(UUrGLRenderDevice* self URGL_EDX_COMMA F
         const bool canAppend =
             !realtimeChanged && b.kind == DeviceState::BatchKind::Gouraud &&
             b.texKey == texKey && b.polyFlags == polyFlags && b.hasFog == hasFog &&
-            b.useOverbright == useOverbright &&
+            b.useOverbright == useOverbright && b.zBias == zBias &&
+            b.frameXB == frame->XB && b.frameYB == frame->YB &&
+            b.frameX == frame->X && b.frameY == frame->Y &&
             (b.verts.size() + addVerts <= DeviceState::kMaxBatchVerts);
 
         if (!canAppend) {
@@ -1745,7 +2450,7 @@ void URGL_HOOK DeviceDrawGouraudPolygon(UUrGLRenderDevice* self URGL_EDX_COMMA F
             mat.modulateLighting2X = useOverbright;
             mat.useVertexFog = hasFog;
             mat.zTest = true;
-            mat.zWrite = WritesDepth(polyFlags);
+            mat.zWrite = zWrite;
             ConfigureBlendFromPolyFlags(polyFlags, mat);
             mat.stages[0].texCacheId = texKey;
             mat.stages[0].isValid = true;
@@ -1755,8 +2460,13 @@ void URGL_HOOK DeviceDrawGouraudPolygon(UUrGLRenderDevice* self URGL_EDX_COMMA F
             b.kind = DeviceState::BatchKind::Gouraud;
             b.texKey = texKey;
             b.polyFlags = polyFlags;
+            b.zBias = zBias;
             b.hasFog = hasFog;
             b.useOverbright = useOverbright;
+            b.frameXB = frame->XB;
+            b.frameYB = frame->YB;
+            b.frameX = frame->X;
+            b.frameY = frame->Y;
             b.mat = mat;
             b.verts.clear();
         }
@@ -1786,8 +2496,9 @@ bool TileStaysInBounds(const FTileRect& t, float maxU, float maxV) {
 void EmitTileRun(DeviceState& s, const FSceneNode* frame, const FTextureInfo& info,
                  const FTileRect* tiles, INT numTiles, FLOAT Z, const FPlane& color,
                  const FPlane& fog, DWORD polyFlags, bool clampUV) {
-    const bool realtimeChanged = (info.bRealtimeChanged != 0);
-    const std::uint64_t texKey = EnsureTexture(s, info, polyFlags, false, false, clampUV);
+    bool realtimeChanged = false;
+    const std::uint64_t texKey =
+        EnsureTexture(s, info, polyFlags, false, false, clampUV, &realtimeChanged);
     if (!texKey) return;
 
     const bool hud = Z <= 1.01f;
@@ -1798,7 +2509,7 @@ void EmitTileRun(DeviceState& s, const FSceneNode* frame, const FTextureInfo& in
     const float rz = z * rprojZ;
     const float invUSize = (info.USize > 0) ? (1.0f / static_cast<float>(info.USize)) : 0.0f;
     const float invVSize = (info.VSize > 0) ? (1.0f / static_cast<float>(info.VSize)) : 0.0f;
-    const bool hasFog = ((polyFlags & PF_RenderFog) != 0) && ((polyFlags & PF_Modulated) == 0);
+    const bool hasFog = (polyFlags & PF_RenderFog) != 0;
 
     std::uint32_t diffuse = 0xffffffffu;
     if (polyFlags & PF_Modulated) {
@@ -1807,7 +2518,8 @@ void EmitTileRun(DeviceState& s, const FSceneNode* frame, const FTextureInfo& in
         const float a = (color.W > 0.0f) ? Clamp01(color.W) : 1.0f;
         diffuse = PackBGRA(FloatToByte(color.Z * a), FloatToByte(color.Y * a),
                            FloatToByte(color.X * a), FloatToByte(a));
-    } else if (polyFlags & PF_AlphaBlend) {
+    } else if ((polyFlags & PF_AlphaBlend) &&
+               !(polyFlags & (PF_Translucent | PF_Modulated | PF_Highlighted))) {
         const float a = (color.W > 0.0f) ? Clamp01(color.W) : 1.0f;
         diffuse = PackPlaneBGRA(color, a);
     } else {
@@ -1818,9 +2530,10 @@ void EmitTileRun(DeviceState& s, const FSceneNode* frame, const FTextureInfo& in
     const std::size_t addVerts = static_cast<std::size_t>(numTiles) * 6u;
     auto& b = s.batch;
     const bool canAppend =
-        !realtimeChanged && b.kind == DeviceState::BatchKind::Tile &&
+        !realtimeChanged && !s.backend.TracingDraws() && b.kind == DeviceState::BatchKind::Tile &&
         b.texKey == texKey && b.polyFlags == polyFlags && b.hud == hud && b.clampUV == clampUV &&
-        b.hasFog == hasFog && (!hud || (b.frameX == frame->X && b.frameY == frame->Y)) &&
+        b.hasFog == hasFog && b.frameXB == frame->XB && b.frameYB == frame->YB &&
+        b.frameX == frame->X && b.frameY == frame->Y &&
         (b.verts.size() + addVerts <= DeviceState::kMaxBatchVerts);
 
     if (!canAppend) {
@@ -1840,9 +2553,12 @@ void EmitTileRun(DeviceState& s, const FSceneNode* frame, const FTextureInfo& in
         b.kind = DeviceState::BatchKind::Tile;
         b.texKey = texKey;
         b.polyFlags = polyFlags;
+        b.zBias = 0;
         b.hud = hud;
         b.clampUV = clampUV;
         b.hasFog = hasFog;
+        b.frameXB = frame->XB;
+        b.frameYB = frame->YB;
         b.frameX = frame->X;
         b.frameY = frame->Y;
         b.mat = mat;
@@ -1885,14 +2601,37 @@ void EmitTileRun(DeviceState& s, const FSceneNode* frame, const FTextureInfo& in
         b.verts.push_back(br);
         b.verts.push_back(bl);
     }
-    if (realtimeChanged) FlushBatch(s);
+    if (s.backend.TracingDraws()) {
+        char buf[192];
+        std::snprintf(buf, sizeof(buf),
+                      "UT99 Tile Z=%.3f n=%d flags=0x%08x transl=%d masked=%d alpha=%d high=%d parent=%d",
+                      Z, numTiles, polyFlags, (polyFlags & PF_Translucent) ? 1 : 0,
+                      (polyFlags & PF_Masked) ? 1 : 0, (polyFlags & PF_AlphaBlend) ? 1 : 0,
+                      (polyFlags & PF_Highlighted) ? 1 : 0, frame->Parent != nullptr ? 1 : 0);
+        s.backend.TraceNote(buf);
+        FlushBatch(s);
+    } else if (realtimeChanged) {
+        FlushBatch(s);
+    }
 }
 
 void EmitTileList(DeviceState& s, const FSceneNode* frame, const FTextureInfo& info,
                   const FTileRect* tiles, INT numTiles, FLOAT Z, const FPlane& color,
                   const FPlane& fog, DWORD polyFlags) {
-    if (!frame || !tiles || numTiles <= 0 || !s.backend.Ready()) return;
+    if (!frame || !tiles || numTiles <= 0) return;
     if (polyFlags & PF_Invisible) return;
+    if (s.hit.active) {
+        const bool depthTested = (Z > 1.01f);
+        const float xb = static_cast<float>(frame->XB);
+        const float yb = static_cast<float>(frame->YB);
+        for (INT i = 0; i < numTiles; ++i) {
+            const FTileRect& t = tiles[i];
+            s.hit.TestRect(*frame, xb + t.X, yb + t.Y, xb + t.X + t.XL, yb + t.Y + t.YL, Z,
+                           depthTested);
+        }
+        return;
+    }
+    if (!s.backend.Ready()) return;
     // Fallback UI transition when EndFlash is missing or late; coronas use PF_Translucent and
     // world sprites use Z > 1.01f.
     if (Z <= 1.01f && !(polyFlags & PF_Translucent) && !s.backend.InUiPhase()) {
@@ -1948,33 +2687,46 @@ void URGL_HOOK DeviceDrawTileList(UUrGLRenderDevice* self URGL_EDX_COMMA const F
 #endif
 
 void URGL_HOOK DeviceDraw2DLine(UUrGLRenderDevice* self URGL_EDX_COMMA FSceneNode* frame,
-                                FPlaneParam color, DWORD /*lineFlags*/, FVectorParam p1,
+                                FPlaneParam color, DWORD lineFlags, FVectorParam p1,
                                 FVectorParam p2) {
     try {
-        if (!self || !self->Device || !frame || !self->Device->backend.Ready()) return;
+        if (!self || !self->Device || !frame) return;
         DeviceState& s = *self->Device;
+        const bool depthCued = (lineFlags & LINE_DepthCued) != 0;
+        if (s.hit.active) {
+            const float xb = static_cast<float>(frame->XB);
+            const float yb = static_cast<float>(frame->YB);
+            s.hit.TestSegment(*frame, xb + p1.X, yb + p1.Y, xb + p2.X, yb + p2.Y, p1.Z, p2.Z,
+                              depthCued);
+            return;
+        }
+        if (!s.backend.Ready()) return;
         FlushBatch(s);
         s.vertScratch.resize(2);
         auto& v0 = s.vertScratch[0] = {};
-        v0.pos[0] = p1.X;
-        v0.pos[1] = p1.Y;
+        v0.pos[0] = p1.X + 0.5f;
+        v0.pos[1] = p1.Y + 0.5f;
+        v0.pos[2] = depthCued ? DepthToNdcZ(p1.Z) : 0.0f;
         v0.diffuse = 0xffffffffu;
         auto& v1 = s.vertScratch[1] = {};
-        v1.pos[0] = p2.X;
-        v1.pos[1] = p2.Y;
+        v1.pos[0] = p2.X + 0.5f;
+        v1.pos[1] = p2.Y + 0.5f;
+        v1.pos[2] = depthCued ? DepthToNdcZ(p2.Z) : 0.0f;
         v1.diffuse = 0xffffffffu;
 
         urgl::MaterialDesc mat{};
         mat.mode = urgl::MaterialMode::Simple;
-        mat.blendMode = urgl::BlendMode::Overwrite;
+        mat.blendMode = (lineFlags & LINE_Transparent) ? urgl::BlendMode::Translucent
+                                                       : urgl::BlendMode::Overwrite;
         mat.useConstantColor = true;
         mat.constantColor = {Clamp01(color.X), Clamp01(color.Y), Clamp01(color.Z), 1.0f};
         mat.useVertexColor = false;
-        mat.zTest = false;
+        mat.zTest = depthCued;
         mat.zWrite = false;
         mat.twoSided = true;
 
         ScopedDrawState saved(s.backend);
+        SyncViewport(s.backend, frame->XB, frame->YB, frame->X, frame->Y);
         SetPixelProjection(s.backend, *frame);
         s.backend.SetLighting(false, false, false, 0, false);
         s.backend.SetMaterial(mat);
@@ -1984,39 +2736,53 @@ void URGL_HOOK DeviceDraw2DLine(UUrGLRenderDevice* self URGL_EDX_COMMA FSceneNod
 }
 
 void URGL_HOOK DeviceDraw2DPoint(UUrGLRenderDevice* self URGL_EDX_COMMA FSceneNode* frame,
-                                 FPlaneParam color, DWORD /*lineFlags*/, FLOAT x1, FLOAT y1,
-                                 FLOAT x2, FLOAT y2, FLOAT /*Z*/) {
+                                 FPlaneParam color, DWORD lineFlags, FLOAT x1, FLOAT y1,
+                                 FLOAT x2, FLOAT y2, FLOAT Z) {
     try {
-        if (!self || !self->Device || !frame || !self->Device->backend.Ready()) return;
+        if (!self || !self->Device || !frame) return;
         DeviceState& s = *self->Device;
+        const bool depthCued = (lineFlags & LINE_DepthCued) != 0;
+        const float left = std::min(x1, x2) - 0.5f;
+        const float right = std::max(x1, x2) + 0.5f;
+        const float top = std::min(y1, y2) - 0.5f;
+        const float bottom = std::max(y1, y2) + 0.5f;
+        if (s.hit.active) {
+            const float xb = static_cast<float>(frame->XB);
+            const float yb = static_cast<float>(frame->YB);
+            s.hit.TestRect(*frame, xb + left, yb + top, xb + right, yb + bottom, Z, depthCued);
+            return;
+        }
+        if (!s.backend.Ready()) return;
         FlushBatch(s);
-        if (x2 >= x1) x2 += 1.0f;
-        if (y2 >= y1) y2 += 1.0f;
+        const float ndcZ = depthCued ? DepthToNdcZ(Z) : 0.0f;
 
-        const auto corner = [](float sx, float sy) -> UrGLVertex {
+        const auto corner = [ndcZ](float sx, float sy) -> UrGLVertex {
             UrGLVertex v{};
             v.pos[0] = sx;
             v.pos[1] = sy;
+            v.pos[2] = ndcZ;
             v.diffuse = 0xffffffffu;
             return v;
         };
-        const UrGLVertex tl = corner(x1, y1);
-        const UrGLVertex tr = corner(x2, y1);
-        const UrGLVertex br = corner(x2, y2);
-        const UrGLVertex bl = corner(x1, y2);
+        const UrGLVertex tl = corner(left, top);
+        const UrGLVertex tr = corner(right, top);
+        const UrGLVertex br = corner(right, bottom);
+        const UrGLVertex bl = corner(left, bottom);
         s.vertScratch = {tl, tr, br, tl, br, bl};
 
         urgl::MaterialDesc mat{};
         mat.mode = urgl::MaterialMode::Simple;
-        mat.blendMode = urgl::BlendMode::Overwrite;
+        mat.blendMode = (lineFlags & LINE_Transparent) ? urgl::BlendMode::Translucent
+                                                       : urgl::BlendMode::Overwrite;
         mat.useConstantColor = true;
         mat.constantColor = {Clamp01(color.X), Clamp01(color.Y), Clamp01(color.Z), 1.0f};
         mat.useVertexColor = false;
-        mat.zTest = false;
+        mat.zTest = depthCued;
         mat.zWrite = false;
         mat.twoSided = true;
 
         ScopedDrawState saved(s.backend);
+        SyncViewport(s.backend, frame->XB, frame->YB, frame->X, frame->Y);
         SetPixelProjection(s.backend, *frame);
         s.backend.SetLighting(false, false, false, 0, false);
         s.backend.SetMaterial(mat);
@@ -2025,8 +2791,21 @@ void URGL_HOOK DeviceDraw2DPoint(UUrGLRenderDevice* self URGL_EDX_COMMA FSceneNo
     }
 }
 
-void URGL_HOOK DevicePushHit(UUrGLRenderDevice* URGL_EDX_COMMA const BYTE*, INT) {}
-void URGL_HOOK DevicePopHit(UUrGLRenderDevice* URGL_EDX_COMMA INT, UBOOL) {}
+void URGL_HOOK DevicePushHit(UUrGLRenderDevice* self URGL_EDX_COMMA const BYTE* data, INT count) {
+    try {
+        if (!self || !self->Device) return;
+        self->Device->hit.Push(data, count);
+    } catch (...) {
+    }
+}
+
+void URGL_HOOK DevicePopHit(UUrGLRenderDevice* self URGL_EDX_COMMA INT count, UBOOL bForce) {
+    try {
+        if (!self || !self->Device) return;
+        self->Device->hit.Pop(count, bForce);
+    } catch (...) {
+    }
+}
 
 void URGL_HOOK DeviceGetStats(UUrGLRenderDevice* URGL_EDX_COMMA TCHAR* result) {
     if (result) result[0] = 0;
@@ -2070,19 +2849,28 @@ void URGL_HOOK DevicePrecacheTexture(UUrGLRenderDevice* self URGL_EDX_COMMA FTex
 }
 
 #if !defined(URGL_UT99_436)
-UBOOL URGL_HOOK DeviceSupportsTextureFormat(UUrGLRenderDevice* URGL_EDX_COMMA
+UBOOL URGL_HOOK DeviceSupportsTextureFormat(UUrGLRenderDevice* self URGL_EDX_COMMA
                                             ETextureFormat format) {
+    const bool hasS3tc =
+        (self && self->Device) ? self->Device->backend.SupportsS3tc() : false;
     switch (format) {
     case TEXF_P8:
     case TEXF_BGRA8_LM:
     case TEXF_BGRA8:
+    case TEXF_RGBA8_:
     case TEXF_RGB8:
     case TEXF_R5G6B5:
+    case TEXF_R8:
+    case TEXF_RG8:
+    case TEXF_BC4:
+    case TEXF_BC5:
+    case TEXF_BC7:
+        return 1;
     case TEXF_BC1:
     case TEXF_BC1_PA:
     case TEXF_BC2:
     case TEXF_BC3:
-        return 1;
+        return hasS3tc ? 1 : 0;
     default:
         return 0;
     }
@@ -2091,9 +2879,10 @@ UBOOL URGL_HOOK DeviceSupportsTextureFormat(UUrGLRenderDevice* URGL_EDX_COMMA
 bool UpdateOneTextureKey(DeviceState& s, const FTextureInfo& info, std::uint64_t glKey,
                          const TexMeta& meta, INT u, INT v, INT ul, INT vl) {
     if (info.NumMips <= 0 || info.NumMips > 1) return false;
+    if (info.Format == TEXF_P8 && meta.masked) return false;
     const FMipmapBase* mip = info.Mips[0];
     if (!mip || !mip->DataPtr || mip->USize <= 0 || mip->VSize <= 0) return false;
-    if (meta.width <= 0 || meta.height <= 0) return false;
+    if (meta.width <= 0 || meta.height <= 0 || meta.format != info.Format) return false;
     if (u < 0 || v < 0 || ul <= 0 || vl <= 0 || u > mip->USize || v > mip->VSize ||
         ul > mip->USize - u || vl > mip->VSize - v || u > meta.width || v > meta.height ||
         ul > meta.width - u || vl > meta.height - v) {
@@ -2102,6 +2891,21 @@ bool UpdateOneTextureKey(DeviceState& s, const FTextureInfo& info, std::uint64_t
 
     const std::size_t rowPixels = static_cast<std::size_t>(ul);
     const std::size_t numRows = static_cast<std::size_t>(vl);
+    if (info.Format == TEXF_R8 || info.Format == TEXF_RG8) {
+        const std::size_t bpp = (info.Format == TEXF_RG8) ? 2u : 1u;
+        if (rowPixels > (std::numeric_limits<std::size_t>::max() / bpp) / numRows) return false;
+        s.rectScratch.resize(rowPixels * numRows * bpp);
+        for (INT y = 0; y < vl; ++y) {
+            const std::size_t srcRowOffset =
+                static_cast<std::size_t>(v + y) * static_cast<std::size_t>(mip->USize) +
+                static_cast<std::size_t>(u);
+            std::uint8_t* dstRow =
+                s.rectScratch.data() + static_cast<std::size_t>(y) * rowPixels * bpp;
+            std::memcpy(dstRow, mip->DataPtr + srcRowOffset * bpp, rowPixels * bpp);
+        }
+        return s.backend.UpdateTextureRect(glKey, u, v, ul, vl, s.rectScratch.data());
+    }
+
     if (rowPixels > (std::numeric_limits<std::size_t>::max() / 4u) / numRows) return false;
     s.rectScratch.resize(rowPixels * numRows * 4u);
     const P8Palette palette(info.Format == TEXF_P8 ? info.Palette : nullptr, meta.masked,
@@ -2124,6 +2928,14 @@ bool UpdateOneTextureKey(DeviceState& s, const FTextureInfo& info, std::uint64_t
             }
         } else if (info.Format == TEXF_BGRA8) {
             std::memcpy(dstRow, mip->DataPtr + srcRowOffset * 4u, rowPixels * 4u);
+        } else if (info.Format == TEXF_RGBA8_) {
+            const std::uint8_t* src = mip->DataPtr + srcRowOffset * 4u;
+            for (INT x = 0; x < ul; ++x) {
+                dstRow[x * 4 + 0] = src[x * 4 + 2];
+                dstRow[x * 4 + 1] = src[x * 4 + 1];
+                dstRow[x * 4 + 2] = src[x * 4 + 0];
+                dstRow[x * 4 + 3] = src[x * 4 + 3];
+            }
         } else if (info.Format == TEXF_RGB8) {
             const std::uint8_t* src = mip->DataPtr + srcRowOffset * 3u;
             for (INT x = 0; x < ul; ++x) {
@@ -2162,8 +2974,11 @@ void URGL_HOOK DeviceUpdateTextureRect(UUrGLRenderDevice* self URGL_EDX_COMMA FT
         switch (info.Format) {
         case TEXF_BGRA8_LM:
         case TEXF_BGRA8:
+        case TEXF_RGBA8_:
         case TEXF_RGB8:
         case TEXF_R5G6B5:
+        case TEXF_R8:
+        case TEXF_RG8:
         case TEXF_P8:
             break;
         default:
@@ -2196,11 +3011,18 @@ void URGL_HOOK DeviceUpdateTextureRect(UUrGLRenderDevice* self URGL_EDX_COMMA FT
         TextureLoadGuard guard(info);
         if (!info.Mips[0] || !info.Mips[0]->DataPtr) return;
 
+        INT currentRealtime = 0;
+        const bool hasRealtime = ReadRealtimeChangeCount(info, currentRealtime);
         bool allSucceeded = true;
         for (int i = 0; i < numKeys; ++i) {
             const auto it = s.texMeta.find(keys[i]);
             if (it != s.texMeta.end()) {
-                if (!UpdateOneTextureKey(s, info, keys[i], it->second, u, v, ul, vl)) {
+                if (UpdateOneTextureKey(s, info, keys[i], it->second, u, v, ul, vl)) {
+                    if (hasRealtime) {
+                        it->second.realtimeChangeRecord = currentRealtime;
+                        it->second.hasRealtimeRecord = true;
+                    }
+                } else {
                     it->second.stale = true;
                     allSucceeded = false;
                 }

@@ -101,6 +101,10 @@ public:
     void SetSkinScatter(bool enable);
     void SetAmbientIbl(bool enable);
     void SetBicubicLightmaps(bool enable);
+    void SetOneXBlending(bool enable) { oneXBlending_ = enable; }
+    bool OneXBlending() const { return oneXBlending_; }
+    void SetDetailMax(int octaves);
+    int DetailMax() const { return detailMax_; }
     // MSAA, bloom, tone mapping, soft particles, anisotropy, sidecar PBR/diffuse, and shading toggles.
     // VSync belongs to the adapter.
     void ApplyConfig(const Config& config);
@@ -159,7 +163,7 @@ public:
                                     std::int32_t* outByteOffset = nullptr);
     GLuint UploadTexture2D(const TextureUploadDesc& desc);
     bool UpdateTextureRect(std::uint64_t cacheId, std::int32_t x, std::int32_t y,
-                           std::int32_t w, std::int32_t h, const void* bgraData);
+                           std::int32_t w, std::int32_t h, const void* pixelData);
     GLuint UploadCubemap(const TextureUploadDesc& desc);
     GLuint LookupTexture(std::uint64_t cacheId, bool* outIsCubemap = nullptr) const;
     bool IsTextureCached(std::uint64_t cacheId, std::int32_t revision,
@@ -444,6 +448,8 @@ private:
     bool skinScatter_ = true;
     bool ambientIbl_ = false;
     bool bicubicLightmaps_ = true;
+    bool oneXBlending_ = false;
+    int detailMax_ = 2;
     bool configApplied_ = false;
 
     GLApi gl_;

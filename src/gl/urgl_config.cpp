@@ -224,6 +224,10 @@ void ParseConfigIni(std::string_view text, Config& config) {
             ParseIniBool(value, config.fxaa);
         } else if (key == "sharpen") {
             if (ParseFloat(value, f)) config.sharpen = std::clamp(f, 0.0f, 1.0f);
+        } else if (key == "onexblending") {
+            ParseIniBool(value, config.oneXBlending);
+        } else if (key == "detailmax") {
+            if (ParseInt(value, n)) config.detailMax = std::clamp(n, 1, 3);
         }
     }
 }
@@ -297,6 +301,12 @@ void ApplyConfigEnv(Config& config, EnvFn env) {
     if (const auto v = get("URGL_SHARPEN"); !v.empty()) {
         float f = 0.0f;
         if (ParseFloat(v, f)) config.sharpen = std::clamp(f, 0.0f, 1.0f);
+    }
+    if (const auto v = get("URGL_ONE_X_BLENDING"); !v.empty())
+        config.oneXBlending = EnvValueEnables(v);
+    if (const auto v = get("URGL_DETAIL_MAX"); !v.empty()) {
+        int n = 0;
+        if (ParseInt(v, n)) config.detailMax = std::clamp(n, 1, 3);
     }
 }
 

@@ -1455,7 +1455,7 @@ void TestPhase32Shading(UrGLBackend& b) {
         m.detailUsesTexCoord = true;
         m.detailScale = 1.0f;
         m.detailScaleV = 1.0f;
-        m.stages[4].coordSource = 0; // stage 4 reads same UV0 as diffuse
+        m.stages[5].coordSource = 0; // stage 5 reads same UV0 as diffuse
         b.SetMaterial(m);
         DrawQuad(b);
         return Read(b);
@@ -3812,6 +3812,478 @@ void TestBspLightmapAndColorMod2XParity(UrGLBackend& b) {
     b.SetLighting(false, false, false, 0, false, false);
 }
 
+void TestMetallicIblSsrOverlayProjectorParity(UrGLBackend& b) {
+    constexpr std::uint64_t kGold = 0x72001u, kGreen = 0x72002u, kGray = 0x72003u,
+                            kBlack = 0x72004u, kNorm = 0x72005u, kProjTex = 0x72006u;
+    CHECK(UploadSolid(b, kGold, 140, 115, 87) != 0);
+    CHECK(UploadSolid(b, kGreen, 71, 122, 71) != 0);
+    CHECK(UploadSolid(b, kGray, 128, 128, 128) != 0);
+    CHECK(UploadSolid(b, kBlack, 0, 0, 0) != 0);
+    CHECK(UploadSolid(b, kNorm, 128, 128, 255) != 0);
+    CHECK(UploadSolid(b, kProjTex, 200, 160, 120) != 0);
+
+    // 1. Metallic team-color IBL parity: neutral sky/ground + albedo-tinted ab.y + scalar
+    //    energy conservation keep Gold warm and Green green-dominant under cool-blue lighting.
+    const auto renderTeamIbl = [&](std::uint64_t tex, float metallic, float roughness,
+                                   Vec3 ambient, Vec3 lightCol, bool iblOn) {
+        b.SetToneMap(0, 1.0f);
+        b.SetSsr(false, 1.0f);
+        b.SetAmbientIbl(iblOn);
+        Begin(b, 0, 0, 0);
+        b.SetUpVector({0.0f, 0.0f, -1.0f});
+        b.SetTransform(TransformType::WorldToCamera, Mat4::Identity());
+        b.SetTransform(TransformType::CameraToScreen, Mat4::Identity());
+        b.SetLighting(true, false, false, 0, false);
+        b.SetAmbientLight({ambient.x, ambient.y, ambient.z, 1.0f});
+        LightDesc l;
+        l.enabled = true;
+        l.directional = true;
+        l.direction = {0.5f, 0.0f, 0.866f};
+        l.color = lightCol;
+        b.SetLight(0, l);
+        MaterialDesc m = Textured(tex);
+        m.hasNormalMap = true;
+        m.normalMapCacheId = kNorm;
+        m.hasPbrRm = true;
+        m.roughness = roughness;
+        m.metallic = metallic;
+        b.SetMaterial(m);
+        DrawLit(b, kWhite);
+        b.EndFrame();
+        return Read(b).At(32, 32);
+    };
+    const Rgb goldCool = renderTeamIbl(kGold, 0.75f, 0.3f, {0.15f, 0.22f, 0.38f},
+                                       {0.35f, 0.38f, 0.45f}, true);
+    const Rgb greenCool = renderTeamIbl(kGreen, 0.72f, 0.35f, {0.15f, 0.22f, 0.38f},
+                                        {0.35f, 0.38f, 0.45f}, true);
+    const Rgb grayNeutral = renderTeamIbl(kGray, 1.0f, 0.1f, {0.25f, 0.25f, 0.25f},
+                                          {0.0f, 0.0f, 0.0f}, true);
+    CHECK(goldCool.r > goldCool.b);
+    CHECK(greenCool.g > greenCool.r && greenCool.g > greenCool.b + 5);
+    CHECK(Near(grayNeutral.r, grayNeutral.g, 1) && Near(grayNeutral.g, grayNeutral.b, 1));
+
+    // 2. Metallic SSR tints reflections by surface chroma while dielectrics stay untinted.
+    const auto renderSsrTint = [&](std::uint64_t floorTex, float metallic, std::uint32_t wallCol) {
+        b.SetToneMap(0, 1.0f);
+        b.SetAmbientIbl(false);
+        b.SetSsr(true, 1.0f);
+        Begin(b, 0, 0, 0);
+        b.SetTransform(TransformType::WorldToCamera, Mat4::Identity());
+        b.SetTransform(TransformType::CameraToScreen, MakePerspectiveZ(true, 1.0f, 1000.0f));
+        b.SetLighting(false, false, false, 0, false);
+        MaterialDesc wallMat = Flat(BlendMode::Overwrite);
+        wallMat.zTest = true;
+        wallMat.zWrite = true;
+        b.SetMaterial(wallMat);
+        DrawQuad(b, QuadDesc{-100.0f, -10.0f, 100.0f, 100.0f, 80.0f, wallCol});
+        MaterialDesc floorMat = Textured(floorTex);
+        floorMat.zTest = true;
+        floorMat.zWrite = true;
+        floorMat.twoSided = true;
+        floorMat.hasNormalMap = true;
+        floorMat.normalMapCacheId = kNorm;
+        floorMat.hasPbrRm = true;
+        floorMat.roughness = 0.05f;
+        floorMat.metallic = metallic;
+        b.SetMaterial(floorMat);
+        auto floorVert = [](float x, float y, float z, float u, float v) {
+            return Vertex{{x, y, z}, {0.0f, 1.0f, 0.0f}, kWhite, {u, v}};
+        };
+        const Vertex f0 = floorVert(-100.0f, -10.0f, 20.0f, 0.0f, 0.0f);
+        const Vertex f1 = floorVert( 100.0f, -10.0f, 20.0f, 1.0f, 0.0f);
+        const Vertex f2 = floorVert( 100.0f, -10.0f, 80.0f, 1.0f, 1.0f);
+        const Vertex f3 = floorVert(-100.0f, -10.0f, 80.0f, 0.0f, 1.0f);
+        DrawTriangles(b, {f0, f1, f2, f0, f2, f3});
+        b.EndFrame();
+        return Read(b).At(20, 44);
+    };
+    const Rgb goldSsr = renderSsrTint(kGold, 1.0f, kWhite);
+    const Rgb dielSsr = renderSsrTint(kGray, 0.0f, kWhite);
+    const Rgb goldBlueSsr = renderSsrTint(kGold, 1.0f, 0xff2060ffu); // ARGB/BGRA-le -> bright blue wall
+    const Rgb dielBlueSsr = renderSsrTint(kGray, 0.0f, 0xff2060ffu);
+    std::printf("parity: goldCool=(%d,%d,%d) greenCool=(%d,%d,%d) gray=(%d,%d,%d) "
+                "goldSsr=(%d,%d,%d) dielSsr=(%d,%d,%d) goldBlue=(%d,%d,%d) dielBlue=(%d,%d,%d)\n",
+                goldCool.r, goldCool.g, goldCool.b, greenCool.r, greenCool.g, greenCool.b,
+                grayNeutral.r, grayNeutral.g, grayNeutral.b, goldSsr.r, goldSsr.g, goldSsr.b,
+                dielSsr.r, dielSsr.g, dielSsr.b, goldBlueSsr.r, goldBlueSsr.g, goldBlueSsr.b,
+                dielBlueSsr.r, dielBlueSsr.g, dielBlueSsr.b);
+    CHECK(goldSsr.r > 180 && goldSsr.r > goldSsr.g && goldSsr.g > goldSsr.b + 30);
+    CHECK(dielSsr.r > 135 && Near(dielSsr.r, dielSsr.b, 2));
+    // Tinted metallic reflection keeps gold warmth (far below untinted B-R > 120); dielectric stays blue.
+    CHECK(goldBlueSsr.b - goldBlueSsr.r < 95 && goldBlueSsr.r > 55);
+    CHECK(dielBlueSsr.b > dielBlueSsr.r + 15);
+    b.SetSsr(false, 1.0f);
+
+    // 3. Overlay shader suppresses AmbientIBL and RimColor; Translucent/Additive zero pbrSpec.
+    const auto renderOverlay = [&](bool preserveOv, bool iblOn, float rimStr) {
+        b.SetAmbientIbl(iblOn);
+        Begin(b, 0, 0, 0);
+        b.SetUpVector({0.0f, 0.0f, -1.0f});
+        b.SetTransform(TransformType::WorldToCamera, Mat4::Identity());
+        b.SetTransform(TransformType::CameraToScreen, Mat4::Identity());
+        b.SetLighting(false, true, false, 0, false);
+        b.SetAmbientLight({0.25f, 0.25f, 0.25f, 1.0f});
+        MaterialDesc m = Textured(kGray);
+        m.hasNormalMap = true;
+        m.normalMapCacheId = kNorm;
+        m.hasPbrRm = true;
+        m.roughness = 0.1f;
+        m.metallic = 1.0f;
+        m.preserveSpecularOverlay = preserveOv;
+        m.rimColor = {1.0f, 0.2f, 0.2f};
+        m.rimStrength = rimStr;
+        m.rimPower = 1.0f;
+        b.SetMaterial(m);
+        const Vertex q0 = MakeVertex(-1.0f, -1.0f, 0.0f, kWhite, 0.0f, 0.0f);
+        const Vertex q1 = MakeVertex( 1.0f, -1.0f, 0.0f, kWhite, 1.0f, 0.0f);
+        const Vertex q2 = MakeVertex( 1.0f,  1.0f, 0.0f, kWhite, 1.0f, 1.0f);
+        const Vertex q3 = MakeVertex(-1.0f,  1.0f, 0.0f, kWhite, 0.0f, 1.0f);
+        auto tilted = [](Vertex v) {
+            v.normal[0] = 0.866f;
+            v.normal[1] = 0.0f;
+            v.normal[2] = -0.5f;
+            return v;
+        };
+        DrawTriangles(b, {tilted(q0), tilted(q1), tilted(q2), tilted(q0), tilted(q2), tilted(q3)});
+        b.EndFrame();
+        return Read(b).At(32, 32);
+    };
+    const Rgb nonOvWithFx = renderOverlay(false, true, 1.0f);
+    const Rgb ovClean = renderOverlay(true, false, 0.0f);
+    const Rgb ovWithFx = renderOverlay(true, true, 1.0f);
+    CHECK(nonOvWithFx.r > ovClean.r + 10);
+    CHECK(ovClean.r == ovWithFx.r && ovClean.g == ovWithFx.g && ovClean.b == ovWithFx.b);
+    b.SetAmbientIbl(false);
+
+    for (BlendMode bm : {BlendMode::Translucent, BlendMode::Additive}) {
+        Begin(b, 20, 30, 40);
+        b.SetTransform(TransformType::WorldToCamera, Mat4::Identity());
+        b.SetTransform(TransformType::CameraToScreen, Mat4::Identity());
+        b.SetLighting(true, false, false, 0, false);
+        LightDesc l;
+        l.enabled = true;
+        l.directional = true;
+        l.direction = {0.0f, 0.0f, 1.0f};
+        l.color = {1.0f, 1.0f, 1.0f};
+        b.SetLight(0, l);
+        MaterialDesc m = Textured(kBlack);
+        m.blendMode = bm;
+        m.hasNormalMap = true;
+        m.normalMapCacheId = kNorm;
+        m.hasPbrRm = true;
+        m.roughness = 0.1f;
+        m.metallic = 0.0f;
+        b.SetMaterial(m);
+        DrawLit(b, kWhite);
+        b.EndFrame();
+        EXPECT_PIXEL(Read(b), 32, 32, 20, 30, 40, __LINE__, 1);
+    }
+
+    // 4. Unlit projector never gets colorMod 2X scaling on non-Modulate blend modes.
+    for (BlendMode bm : {BlendMode::AlphaBlend, BlendMode::Additive}) {
+        const auto renderProj = [&](bool mod2x) {
+            Begin(b, 0, 0, 0);
+            b.SetTransform(TransformType::WorldToCamera, Mat4::Identity());
+            b.SetTransform(TransformType::CameraToScreen, Mat4::Identity());
+            b.SetLighting(false, false, mod2x, 0, false);
+            MaterialDesc m = Textured(kProjTex);
+            m.mode = MaterialMode::Projector;
+            m.unlit = true;
+            m.blendMode = bm;
+            m.hasColorMod = true;
+            m.colorModTint = {0.4f, 0.4f, 0.4f, 1.0f};
+            m.modulateLighting2X = mod2x;
+            b.SetMaterial(m);
+            DrawQuad(b, QuadDesc{-1.0f, -1.0f, 1.0f, 1.0f, 0.0f, kWhite});
+            b.EndFrame();
+            return Read(b).At(32, 32);
+        };
+        const Rgb p1x = renderProj(false);
+        const Rgb p2x = renderProj(true);
+        CHECK(p1x.r == p2x.r && p1x.g == p2x.g && p1x.b == p2x.b);
+    }
+
+    b.SetAmbientIbl(false);
+    b.SetSsr(false, 1.0f);
+    b.SetLighting(false, false, false, 0, false);
+    b.SetTransform(TransformType::WorldToCamera, Mat4::Identity());
+    b.SetTransform(TransformType::CameraToScreen, Mat4::Identity());
+}
+
+void TestUe1ParityAndRg8(UrGLBackend& b) {
+    // 1. MacroTexture 1X parity: 0.5 gray macro darkens white diffuse to ~0.5x (not 1.0x).
+    constexpr std::uint64_t kWhiteTex = 19601;
+    constexpr std::uint64_t kHalfGrayTex = 19602;
+    constexpr std::uint64_t kDarkGrayTex = 19603;
+    constexpr std::uint64_t kDetailTex = 19604;
+    constexpr std::uint64_t kEmissiveTex = 19605;
+    constexpr std::uint64_t kBlueAlphaTex = 19606;
+    constexpr std::uint64_t kFogMapRedHalf = 19607;
+    constexpr std::uint64_t kBlackTex = 19608;
+    constexpr std::uint64_t kFogMapFull = 19609;
+    constexpr std::uint64_t kRg8Tex = 19610;
+    constexpr std::uint64_t kRg8FlatNorm = 19611;
+
+    const std::uint8_t whiteBgra[4] = {255, 255, 255, 255};
+    const std::uint8_t halfGrayBgra[4] = {128, 128, 128, 255};
+    const std::uint8_t darkGrayBgra[4] = {80, 80, 80, 255};
+    const std::uint8_t detailBgra[4] = {192, 192, 192, 255};
+    const std::uint8_t emissiveGreenBgra[4] = {0, 220, 0, 255};
+    const std::uint8_t blueHalfAlphaBgra[4] = {200, 0, 0, 128}; // BGRA -> R=0, G=0, B=200, A=128
+    const std::uint8_t fogMapRedHalfBgra[4] = {0, 0, 200, 128}; // BGRA -> R=200, G=0, B=0, A=128
+    const std::uint8_t blackBgra[4] = {0, 0, 0, 255};
+    const std::uint8_t fogMapFullBgra[4] = {0, 0, 255, 255};
+    const std::uint8_t rg8Pixels[8] = {200, 100, 200, 100, 200, 100, 200, 100};
+    const std::uint8_t rg8FlatPixels[8] = {128, 128, 128, 128, 128, 128, 128, 128};
+
+    CHECK(Upload(b, kWhiteTex, 1, 1, TexFormat::RGBA8, whiteBgra, sizeof(whiteBgra)) != 0);
+    CHECK(Upload(b, kHalfGrayTex, 1, 1, TexFormat::RGBA8, halfGrayBgra, sizeof(halfGrayBgra)) != 0);
+    CHECK(Upload(b, kDarkGrayTex, 1, 1, TexFormat::RGBA8, darkGrayBgra, sizeof(darkGrayBgra)) != 0);
+    CHECK(Upload(b, kDetailTex, 1, 1, TexFormat::RGBA8, detailBgra, sizeof(detailBgra)) != 0);
+    CHECK(Upload(b, kEmissiveTex, 1, 1, TexFormat::RGBA8, emissiveGreenBgra,
+                 sizeof(emissiveGreenBgra)) != 0);
+    CHECK(Upload(b, kBlueAlphaTex, 1, 1, TexFormat::RGBA8, blueHalfAlphaBgra,
+                 sizeof(blueHalfAlphaBgra)) != 0);
+    CHECK(Upload(b, kFogMapRedHalf, 1, 1, TexFormat::RGBA8, fogMapRedHalfBgra,
+                 sizeof(fogMapRedHalfBgra)) != 0);
+    CHECK(Upload(b, kBlackTex, 1, 1, TexFormat::RGBA8, blackBgra, sizeof(blackBgra)) != 0);
+    CHECK(Upload(b, kFogMapFull, 1, 1, TexFormat::RGBA8, fogMapFullBgra,
+                 sizeof(fogMapFullBgra)) != 0);
+    CHECK(Upload(b, kRg8Tex, 2, 2, TexFormat::RG8, rg8Pixels, sizeof(rg8Pixels)) != 0);
+    CHECK(Upload(b, kRg8FlatNorm, 2, 2, TexFormat::RG8, rg8FlatPixels,
+                 sizeof(rg8FlatPixels)) != 0);
+
+    {
+        Begin(b, 0, 0, 0);
+        b.SetTransform(TransformType::WorldToCamera, Mat4::Identity());
+        b.SetTransform(TransformType::CameraToScreen, Mat4::Identity());
+        b.SetLighting(false, false, false, 0, false);
+        MaterialDesc m = Textured(kWhiteTex);
+        m.useVertexColor = false;
+        m.hasMacro = true;
+        m.stages[2].texCacheId = kHalfGrayTex;
+        m.stages[2].isValid = true;
+        m.stages[2].coordSource = 0;
+        b.SetMaterial(m);
+        DrawQuad(b);
+        b.EndFrame();
+        EXPECT_PIXEL(Read(b), 32, 32, 128, 128, 128, __LINE__, 3);
+    }
+
+    // 2. UE1 DetailTexture multi-octave (detailOctaves=2, detailUsesTexCoord=true) with
+    //    simultaneous _E emissive on stages[4].
+    {
+        const auto renderDetailEmissive = [&](int octaves) {
+            Begin(b, 0, 0, 0);
+            b.SetTransform(TransformType::WorldToCamera, Mat4::Identity());
+            b.SetTransform(TransformType::CameraToScreen, Mat4::Identity());
+            b.SetLighting(false, false, false, 0, false);
+            MaterialDesc m = Textured(kDarkGrayTex);
+            m.mode = MaterialMode::Shader;
+            m.useVertexColor = false;
+            m.hasDetail = true;
+            m.detailOctaves = octaves;
+            m.detailCacheId = kDetailTex;
+            m.detailUsesTexCoord = true;
+            m.stages[5].coordSource = 0;
+            m.stages[5].isValid = false;
+            m.stages[4].texCacheId = kEmissiveTex;
+            m.stages[4].isValid = true;
+            m.stages[4].coordSource = 0;
+            m.extraConstColors[0] = {0.0f, 0.0f, 0.0f, 0.5f};
+            m.selfIllumMaskExpr = kExprConstBase + 0;
+            b.SetMaterial(m);
+            DrawQuad(b);
+            b.EndFrame();
+            return Read(b).At(32, 32);
+        };
+        const Rgb oct1 = renderDetailEmissive(1);
+        const Rgb oct2 = renderDetailEmissive(2);
+        // 1 octave: lit = 80 * (192/255 * 2.0) = 120.5; mix(120.5, (0,220,0), 0.5) = (60, 170, 60)
+        // 2 octaves: lit = 80 * (192/255 * 2.0039)^2 = 182.2; mix(182.2, (0,220,0), 0.5) = (91, 201, 91)
+        CHECK(oct2.r > oct1.r + 20);
+        CHECK(Near(oct1.r, 60, 4) && Near(oct1.g, 170, 4));
+        CHECK(Near(oct2.r, 91, 4) && Near(oct2.g, 201, 4));
+    }
+
+    // 3. applyLayeredFog on BlendMode::AlphaBlend (no alpha^2 attenuation) and BlendMode::Modulate (lerp toward 0.5).
+    {
+        Begin(b, 0, 0, 0);
+        b.SetTransform(TransformType::WorldToCamera, Mat4::Identity());
+        b.SetTransform(TransformType::CameraToScreen, Mat4::Identity());
+        b.SetLighting(false, false, false, 0, false);
+        MaterialDesc m = Textured(kBlueAlphaTex);
+        m.blendMode = BlendMode::AlphaBlend;
+        m.useVertexColor = false;
+        m.hasFogMap = true;
+        m.stages[3].texCacheId = kFogMapRedHalf;
+        m.stages[3].isValid = true;
+        m.stages[3].coordSource = 0;
+        b.SetMaterial(m);
+        DrawQuad(b);
+        b.EndFrame();
+        // Shader: rgb = (0,0,200/255)*(1-128/255) + (200/255,0,0) = (0.784, 0, 0.390).
+        // Hardware SRC_ALPHA over black: * 128/255 -> R~100, G=0, B~50 (would be R~50 if alpha^2).
+        EXPECT_PIXEL(Read(b), 32, 32, 100, 0, 50, __LINE__, 4);
+    }
+    {
+        Begin(b, 128, 128, 128);
+        b.SetTransform(TransformType::WorldToCamera, Mat4::Identity());
+        b.SetTransform(TransformType::CameraToScreen, Mat4::Identity());
+        b.SetLighting(false, false, false, 0, false);
+        MaterialDesc m = Textured(kBlackTex);
+        m.blendMode = BlendMode::Modulate;
+        m.useVertexColor = false;
+        m.hasFogMap = true;
+        m.stages[3].texCacheId = kFogMapFull;
+        m.stages[3].isValid = true;
+        m.stages[3].coordSource = 0;
+        b.SetMaterial(m);
+        DrawQuad(b);
+        b.EndFrame();
+        // Modulate fogA=1.0 lerps rgb toward 0.5; 2 * 0.5 * (128/255) = 128/255.
+        EXPECT_PIXEL(Read(b), 32, 32, 128, 128, 128, __LINE__, 3);
+    }
+
+    // 4. TexFormat::RG8 upload, direct sampling, and 2-channel normal-map Z reconstruction.
+    {
+        Begin(b, 0, 0, 0);
+        b.SetTransform(TransformType::WorldToCamera, Mat4::Identity());
+        b.SetTransform(TransformType::CameraToScreen, Mat4::Identity());
+        b.SetLighting(false, false, false, 0, false);
+        MaterialDesc m = Textured(kRg8Tex);
+        m.useVertexColor = false;
+        b.SetMaterial(m);
+        DrawQuad(b);
+        b.EndFrame();
+        EXPECT_PIXEL(Read(b), 32, 32, 200, 100, 0, __LINE__, 2);
+    }
+    {
+        Begin(b, 0, 0, 0);
+        b.SetTransform(TransformType::WorldToCamera, Mat4::Identity());
+        b.SetTransform(TransformType::CameraToScreen, Mat4::Identity());
+        b.SetLighting(true, false, false, 0, false);
+        LightDesc l;
+        l.enabled = true;
+        l.directional = true;
+        l.direction = {0.0f, 0.0f, 1.0f};
+        l.color = {1.0f, 1.0f, 1.0f};
+        b.SetLight(0, l);
+        MaterialDesc m = Textured(kWhiteTex);
+        m.useVertexColor = false;
+        m.hasNormalMap = true;
+        m.normalMapCacheId = kRg8FlatNorm;
+        m.hasPbrRm = true;
+        m.roughness = 0.9f;
+        m.metallic = 0.0f;
+        b.SetMaterial(m);
+        DrawLit(b, kWhite);
+        b.EndFrame();
+        // Flat RG8 normal (128,128) reconstructs +Z so front-facing light illuminates the quad.
+        const Rgb lit = Read(b).At(32, 32);
+        CHECK(lit.r > 180 && lit.g > 180 && lit.b > 180);
+    }
+
+    // 5. Claude #2: PF_Highlighted (BlendMode::Premultiplied) PBR specular alpha behavior.
+    //    - Transparent texel (alpha=0) must produce 0 specular glow (both Gouraud and lightmapped).
+    //    - Opaque texel (alpha=1) with premultiplied vertex alpha=0.5 scales linearly once (not squared).
+    {
+        UploadPbrTextures(b);
+        constexpr std::uint64_t kTransBlackTex = 9950;
+        constexpr std::uint64_t kOpaqueWhiteTex = 9951;
+        constexpr std::uint64_t kHalfLmTex = 9952;
+        const std::uint8_t transBlackBgra[4] = {0, 0, 0, 0};
+        const std::uint8_t opaqueWhiteBgra[4] = {255, 255, 255, 255};
+        const std::uint8_t halfLmBgra[4] = {128, 128, 128, 255};
+        CHECK(Upload(b, kTransBlackTex, 1, 1, TexFormat::RGBA8, transBlackBgra,
+                     sizeof(transBlackBgra)) != 0);
+        CHECK(Upload(b, kOpaqueWhiteTex, 1, 1, TexFormat::RGBA8, opaqueWhiteBgra,
+                     sizeof(opaqueWhiteBgra)) != 0);
+        CHECK(Upload(b, kHalfLmTex, 1, 1, TexFormat::RGBA8, halfLmBgra, sizeof(halfLmBgra)) != 0);
+
+        const auto renderPremulPbr = [&](std::uint64_t diffTex, std::uint32_t vcol, float specScale,
+                                         std::uint64_t lmId) {
+            Begin(b, 0, 0, 0);
+            b.SetTransform(TransformType::CameraToScreen, Mat4::Identity());
+            b.SetLighting(false, false, false, lmId, false);
+            MaterialDesc m = Pbr(diffTex, kFlatN, kOrmSmooth);
+            m.blendMode = BlendMode::Premultiplied;
+            m.ue1BakedPbr = true;
+            m.specularScale = specScale;
+            b.SetMaterial(m);
+            DrawLit(b, vcol);
+            b.EndFrame();
+            return Read(b).At(32, 32);
+        };
+
+        // Premultiplied transparent texel (0,0,0,0) with bright vertex color -> MUST be strictly (0,0,0)!
+        // (Without multiplying pbrSpec by texture alpha, dielectric f0=0.04 produces ghost glow.)
+        const Rgb transGouraud = renderPremulPbr(kTransBlackTex, 0xffffffffu, 4.0f, 0);
+        CHECK(transGouraud.r == 0 && transGouraud.g == 0 && transGouraud.b == 0);
+
+        // Premultiplied transparent texel (0,0,0,0) with lightmap -> MUST be strictly (0,0,0)!
+        const Rgb transLm = renderPremulPbr(kTransBlackTex, 0xffffffffu, 4.0f, kHalfLmTex);
+        CHECK(transLm.r == 0 && transLm.g == 0 && transLm.b == 0);
+
+        // Opaque texel (alpha=1) with full alpha (light=0.5) vs premultiplied half alpha (light=0.25):
+        // specular delta must scale by ~0.5x (linear once), NOT 0.25x (double-multiplied)!
+        const int fullNoSpec = renderPremulPbr(kOpaqueWhiteTex, 0xff808080u, 0.0f, 0).g;
+        const int fullSpec = renderPremulPbr(kOpaqueWhiteTex, 0xff808080u, 4.0f, 0).g;
+        const int halfNoSpec = renderPremulPbr(kOpaqueWhiteTex, 0x80404040u, 0.0f, 0).g;
+        const int halfSpec = renderPremulPbr(kOpaqueWhiteTex, 0x80404040u, 4.0f, 0).g;
+        const int fullDelta = fullSpec - fullNoSpec;
+        const int halfDelta = halfSpec - halfNoSpec;
+        CHECK(fullSpec < 250 && fullDelta >= 10);
+        CHECK(Near(halfSpec * 2, fullSpec, 6));
+        CHECK(Near(halfDelta * 2, fullDelta, 4));
+    }
+
+    // 6. Codex M6: UpdateTextureRect on native TexFormat::L8 (GL_RED) and TexFormat::RG8 (GL_RG).
+    {
+        constexpr std::uint64_t kDynL8 = 9960;
+        constexpr std::uint64_t kDynRg8 = 9961;
+        const std::vector<std::uint8_t> initL8(4 * 4, 40);
+        std::vector<std::uint8_t> initRg8;
+        for (int i = 0; i < 4 * 4; ++i) initRg8.insert(initRg8.end(), {20, 40});
+        CHECK(Upload(b, kDynL8, 4, 4, TexFormat::L8, initL8.data(), initL8.size()) != 0);
+        CHECK(Upload(b, kDynRg8, 4, 4, TexFormat::RG8, initRg8.data(), initRg8.size()) != 0);
+
+        const std::vector<std::uint8_t> patchL8(2 * 4, 200);
+        CHECK(b.UpdateTextureRect(kDynL8, 2, 0, 2, 4, patchL8.data()));
+        CHECK(!b.UpdateTextureRect(kDynL8, 3, 0, 2, 4, patchL8.data()));
+
+        std::vector<std::uint8_t> patchRg8;
+        for (int i = 0; i < 2 * 4; ++i) patchRg8.insert(patchRg8.end(), {180, 90});
+        CHECK(b.UpdateTextureRect(kDynRg8, 2, 0, 2, 4, patchRg8.data()));
+        CHECK(!b.UpdateTextureRect(kDynRg8, 3, 0, 2, 4, patchRg8.data()));
+
+        const auto drawNearest = [&](std::uint64_t id) {
+            Begin(b, 0, 0, 0);
+            b.SetTransform(TransformType::WorldToCamera, Mat4::Identity());
+            b.SetTransform(TransformType::CameraToScreen, Mat4::Identity());
+            b.SetLighting(false, false, false, 0, false);
+            MaterialDesc m = Textured(id);
+            m.noSmooth = true;
+            m.useVertexColor = false;
+            b.SetMaterial(m);
+            DrawQuad(b);
+            b.EndFrame();
+            return Read(b);
+        };
+        const Image imgL8 = drawNearest(kDynL8);
+        EXPECT_PIXEL(imgL8, 8, 32, 40, 40, 40, __LINE__, 2);
+        EXPECT_PIXEL(imgL8, 56, 32, 200, 200, 200, __LINE__, 2);
+
+        const Image imgRg8 = drawNearest(kDynRg8);
+        EXPECT_PIXEL(imgRg8, 8, 32, 20, 40, 0, __LINE__, 2);
+        EXPECT_PIXEL(imgRg8, 56, 32, 180, 90, 0, __LINE__, 2);
+    }
+
+    b.SetLighting(false, false, false, 0, false);
+    b.SetTransform(TransformType::WorldToCamera, Mat4::Identity());
+    b.SetTransform(TransformType::CameraToScreen, Mat4::Identity());
+}
+
 } // namespace
 
 int main() {
@@ -3825,6 +4297,7 @@ int main() {
                              "URGL_SOFT_PARTICLES", "URGL_SOFT_PARTICLE_DEPTH",
                              "URGL_GTAO", "URGL_GTAO_STRENGTH", "URGL_GTAO_RADIUS",
                              "URGL_SSR", "URGL_SSR_STRENGTH", "URGL_FXAA", "URGL_SHARPEN",
+                             "URGL_ONE_X_BLENDING", "URGL_DETAIL_MAX",
                              "URGL_TRACE_DRAWS", "URGL_FPS_LOG"}) {
         unsetenv(name);
     }
@@ -3881,6 +4354,9 @@ int main() {
                           {"v0.3.2 PBR upgrades", TestV032PbrUpgrades},
                           {"neutral HDR and perf passes", TestNeutralHdrAndPerfPasses},
                           {"projector and overlay parity", TestProjectorAndOverlayParity},
+                          {"metallic IBL, SSR, overlay, and projector parity",
+                           TestMetallicIblSsrOverlayProjectorParity},
+                          {"UE1 parity and RG8", TestUe1ParityAndRg8},
                           {"combiner tree", TestCombinerTree},
                           {"render target", TestRenderTarget},
                           {"post process", TestPostProcess},
