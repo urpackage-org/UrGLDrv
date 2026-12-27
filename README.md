@@ -263,6 +263,8 @@ Packs load in alphabetical order so later packs override earlier ones. Each pack
 
 Compressed DDS files (`BC4`/`BC5`/`BC7` and multi-mip `DXT1`/`DXT3`/`DXT5`, legacy FourCC or `DX10` extended headers) upload directly to the GPU with their full mip chain, cutting `.upbr` archive sizes by 80–97% and GPU VRAM usage by 4x–8x. Use `python3 scripts/pack_upbr.py <TexturesPBR_dir> -o <pack.upbr>` to convert a loose PBR folder into a compressed `.upbr` pack with BC5 normals and packed `_ORM`/`_ORMH` maps.
 
+> **Why base `.utx` files still need real textures:** `.upbr` packs are optional sidecars, not replacements for `.utx` contents. Unreal Engine 1 and 2 cannot reference `.upbr` packs directly; the game loads `.utx` packages first and UrGLDrv swaps textures by `Package.TexName` at render time. Keeping real, DXT-compressed textures in `.utx` keeps a single network-compatible `.utx` package build for stock and UrGLDrv players on multiplayer servers (`ServerPackages`), keeps characters looking right on stock renderers (`OpenGLDrv`/`D3DDrv`/`D3D9Drv`) and when `SidecarDiffuse=False` (or both `SidecarPBR=False` and `SidecarDiffuse=False` for full fallback), and supplies engine-loaded portraits, material trees, clamp modes, matching aspect ratios (recommended; `AspectMismatch` logs a warning), and original cutout/alpha masks whenever an opaque `_D` sidecar has no alpha channel. Shrunk stub `.utx` textures only make sense in a private UrGLDrv+PBR-only setup (stock-renderer clients would see the poor stubs) and still need valid names, material trees, portraits, and alpha masks.
+
 Optional per-texture overrides go in `TexturesPBR/UrGLDrv_Materials.ini` (or `System/UrGLDrv_Materials.ini`), keyed by `[TexName]` or `[Package.TexName]`:
 
 ```ini
