@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -361,6 +362,26 @@ void TestLifecycle(UrGLBackend& b) {
     }
 }
 
+// Run immediately after lifecycle, before any other post programs are needed.
+void TestGradeOnly(UrGLBackend& b) {
+    b.SetMsaaSamples(0);
+    b.SetToneMap(0, 1.0f);
+    b.SetBloom(false, 0.8f, 0.5f);
+    b.SetGtao(false, 0.75f, 24.0f);
+    b.SetSsr(false, 1.0f);
+    b.SetFxaa(false);
+    b.SetSharpen(0.0f);
+    b.SetColorCorrection(0.75f, 0.5f, 1.0f);
+    Begin(b, 0, 0, 0);
+    QuadDesc q;
+    q.color = 0xff2040e0u;
+    DrawQuad(b, q);
+    b.EndFrame();
+    // Neutral contrast and gamma leave just +0.25, clamped on blue.
+    EXPECT_PIXEL(Read(b), 32, 32, 96, 128, 255, __LINE__);
+    b.SetColorCorrection(0.5f, 0.5f, 1.0f);
+}
+
 void TestSolidQuad(UrGLBackend& b) {
     Begin(b, 0, 0, 255);
     QuadDesc q;
@@ -577,6 +598,104 @@ void TestDynamicLightFalloff(UrGLBackend& b) {
     EXPECT_PIXEL(Read(b), 32, 32, 0, 0, 255, __LINE__);
 }
 
+void TestSpotlightAndInvalidLight(UrGLBackend& b) {
+    Begin(b, 0, 0, 0);
+    b.SetLighting(true, false, false, 0, false);
+    LightDesc spot{};
+    spot.enabled = true;
+    spot.position = {0.0f, 0.0f, -0.5f};
+    spot.direction = {0.0f, 0.0f, 1.0f};
+    spot.radius = 1.0f;
+    spot.color = {0.5f, 0.25f, 0.75f};
+    spot.spotCosCutoff = 0.9f;
+    b.SetLight(0, spot);
+    DrawLit(b, kWhite);
+    const Image cone = Read(b);
+    EXPECT_PIXEL(cone, 32, 32, 127, 64, 190, __LINE__);
+    EXPECT_PIXEL(cone, 48, 32, 0, 0, 0, __LINE__);
+
+    // The outside sample is still within the point light's radius.
+    spot.spotCosCutoff = 0.0f;
+    b.SetLight(0, spot);
+    DrawLit(b, kWhite);
+    const Image point = Read(b);
+    CHECK(point.At(48, 32).r > 20);
+    LightDesc invalid = spot;
+    invalid.quadratic = true;
+    invalid.position.x = std::numeric_limits<float>::quiet_NaN();
+    Begin(b, 0, 0, 0);
+    b.SetLighting(true, false, false, 0, false);
+    b.SetAmbientLight({0.5f, 0.25f, 0.75f, 1.0f});
+    DrawLit(b, kWhite);
+    EXPECT_PIXEL(Read(b), 32, 32, 128, 64, 191, __LINE__);
+    b.SetLight(0, invalid);
+    DrawLit(b, kWhite);
+    EXPECT_PIXEL(Read(b), 32, 32, 128, 64, 191, __LINE__);
+}
+
+void TestNonFiniteInputs(UrGLBackend& b) {
+    constexpr float nan = std::numeric_limits<float>::quiet_NaN();
+    static_assert(Color4f{nan, nan, nan, nan}.ToBGRA() == 0);
+    static_assert(Color4f{nan, 1, nan, 1}.ToBGRA() == kGreen);
+
+    Begin(b, 0, 0, 0);
+    b.SetLighting(true, false, false, 0, false);
+    LightDesc sun{};
+    sun.enabled = sun.directional = true;
+    sun.direction = {0, 0, -1}; // Only the +Z fallback normal faces this light.
+    sun.color = {0.25f, 0.5f, 0.75f};
+    b.SetLight(0, sun);
+    std::vector<Vertex> tri{MakeVertex(-1, -1, 0, kWhite, 0, 0),
+                            MakeVertex(1, -1, 0, kWhite, 1, 0),
+                            MakeVertex(0, 1, 0, kWhite, 0, 1)};
+    for (Vertex& v : tri) v.normal[0] = std::numeric_limits<float>::infinity();
+    DrawTriangles(b, tri);
+    EXPECT_PIXEL(Read(b), 32, 32, 64, 128, 191, __LINE__);
+
+    Begin(b, 0, 0, 255);
+    MaterialDesc m = Flat();
+    m.alphaTest = true;
+    m.alphaRef = 128;
+    // Stage constants reach the fragment shader unchanged, unlike the sanitized tint.
+    m.stages[1].hasConstColor = true;
+    m.stages[1].constColor.a = 0.25f;
+    b.SetMaterial(m);
+    DrawQuad(b, QuadDesc{-1, -1, -0.5f, 1});
+    m.stages[1].constColor.a = nan;
+    b.SetMaterial(m);
+    DrawQuad(b, QuadDesc{-0.5f, -1, 0.5f, 1});
+    m.stages[1].constColor.a = 1.0f;
+    b.SetMaterial(m);
+    DrawQuad(b, QuadDesc{0.5f, -1, 1, 1});
+    const Image img = Read(b);
+    EXPECT_PIXEL(img, 8, 32, 0, 0, 255, __LINE__);
+    EXPECT_PIXEL(img, 32, 32, 0, 0, 255, __LINE__);
+    EXPECT_PIXEL(img, 56, 32, 255, 255, 255, __LINE__);
+}
+
+void TestDegenerateAndOddTextures(UrGLBackend& b) {
+    Begin(b, 0, 0, 255);
+    const Vertex v = MakeVertex(0, 0, 0, kWhite, 0, 0);
+    DrawTriangles(b, {v, v, v, MakeVertex(-1, 0, 0, kWhite, 0, 0), v,
+                      MakeVertex(1, 0, 0, kWhite, 1, 0)});
+    EXPECT_PIXEL(Read(b), 32, 32, 0, 0, 255, __LINE__);
+    constexpr std::uint64_t kTiny = 9103, kOdd = 9104;
+    std::uint32_t odd[7][5]{};
+    odd[3][2] = kGreen;
+    CHECK(Upload(b, kTiny, 1, 1, TexFormat::RGBA8, &kRed, sizeof(kRed)));
+    CHECK(Upload(b, kOdd, 5, 7, TexFormat::RGBA8, odd, sizeof(odd)));
+    b.SetMaterial(Textured(kTiny));
+    DrawQuad(b, QuadDesc{-1, -1, 0, 1});
+    MaterialDesc m = Textured(kOdd);
+    m.noSmooth = true;
+    b.SetMaterial(m);
+    DrawQuad(b, QuadDesc{0, -1, 1, 1});
+    const Image img = Read(b);
+    EXPECT_PIXEL(img, 16, 32, 255, 0, 0, __LINE__);
+    EXPECT_PIXEL(img, 48, 32, 0, 255, 0, __LINE__);
+    EXPECT_PIXEL(img, 56, 32, 0, 0, 0, __LINE__);
+}
+
 void TestClipPlane(UrGLBackend& b) {
     Begin(b, 0, 0, 255);
     b.SetClipPlane(true, 1.0f, 0.0f, 0.0f, 0.0f);
@@ -717,6 +836,71 @@ void TestBakedPbr(UrGLBackend& b) {
     CHECK(shiny - flat >= 4);
 }
 
+void TestProjector(UrGLBackend& b) {
+    constexpr std::uint64_t kSlide = 9101, kGradient = 9102;
+    const std::uint32_t slide[] = {0x80c04000u, kGreen};
+    const std::uint32_t gradient[] = {0xff800000u, 0xff000000u};
+    CHECK(Upload(b, kSlide, 2, 1, TexFormat::RGBA8, slide, sizeof(slide)));
+    CHECK(Upload(b, kGradient, 2, 1, TexFormat::RGBA8, gradient, sizeof(gradient)));
+    MaterialDesc m = Textured(kSlide);
+    m.mode = MaterialMode::Projector;
+    m.noSmooth = true;
+    m.stages[1].isValid = true;
+    m.stages[1].texCacheId = kGradient;
+    auto& slideStage = m.stages[0];
+    slideStage.coordSource = 12; // TCS_ProjectorCoords
+    slideStage.projected = true;
+    slideStage.texCoordCount = 3;
+    // At x=16, U is about 0.75. Only division by Z=2 (W=1) selects orange.
+    slideStage.texMatrix.m[0] = 0.5f;
+    slideStage.texMatrix.m[12] = 1.0f;
+    for (BlendMode mode : {BlendMode::Modulate, BlendMode::Additive, BlendMode::AlphaBlend}) {
+        Begin(b, 96, 96, 96);
+        m.blendMode = mode;
+        slideStage.texMatrix.m[14] = 2.0f;
+        b.SetMaterial(m);
+        DrawQuad(b, QuadDesc{-1, 0, 1, 1});
+        slideStage.texMatrix.m[14] = -2.0f;
+        b.SetMaterial(m);
+        DrawQuad(b, QuadDesc{-1, -1, 1, 0});
+        const Image img = Read(b);
+        // Half gradient: modulate toward 0.5, add toward zero, or scale slide alpha.
+        if (mode == BlendMode::Modulate)
+            EXPECT_PIXEL(img, 16, 16, 120, 72, 48, __LINE__);
+        else if (mode == BlendMode::Additive)
+            EXPECT_PIXEL(img, 16, 16, 192, 128, 96, __LINE__);
+        else
+            EXPECT_PIXEL(img, 16, 16, 120, 88, 72, __LINE__);
+        EXPECT_PIXEL(img, 48, 16, 96, 96, 96, __LINE__); // zero gradient
+        EXPECT_PIXEL(img, 16, 48, 96, 96, 96, __LINE__); // behind projector
+    }
+}
+
+void TestShaderMaskExpressions(UrGLBackend& b) {
+    Begin(b, 0, 0, 0);
+    MaterialDesc m = Flat();
+    m.mode = MaterialMode::Shader;
+    m.useConstantColor = true;
+    m.constantColor = {0, 0, 0, 1};
+    m.stages[2].hasConstColor = m.stages[4].hasConstColor = true;
+    m.stages[2].constColor = {1, 0, 0, 1};
+    m.stages[4].constColor = {0, 1, 0, 1};
+    m.extraConstColors[0] = {0, 0, 0, 0.5f};
+    m.numCombineNodes = 2;
+    auto& spec = m.combineNodes[0];
+    spec.alphaOp = AlphaOp::Multiply;
+    spec.arg1 = spec.arg2 = kExprConstBase;
+    auto& emission = m.combineNodes[1];
+    emission.alphaOp = AlphaOp::Add;
+    emission.arg1 = emission.arg2 = kExprNodeBase;
+    m.specMaskExpr = kExprNodeBase;
+    m.selfIllumMaskExpr = kExprNodeBase + 1;
+    b.SetMaterial(m);
+    DrawQuad(b);
+    // Mix quarter-strength red specular halfway toward green self-illumination.
+    EXPECT_PIXEL(Read(b), 32, 32, 32, 128, 0, __LINE__);
+}
+
 void TestCombinerTree(UrGLBackend& b) {
     Begin(b, 0, 0, 0);
     MaterialDesc m = Flat();
@@ -818,6 +1002,19 @@ void TestRenderTarget(UrGLBackend& b) {
     const Image img = Read(b);
     EXPECT_PIXEL(img, 32, 12, 0, 255, 0, __LINE__);
     EXPECT_PIXEL(img, 32, 52, 255, 0, 255, __LINE__);
+
+    Begin(b, 0, 0, 0);
+    b.SetViewport(9, 13, 24, 16);
+    CHECK(b.SetRenderTarget(kRt, 32, 32));
+    CHECK(b.SetRenderTarget(0, 0, 0));
+    DrawQuad(b);
+    const Image pip = Read(b);
+    EXPECT_PIXEL(pip, 9, 13, 255, 255, 255, __LINE__);
+    EXPECT_PIXEL(pip, 32, 28, 255, 255, 255, __LINE__);
+    EXPECT_PIXEL(pip, 8, 13, 0, 0, 0, __LINE__);
+    EXPECT_PIXEL(pip, 33, 28, 0, 0, 0, __LINE__);
+    EXPECT_PIXEL(pip, 9, 12, 0, 0, 0, __LINE__);
+    EXPECT_PIXEL(pip, 32, 29, 0, 0, 0, __LINE__);
 }
 
 Mat4 MakePerspectiveZ(bool positiveZ, float zNear, float zFar) {
@@ -2975,6 +3172,12 @@ int main() {
         void (*run)(UrGLBackend&);
     };
     const Test tests[] = {{"lifecycle", TestLifecycle},
+                          {"grade only", TestGradeOnly},
+                          {"projector", TestProjector},
+                          {"shader mask expressions", TestShaderMaskExpressions},
+                          {"spotlight and invalid light", TestSpotlightAndInvalidLight},
+                          {"non-finite inputs", TestNonFiniteInputs},
+                          {"degenerate and odd textures", TestDegenerateAndOddTextures},
                           {"solid quad", TestSolidQuad},
                           {"blend modes", TestBlendModes},
                           {"alpha test", TestAlphaTestAndCutout},

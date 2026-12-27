@@ -169,6 +169,19 @@ public:
                 desc.position = {Light->Position.X, Light->Position.Y, Light->Position.Z};
                 desc.radius = Light->Radius;
             }
+            // Stock OpenGLDrv LE_StaticSpot (8) / LE_Spotlight (12): point light plus cone.
+            if (effect == 8 || effect == 12) {
+                const BYTE lightCone = ReadOffset<BYTE>(Light->Actor, kActorLightConeOffset);
+                const float cutoffDeg =
+                    std::clamp(static_cast<float>(lightCone) * (90.0f / 256.0f), 0.0f, 90.0f);
+                desc.spotCosCutoff =
+                    std::cos(cutoffDeg * (3.14159265358979323846f / 180.0f));
+                const float x = Light->Direction.X;
+                const float y = Light->Direction.Y;
+                const float z = Light->Direction.Z;
+                const float length = std::sqrt(x * x + y * y + z * z);
+                if (length > 0.0f) desc.direction = {x / length, y / length, z / length};
+            }
             if (effect == LE_Negative) k = -k;
             desc.color = {Light->ColorR * k, Light->ColorG * k, Light->ColorB * k};
         }
