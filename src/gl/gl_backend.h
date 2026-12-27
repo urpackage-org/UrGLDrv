@@ -192,6 +192,7 @@ public:
 
     int Width() const { return width_; }
     int Height() const { return height_; }
+    bool BicubicLightmaps() const { return bicubicLightmaps_; }
     GLuint ShaderHandle() const { return shader_.Handle(); }
     GLuint StockSsrShaderHandle() const { return stockSsrShader_.Handle(); }
     GLuint PbrShaderHandle() const { return pbrShader_.Handle(); }

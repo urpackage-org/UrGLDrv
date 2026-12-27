@@ -2377,11 +2377,17 @@ void UrGLBackend::SetTransform(TransformType type, const Mat4& matrix) {
 }
 
 void UrGLBackend::SetGlobalColor(const Color4f& color) {
-    state_.globalColor = color.ToBGRA();
+    const std::uint32_t bgra = color.ToBGRA();
+    if (state_.globalColor == bgra) return;
+    state_.globalColor = bgra;
     objectLightDirty_ = true;
 }
 
 void UrGLBackend::SetAmbientLight(const Color4f& color) {
+    if (state_.ambientLight.r == color.r && state_.ambientLight.g == color.g &&
+        state_.ambientLight.b == color.b && state_.ambientLight.a == color.a) {
+        return;
+    }
     state_.ambientLight = color;
     objectLightDirty_ = true;
 }
@@ -2389,6 +2395,16 @@ void UrGLBackend::SetAmbientLight(const Color4f& color) {
 void UrGLBackend::SetLighting(bool useDynamic, bool useStatic, bool modulate2X,
                               std::uint64_t lightmapCacheId, bool lightingOnly,
                               bool allowBicubic) {
+    const bool boundsDefault = state_.lightmapBounds[0] == 0.0f &&
+                               state_.lightmapBounds[1] == 0.0f &&
+                               state_.lightmapBounds[2] == 1.0f &&
+                               state_.lightmapBounds[3] == 1.0f;
+    if (state_.useDynamicLighting == useDynamic && state_.useStaticLighting == useStatic &&
+        state_.modulateLighting2X == modulate2X && state_.lightmapCacheId == lightmapCacheId &&
+        state_.lightingOnly == lightingOnly && state_.allowBicubicLightmap == allowBicubic &&
+        boundsDefault) {
+        return;
+    }
     state_.useDynamicLighting = useDynamic;
     state_.useStaticLighting = useStatic;
     state_.modulateLighting2X = modulate2X;
