@@ -83,7 +83,7 @@ Measured head-to-head with an identical `SDL_GL_SwapWindow` frame counter on Old
 | UT2004 `ONS-Torlan` (32 bots, 1080p) | 964.2 FPS | **991.3 FPS** (+2.8%) | **994.7 FPS** (+3.2%) |
 | UT2004 `AS-MotherShip` (16 bots, 1080p) | 608.5 FPS | **801.9 FPS** (+31.8%) | **792.4 FPS** (+30.2%) |
 | UT2004 `DM-Rankin` (1080p) | 998.6 FPS | **999.7 FPS** | **999.5 FPS** |
-| UT2004 `DM-Rankin` (4K `3840x2160`, 2,886 PBR sidecars) | 412 FPS | **425+ FPS** | **~165–216 FPS** (4x MSAA + HDR + Bloom + GTAO + SSR) |
+| UT2004 `DM-Rankin` (4K `3840x2160`, 2,500–2,886 PBR sidecars) | 412 FPS | **425+ FPS** | **~172–216 FPS** (4x MSAA + HDR + Bloom + GTAO + SSR) |
 | UT99 `DM-Deck16][` (draw-call batching, 1080p) | 1.0x baseline | **4.4x faster** (1000+ FPS tick cap) | **1000+ FPS** |
 
 Both fast-path and modern visuals stay at or above stock across GPU-bound and CPU-bound scenes, with 0 memory/GL leaks across a 20-map endurance soak.
