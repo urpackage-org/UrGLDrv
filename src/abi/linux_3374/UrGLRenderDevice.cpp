@@ -2,8 +2,8 @@
 //
 // UObject's virtual functions are not re-declared. Instead the vtable exported by
 // Engine.so for URenderDevice is cloned and slots 29..43 plus the FExec thunk are
-// replaced. Under the Itanium x86_64 ABI a free function taking `this` as its
-// first argument is call-compatible with a member function.
+// replaced, as are the two destructor slots. Under the Itanium x86_64 ABI a free
+// function taking `this` as its first argument is call-compatible with a member function.
 
 #include <dlfcn.h>
 #include <elf.h>
@@ -17,6 +17,8 @@
 #include <cstring>
 #include <cwchar>
 #include <new>
+#include <string>
+#include <utility>
 #include <vector>
 
 #include "../../../include/ue2_abi_3374_linux.h"
@@ -38,10 +40,21 @@ bool SDL_GL_SetSwapInterval(int interval);
 bool SDL_GL_SwapWindow(SDL_Window* window);
 void (*SDL_GL_GetProcAddress(const char* proc))(void);
 const char* SDL_GetError(void);
+// Leading fields of SDL_DisplayMode; only pointers returned by SDL are read.
+struct SDL_DisplayMode {
+    std::uint32_t displayID, format;
+    int w, h;
+};
+std::uint32_t SDL_GetPrimaryDisplay(void);
+const SDL_DisplayMode* SDL_GetDesktopDisplayMode(std::uint32_t displayID);
+SDL_DisplayMode** SDL_GetFullscreenDisplayModes(std::uint32_t displayID, int* count);
+void SDL_free(void* memory);
 
 // Engine.so / Core.so symbols with no C++ spelling.
 extern void* URenderDeviceVTable[] __asm__("_ZTV13URenderDevice");
 void UObjectBaseConstructor(void*) __asm__("_ZN7UObjectC2Ev");
+void URenderDeviceBaseDtor(void*) __asm__("_ZN13URenderDeviceD2Ev");
+void UObjectOperatorDelete(void*, std::size_t) __asm__("_ZN7UObjectdlEPvm");
 }
 
 namespace {
@@ -199,7 +212,7 @@ public:
     void EnableLighting(UBOOL UseDynamic, UBOOL UseStatic, UBOOL Modulate2X,
                         FBaseTexture* LightmapTexture, UBOOL LightingOnly, FSphere) override {
         std::uint64_t lmCacheId = 0;
-        if (UseStatic && LightmapTexture) {
+        if (LightmapTexture) {
             const urgl_linux::CachedTexRef ref =
                 urgl_linux::CacheBaseTexture(B, LightmapTexture);
             if (ref.valid && !ref.isCubemap) lmCacheId = ref.cacheId;
@@ -234,6 +247,19 @@ public:
                 desc.directional = false;
                 desc.position = {Light->Position.X, Light->Position.Y, Light->Position.Z};
                 desc.radius = Light->Radius;
+            }
+            // Stock OpenGLDrv.so LE_StaticSpot (8) / LE_Spotlight (12): point light plus cone.
+            if (effect == 8 || effect == 12) {
+                const BYTE lightCone = ReadOffset<BYTE>(Light->Actor, kActorLightConeOffset);
+                const float cutoffDeg =
+                    std::clamp(static_cast<float>(lightCone) * (90.0f / 256.0f), 0.0f, 90.0f);
+                desc.spotCosCutoff =
+                    std::cos(cutoffDeg * (3.14159265358979323846f / 180.0f));
+                const float x = Light->Direction.X;
+                const float y = Light->Direction.Y;
+                const float z = Light->Direction.Z;
+                const float length = std::sqrt(x * x + y * y + z * z);
+                if (length > 0.0f) desc.direction = {x / length, y / length, z / length};
             }
             if (effect == LE_Negative) k = -k;
             desc.color = {Light->ColorR * k, Light->ColorG * k, Light->ColorB * k};
@@ -438,10 +464,15 @@ struct DeviceState {
     SDL_GLContextState* context = nullptr;
     SDL_Window* window = nullptr;
     bool glLibraryLoaded = false;
+    // Last successful SetRes, for rollback.
+    bool hasMode = false;
+    UBOOL fullscreen = 0;
     // Invalidations that arrived while the context could not be bound.
     bool pendingFlushAll = false;
     std::vector<std::uint64_t> pendingFlushIds;
-    FRenderCaps caps{1, 14, 1, 1}; // one terrain layer per pass (matches MaterialMode::Terrain and OpenGLDrv.so)
+    // One terrain layer per pass (matches MaterialMode::Terrain and OpenGLDrv.so). No pixel
+    // shaders, so UHardwareShader uses its FallbackMaterial instead of drawing vertex color.
+    FRenderCaps caps{1, 0, 1, 1};
 };
 
 constexpr std::size_t kMaxPendingFlushIds = 256;
@@ -481,18 +512,31 @@ void ReplayPendingFlushes(DeviceState& s) {
 class UUrGLRenderDevice : public URenderDevice {
 public:
     DeviceState* Device;
+    UBOOL Destroyed; // set while tearing down, and for good once destruction starts
 
     static UClass PrivateStaticClass;
     static void InternalConstructor(void* X);
     void StaticConstructor();
 };
-static_assert(sizeof(UUrGLRenderDevice) == 0xf0);
+static_assert(sizeof(UUrGLRenderDevice) == 0xf8);
 
 namespace {
 
-DeviceState& StateOf(UUrGLRenderDevice* self) {
-    if (!self->Device) self->Device = new DeviceState();
-    return *self->Device;
+// Null while tearing down and after destruction, so teardown never rebuilds the state.
+DeviceState* StateOf(UUrGLRenderDevice* self) {
+    if (!self->Device && !self->Destroyed) self->Device = new DeviceState();
+    return self->Device;
+}
+
+// URenderDevice capability flags; the render target ones need a live GL context.
+void SetRenderDeviceCaps(UUrGLRenderDevice* self, bool hasGl) {
+    const UBOOL yes = 1;
+    const UBOOL glCap = hasGl ? 1 : 0;
+    WriteOffset(self, kRenderDeviceSupportsCubemapsOffset, yes);
+    WriteOffset(self, kRenderDeviceSupportsZTrickOffset, yes);
+    WriteOffset(self, kRenderDeviceSupportsRenderTargetsOffset, glCap);
+    WriteOffset(self, kRenderDeviceSupportsAuxRenderTargetsOffset, glCap);
+    WriteOffset(self, kRenderDeviceSupportsNpotOffset, glCap);
 }
 
 int ViewportInt(UViewport* viewport, std::size_t offset) {
@@ -529,39 +573,66 @@ void DestroyContext(DeviceState& s) {
 
 void CleanupDevice(UUrGLRenderDevice* self) {
     if (!self || !self->Device) return;
-    self->Device->renderInterface.SetCurrentViewport(nullptr);
-    DestroyContext(*self->Device);
-    if (self->Device->glLibraryLoaded) {
-        SDL_GL_UnloadLibrary();
-        self->Device->glLibraryLoaded = false;
-    }
-    delete self->Device;
+    // Detach first: a re-entrant call then finds no state to use or destroy twice.
+    DeviceState* s = self->Device;
     self->Device = nullptr;
+    const UBOOL wasDestroyed = self->Destroyed;
+    self->Destroyed = 1;
+    s->renderInterface.SetCurrentViewport(nullptr);
+    DestroyContext(*s);
+    SetRenderDeviceCaps(self, false);
+    if (s->glLibraryLoaded) {
+        SDL_GL_UnloadLibrary();
+        s->glLibraryLoaded = false;
+    }
+    delete s;
+    self->Destroyed = wasDestroyed; // Exit alone may be followed by another Init
 }
 
-void SetRenderDeviceCaps(UUrGLRenderDevice* self, bool hasGl) {
-    // Match OpenGLDrv.so Init/SetRes so Engine enables cubemaps, NPOT, and FBO shadows.
-    const UBOOL yes = 1;
-    const UBOOL glCap = hasGl ? 1 : 0;
-    WriteOffset<UBOOL>(self, kRenderDeviceSupportsCubemapsOffset, yes);
-    WriteOffset<UBOOL>(self, kRenderDeviceSupportsZTrickOffset, yes);
-    WriteOffset<UBOOL>(self, kRenderDeviceSupportsRenderTargetsOffset, glCap);
-    WriteOffset<UBOOL>(self, kRenderDeviceSupportsAuxRenderTargetsOffset, glCap);
-    WriteOffset<UBOOL>(self, kRenderDeviceSupportsNpotOffset, glCap);
+// --- destructor slots -------------------------------------------------------
+// Engine.so's URenderDevice deleting destructor is a ud2 trap, and UViewport::Destroy()
+// does `delete RenDev`, so both destructor slots must be ours.
+void DeviceDtorComplete(UUrGLRenderDevice* self) {
+    self->Destroyed = 1;
+    CleanupDevice(self);
+    URenderDeviceBaseDtor(self);
+}
+
+void DeviceDtorDeleting(UUrGLRenderDevice* self) {
+    DeviceDtorComplete(self);
+    UObjectOperatorDelete(self, sizeof(UUrGLRenderDevice));
 }
 
 // --- URenderDevice slots ----------------------------------------------------
 UBOOL DeviceInit(UUrGLRenderDevice* self) {
-    StateOf(self);
+    if (!StateOf(self)) return 0;
     SetRenderDeviceCaps(self, false);
     Log("UrGLDrv: Init (UT2004 v3374 Linux: OpenGL 4.3+ Core draw pipeline)");
     return 1;
 }
 
+INT ResizeViewport(UViewport* viewport, UBOOL fullscreen, INT newX, INT newY, UBOOL saveSize) {
+    using ResizeFn = INT (*)(UViewport*, DWORD, INT, INT, INT);
+    return reinterpret_cast<ResizeFn>(ViewportSlot(viewport, kViewportResizeSlot))(
+        viewport, fullscreen ? 0x181u : 0x180u, newX, newY, saveSize);
+}
+
+// Puts the viewport back after a failed SetRes. Without an earlier good mode it goes back
+// windowed and nothing is saved to the user's config.
+void RollbackResize(const DeviceState& s, UViewport* viewport, INT prevX, INT prevY,
+                    UBOOL saveSize) {
+    if (prevX <= 0 || prevY <= 0) return;
+    if (!ResizeViewport(viewport, s.fullscreen, prevX, prevY, s.hasMode ? saveSize : 0)) {
+        Log("UrGLDrv: could not restore the previous viewport size");
+    }
+}
+
 UBOOL DeviceSetRes(UUrGLRenderDevice* self, UViewport* viewport, INT newX, INT newY,
                    UBOOL fullscreen, INT /*colorBytes*/, UBOOL saveSize) {
     if (!viewport) return 0;
-    DeviceState& s = StateOf(self);
+    DeviceState* state = StateOf(self);
+    if (!state) return 0;
+    DeviceState& s = *state;
 
     if (!s.glLibraryLoaded) {
         if (!SDL_GL_LoadLibrary(nullptr)) {
@@ -585,9 +656,9 @@ UBOOL DeviceSetRes(UUrGLRenderDevice* self, UViewport* viewport, INT newX, INT n
     SDL_GL_SetAttribute(kSdlStencilSize, 8);
     SDL_GL_SetAttribute(kSdlDoubleBuffer, 1);
 
-    using ResizeFn = INT (*)(UViewport*, DWORD, INT, INT, INT);
-    if (!reinterpret_cast<ResizeFn>(ViewportSlot(viewport, kViewportResizeSlot))(
-            viewport, fullscreen ? 0x181u : 0x180u, newX, newY, saveSize)) {
+    const INT prevX = ViewportInt(viewport, kViewportSizeXOffset);
+    const INT prevY = ViewportInt(viewport, kViewportSizeYOffset);
+    if (!ResizeViewport(viewport, fullscreen, newX, newY, saveSize)) {
         Log("UrGLDrv: ResizeViewport returned 0");
         return 0;
     }
@@ -595,30 +666,38 @@ UBOOL DeviceSetRes(UUrGLRenderDevice* self, UViewport* viewport, INT newX, INT n
     SDL_Window* window = ViewportWindow(viewport);
     if (!window) {
         Log("UrGLDrv: viewport has no window");
+        RollbackResize(s, viewport, prevX, prevY, saveSize);
         return 0;
     }
     // Keep the context across resizes unless SDL can no longer bind it.
     if (s.context) {
         s.window = window;
-        if (!SDL_GL_MakeCurrent(window, s.context)) DestroyContext(s);
+        if (!SDL_GL_MakeCurrent(window, s.context)) {
+            DestroyContext(s);
+            SetRenderDeviceCaps(self, false);
+        }
     }
     if (!s.context) {
         s.context = SDL_GL_CreateContext(window);
         if (!s.context) {
             Log(SDL_GetError());
             SetRenderDeviceCaps(self, false);
+            RollbackResize(s, viewport, prevX, prevY, saveSize);
             return 0;
         }
         s.window = window;
         if (!SDL_GL_MakeCurrent(window, s.context) || !s.backend.Init(&GetProc)) {
             DestroyContext(s);
             SetRenderDeviceCaps(self, false);
+            RollbackResize(s, viewport, prevX, prevY, saveSize);
             return 0;
         }
     }
     SDL_GL_SetSwapInterval(s.config.vsync ? 1 : 0);
     s.backend.Resize(ViewportInt(viewport, kViewportSizeXOffset),
                      ViewportInt(viewport, kViewportSizeYOffset));
+    s.hasMode = true;
+    s.fullscreen = fullscreen;
     SetRenderDeviceCaps(self, true);
     GIsOpenGL = 1;
     GIsPixomatic = 0;
@@ -633,6 +712,7 @@ using DestroyFn = void (*)(UUrGLRenderDevice*);
 DestroyFn gBaseDestroy = nullptr;
 
 void DeviceDestroy(UUrGLRenderDevice* self) {
+    self->Destroyed = 1;
     CleanupDevice(self);
     if (gBaseDestroy) gBaseDestroy(self);
 }
@@ -689,16 +769,65 @@ void SyncViewportGamma(UViewport* viewport, urgl::UrGLBackend& backend) {
 }
 
 void DeviceUpdateGamma(UUrGLRenderDevice* self, UViewport* viewport) {
-    if (self && viewport) SyncViewportGamma(viewport, StateOf(self).backend);
+    if (!self || !viewport) return;
+    if (DeviceState* s = StateOf(self)) SyncViewportGamma(viewport, s->backend);
 }
 void DeviceRestoreGamma(UUrGLRenderDevice* self) {
     if (self && self->Device) self->Device->backend.SetColorCorrection(0.5f, 0.5f, 1.0f);
 }
-UBOOL DeviceExec(UUrGLRenderDevice*, const TCHAR*, FOutputDevice*) { return 0; }
+
+// Like UE2's ParseCommand(&cmd, "GETRES"): leading blanks, any case, whole word.
+bool IsGetResCommand(const TCHAR* cmd) {
+    if (!cmd) return false;
+    while (*cmd == L' ' || *cmd == L'\t') ++cmd;
+    for (const char* word = "GETRES"; *word; ++word, ++cmd) {
+        const TCHAR c = (*cmd >= L'a' && *cmd <= L'z') ? static_cast<TCHAR>(*cmd - L'a' + L'A')
+                                                       : *cmd;
+        if (c != static_cast<TCHAR>(*word)) return false;
+    }
+    const bool longerWord = (*cmd >= L'a' && *cmd <= L'z') || (*cmd >= L'A' && *cmd <= L'Z') ||
+                            (*cmd >= L'0' && *cmd <= L'9') || *cmd == L'_';
+    return !longerWord;
+}
+
+// Unique resolutions of the primary display, smallest first, as "WxH WxH ...".
+std::wstring DisplayResolutions() {
+    std::vector<std::pair<int, int>> sizes;
+    const std::uint32_t display = SDL_GetPrimaryDisplay();
+    if (const SDL_DisplayMode* desktop = SDL_GetDesktopDisplayMode(display)) {
+        sizes.emplace_back(desktop->w, desktop->h);
+    }
+    int count = 0;
+    if (SDL_DisplayMode** modes = SDL_GetFullscreenDisplayModes(display, &count)) {
+        for (int i = 0; i < count; ++i) sizes.emplace_back(modes[i]->w, modes[i]->h);
+        SDL_free(modes);
+    }
+    std::sort(sizes.begin(), sizes.end());
+    sizes.erase(std::unique(sizes.begin(), sizes.end()), sizes.end());
+
+    std::wstring out;
+    for (const auto& [w, h] : sizes) {
+        if (w <= 0 || h <= 0) continue;
+        const std::wstring entry = std::to_wstring(w) + L'x' + std::to_wstring(h);
+        if (out.size() + entry.size() + 1 > 4000) break; // Logf formats into a fixed buffer
+        if (!out.empty()) out += L' ';
+        out += entry;
+    }
+    return out;
+}
+
+// Only GETRES is ours; returning 0 leaves every other command to the engine.
+UBOOL DeviceExec(UUrGLRenderDevice*, const TCHAR* cmd, FOutputDevice* ar) {
+    if (!IsGetResCommand(cmd)) return 0;
+    if (ar) ar->Logf(L"%s", DisplayResolutions().c_str());
+    return 1;
+}
 
 FRenderInterface* DeviceLock(UUrGLRenderDevice* self, UViewport* viewport, BYTE*, INT* hitSize) {
     if (hitSize) *hitSize = 0;
-    DeviceState& s = StateOf(self);
+    DeviceState* state = StateOf(self);
+    if (!state) return nullptr;
+    DeviceState& s = *state;
     s.renderInterface.SetCurrentViewport(nullptr);
     if (!viewport || !s.context) return nullptr;
     // Before BeginFrame(), which decides whether the post-processing pass is needed.
@@ -750,8 +879,9 @@ void MaybeDumpFrame(DeviceState& s, UViewport* viewport) {
 }
 
 void DevicePresent(UUrGLRenderDevice* self, UViewport* viewport) {
-    DeviceState& s = StateOf(self);
-    if (!viewport || !s.context) return;
+    DeviceState* state = StateOf(self);
+    if (!state || !viewport || !state->context) return;
+    DeviceState& s = *state;
     SDL_Window* window = ViewportWindow(viewport);
     if (!window || !SDL_GL_MakeCurrent(window, s.context)) return;
     s.window = window;
@@ -762,8 +892,9 @@ void DevicePresent(UUrGLRenderDevice* self, UViewport* viewport) {
 
 void DeviceReadPixels(UUrGLRenderDevice* self, UViewport* viewport, FColor* pixels,
                       UBOOL flipped) {
-    DeviceState& s = StateOf(self);
-    if (!viewport || !pixels || !s.context) return;
+    DeviceState* state = StateOf(self);
+    if (!state || !viewport || !pixels || !state->context) return;
+    DeviceState& s = *state;
     SDL_Window* window = ViewportWindow(viewport);
     if (!window || !SDL_GL_MakeCurrent(window, s.context)) return;
     s.window = window;
@@ -773,7 +904,11 @@ void DeviceReadPixels(UUrGLRenderDevice* self, UViewport* viewport, FColor* pixe
 }
 
 void DeviceSetEmulationMode(UUrGLRenderDevice*, EHardwareEmulationMode) {}
-FRenderCaps* DeviceGetRenderCaps(UUrGLRenderDevice* self) { return &StateOf(self).caps; }
+FRenderCaps* DeviceGetRenderCaps(UUrGLRenderDevice* self) {
+    if (DeviceState* s = StateOf(self)) return &s->caps;
+    static FRenderCaps destroyedCaps{1, 0, 1, 1}; // the engine dereferences the result
+    return &destroyedCaps;
+}
 
 UBOOL DeviceExecThunk(void* execThis, const TCHAR* cmd, FOutputDevice* ar) {
     auto* self = reinterpret_cast<UUrGLRenderDevice*>(static_cast<BYTE*>(execThis) - kUObjectSize);
@@ -808,12 +943,19 @@ void** DeviceVTable() {
         if (reinterpret_cast<std::intptr_t>(table[kVtExecOffsetToTop]) !=
             -static_cast<std::intptr_t>(kUObjectSize))
             AbiFailure("FExec offset");
+        // Both destructor slots must come from Engine.so, like the ResourceCached slot above.
+        Dl_info complete{}, deleting{};
+        if (!dladdr(table[kVtPrimary], &complete) || !dladdr(table[kVtPrimary + 1], &deleting) ||
+            complete.dli_fbase != slot.dli_fbase || deleting.dli_fbase != slot.dli_fbase)
+            AbiFailure("URenderDevice destructor slots");
 
         const auto set = [](int slot, auto* fn) {
             table[slot] = reinterpret_cast<void*>(fn);
         };
         gBaseDestroy = reinterpret_cast<DestroyFn>(table[10]); // UObject::Destroy slot
         set(10, &DeviceDestroy);
+        set(kVtPrimary, &DeviceDtorComplete);     // primary slot 0: D1
+        set(kVtPrimary + 1, &DeviceDtorDeleting); // primary slot 1: D0
         set(SLOT_Init, &DeviceInit);
         set(SLOT_SetRes, &DeviceSetRes);
         set(SLOT_Exit, &DeviceExit);
@@ -854,6 +996,7 @@ void UUrGLRenderDevice::InternalConstructor(void* X) {
     std::memcpy(X, &primary, sizeof(primary));
     self->ExecBase.VTable = table + kVtExecAddressPoint;
     self->Device = nullptr;
+    self->Destroyed = 0;
 }
 
 void UUrGLRenderDevice::StaticConstructor() {}

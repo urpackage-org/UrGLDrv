@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <type_traits>
 
 using BYTE = std::uint8_t;
 using SBYTE = std::int8_t;
@@ -331,6 +332,7 @@ constexpr std::size_t kViewportSizeYOffset = 0xf0;
 constexpr std::size_t kViewportResizeSlot = 0x110 / sizeof(void*);
 constexpr std::size_t kViewportGetWindowSlot = 0x140 / sizeof(void*);
 constexpr std::size_t kActorLightEffectOffset = 0x51;
+constexpr std::size_t kActorLightConeOffset = 0x5e;
 constexpr std::size_t kActorLevelOffset = 0xe8;
 constexpr std::size_t kLevelTimeSecondsOffset = 0x564;
 
@@ -351,7 +353,7 @@ constexpr std::size_t kUTextureFlagsOffset = 0xc8; // bit 0 bMasked, 1 bAlphaTex
 // UObject / UClass / UMaterial verified v3374 Linux x86_64 RTTI & field offsets.
 constexpr std::size_t kUObjectClassOffset = 0x48;
 constexpr std::size_t kUClassSuperClassOffset = 0x50;
-constexpr std::size_t kUMaterialFallbackMaterialOffset = 0x50;
+constexpr std::size_t kUMaterialFallbackMaterialOffset = 0x50; // UMaterial*
 constexpr std::size_t kUMaterialTypeOffset = 0x68;
 
 constexpr std::size_t kUMaterialPreSetMaterialSlot = 0xe8 / sizeof(void*);      // [29]
@@ -440,7 +442,9 @@ inline T ReadOffset(const void* base, std::size_t offset) {
     return value;
 }
 
+// The constraint also lets this win over a test's own unconstrained WriteOffset found by ADL.
 template <typename T>
+    requires std::is_trivially_copyable_v<T>
 inline void WriteOffset(void* base, std::size_t offset, const T& value) {
     if (base) std::memcpy(static_cast<BYTE*>(base) + offset, &value, sizeof(T));
 }

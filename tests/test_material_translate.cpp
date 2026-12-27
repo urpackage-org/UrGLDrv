@@ -143,6 +143,9 @@ FColor StubConstantGetColor(UMaterial* mat, FLOAT) {
 void* gBaseVtbl[48]{};
 void* gBitmapVtbl[48]{};
 void* gConstVtbl[48]{};
+void* gTexModVtbl[48]{};
+
+FMatrix* StubTexModifierGetMatrix(UMaterial*, FLOAT) { return nullptr; }
 
 void InitVtables() {
     auto initCommon = [](void** vtbl) {
@@ -156,6 +159,9 @@ void InitVtables() {
     gBitmapVtbl[kUBitmapGetSlot] = reinterpret_cast<void*>(&StubBitmapGet);
     initCommon(gConstVtbl);
     gConstVtbl[kUConstantMaterialGetColorSlot] = reinterpret_cast<void*>(&StubConstantGetColor);
+    initCommon(gTexModVtbl);
+    gTexModVtbl[kUTexModifierGetMatrixSlot] =
+        reinterpret_cast<void*>(&StubTexModifierGetMatrix);
 }
 
 struct StubMat {
@@ -343,23 +349,28 @@ void TestResolveStageAndOpacityStage(UrGLBackend& backend, SidecarStore& sidecar
     StubMat t2 = MakeTexture(tex2);
     StubMat t3 = MakeTexture(tex3);
 
+    // The detail slot has no expression path, so ResolveStage picks one combiner operand.
+    const auto detailOf = [&](UMaterial* diffuse, UMaterial* detail) {
+        StubMat sh = MakeShader(diffuse);
+        WriteOffset<UMaterial*>(sh.mem, kUShaderDetailOffset, detail);
+        WriteOffset<FLOAT>(sh.mem, kUShaderDetailScaleOffset, 8.0f);
+        return TranslateMaterial(backend, sidecars, sh.Ptr(), nullptr, 0.0f, false);
+    };
+
     // CO_Use_ColorFromMaterial2 (op=1) selects m2 even when m1 is also populated.
     StubMat combM2 = MakeCombiner(1, 3, t1.Ptr(), t2.Ptr());
-    StubMat shM2 = MakeShader(t1.Ptr(), nullptr, nullptr, combM2.Ptr());
-    MaterialDesc desc = TranslateMaterial(backend, sidecars, shM2.Ptr(), nullptr, 0.0f, false);
-    CHECK(desc.stages[3].isValid && desc.stages[3].texCacheId == tex2.cacheId);
+    MaterialDesc desc = detailOf(t1.Ptr(), combM2.Ptr());
+    CHECK(desc.hasDetail && desc.detailCacheId == tex2.cacheId);
 
     // CO_Use_ColorFromMask (op=7) selects mask.
     StubMat combMask = MakeCombiner(7, 3, t1.Ptr(), t2.Ptr(), t3.Ptr());
-    StubMat shMask = MakeShader(t1.Ptr(), nullptr, nullptr, combMask.Ptr());
-    desc = TranslateMaterial(backend, sidecars, shMask.Ptr(), nullptr, 0.0f, false);
-    CHECK(desc.stages[3].isValid && desc.stages[3].texCacheId == tex3.cacheId);
+    desc = detailOf(t1.Ptr(), combMask.Ptr());
+    CHECK(desc.hasDetail && desc.detailCacheId == tex3.cacheId);
 
     // CO_Use_ColorFromMaterial1 (op=0) selects m1.
     StubMat combM1 = MakeCombiner(0, 3, t1.Ptr(), t2.Ptr());
-    StubMat shM1 = MakeShader(t2.Ptr(), nullptr, nullptr, combM1.Ptr());
-    desc = TranslateMaterial(backend, sidecars, shM1.Ptr(), nullptr, 0.0f, false);
-    CHECK(desc.stages[3].isValid && desc.stages[3].texCacheId == tex1.cacheId);
+    desc = detailOf(t2.Ptr(), combM1.Ptr());
+    CHECK(desc.hasDetail && desc.detailCacheId == tex1.cacheId);
 
     // Opacity expression with constant leaf must not pre-occupy stage 1; Specular expression reuses it.
     StubMat cRed = MakeConstant(FColor{0, 0, 255, 128});
@@ -671,6 +682,19 @@ void TestSidecarDiffuseAlphaAndMasks(UrGLBackend& backend) {
     CHECK(desc.combineNodes[0].op == CombineOp::UseMat1 &&
           desc.combineNodes[0].alphaOp == AlphaOp::UseAlphaMat2 &&
           desc.combineNodes[0].arg1 == kExprStageBase + 0);
+
+    // 4a2b. The prepended merge node shifts node indices: specMaskExpr must follow its node.
+    StubMat maskTint = MakeColorMod(mask.Ptr(), FColor{180, 180, 180, 255});
+    StubMat shMergeWithMask =
+        MakeShader(diffCombWallAlpha.Ptr(), nullptr, nullptr, maskTint.Ptr());
+    WriteOffset<BYTE>(shMergeWithMask.mem, kUShaderOutputBlendingOffset, 1); // OB_Masked
+    desc = TranslateMaterial(backend, sidecars, shMergeWithMask.Ptr(), nullptr, 0.0f, false);
+    CHECK(desc.specMaskExpr >= kExprNodeBase);
+    if (desc.specMaskExpr >= kExprNodeBase) {
+        const CombineNode& n = desc.combineNodes[desc.specMaskExpr - kExprNodeBase];
+        CHECK(n.op == CombineOp::Multiply && n.arg2 >= kExprConstBase &&
+              n.arg2 < kExprConstBase + static_cast<int>(kMaxExtraConstColors));
+    }
 
     // 4a3. OB_Masked UShader with UCombiner diffuse using Wall as both color and alpha mask
     //      (op=AlphaBlendWithMask, alphaOp=UseMask) + alpha-less _D: stage 0 uses _D while the
@@ -1300,6 +1324,183 @@ void TestProjectorAndOverlayMaterials(UrGLBackend& backend) {
     std::filesystem::remove_all(dir, ec);
 }
 
+void TestDetailNormalMapNeedsSidecarPbr(UrGLBackend& backend, SidecarStore& sidecars) {
+    FakeTexture diffTex{};
+    diffTex.cacheId = 0x8001;
+    FakeTexture normalTex{};
+    normalTex.cacheId = 0x8002;
+    normalTex.bgra[0] = 255; // B
+    StubMat diff = MakeTexture(diffTex);
+    StubMat normal = MakeTexture(normalTex);
+    StubMat sh = MakeShader(diff.Ptr(), diff.Ptr());
+    WriteOffset<UMaterial*>(sh.mem, kUShaderDetailOffset, normal.Ptr());
+    WriteOffset<FLOAT>(sh.mem, kUShaderDetailScaleOffset, 1.0f);
+
+    backend.SetSidecarPbr(false);
+    MaterialDesc desc = TranslateMaterial(backend, sidecars, sh.Ptr(), nullptr, 0.0f, false);
+    CHECK(!desc.hasNormalMap);
+    CHECK(desc.hasDetail && desc.detailCacheId == normalTex.cacheId);
+    CHECK(Near(desc.detailScale, 1.0f));
+    CHECK(desc.alphaCutout == 0.0f);
+    CHECK(desc.blendMode == BlendMode::AlphaBlend);
+
+    backend.SetSidecarPbr(true);
+    desc = TranslateMaterial(backend, sidecars, sh.Ptr(), nullptr, 0.0f, false);
+    CHECK(desc.hasNormalMap && desc.normalMapCacheId == normalTex.cacheId);
+    CHECK(!desc.hasDetail);
+    CHECK(Near(desc.alphaCutout, 0.5f));
+}
+
+void TestProjectorMaterialAndTexCoordCount(UrGLBackend& backend, SidecarStore& sidecars) {
+    FakeTexture projTex{};
+    projTex.cacheId = 0x8101;
+    FakeTexture gradTex{};
+    gradTex.cacheId = 0x8102;
+    StubMat projected = MakeTexture(projTex);
+    StubMat gradient = MakeTexture(gradTex);
+
+    float projMatrix[16]{};
+    float gradMatrix[16]{};
+    for (int i = 0; i < 16; ++i) {
+        projMatrix[i] = static_cast<float>(i + 1);
+        gradMatrix[i] = static_cast<float>(100 + i);
+    }
+
+    StubMat pm(gBaseVtbl, MT_ProjectorMaterial, gStubUProjectorMaterialClass);
+    WriteOffset<UMaterial*>(pm.mem, kUProjectorMaterialProjectedOffset, projected.Ptr());
+    WriteOffset<UMaterial*>(pm.mem, kUProjectorMaterialGradientOffset, gradient.Ptr());
+    WriteOffset<BYTE>(pm.mem, kUProjectorMaterialFrameBufferBlendingOffset, 3); // PB_Add
+    WriteOffset(pm.mem, kUProjectorMaterialMatrixOffset, projMatrix);
+    WriteOffset(pm.mem, kUProjectorMaterialGradientMatrixOffset, gradMatrix);
+    WriteOffset<DWORD>(pm.mem, kUProjectorMaterialFlagsOffset, 0x05u); // bProjected | bGradient
+
+    MaterialDesc desc = TranslateMaterial(backend, sidecars, pm.Ptr(), nullptr, 0.0f, false);
+    CHECK(desc.mode == MaterialMode::Projector);
+    CHECK(desc.unlit && !desc.useVertexColor && !desc.zWrite && desc.zTest);
+    CHECK(desc.blendMode == BlendMode::Additive);
+    CHECK(desc.stages[0].isValid && desc.stages[0].texCacheId == projTex.cacheId);
+    CHECK(desc.stages[0].coordSource == kTexCoordSourceProjectorCoords);
+    CHECK(desc.stages[0].projected && desc.stages[0].texCoordCount == 3);
+    CHECK(std::memcmp(desc.stages[0].texMatrix.m, projMatrix, sizeof(projMatrix)) == 0);
+    CHECK(desc.stages[1].isValid && desc.stages[1].texCacheId == gradTex.cacheId);
+    CHECK(desc.stages[1].coordSource == kTexCoordSourceProjectorCoords);
+    CHECK(!desc.stages[1].projected && desc.stages[1].texCoordCount == 2);
+    CHECK(std::memcmp(desc.stages[1].texMatrix.m, gradMatrix, sizeof(gradMatrix)) == 0);
+
+    // bProjected | bStaticProjector: UV0 with identity matrix, no gradient.
+    WriteOffset<DWORD>(pm.mem, kUProjectorMaterialFlagsOffset, 0x21u);
+    WriteOffset<BYTE>(pm.mem, kUProjectorMaterialFrameBufferBlendingOffset, 2);
+    desc = TranslateMaterial(backend, sidecars, pm.Ptr(), nullptr, 0.0f, false);
+    const Mat4 identity = Mat4::Identity();
+    CHECK(desc.blendMode == BlendMode::AlphaBlend);
+    CHECK(desc.useVertexColor);
+    CHECK(desc.stages[0].coordSource == 0);
+    CHECK(desc.stages[0].projected && desc.stages[0].texCoordCount == 3);
+    CHECK(std::memcmp(desc.stages[0].texMatrix.m, identity.m, sizeof(identity.m)) == 0);
+    CHECK(!desc.stages[1].isValid);
+
+    WriteOffset<DWORD>(pm.mem, kUProjectorMaterialFlagsOffset, 0u);
+    WriteOffset<BYTE>(pm.mem, kUProjectorMaterialFrameBufferBlendingOffset, 0);
+    desc = TranslateMaterial(backend, sidecars, pm.Ptr(), nullptr, 0.0f, false);
+    CHECK(desc.blendMode == BlendMode::Modulate);
+    CHECK(!desc.stages[0].projected && desc.stages[0].texCoordCount == 2);
+
+    // UTexModifier TexCoordCount: TCN_3DCoords=1 -> 3, TCN_4DCoords=2 -> 4.
+    StubMat texMod(gTexModVtbl, MT_TexModifier, gStubUTexModifierClass);
+    WriteOffset<UMaterial*>(texMod.mem, kUModifierMaterialOffset, projected.Ptr());
+    WriteOffset<BYTE>(texMod.mem, kUTexModifierTexCoordSourceOffset, 0);
+    WriteOffset<BYTE>(texMod.mem, kUTexModifierTexCoordCountOffset, 1);
+    WriteOffset<DWORD>(texMod.mem, kUTexModifierFlagsOffset, 0x01u);
+    desc = TranslateMaterial(backend, sidecars, texMod.Ptr(), nullptr, 0.0f, false);
+    CHECK(desc.stages[0].projected && desc.stages[0].texCoordCount == 3);
+    WriteOffset<BYTE>(texMod.mem, kUTexModifierTexCoordCountOffset, 2);
+    desc = TranslateMaterial(backend, sidecars, texMod.Ptr(), nullptr, 0.0f, false);
+    CHECK(desc.stages[0].texCoordCount == 4);
+}
+
+void TestShaderMaskExpressions(UrGLBackend& backend, SidecarStore& sidecars) {
+    FakeTexture diffTex{}, specTex{}, siTex{}, maskATex{}, maskBTex{};
+    diffTex.cacheId = 0x8201;
+    specTex.cacheId = 0x8202;
+    siTex.cacheId = 0x8203;
+    maskATex.cacheId = 0x8204;
+    maskBTex.cacheId = 0x8205;
+    StubMat diff = MakeTexture(diffTex);
+    StubMat spec = MakeTexture(specTex);
+    StubMat si = MakeTexture(siTex);
+    StubMat maskA = MakeTexture(maskATex);
+    StubMat maskB = MakeTexture(maskBTex);
+    StubMat specMask = MakeCombiner(2 /* Multiply */, 1, maskA.Ptr(), maskB.Ptr());
+    StubMat siMask = MakeCombiner(3 /* Add */, 2, maskA.Ptr(), maskB.Ptr());
+
+    StubMat sh = MakeShader(diff.Ptr(), nullptr, spec.Ptr(), specMask.Ptr(), si.Ptr());
+    WriteOffset<UMaterial*>(sh.mem, kUShaderSelfIlluminationMaskOffset, siMask.Ptr());
+    MaterialDesc desc = TranslateMaterial(backend, sidecars, sh.Ptr(), nullptr, 0.0f, false);
+    CHECK(desc.specMaskExpr >= kExprNodeBase);
+    CHECK(desc.selfIllumMaskExpr >= kExprNodeBase);
+    CHECK(desc.specMaskExpr != desc.selfIllumMaskExpr);
+    CHECK((desc.legacySlotMask & ((1u << 3) | (1u << 5))) == 0);
+    CHECK((desc.legacySlotMask & ((1u << 2) | (1u << 4))) == ((1u << 2) | (1u << 4)));
+
+    // Without self-illumination a mask expression must stay unused, or it would darken.
+    StubMat noSi = MakeShader(diff.Ptr());
+    WriteOffset<UMaterial*>(noSi.mem, kUShaderSelfIlluminationMaskOffset, siMask.Ptr());
+    desc = TranslateMaterial(backend, sidecars, noSi.Ptr(), nullptr, 0.0f, false);
+    CHECK(desc.selfIllumMaskExpr == kExprUnused);
+
+    // A plain bitmap mask keeps the fixed-slot fast path.
+    StubMat plain = MakeShader(diff.Ptr(), nullptr, spec.Ptr(), maskA.Ptr());
+    desc = TranslateMaterial(backend, sidecars, plain.Ptr(), nullptr, 0.0f, false);
+    CHECK(desc.specMaskExpr == kExprUnused);
+    CHECK(desc.stages[3].isValid && desc.stages[3].texCacheId == maskATex.cacheId);
+}
+
+// True when some node replaces its color input's alpha with the given texture's alpha.
+bool HasOpacityNode(const MaterialDesc& desc, std::uint64_t colorId, std::uint64_t alphaId) {
+    const auto holds = [&desc](std::int32_t ref, std::uint64_t id) {
+        return ref >= kExprStageBase && ref < kExprStageBase + static_cast<int>(kMaxTexStages) &&
+               desc.stages[ref - kExprStageBase].texCacheId == id;
+    };
+    for (int i = 0; i < desc.numCombineNodes; ++i) {
+        const CombineNode& n = desc.combineNodes[i];
+        if (n.alphaOp == AlphaOp::UseAlphaMat2 && holds(n.arg1, colorId) &&
+            holds(n.arg2, alphaId)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void TestNestedOpacityModifierInCombiner(UrGLBackend& backend, SidecarStore& sidecars) {
+    FakeTexture colorTex{}, alphaTex{}, otherTex{};
+    colorTex.cacheId = 0x8301;
+    alphaTex.cacheId = 0x8302;
+    otherTex.cacheId = 0x8303;
+    StubMat color = MakeTexture(colorTex);
+    StubMat alpha = MakeTexture(alphaTex);
+    StubMat other = MakeTexture(otherTex);
+    StubMat opMod = MakeOpacityMod(color.Ptr(), alpha.Ptr());
+
+    StubMat diffComb = MakeCombiner(2 /* Multiply */, 3, opMod.Ptr(), other.Ptr());
+    StubMat sh = MakeShader(diffComb.Ptr());
+    MaterialDesc desc = TranslateMaterial(backend, sidecars, sh.Ptr(), nullptr, 0.0f, false);
+    CHECK(HasOpacityNode(desc, colorTex.cacheId, alphaTex.cacheId));
+
+    // Root combiner that would otherwise take the fixed-slot path.
+    StubMat root = MakeCombiner(0, 3, opMod.Ptr(), other.Ptr());
+    desc = TranslateMaterial(backend, sidecars, root.Ptr(), nullptr, 0.0f, false);
+    CHECK(desc.mode == MaterialMode::Combiner);
+    CHECK(desc.combinerExprRef >= kExprNodeBase);
+    CHECK(HasOpacityNode(desc, colorTex.cacheId, alphaTex.cacheId));
+
+    // An opacity input that loops back to its own modifier must terminate.
+    StubMat loop = MakeOpacityMod(color.Ptr(), nullptr);
+    WriteOffset<UMaterial*>(loop.mem, kUOpacityModifierOpacityOffset, loop.Ptr());
+    StubMat loopRoot = MakeCombiner(0, 3, loop.Ptr(), other.Ptr());
+    desc = TranslateMaterial(backend, sidecars, loopRoot.Ptr(), nullptr, 0.0f, false);
+    CHECK(desc.combinerExprRef >= 0);
+}
+
 } // namespace
 
 int main() {
@@ -1321,6 +1522,10 @@ int main() {
     TestParticleMaterialSoftFlag(backend, sidecars);
     TestV032MaterialFeatures(backend);
     TestProjectorAndOverlayMaterials(backend);
+    TestDetailNormalMapNeedsSidecarPbr(backend, sidecars);
+    TestProjectorMaterialAndTexCoordCount(backend, sidecars);
+    TestShaderMaskExpressions(backend, sidecars);
+    TestNestedOpacityModifierInCombiner(backend, sidecars);
 
     backend.Shutdown();
     if (failures) return 1;

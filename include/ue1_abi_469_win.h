@@ -23,6 +23,7 @@ using UBOOL = std::int32_t;
 using FLOAT = float;
 using TCHAR = wchar_t; // 2 bytes UTF-16LE on Windows
 
+#if !defined(URGL_UT99_FLAGS_ONLY)
 // UT99 FColor is RGBA in palettes (ReadPixels expects top-down BGRA with A=255).
 struct alignas(4) FColor {
     BYTE R, G, B, A;
@@ -126,6 +127,8 @@ enum ETextureFormat : INT {
     TEXF_BC1_PA = 0x1a,
 };
 
+#endif
+
 enum EPolyFlags : DWORD {
     PF_None = 0x00000000u,
     PF_Invisible = 0x00000001u,
@@ -148,7 +151,11 @@ enum EPolyFlags : DWORD {
     PF_Unlit = 0x00400000u,
     PF_Portal = 0x04000000u,
     PF_Mirrored = 0x08000000u,
-    PF_Highlighted = 0x10000000u, // premultiplied alpha blending in OldUnreal v469
+#if defined(URGL_UT99_436)
+    PF_Highlighted = 0u, // Retail does not use this bit for premultiplied alpha.
+#else
+    PF_Highlighted = 0x10000000u,
+#endif
     PF_FlatShaded = 0x40000000u,
     PF_RenderFog = 0x40000000u,
     PF_Occlude = 0x80000000u,
@@ -156,6 +163,7 @@ enum EPolyFlags : DWORD {
                    PF_Modulated | PF_Masked,
 };
 
+#if !defined(URGL_UT99_FLAGS_ONLY)
 enum { MAX_MIPS = 12 };
 
 struct FMipmapBase {
@@ -495,3 +503,4 @@ static_assert(sizeof(URenderDeviceOldUnreal469) == 0x540 &&
               offsetof(URenderDeviceOldUnreal469, NeedsMaskedFonts) == 0x13c &&
               offsetof(URenderDeviceOldUnreal469, SupportsCoronaDepth) == 0x158);
 #endif
+#endif // !URGL_UT99_FLAGS_ONLY

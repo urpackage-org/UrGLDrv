@@ -23,6 +23,7 @@ struct Rect {
 
 struct RenderState {
     Rect viewport;
+    Rect mainViewport{};
     int cullMode = 0;
     int zBias = 0;
     std::uint32_t globalColor = 0xffffffffu;
@@ -191,6 +192,7 @@ public:
 
     int Width() const { return width_; }
     int Height() const { return height_; }
+    bool BicubicLightmaps() const { return bicubicLightmaps_; }
     GLuint ShaderHandle() const { return shader_.Handle(); }
     GLuint StockSsrShaderHandle() const { return stockSsrShader_.Handle(); }
     GLuint PbrShaderHandle() const { return pbrShader_.Handle(); }
@@ -253,6 +255,10 @@ private:
         std::array<GLuint, kMaxTexStages> boundTexCube{}; // indexed by stage
         std::array<GLuint, kTexUnitCount> boundSampler{};
         bool vaoBound = false;
+        StreamLayout layout{};
+        bool hasColor = false;
+        bool hasUV1 = false;
+        bool hasUV0Z = false;
         std::uint32_t enabledAttribsMask = 0;
         GLuint boundElementArray = 0;
         bool elementArrayValid = false;
@@ -386,7 +392,9 @@ private:
     void DestroyRenderTarget(RenderTargetEntry& rt);
     void ForgetTextureHandle(GLuint handle);
     GLuint LookupTextureInfo(std::uint64_t cacheId, bool* outIsCubemap, int* outSamplerIdx,
-                             TexFormat* outFormat = nullptr) const;
+                             TexFormat* outFormat = nullptr, bool forSampling = true) const;
+    void UpdateMvpFlags();
+    void UnbindRenderTargetTexture();
     void ApplyActiveFramebuffer();
     void ApplyViewport();
     void ApplyRenderState(bool writeGbuf = false);
@@ -463,6 +471,8 @@ private:
     float ssrStrength_ = 1.0f;
     bool fxaaEnabled_ = false;
     float sharpen_ = 0.0f;
+    bool affineMvp_ = true;
+    bool finiteMvp_ = true;
     SceneTargets scene_{};
     BloomTargets bloomTargets_{};
     GtaoTargets gtao_{};
@@ -509,13 +519,14 @@ private:
     ShaderProgram pbrSsrShader_;
     ShaderProgram softShader_;
     GLuint vao_ = 0;
-    GLuint dynVbo_[2]{};
+    static constexpr int kRingSlots = 3;
+    GLuint dynVbo_[kRingSlots]{};
     int dynVboIndex_ = 0;
     std::size_t dynVboCapacity_ = 0;
     std::size_t dynVboOffset_ = 0;
     std::int32_t lastDynVboOffset_ = 0;
     bool dynVboLegacyPending_ = false;
-    GLuint dynIbo_[2]{};
+    GLuint dynIbo_[kRingSlots]{};
     int dynIboIndex_ = 0;
     std::size_t dynIboCapacity_ = 0;
     std::size_t dynIboOffset_ = 0;

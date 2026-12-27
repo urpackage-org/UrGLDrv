@@ -239,11 +239,12 @@ struct ModifierAccum {
     bool colorModAlphaBlend = false;
 
     UMaterial* opacityOverride = nullptr;
+    UMaterial* opacityModifier = nullptr; // the modifier that supplied opacityOverride
     bool opacityOverrideTexMod = false;
 
     bool hasTexMod = false;
     std::int32_t coordSource = 0;
-    std::uint8_t coordCount = 0;
+    std::uint8_t texCoordCount = 2;
     bool projected = false;
     urgl::Mat4 texMatrix = urgl::Mat4::Identity();
 };
@@ -261,6 +262,13 @@ bool AsciiEqualsIgnoreCase(const std::string& a, const char* b) {
         if (la != lb) return false;
     }
     return i == a.size() && b[i] == '\0';
+}
+
+// UE2 ETexCoordCount: TCN_2DCoords=0, TCN_3DCoords=1, TCN_4DCoords=2.
+std::uint8_t MapTexCoordCount(BYTE count) {
+    if (count == 1) return 3;
+    if (count == 2) return 4;
+    return 2;
 }
 
 UMaterial* UnwrapModifiers(UMaterial* root, float timeSeconds, ModifierAccum& mod) {
@@ -317,6 +325,7 @@ UMaterial* UnwrapModifiers(UMaterial* root, float timeSeconds, ModifierAccum& mo
                 const DWORD flags = ReadOffset<DWORD>(cur, kUOpacityModifierFlagsOffset);
                 mod.opacityOverride = ReadOffset<UMaterial*>(cur, kUOpacityModifierOpacityOffset);
                 mod.opacityOverrideTexMod = (flags & 0x01u) != 0;
+                mod.opacityModifier = cur;
             }
             cur = ReadOffset<UMaterial*>(cur, kUModifierMaterialOffset);
             continue;
@@ -335,7 +344,7 @@ UMaterial* UnwrapModifiers(UMaterial* root, float timeSeconds, ModifierAccum& mo
             const DWORD flags = ReadOffset<DWORD>(cur, kUTexModifierFlagsOffset);
             if (src != kTexCoordSourceNoChange) {
                 mod.coordSource = static_cast<std::int32_t>(src);
-                mod.coordCount = count;
+                mod.texCoordCount = MapTexCoordCount(count);
                 mod.projected = (flags & 0x01u) != 0;
             }
             mod.hasTexMod = true;
@@ -355,6 +364,7 @@ void ApplyModifierTexState(const ModifierAccum& mod, urgl::TexStageDesc& stage) 
     if (!mod.hasTexMod) return;
     stage.coordSource = mod.coordSource;
     stage.projected = mod.projected;
+    stage.texCoordCount = mod.texCoordCount;
     stage.texMatrix = mod.texMatrix;
 }
 
@@ -406,6 +416,7 @@ void ResolveStage(urgl::UrGLBackend& backend, UMaterial* mat, UViewport* viewpor
         stageMod.hasTexMod = true;
         stageMod.coordSource = outerMod->coordSource;
         stageMod.projected = outerMod->projected;
+        stageMod.texCoordCount = outerMod->texCoordCount;
         stageMod.texMatrix = outerMod->texMatrix;
     }
 
@@ -531,8 +542,8 @@ bool IsLikelyNormalMap(FBaseTexture* baseTex) {
     }
 }
 
-// UShader::Detail wins over the diffuse UTexture::Detail. DetailScale == 1.0 marks a normal map,
-// provided the pixels look like one.
+// UShader::Detail wins over the diffuse UTexture::Detail. With SidecarPBR on, DetailScale == 1.0
+// marks a normal map, provided the pixels look like one. Baseline mode keeps it a stock detail map.
 void ResolveDetail(urgl::UrGLBackend& backend, UMaterial* shader, UMaterial* diffuseTex,
                    UViewport* viewport, float timeSeconds, urgl::MaterialDesc& desc) {
     UMaterial* detailMat = nullptr;
@@ -556,7 +567,7 @@ void ResolveDetail(urgl::UrGLBackend& backend, UMaterial* shader, UMaterial* dif
     ResolveStage(backend, detailMat, viewport, timeSeconds, nullptr, stage, nullptr, nullptr,
                  nullptr, {}, &bitmap);
     if (!stage.isValid || stage.isCubemap) return;
-    if (unitScale && IsLikelyNormalMap(bitmap.baseTex)) {
+    if (unitScale && backend.SidecarPbrEnabled() && IsLikelyNormalMap(bitmap.baseTex)) {
         desc.hasNormalMap = true;
         desc.normalMapCacheId = stage.texCacheId;
     } else {
@@ -802,7 +813,7 @@ const urgl::SidecarLookupResult& LookupSidecar(urgl::UrGLBackend& backend,
 bool SameTexStage(const urgl::TexStageDesc& a, const urgl::TexStageDesc& b) {
     return a.isValid == b.isValid && a.isCubemap == b.isCubemap &&
            a.texCacheId == b.texCacheId && a.coordSource == b.coordSource &&
-           a.projected == b.projected &&
+           a.projected == b.projected && a.texCoordCount == b.texCoordCount &&
            std::memcmp(a.texMatrix.m, b.texMatrix.m, sizeof(a.texMatrix.m)) == 0;
 }
 
@@ -850,6 +861,8 @@ int PrependRgbAlphaMergeNode(urgl::MaterialDesc& desc, int rgbStage, int alphaSt
     bump(desc.specularExprRef);
     bump(desc.selfIllumExprRef);
     bump(desc.combinerExprRef);
+    bump(desc.specMaskExpr);
+    bump(desc.selfIllumMaskExpr);
 
     urgl::CombineNode merge{};
     merge.op = urgl::CombineOp::UseMat1;
@@ -1051,7 +1064,8 @@ void ApplySidecarDiffuse(const SidecarState& state, urgl::MaterialDesc& desc,
 
     // Preserve original alpha for any combiner expression operand when _D lacks alpha.
     if (!side.diffuseHasAlpha &&
-        (desc.numCombineNodes > 0 || desc.diffuseExprRef >= 0 || desc.combinerExprRef >= 0)) {
+        (desc.numCombineNodes > 0 || desc.diffuseExprRef >= 0 || desc.combinerExprRef >= 0 ||
+         desc.specMaskExpr >= 0 || desc.selfIllumMaskExpr >= 0)) {
         for (std::size_t s = 0; s < urgl::kMaxTexStages; ++s) {
             if (!willReplace[s]) continue;
             const std::int32_t stageRef = urgl::kExprStageBase + static_cast<std::int32_t>(s);
@@ -1078,6 +1092,10 @@ void ApplySidecarDiffuse(const SidecarState& state, urgl::MaterialDesc& desc,
                 ((desc.diffuseExprRef == stageRef && (desc.legacySlotMask & (1u << 1)) == 0) ||
                  desc.combinerExprRef == stageRef)) {
                 readsBoth = true;
+            }
+            // Mask expressions that reduce to a bare stage read its alpha.
+            if (desc.specMaskExpr == stageRef || desc.selfIllumMaskExpr == stageRef) {
+                readsAlphaOnly = true;
             }
             if (!readsAlphaOnly && !readsBoth) continue;
 
@@ -1128,6 +1146,8 @@ void ApplySidecarDiffuse(const SidecarState& state, urgl::MaterialDesc& desc,
                     n.mask = CombineOpReadsMaskRgb(n.op) ? mergeRef : alphaRef;
                 }
             }
+            if (desc.specMaskExpr == stageRef) desc.specMaskExpr = alphaRef;
+            if (desc.selfIllumMaskExpr == stageRef) desc.selfIllumMaskExpr = alphaRef;
             if (readsBoth && needsAlpha) {
                 if (desc.diffuseExprRef == stageRef && (desc.legacySlotMask & (1u << 1)) == 0) {
                     desc.diffuseExprRef = mergeRef;
@@ -1188,8 +1208,24 @@ struct ExprCompiler {
     UViewport* viewport;
     float timeSeconds;
     urgl::MaterialDesc& desc;
+    const UMaterial* root; // only used to report overflow
     int numConsts = 0;
 };
+
+constexpr std::size_t kMaxExprOverflowWarnings = 8;
+std::unordered_set<const UMaterial*> gWarnedOverflowMaterials; // render thread only
+
+// Once per material, and only for the first few materials.
+void WarnExprOverflow(const ExprCompiler& c) {
+    if (gWarnedOverflowMaterials.size() >= kMaxExprOverflowWarnings ||
+        !gWarnedOverflowMaterials.insert(c.root).second) {
+        return;
+    }
+    std::fprintf(stderr,
+                 "UrGLDrv: combiner tree exceeds %zu stages, %zu nodes or %zu constants; "
+                 "material simplified\n",
+                 urgl::kMaxTexStages, urgl::kMaxCombineNodes, urgl::kMaxExtraConstColors);
+}
 
 ModifierAccum InheritTexMod(const ModifierAccum* outer) {
     ModifierAccum mod{};
@@ -1197,6 +1233,7 @@ ModifierAccum InheritTexMod(const ModifierAccum* outer) {
         mod.hasTexMod = true;
         mod.coordSource = outer->coordSource;
         mod.projected = outer->projected;
+        mod.texCoordCount = outer->texCoordCount;
         mod.texMatrix = outer->texMatrix;
     }
     return mod;
@@ -1223,6 +1260,14 @@ bool NeedsExpression(UMaterial* mat, float timeSeconds, bool includeConstants = 
                                includeConstants, path);
     }
     return false;
+}
+
+// Fixed combiner slots would drop a UOpacityModifier wrapped around one of their inputs.
+bool HasOpacityModifier(UMaterial* mat, float timeSeconds) {
+    if (!mat) return false;
+    ModifierAccum mod{};
+    UnwrapModifiers(mat, timeSeconds, mod);
+    return mod.opacityOverride != nullptr;
 }
 
 bool CombinerHasTintOrVertexColor(UMaterial* mat, float timeSeconds, MaterialPath path = {}) {
@@ -1284,6 +1329,7 @@ int AddExprStage(ExprCompiler& c, const urgl::TexStageDesc& leaf) {
         const urgl::TexStageDesc& s = c.desc.stages[i];
         if (s.isValid && s.texCacheId == leaf.texCacheId && s.isCubemap == leaf.isCubemap &&
             s.coordSource == leaf.coordSource && s.projected == leaf.projected &&
+            s.texCoordCount == leaf.texCoordCount &&
             std::memcmp(s.texMatrix.m, leaf.texMatrix.m, sizeof(s.texMatrix.m)) == 0) {
             return urgl::kExprStageBase + static_cast<int>(i);
         }
@@ -1296,6 +1342,7 @@ int AddExprStage(ExprCompiler& c, const urgl::TexStageDesc& leaf) {
         s = leaf;
         return urgl::kExprStageBase + static_cast<int>(i);
     }
+    WarnExprOverflow(c);
     return urgl::kExprUnused;
 }
 
@@ -1306,7 +1353,10 @@ int AddExprConst(ExprCompiler& c, const urgl::Color4f& col) {
             return urgl::kExprConstBase + i;
         }
     }
-    if (c.numConsts >= static_cast<int>(urgl::kMaxExtraConstColors)) return urgl::kExprUnused;
+    if (c.numConsts >= static_cast<int>(urgl::kMaxExtraConstColors)) {
+        WarnExprOverflow(c);
+        return urgl::kExprUnused;
+    }
     c.desc.extraConstColors[c.numConsts] = col;
     return urgl::kExprConstBase + c.numConsts++;
 }
@@ -1321,18 +1371,24 @@ int AddExprNode(ExprCompiler& c, const urgl::CombineNode& node) {
         }
     }
     if (c.desc.numCombineNodes >= static_cast<int>(urgl::kMaxCombineNodes)) {
+        WarnExprOverflow(c);
         return urgl::kExprUnused;
     }
     c.desc.combineNodes[c.desc.numCombineNodes] = node;
     return urgl::kExprNodeBase + c.desc.numCombineNodes++;
 }
 
-// Input tints belong to this subtree. Only the outer material uses colorModTint.
+int WithOpacity(ExprCompiler& expr, int color, UMaterial* opacity, const ModifierAccum* outer,
+                MaterialPath path = {});
+
+// Input tints and opacity modifiers belong to this subtree. Only the outer material uses
+// colorModTint.
 int CompileMaterialExpr(ExprCompiler& c, UMaterial* mat, const ModifierAccum* outer,
                         MaterialPath path = {}) {
     if (!mat || path.depth >= kMaxExprDepth) return urgl::kExprUnused;
     ModifierAccum mod = InheritTexMod(outer);
     UMaterial* base = UnwrapModifiers(mat, c.timeSeconds, mod);
+    const MaterialPath parentPath = path;
     if (!path.Enter(base)) return urgl::kExprUnused;
 
     int ref = urgl::kExprUnused;
@@ -1343,7 +1399,8 @@ int CompileMaterialExpr(ExprCompiler& c, UMaterial* mat, const ModifierAccum* ou
         if (leaf.isValid) ref = AddExprStage(c, leaf);
     } else if (IsMat(base, MT_ConstantMaterial, &UConstantMaterialClass)) {
         const urgl::Color4f col = FColorToColor4f(ConstantMaterialGetColor(base, c.timeSeconds));
-        return AddExprConst(c, MultiplyColor(col, mod.colorModTint));
+        ref = AddExprConst(c, MultiplyColor(col, mod.colorModTint));
+        mod.hasColorMod = false; // the tint is already folded into the constant
     } else if (IsMat(base, MT_VertexColor, &UVertexColorClass)) {
         ref = urgl::kExprVertexColor;
     } else if (IsMat(base, MT_Shader, &UShaderClass)) {
@@ -1387,14 +1444,25 @@ int CompileMaterialExpr(ExprCompiler& c, UMaterial* mat, const ModifierAccum* ou
             if (tintedRef >= 0) ref = tintedRef;
         }
     }
+    if (mod.opacityOverride && ref >= 0) {
+        // Entering the modifier itself stops opacity chains that loop back on themselves.
+        MaterialPath opacityPath = parentPath;
+        if (opacityPath.Enter(mod.opacityModifier)) {
+            const ModifierAccum* opacityOuter = mod.opacityOverrideTexMod ? nullptr : &mod;
+            const int combined =
+                WithOpacity(c, ref, mod.opacityOverride, opacityOuter, opacityPath);
+            if (combined >= 0) ref = combined;
+        }
+    }
     return ref;
 }
 
 // Keep the color expression intact and replace just its alpha.
-int WithOpacity(ExprCompiler& expr, int color, UMaterial* opacity, const ModifierAccum* outer) {
+int WithOpacity(ExprCompiler& expr, int color, UMaterial* opacity, const ModifierAccum* outer,
+                MaterialPath path) {
     urgl::CombineNode node{};
     node.arg1 = color;
-    node.arg2 = CompileMaterialExpr(expr, opacity, outer);
+    node.arg2 = CompileMaterialExpr(expr, opacity, outer, path);
     node.alphaOp = urgl::AlphaOp::UseAlphaMat2;
     return node.arg2 < 0 ? urgl::kExprUnused : AddExprNode(expr, node);
 }
@@ -1432,6 +1500,7 @@ void ForgetTextureAnalysis(std::uint64_t cacheId) { gNormalMapGuesses.erase(cach
 void ClearTextureAnalysis() {
     gNormalMapGuesses.clear();
     gWarnedAspectIds.clear();
+    gWarnedOverflowMaterials.clear();
 }
 
 CachedTexRef CacheBaseTexture(urgl::UrGLBackend& backend, FBaseTexture* baseTex) {
@@ -1585,6 +1654,7 @@ urgl::MaterialDesc TranslateMaterial(urgl::UrGLBackend& backend, urgl::SidecarSt
     ModifierAccum rootMod{};
     bool iniAlphaCutout = false;
     UMaterial* base = UnwrapModifiers(material, timeSeconds, rootMod);
+    desc.hasColorMod = rootMod.hasColorMod;
     desc.colorModTint = rootMod.colorModTint;
     desc.twoSided = rootMod.colorModTwoSided;
     const auto applySimpleOpacity = [&](bool isVertexColorBase) {
@@ -1597,7 +1667,7 @@ urgl::MaterialDesc TranslateMaterial(urgl::UrGLBackend& backend, urgl::SidecarSt
             for (std::size_t i = 0; i < urgl::kMaxTexStages; ++i) {
                 if (desc.stages[i].isValid || desc.stages[i].hasConstColor) used |= 1u << i;
             }
-            ExprCompiler expr{backend, viewport, timeSeconds, desc};
+            ExprCompiler expr{backend, viewport, timeSeconds, desc, material};
             int color = urgl::kExprUnused;
             if (desc.useConstantColor) {
                 color = AddExprConst(expr, desc.constantColor);
@@ -1652,7 +1722,9 @@ urgl::MaterialDesc TranslateMaterial(urgl::UrGLBackend& backend, urgl::SidecarSt
         const bool opacityExpr = NeedsExpression(opacityMat, timeSeconds);
         const bool specExpr = NeedsExpression(specMat, timeSeconds);
         const bool selfExpr = NeedsExpression(selfIllumMat, timeSeconds);
-        ExprCompiler expr{backend, viewport, timeSeconds, desc};
+        const bool specMaskNeedsExpr = NeedsExpression(specMaskMat, timeSeconds);
+        const bool selfMaskNeedsExpr = NeedsExpression(selfIllumMaskMat, timeSeconds);
+        ExprCompiler expr{backend, viewport, timeSeconds, desc, material};
         if (diffExpr) {
             PrimaryLeaf primary{};
             FindPrimaryTexture(expr, diffuseMat, &rootMod, false, primary);
@@ -1678,14 +1750,18 @@ urgl::MaterialDesc TranslateMaterial(urgl::UrGLBackend& backend, urgl::SidecarSt
             ResolveStage(backend, specMat, viewport, timeSeconds, &rootMod, desc.stages[2],
                          nullptr, nullptr, nullptr);
         }
-        ResolveStage(backend, specMaskMat, viewport, timeSeconds, &rootMod, desc.stages[3], nullptr,
-                     nullptr, nullptr);
+        if (!specMaskNeedsExpr) {
+            ResolveStage(backend, specMaskMat, viewport, timeSeconds, &rootMod, desc.stages[3],
+                         nullptr, nullptr, nullptr);
+        }
         if (!selfExpr) {
             ResolveStage(backend, selfIllumMat, viewport, timeSeconds, &rootMod, desc.stages[4],
                          nullptr, nullptr, nullptr);
         }
-        ResolveStage(backend, selfIllumMaskMat, viewport, timeSeconds, &rootMod, desc.stages[5],
-                     nullptr, nullptr, nullptr);
+        if (!selfMaskNeedsExpr) {
+            ResolveStage(backend, selfIllumMaskMat, viewport, timeSeconds, &rootMod,
+                         desc.stages[5], nullptr, nullptr, nullptr);
+        }
         ResolveDetail(backend, base, diffuse.head, viewport, timeSeconds, desc);
 
         const DWORD flags = ReadOffset<DWORD>(base, kUShaderFlagsOffset);
@@ -1714,7 +1790,8 @@ urgl::MaterialDesc TranslateMaterial(urgl::UrGLBackend& backend, urgl::SidecarSt
         SidecarState sideState{};
         iniAlphaCutout =
             ApplySidecarPbr(backend, sidecars, diffuse, hairCutout, rootMod.colorModAlphaBlend,
-                            desc, sideState, !selfExpr && !isOverlayShader, !isOverlayShader);
+                            desc, sideState, !selfExpr && !selfMaskNeedsExpr && !isOverlayShader,
+                            !isOverlayShader);
         const bool hasSidecarDiff = sideState.wantDiff && sideState.side &&
                                     sideState.side->diffuseId != 0 &&
                                     IsPlainStaticTexture(sideState.bitmap);
@@ -1758,9 +1835,17 @@ urgl::MaterialDesc TranslateMaterial(urgl::UrGLBackend& backend, urgl::SidecarSt
         const bool effSelfExpr =
             selfExpr && !(!isOverlayShader && desc.emissiveOverride && sideState.side &&
                           sideState.side->emissiveId);
+        const bool effSpecMaskExpr = specMaskNeedsExpr && !replaceCombiner;
+        // A sidecar _E brings its own mask; a mask without self-illumination would darken.
+        const bool sidecarEmissive = sideState.side && sideState.side->emissiveId != 0 &&
+                                     desc.stages[4].texCacheId == sideState.side->emissiveId;
+        const bool effSelfMaskExpr =
+            selfMaskNeedsExpr && !sidecarEmissive &&
+            (effSelfExpr || desc.stages[4].isValid || desc.stages[4].hasConstColor);
+        const bool anyMaskExpr = effSpecMaskExpr || effSelfMaskExpr;
 
         // Reserve slot 1 before expression compilation when fixed diffuse needs original alpha.
-        if (!effDiffExpr && !opacityExpr && (effSpecExpr || effSelfExpr) &&
+        if (!effDiffExpr && !opacityExpr && (effSpecExpr || effSelfExpr || anyMaskExpr) &&
             !desc.stages[1].isValid && !desc.stages[1].hasConstColor &&
             sideState.wantDiff && sideState.side && sideState.side->diffuseId &&
             !sideState.side->diffuseHasAlpha && IsPlainStaticTexture(sideState.bitmap) &&
@@ -1769,7 +1854,7 @@ urgl::MaterialDesc TranslateMaterial(urgl::UrGLBackend& backend, urgl::SidecarSt
         }
 
         // Last, so expression leaves only take stages the fixed slots left free.
-        if (effDiffExpr || opacityExpr || effSpecExpr || effSelfExpr) {
+        if (effDiffExpr || opacityExpr || effSpecExpr || effSelfExpr || anyMaskExpr) {
             std::uint32_t used = 0;
             for (std::size_t i = 0; i < urgl::kMaxTexStages; ++i) {
                 if (desc.stages[i].isValid || desc.stages[i].hasConstColor) used |= 1u << i;
@@ -1804,6 +1889,21 @@ urgl::MaterialDesc TranslateMaterial(urgl::UrGLBackend& backend, urgl::SidecarSt
             if (effSelfExpr) {
                 desc.selfIllumExprRef = CompileMaterialExpr(expr, selfIllumMat, &rootMod);
             }
+            // Masks go last so they never starve the colour inputs of stages or nodes.
+            const auto compileMask = [&](UMaterial* maskMat, std::size_t slot) -> int {
+                const int ref = CompileMaterialExpr(expr, maskMat, &rootMod);
+                urgl::TexStageDesc& stage = desc.stages[slot];
+                if (ref < 0 && !stage.isValid && !stage.hasConstColor) {
+                    ResolveStage(backend, maskMat, viewport, timeSeconds, &rootMod, stage, nullptr,
+                                 nullptr, nullptr);
+                    if (stage.isValid || stage.hasConstColor) desc.legacySlotMask |= (1u << slot);
+                }
+                return ref;
+            };
+            if (effSpecMaskExpr) desc.specMaskExpr = compileMask(specMaskMat, 3);
+            if (effSelfMaskExpr && (desc.selfIllumExprRef >= 0 || (used & (1u << 4)) != 0)) {
+                desc.selfIllumMaskExpr = compileMask(selfIllumMaskMat, 5);
+            }
             if (ExprUsesVertexColor(desc, desc.diffuseExprRef)) {
                 desc.exprUsesVertexColorRgb = true;
                 if (!(desc.legacySlotMask & (1u << 1))) desc.exprUsesVertexColorAlpha = true;
@@ -1829,9 +1929,11 @@ urgl::MaterialDesc TranslateMaterial(urgl::UrGLBackend& backend, urgl::SidecarSt
         ResolvedBitmap diffuse{};
         const bool simple = co == 0 && ao == 3 && (flags & 0x06u) == 0;
         if (rootMod.opacityOverride || NeedsExpression(m1, timeSeconds, !simple) ||
-            NeedsExpression(m2, timeSeconds, !simple) || NeedsExpression(mask, timeSeconds, !simple)) {
+            NeedsExpression(m2, timeSeconds, !simple) || NeedsExpression(mask, timeSeconds, !simple) ||
+            HasOpacityModifier(m1, timeSeconds) || HasOpacityModifier(m2, timeSeconds) ||
+            HasOpacityModifier(mask, timeSeconds)) {
             const urgl::MaterialDesc saved = desc;
-            ExprCompiler expr{backend, viewport, timeSeconds, desc};
+            ExprCompiler expr{backend, viewport, timeSeconds, desc, material};
             PrimaryLeaf primary{};
             FindPrimaryTexture(expr, base, &rootMod, false, primary);
             if (primary.score >= 0) {
@@ -2017,14 +2119,13 @@ urgl::MaterialDesc TranslateMaterial(urgl::UrGLBackend& backend, urgl::SidecarSt
         desc.zTest = (ReadOffset<UBOOL>(base, kUParticleMaterialZTestOffset) != 0);
         desc.zWrite = (ReadOffset<UBOOL>(base, kUParticleMaterialZWriteOffset) != 0);
     } else if (IsMat(base, MT_ProjectorMaterial, &UProjectorMaterialClass)) {
-        // Verified against OpenGLDrv.so SetProjectorMaterial:
-        // Gradient is +0x70, Projected is +0x78, FrameBufferBlending is +0x89,
-        // Matrix is +0x8c, GradientMatrix is +0xcc (64B unaligned), Flags is +0x10c
-        // (bit 0 bProjected, bit 2 bGradient, bit 4 bNoFade, bit 5 bStaticProjector, bit 6 bTwoSided).
-        UMaterial* gradientMat =
-            ReadOffset<UMaterial*>(base, kUProjectorMaterialGradientOffset);
+        // Verified against OpenGLDrv.so SetProjectorMaterial (offsets in the ABI header).
+        // Flags: bit 0 bProjected, bit 2 bGradient, bit 4 bNoFade, bit 5 bStaticProjector, bit 6 bTwoSided.
+        // Vertex shader multiplies worldPos by uTexMatrix[i] for TCS_ProjectorCoords (12),
+        // matching row-vector v_local * LocalToWorld * Matrix.
         UMaterial* projectedMat =
             ReadOffset<UMaterial*>(base, kUProjectorMaterialProjectedOffset);
+        UMaterial* gradientMat = ReadOffset<UMaterial*>(base, kUProjectorMaterialGradientOffset);
         const BYTE fbBlend =
             ReadOffset<BYTE>(base, kUProjectorMaterialFrameBufferBlendingOffset);
         const FMatrix projMat = ReadOffset<FMatrix>(base, kUProjectorMaterialMatrixOffset);
@@ -2047,6 +2148,7 @@ urgl::MaterialDesc TranslateMaterial(urgl::UrGLBackend& backend, urgl::SidecarSt
         else desc.blendMode = urgl::BlendMode::Modulate;
 
         if (projectedMat) {
+            // A static projector's vertices already carry projected coordinates in UV0.
             ModifierAccum projMod{};
             projMod.hasTexMod = true;
             if (isStaticProjector) {
@@ -2055,17 +2157,20 @@ urgl::MaterialDesc TranslateMaterial(urgl::UrGLBackend& backend, urgl::SidecarSt
                 // in TexCoord0 even when bProjected (bit 0) is cleared.
                 projMod.coordSource = 0;
                 projMod.projected = true;
+                projMod.texCoordCount = 3;
                 projMod.texMatrix = urgl::Mat4::Identity();
             } else {
                 projMod.coordSource = kTexCoordSourceProjectorCoords;
                 projMod.projected = isProjected;
+                projMod.texCoordCount = isProjected ? 3 : 2;
                 std::memcpy(projMod.texMatrix.m, &projMat, sizeof(projMod.texMatrix.m));
             }
             ResolveStage(backend, projectedMat, viewport, timeSeconds, &projMod, desc.stages[0],
                          nullptr, nullptr, nullptr);
-            desc.stages[0].coordSource =
-                isStaticProjector ? 0 : kTexCoordSourceProjectorCoords;
-            desc.stages[0].projected = isStaticProjector || isProjected;
+            // Inner TexModifiers must not replace the projector's coordinate setup.
+            desc.stages[0].coordSource = projMod.coordSource;
+            desc.stages[0].projected = projMod.projected;
+            desc.stages[0].texCoordCount = projMod.texCoordCount;
         }
         if (!isStaticProjector && hasGradient && gradientMat) {
             ModifierAccum gradMod{};
@@ -2077,6 +2182,7 @@ urgl::MaterialDesc TranslateMaterial(urgl::UrGLBackend& backend, urgl::SidecarSt
                          nullptr, nullptr, nullptr);
             desc.stages[1].coordSource = kTexCoordSourceProjectorCoords;
             desc.stages[1].projected = false;
+            desc.stages[1].texCoordCount = 2;
         }
         if (!desc.stages[0].isValid && !desc.stages[0].hasConstColor) {
             desc.blendMode = urgl::BlendMode::Invisible;
