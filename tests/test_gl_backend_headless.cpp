@@ -3132,6 +3132,48 @@ void TestV032PbrUpgrades(UrGLBackend& b) {
     CHECK(rimUnlit.r == rimUnlitBase.r && rimUnlit.g == rimUnlitBase.g && rimUnlit.b == rimUnlitBase.b);
 }
 
+void TestBspLightmapAndColorMod2XParity(UrGLBackend& b) {
+    // 1. UT2004 BSP surfaces call EnableLighting(UseDynamic=false, UseStatic=false,
+    //    Modulate2X=true, LightmapTexture!=null). Lightmap must be bound and sampled even
+    //    when useStaticLighting is false, and doubled by Modulate2X.
+    const std::uint64_t whiteTex = 0x71001u;
+    const std::uint64_t lmTex = 0x71002u;
+    UploadSolid(b, whiteTex, 255, 255, 255);
+    UploadSolid(b, lmTex, 64, 32, 16); // * 2X -> (128, 64, 32)
+
+    MaterialDesc bspMat = Textured(whiteTex);
+    bspMat.useVertexColor = false;
+    bspMat.modulateLighting2X = true;
+
+    Begin(b, 0, 0, 0);
+    b.SetAmbientLight({1.0f, 1.0f, 1.0f, 1.0f}); // must NOT override lightmap
+    b.SetLighting(false, false, true, lmTex, false, false);
+    b.SetMaterial(bspMat);
+    DrawQuad(b, QuadDesc{-1.0f, -1.0f, 1.0f, 1.0f, 0.0f, kWhite});
+    b.EndFrame();
+    const Image bspImg = Read(b);
+    EXPECT_PIXEL(bspImg, 32, 32, 128, 64, 32, __LINE__, 3);
+
+    // 2. UColorModifier + SetGlobalColor with Modulate2X=true (UT2004 Terrain DecoLayers /
+    //    foliage tufts) multiplies RGB by ColorMod * GlobalColor * 2.0 (matching stock
+    //    OpenGLDrv.so GL_CONSTANT stage RGB_SCALE=2.0).
+    MaterialDesc decoMat = bspMat;
+    decoMat.hasColorMod = true;
+    decoMat.colorModTint = {1.0f, 1.0f, 1.0f, 1.0f};
+    Begin(b, 0, 0, 0);
+    b.SetLighting(false, false, true, 0, false, false);
+    b.SetMaterial(decoMat);
+    b.SetGlobalColor({0.25f, 0.50f, 0.125f, 1.0f}); // * 2X -> (0.5, 1.0, 0.25) = (128, 255, 64)
+    DrawQuad(b, QuadDesc{-1.0f, -1.0f, 1.0f, 1.0f, 0.0f, kWhite});
+    b.EndFrame();
+    const Image decoImg = Read(b);
+    EXPECT_PIXEL(decoImg, 32, 32, 128, 255, 64, __LINE__, 3);
+
+    // Reset global color and release scratch textures.
+    b.SetGlobalColor({1.0f, 1.0f, 1.0f, 1.0f});
+    b.SetLighting(false, false, false, 0, false, false);
+}
+
 } // namespace
 
 int main() {
@@ -3178,6 +3220,7 @@ int main() {
                           {"spotlight and invalid light", TestSpotlightAndInvalidLight},
                           {"non-finite inputs", TestNonFiniteInputs},
                           {"degenerate and odd textures", TestDegenerateAndOddTextures},
+                          {"bsp lightmap and colormod 2x", TestBspLightmapAndColorMod2XParity},
                           {"solid quad", TestSolidQuad},
                           {"blend modes", TestBlendModes},
                           {"alpha test", TestAlphaTestAndCutout},

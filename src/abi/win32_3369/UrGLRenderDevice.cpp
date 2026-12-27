@@ -137,7 +137,7 @@ public:
     void EnableLighting(UBOOL UseDynamic, UBOOL UseStatic, UBOOL Modulate2X,
                         FBaseTexture* LightmapTexture, UBOOL LightingOnly, FSphere) override {
         std::uint64_t lmCacheId = 0;
-        if (UseStatic && LightmapTexture) {
+        if (LightmapTexture) {
             const urgl_linux::CachedTexRef ref =
                 urgl_linux::CacheBaseTexture(B, LightmapTexture);
             if (ref.valid && !ref.isCubemap) lmCacheId = ref.cacheId;

@@ -3581,7 +3581,9 @@ void UrGLBackend::BindTexturesAndUniforms(bool hasColor, bool hasUV1) {
     }
 
     // Lightmap on unit 7 (bind only when active).
-    const GLuint lmTex = (state_.useStaticLighting && state_.lightmapCacheId)
+    // UE2 BSP passes UseStatic=0, UseDynamic=0 with a non-null LightmapTexture, so never gate
+    // lightmap binding on useStaticLighting (matches stock OpenGLDrv.so EnableLighting 0x43036).
+    const GLuint lmTex = state_.lightmapCacheId
         ? LookupTextureInfo(state_.lightmapCacheId, nullptr, nullptr)
         : 0;
     if (lmTex != 0) {
@@ -3793,7 +3795,8 @@ void UrGLBackend::BindTexturesAndUniforms(bool hasColor, bool hasUV1) {
         ubo.combineInfo[0] = numNodes;
         ubo.combineInfo[1] = static_cast<std::int32_t>(mat.legacySlotMask);
         ubo.combineInfo[2] = (mat.exprUsesVertexColorRgb ? 1 : 0) |
-                             (mat.exprUsesVertexColorAlpha ? 2 : 0);
+                             (mat.exprUsesVertexColorAlpha ? 2 : 0) |
+                             (mat.hasColorMod ? 4 : 0);
         const bool hasRm = ((pbrBits & 6) != 0) || mat.hasPbrRm;
         ubo.combineInfo[3] = ((mat.hasMacro && resolvedValid[2]) ? 1 : 0) |
                              ((mat.hasFogMap && resolvedValid[3]) ? 2 : 0) |
@@ -3806,7 +3809,7 @@ void UrGLBackend::BindTexturesAndUniforms(bool hasColor, bool hasUV1) {
             ? (mat.pomScale >= 0.0f ? std::clamp(mat.pomScale, 0.0f, 0.1f) : pomScale_)
             : 0.0f;
         const bool isLit = !mat.unlit &&
-            (state_.useDynamicLighting || state_.useStaticLighting || mat.ue1BakedPbr);
+            (state_.useDynamicLighting || state_.useStaticLighting || lmTex != 0 || mat.ue1BakedPbr);
         ubo.fxParams[0] = effPomScale;
         ubo.fxParams[1] = mat.detailUsesTexCoord
             ? clampFinite(mat.detailScaleV, 0.0f, 65536.0f, 0.0f) : 0.0f;

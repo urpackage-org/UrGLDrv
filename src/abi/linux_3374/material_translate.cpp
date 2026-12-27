@@ -1576,6 +1576,7 @@ urgl::MaterialDesc TranslateMaterial(urgl::UrGLBackend& backend, urgl::SidecarSt
     ModifierAccum rootMod{};
     bool iniAlphaCutout = false;
     UMaterial* base = UnwrapModifiers(material, timeSeconds, rootMod);
+    desc.hasColorMod = rootMod.hasColorMod;
     desc.colorModTint = rootMod.colorModTint;
     desc.twoSided = rootMod.colorModTwoSided;
     const auto applySimpleOpacity = [&](bool isVertexColorBase) {

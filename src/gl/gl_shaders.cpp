@@ -514,16 +514,20 @@ vec3 computeLighting() {
     int modulateLighting2X = uLightFlags.z;
     int hasLightmap = uLightFlags.w;
 
-    bool useLights = (useStaticLighting != 0 || useDynamicLighting != 0 || mode == 3);
+    bool useLights = (useStaticLighting != 0 || useDynamicLighting != 0 || hasLightmap != 0 || mode == 3);
     if (!useLights) {
         return (useVertexColor != 0 && (uCombineInfo.z & 1) == 0) ? vColor.rgb : vec3(1.0);
     }
 
-    vec3 lighting = uAmbientColor.rgb;
-    if (useStaticLighting != 0) {
-        if (hasLightmap != 0) {
-            lighting = sampleLightmap(vLightUV);
-        } else if (useVertexColor != 0) {
+    vec3 lighting = vec3(0.0);
+    if (hasLightmap != 0) {
+        lighting = sampleLightmap(vLightUV);
+        if (useStaticLighting != 0 && useVertexColor != 0) {
+            lighting *= vColor.rgb;
+        }
+    } else {
+        lighting = uAmbientColor.rgb;
+        if (useStaticLighting != 0 && useVertexColor != 0) {
             // UE2 static meshes store baked static lighting in vertex color (GL_EMISSION).
             lighting += vColor.rgb;
         }
@@ -676,12 +680,16 @@ vec3 computePbrLighting(vec3 n, vec3 nGeo, vec3 albedo, float roughness, float m
     int hasLightmap = uLightFlags.w;
     float wrap = (skinMask > 0.0) ? uFxParams.z : 0.0;
 
-    bool useLights = (useStaticLighting != 0 || useDynamicLighting != 0 || mode == 3);
-    vec3 lighting = uAmbientColor.rgb;
-    if (useStaticLighting != 0) {
-        if (hasLightmap != 0) {
-            lighting = sampleLightmap(vLightUV);
-        } else if (useVertexColor != 0) {
+    bool useLights = (useStaticLighting != 0 || useDynamicLighting != 0 || hasLightmap != 0 || mode == 3);
+    vec3 lighting = vec3(0.0);
+    if (hasLightmap != 0) {
+        lighting = sampleLightmap(vLightUV);
+        if (useStaticLighting != 0 && useVertexColor != 0) {
+            lighting *= vColor.rgb;
+        }
+    } else {
+        lighting = uAmbientColor.rgb;
+        if (useStaticLighting != 0 && useVertexColor != 0) {
             // UE2 static meshes store baked static lighting in vertex color (GL_EMISSION).
             lighting += vColor.rgb;
         }
@@ -970,7 +978,7 @@ void main() {
 
         bool hasCube = any(notEqual(uTexValid[0] * uTexIsCube[0], ivec4(0))) ||
                        any(notEqual(uTexValid[1] * uTexIsCube[1], ivec4(0)));
-        bool isLit = (uLightFlags.x != 0 || uLightFlags.y != 0 || (uCombineInfo.w & 16) != 0);
+        bool isLit = (uLightFlags.x != 0 || uLightFlags.y != 0 || uLightFlags.w != 0 || (uCombineInfo.w & 16) != 0);
         if (isLit && uFxParams.w > 0.0 && !hasCube && (blendMode == 0 || blendMode == 2)) {
             vec3 V = safeNormalize(-vRelWorldPos, n);
             vec3 F = envBrdf(mix(vec3(0.04), albedo, metallic), roughness, max(dot(n, V), 1e-4));
@@ -1083,7 +1091,11 @@ void main() {
     }
     outColor.rgb += pbrSpec;
 #endif
-    outColor *= uColorModTint * uGlobalColor;
+    vec4 colorMod = uColorModTint * uGlobalColor;
+    if ((uCombineInfo.z & 4) != 0 && uLightFlags.z != 0) {
+        colorMod.rgb *= 2.0;
+    }
+    outColor *= colorMod;
 
     if (alphaTest != 0 && (isnan(outColor.a) || outColor.a <= alphaRef)) { // stock: glAlphaFunc(GL_GREATER)
         discard;

@@ -303,6 +303,7 @@ struct MaterialDesc {
     bool exprUsesVertexColorRgb = false;
     bool exprUsesVertexColorAlpha = false;
     bool useConstantColor = false;
+    bool hasColorMod = false;
     Color4f constantColor{1.0f, 1.0f, 1.0f, 1.0f};
     Color4f colorModTint{1.0f, 1.0f, 1.0f, 1.0f};
     CombineOp combineOp = CombineOp::UseMat1;

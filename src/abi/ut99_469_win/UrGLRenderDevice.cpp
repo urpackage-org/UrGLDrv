@@ -1562,6 +1562,7 @@ void URGL_HOOK DeviceDrawGouraudPolygon(UUrGLRenderDevice* self URGL_EDX_COMMA F
         const bool alphaBlend = (polyFlags & PF_AlphaBlend) != 0;
         const bool hasFog = ((polyFlags & PF_RenderFog) != 0) && !modulated;
 
+        const bool useOverbright = !modulated && !unlit;
         const auto makeVert = [&](const FTransTexture* pt) -> UrGLVertex {
             UrGLVertex v{};
             v.pos[0] = pt->Point.X;
@@ -1574,15 +1575,21 @@ void URGL_HOOK DeviceDrawGouraudPolygon(UUrGLRenderDevice* self URGL_EDX_COMMA F
                 v.diffuse = 0xffffffffu;
             } else if (highlighted) {
                 const float a = (pt->Light.W > 0.0f) ? Clamp01(pt->Light.W) : 1.0f;
-                const float r = unlit ? 1.0f : pt->Light.X;
-                const float g = unlit ? 1.0f : pt->Light.Y;
-                const float b = unlit ? 1.0f : pt->Light.Z;
+                const float scale = useOverbright ? 0.5f : 1.0f;
+                const float r = unlit ? 1.0f : (pt->Light.X * scale);
+                const float g = unlit ? 1.0f : (pt->Light.Y * scale);
+                const float b = unlit ? 1.0f : (pt->Light.Z * scale);
                 v.diffuse = PackBGRA(FloatToByte(b * a), FloatToByte(g * a),
                                      FloatToByte(r * a), FloatToByte(a));
             } else {
                 const float alpha = alphaBlend ? pt->Light.W : 1.0f;
-                v.diffuse = unlit ? PackBGRA(255, 255, 255, FloatToByte(alpha))
-                                  : PackPlaneBGRA(pt->Light, alpha);
+                if (unlit) {
+                    v.diffuse = PackBGRA(255, 255, 255, FloatToByte(alpha));
+                } else {
+                    const FPlane half{pt->Light.X * 0.5f, pt->Light.Y * 0.5f,
+                                      pt->Light.Z * 0.5f, alpha};
+                    v.diffuse = PackPlaneBGRA(half, alpha);
+                }
             }
             v.specular = hasFog ? PackPlaneBGRA(pt->Fog) : 0u;
             v.uv0[0] = pt->U * invU;
@@ -1601,6 +1608,7 @@ void URGL_HOOK DeviceDrawGouraudPolygon(UUrGLRenderDevice* self URGL_EDX_COMMA F
         urgl::MaterialDesc mat{};
         mat.mode = urgl::MaterialMode::Simple;
         mat.useVertexColor = true;
+        mat.modulateLighting2X = useOverbright;
         mat.useVertexFog = hasFog;
         mat.zTest = true;
         mat.zWrite = WritesDepth(polyFlags);
@@ -1610,7 +1618,12 @@ void URGL_HOOK DeviceDrawGouraudPolygon(UUrGLRenderDevice* self URGL_EDX_COMMA F
         mat.stages[0].coordSource = 0;
         ApplySidecar(s, info, texKey, polyFlags, mat, realtimeChanged);
 
-        s.backend.SetLighting(false, false, false, 0, false);
+        if (useOverbright) {
+            s.backend.SetAmbientLight({0.0f, 0.0f, 0.0f, 0.0f});
+            s.backend.SetLighting(false, true, true, 0, false);
+        } else {
+            s.backend.SetLighting(false, false, false, 0, false);
+        }
         s.backend.SetMaterial(mat);
         EmitDynamicAndDraw(s, urgl::PrimitiveType::TriangleList,
                            static_cast<std::int32_t>(s.vertScratch.size() / 3));
