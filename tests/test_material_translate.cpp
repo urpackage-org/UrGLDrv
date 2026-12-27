@@ -1319,6 +1319,17 @@ void TestProjectorAndOverlayMaterials(UrGLBackend& backend) {
     CHECK(!authSameDesc.preserveSpecularOverlay);
     CHECK(!authSameDesc.stages[2].isValid && !authSameDesc.stages[3].isValid);
 
+    // 9. Overlay shader with PbrReplaceCombiner=true and a combiner SpecularityMask keeps its mask expr.
+    StubMat maskComb = MakeCombiner(2, 0, shield.Ptr(), body.Ptr());
+    StubMat maskOv = MakeShader(diffComb.Ptr(), nullptr, shield.Ptr(), maskComb.Ptr(), nullptr);
+    WriteOffset<void*>(maskOv.mem, kUObjectOuterOffset, xgamePkgObj);
+    WriteOffset<INT>(maskOv.mem, kUObjectNameOffset, 4);
+    WriteOffset<UMaterial*>(maskOv.mem, kUMaterialFallbackMaterialOffset, charSh.Ptr());
+    MaterialDesc maskOvDesc =
+        TranslateMaterial(backend, sidecars, maskOv.Ptr(), nullptr, 0.0f, false);
+    CHECK(maskOvDesc.preserveSpecularOverlay);
+    CHECK(maskOvDesc.specMaskExpr >= urgl::kExprNodeBase);
+
     gStubFNameNames = savedNames;
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);

@@ -1835,7 +1835,7 @@ urgl::MaterialDesc TranslateMaterial(urgl::UrGLBackend& backend, urgl::SidecarSt
         const bool effSelfExpr =
             selfExpr && !(!isOverlayShader && desc.emissiveOverride && sideState.side &&
                           sideState.side->emissiveId);
-        const bool effSpecMaskExpr = specMaskNeedsExpr && !replaceCombiner;
+        const bool effSpecMaskExpr = specMaskNeedsExpr && !replaceSpec;
         // A sidecar _E brings its own mask; a mask without self-illumination would darken.
         const bool sidecarEmissive = sideState.side && sideState.side->emissiveId != 0 &&
                                      desc.stages[4].texCacheId == sideState.side->emissiveId;

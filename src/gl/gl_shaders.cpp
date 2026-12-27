@@ -305,11 +305,15 @@ int getPackedInt(ivec4 v0, ivec4 v1, int idx) {
 #define STAGE_IS_CUBE(idx) getPackedInt(uTexIsCube[0], uTexIsCube[1], (idx))
 #define STAGE_PROJECTED(idx) ((uTexProjected.x >> (idx)) & 1)
 
-float projectiveDivisor(int idx, vec4 coord) {
-    if (STAGE_PROJECTED(idx) == 0) return 1.0;
+float projectiveRawQ(int idx, vec4 coord) {
     int count = (uTexProjected.y >> (4 * idx)) & 15;
     // UE2 puts the projective divisor q in column 2 (coord.z); only explicit 4D uses coord.w.
-    float q = (count == 4) ? coord.w : coord.z;
+    return (count == 4) ? coord.w : coord.z;
+}
+
+float projectiveDivisor(int idx, vec4 coord) {
+    if (STAGE_PROJECTED(idx) == 0) return 1.0;
+    float q = projectiveRawQ(idx, coord);
     return (abs(q) > 1e-6 && !isinf(q)) ? q : 1.0;
 }
 
@@ -1097,8 +1101,9 @@ void main() {
         if (STAGE_VALID(1) != 0) {
             fade *= SAMPLE_STAGE(1, 1.0).a;
         }
-        if (STAGE_PROJECTED(0) != 0 && !(vStageUV[0].z > 1e-6)) {
-            fade = 0.0;
+        if (STAGE_PROJECTED(0) != 0) {
+            float q = projectiveRawQ(0, vStageUV[0]);
+            if (!(q > 1e-6 && !isinf(q))) fade = 0.0;
         }
         fade = clamp(fade, 0.0, 1.0);
         if (blendMode == 1) {
