@@ -8,6 +8,19 @@
 #include "../include/ue1_abi_469_linux.h"
 #include "../src/gl/gl_backend.h"
 
+// Exercise the adapter's actual draw rules without linking SDL or registering a UClass.
+#define URGL_UT99_DRAW_TEST
+#include "../src/abi/ut99_469_linux/UrGLRenderDevice.cpp"
+#undef URGL_UT99_DRAW_TEST
+
+namespace retail {
+#define URGL_UT99_FLAGS_ONLY
+#define URGL_UT99_436
+#include "../include/ue1_abi_469_win.h"
+#undef URGL_UT99_436
+#undef URGL_UT99_FLAGS_ONLY
+} // namespace retail
+
 static int failures = 0;
 #define CHECK(x)                                                          \
     do {                                                                  \
@@ -176,6 +189,76 @@ void TestAbiInvariants() {
     CHECK(raw[0] == 10 && raw[1] == 20 && raw[2] == 30 && raw[3] == 40);
 }
 
+void TestPolyFlags() {
+    static_assert(PF_Highlighted == 0x10000000u);
+    static_assert(retail::PF_Highlighted == 0 && retail::PF_AlphaBlend == 0);
+    static_assert((retail::PF_NoOcclude & 0x10020000u) == 0);
+    static_assert(SLOT_Draw3DLine == 36 && SLOT_Draw2DClippedLine == 37);
+
+    FTextureInfo texture{};
+    texture.CacheID = 123;
+    texture.Format = TEXF_P8;
+    FSurfaceInfo surface{};
+    CHECK(!UseMacro(surface) && !UseDetail(surface, true));
+    surface.MacroTexture = surface.DetailTexture = &texture;
+    CHECK(UseMacro(surface) && UseDetail(surface, true) && !UseDetail(surface, false));
+    CHECK(WritesDepth(PF_None) && WritesDepth(PF_Masked) && !WritesDepth(PF_Invisible));
+    MaterialDesc masked{};
+    ConfigureBlendFromPolyFlags(PF_Masked, masked);
+    CHECK(masked.blendMode == BlendMode::Overwrite && masked.alphaTest && masked.alphaRef == 127);
+    CHECK(MakeTextureKey(texture, PF_Masked, false) != texture.CacheID);
+
+    struct BlendCase {
+        DWORD flags;
+        BlendMode mode;
+        bool macro;
+        bool paletteAlpha;
+    };
+    constexpr BlendCase cases[] = {
+        {PF_Translucent, BlendMode::Translucent, true, false},
+        {PF_Modulated, BlendMode::Modulate, false, false},
+        {PF_Highlighted, BlendMode::Premultiplied, true, true},
+        {PF_AlphaBlend, BlendMode::AlphaBlend, true, true},
+        {PF_Translucent | PF_Highlighted, BlendMode::Translucent, true, false},
+        {PF_Modulated | PF_AlphaBlend, BlendMode::Modulate, false, false},
+        {PF_AlphaBlend | PF_Highlighted, BlendMode::Premultiplied, true, true},
+    };
+    for (const auto& c : cases) {
+        const DWORD flags = c.flags | PF_Masked;
+        MaterialDesc mat{};
+        ConfigureBlendFromPolyFlags(flags, mat);
+        CHECK(mat.blendMode == c.mode && !mat.alphaTest);
+        CHECK(!WritesDepth(flags) && WritesDepth(flags | PF_Occlude));
+        CHECK(!UsesMask(flags) && UsesPaletteAlpha(flags) == c.paletteAlpha);
+        for (bool clamp : {false, true}) {
+            CHECK(MakeTextureKey(texture, flags, clamp) == MakeTextureKey(texture, c.flags, clamp));
+            CHECK((MakeTextureKey(texture, flags, clamp) != MakeTextureKey(texture, 0, clamp)) ==
+                  c.paletteAlpha);
+        }
+        surface.PolyFlags = flags;
+        CHECK(UseMacro(surface) == c.macro && !UseDetail(surface, true));
+    }
+    FColor palette[256]{};
+    CHECK(!HasPaletteAlpha(palette));
+    palette[0] = {10, 20, 30, 0};
+    palette[1] = {40, 50, 60, 0};
+    const BYTE indices[] = {0, 1};
+    BYTE pixels[8]{};
+    P8Palette(palette, false, true).Expand(indices, pixels, 2);
+    CHECK(pixels[3] == 0 && pixels[4] == 60 && pixels[7] == 255);
+    const DWORD modulated = PF_Modulated | PF_Masked;
+    P8Palette(palette, UsesMask(modulated), UsesPaletteAlpha(modulated)).Expand(indices, pixels, 2);
+    CHECK(pixels[0] == 30 && pixels[2] == 10 && pixels[3] == 255);
+    palette[255].A = 255;
+    CHECK(HasPaletteAlpha(palette));
+    for (auto& color : palette) color.A = 255;
+    CHECK(!HasPaletteAlpha(palette));
+    palette[0].A = 80;
+    CHECK(HasPaletteAlpha(palette));
+    P8Palette(palette, false, true).Expand(indices, pixels, 2);
+    CHECK(pixels[0] == 30 && pixels[3] == 80 && pixels[7] == 255);
+}
+
 void TestBackendUe1Extensions() {
     gFake = FakeGLState{};
     UrGLBackend backend;
@@ -249,8 +332,28 @@ void TestBackendUe1Extensions() {
     mat.stages[4].coordSource = 4;
     backend.SetClipPlane(true, 0.0f, 0.0f, 1.0f, 12.5f);
     backend.SetMaterial(mat);
+
+    // Two menu draws must not register a perspective scene or inherit a portal plane.
+    FSceneNode frame{};
+    frame.X = 640;
+    frame.Y = 480;
+    Mat4 perspective{};
+    perspective.m[11] = 1.0f;
+    backend.SetTransform(TransformType::CameraToScreen, perspective);
+    for (int draw = 0; draw < 2; ++draw) {
+        ScopedDrawState saved(backend);
+        SetPixelProjection(backend, frame);
+        const Mat4& proj = backend.State().proj;
+        CHECK(proj.m[11] == 0.0f && proj.m[15] == 1.0f);
+        CHECK(proj.m[12] == -1.0f && proj.m[13] == 1.0f);
+        CHECK(proj.m[0] * frame.X == 2.0f && proj.m[5] * frame.Y == -2.0f);
+        backend.DrawPrimitive(PrimitiveType::TriangleList, 0, 1, 0, 2);
+        CHECK(!backend.HasPerspectiveDraw() && !gFake.clipDist0Enabled);
+    }
+    CHECK(backend.State().proj.m[11] == 1.0f && backend.State().clipPlaneEnabled);
     backend.DrawPrimitive(PrimitiveType::TriangleList, 0, 1, 0, 2);
 
+    CHECK(backend.HasPerspectiveDraw());
     CHECK(gFake.blendSrcRGB == GL_ONE);
     CHECK(gFake.blendDstRGB == GL_ONE_MINUS_SRC_ALPHA);
     CHECK(gFake.blendSrcA == GL_ONE);
@@ -304,6 +407,7 @@ void TestBackendUe1Extensions() {
 
 int main() {
     TestAbiInvariants();
+    TestPolyFlags();
     TestBackendUe1Extensions();
     if (failures) {
         std::printf("%d failure(s)\n", failures);

@@ -41,6 +41,7 @@ const void* gModeOwner = nullptr; // device whose display mode is active
 int gModeWidth = 0;
 int gModeHeight = 0;
 int gModeBpp = 0;
+DWORD gModeRefresh = 0;
 
 bool ValidProc(PROC proc) {
     const auto value = reinterpret_cast<std::intptr_t>(proc);
@@ -186,10 +187,11 @@ void Utf8ToWide(const char* text, wchar_t* out, int capacity) {
 }
 
 FullscreenSnapshot SaveFullscreenState() {
-    return FullscreenSnapshot{gModeOwner, gModeWidth, gModeHeight, gModeBpp};
+    return FullscreenSnapshot{gModeOwner, gModeWidth, gModeHeight, gModeBpp,
+                              static_cast<unsigned>(gModeRefresh)};
 }
 
-bool ApplyFullscreenMode(const void* owner, int width, int height, int bpp) {
+static bool SetFullscreenMode(const void* owner, int width, int height, int bpp, DWORD preferredHz) {
     if (width <= 0 || height <= 0 || bpp <= 0) return false;
     // The WGL context is always 32-bit RGBA; modern Windows rejects 16bpp modes (UT99 v436 default).
     const int targetBpp = (bpp < 32) ? 32 : bpp;
@@ -199,12 +201,51 @@ bool ApplyFullscreenMode(const void* owner, int width, int height, int bpp) {
     mode.dmPelsHeight = static_cast<DWORD>(height);
     mode.dmBitsPerPel = static_cast<DWORD>(targetBpp);
     mode.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL;
-    if (ChangeDisplaySettingsW(&mode, CDS_FULLSCREEN) != DISP_CHANGE_SUCCESSFUL) return false;
+    DEVMODEW cur{};
+    cur.dmSize = sizeof(cur);
+    if (!preferredHz && EnumDisplaySettingsW(nullptr, ENUM_CURRENT_SETTINGS, &cur)) {
+        preferredHz = cur.dmDisplayFrequency;
+    }
+
+    // Prefer the current rate, otherwise the closest enumerated rate for this mode.
+    // Values 0 and 1 mean the driver's default, not a physical refresh rate.
+    DWORD bestHz = 0;
+    DWORD bestDistance = MAXDWORD;
+    for (DWORD i = 0; ; ++i) {
+        DEVMODEW candidate{};
+        candidate.dmSize = sizeof(candidate);
+        if (!EnumDisplaySettingsW(nullptr, i, &candidate)) break;
+        const DWORD hz = candidate.dmDisplayFrequency;
+        if (candidate.dmPelsWidth != mode.dmPelsWidth || candidate.dmPelsHeight != mode.dmPelsHeight ||
+            candidate.dmBitsPerPel != mode.dmBitsPerPel || hz <= 1) continue;
+        const DWORD distance = hz > preferredHz ? hz - preferredHz : preferredHz - hz;
+        if (preferredHz <= 1 || distance < bestDistance) {
+            bestHz = hz;
+            bestDistance = distance;
+            if (preferredHz <= 1 || !distance) break;
+        }
+    }
+    if (bestHz) {
+        mode.dmDisplayFrequency = bestHz;
+        mode.dmFields |= DM_DISPLAYFREQUENCY;
+    }
+    if (ChangeDisplaySettingsW(&mode, CDS_FULLSCREEN) != DISP_CHANGE_SUCCESSFUL) {
+        if (!bestHz) return false;
+        // Some drivers reject an explicitly enumerated frequency. Retry with their default.
+        mode.dmFields &= ~DM_DISPLAYFREQUENCY;
+        mode.dmDisplayFrequency = 0;
+        if (ChangeDisplaySettingsW(&mode, CDS_FULLSCREEN) != DISP_CHANGE_SUCCESSFUL) return false;
+    }
+    gModeRefresh = mode.dmDisplayFrequency;
     gModeOwner = owner;
     gModeWidth = width;
     gModeHeight = height;
     gModeBpp = targetBpp;
     return true;
+}
+
+bool ApplyFullscreenMode(const void* owner, int width, int height, int bpp) {
+    return SetFullscreenMode(owner, width, height, bpp, 0);
 }
 
 void RestoreFullscreenMode(const void* owner) {
@@ -214,12 +255,13 @@ void RestoreFullscreenMode(const void* owner) {
         gModeWidth = 0;
         gModeHeight = 0;
         gModeBpp = 0;
+        gModeRefresh = 0;
     }
 }
 
 void RollbackFullscreenState(const void* caller, const FullscreenSnapshot& prev) {
     if (prev.owner == caller && prev.width > 0 && prev.height > 0 && prev.bpp > 0) {
-        ApplyFullscreenMode(prev.owner, prev.width, prev.height, prev.bpp);
+        SetFullscreenMode(prev.owner, prev.width, prev.height, prev.bpp, prev.refreshHz);
     } else {
         RestoreFullscreenMode(caller);
     }

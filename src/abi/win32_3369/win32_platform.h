@@ -24,6 +24,7 @@ struct FullscreenSnapshot {
     int width = 0;
     int height = 0;
     int bpp = 0;
+    unsigned refreshHz = 0; // Zero lets Windows choose.
 };
 
 // CDS_FULLSCREEN mode switch, owned by the device that made it. Restore is a no-op for
