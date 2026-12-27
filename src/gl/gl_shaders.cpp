@@ -114,7 +114,7 @@ int getPackedInt(ivec4 v0, ivec4 v1, int idx) {
 
 vec3 safeNormalize(vec3 v, vec3 fallback) {
     float lenSq = dot(v, v);
-    return (lenSq > 1e-8 && !isinf(lenSq)) ? (v * inversesqrt(lenSq)) : fallback;
+    return (!isnan(lenSq) && !isinf(lenSq) && lenSq > 1e-8) ? (v * inversesqrt(lenSq)) : fallback;
 }
 
 vec2 getUV(int idx) {
@@ -321,7 +321,7 @@ vec4 sampleStageLiteral(sampler2D s2d, samplerCube scube, int valid, int hasCons
 
 vec3 safeNormalize(vec3 v, vec3 fallback) {
     float lenSq = dot(v, v);
-    return (lenSq > 1e-8 && !isinf(lenSq)) ? (v * inversesqrt(lenSq)) : fallback;
+    return (!isnan(lenSq) && !isinf(lenSq) && lenSq > 1e-8) ? (v * inversesqrt(lenSq)) : fallback;
 }
 
 #ifdef URGL_PBR
@@ -542,7 +542,7 @@ vec3 computeLighting() {
             } else {
                 vec3 toLight = uLightPos[i].xyz - vWorldPos;
                 float dist = length(toLight);
-                if (!(dist >= 0.0) || isinf(dist)) continue;
+                if (isnan(dist) || isinf(dist)) continue;
                 float radius = uLightPos[i].w;
                 if (radius > 0.0 && (lightType == 2 || dist < radius)) {
                     vec3 ldir = (dist > 1e-5) ? (toLight / dist) : vec3(0.0, 0.0, 1.0);
@@ -753,7 +753,7 @@ vec3 computePbrLighting(vec3 n, vec3 nGeo, vec3 albedo, float roughness, float m
             } else {
                 vec3 toLight = uLightPos[i].xyz - vWorldPos;
                 float dist = length(toLight);
-                if (!(dist >= 0.0) || isinf(dist)) continue;
+                if (isnan(dist) || isinf(dist)) continue;
                 float radius = uLightPos[i].w;
                 if (!(radius > 0.0 && (lightType == 2 || dist < radius))) continue;
                 ldir = (dist > 1e-5) ? (toLight / dist) : vec3(0.0, 0.0, 1.0);
@@ -1085,11 +1085,11 @@ void main() {
 #endif
     outColor *= uColorModTint * uGlobalColor;
 
-    if (alphaTest != 0 && !(outColor.a > alphaRef)) { // stock: glAlphaFunc(GL_GREATER)
+    if (alphaTest != 0 && (isnan(outColor.a) || outColor.a <= alphaRef)) { // stock: glAlphaFunc(GL_GREATER)
         discard;
     }
     float alphaCutout = uMatParams.z;
-    if (alphaCutout > 0.0 && !(cutAlpha > alphaCutout)) {
+    if (alphaCutout > 0.0 && (isnan(cutAlpha) || cutAlpha <= alphaCutout)) {
         discard;
     }
 
@@ -1309,7 +1309,7 @@ const float kHalfPi = 1.57079632679;
 
 vec3 safeNormalize(vec3 v, vec3 fallback) {
     float lenSq = dot(v, v);
-    return (lenSq > 1e-8 && !isinf(lenSq)) ? (v * inversesqrt(lenSq)) : fallback;
+    return (!isnan(lenSq) && !isinf(lenSq) && lenSq > 1e-8) ? (v * inversesqrt(lenSq)) : fallback;
 }
 
 vec3 viewPosFromDepth(vec2 uv, float d) {
@@ -1628,7 +1628,7 @@ layout(location = 4) uniform vec4 uParams; // x = maxDist, y = maxRoughness, z =
 
 vec3 safeNormalize(vec3 v, vec3 fallback) {
     float lenSq = dot(v, v);
-    return (lenSq > 1e-8 && !isinf(lenSq)) ? (v * inversesqrt(lenSq)) : fallback;
+    return (!isnan(lenSq) && !isinf(lenSq) && lenSq > 1e-8) ? (v * inversesqrt(lenSq)) : fallback;
 }
 
 vec3 viewPos(vec2 uv) {
