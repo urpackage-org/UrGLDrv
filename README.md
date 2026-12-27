@@ -17,18 +17,18 @@ UrGLDrv drops in next to stock `OpenGLDrv` with zero external libraries and zero
 
 ## Screenshots
 
-All shots below were captured live at native **4K (`3840x2160`)** on Linux x86_64 (`AMD Radeon RX 9070 XT`, `URGL_GL_DEBUG=1`, 0 GL errors). Every comparison pairs stock `OpenGLDrv` on the left with `UrGLDrv v0.3.3` on the right using drop-in `TexturesPBR/` character and map packs, Neutral HDR (`ToneMap=3`), 4x MSAA, linear bloom, GTAO, SSR, and FidelityFX CAS. Stock `.utx` and `.u` packages were left untouched. Drag the interactive 4K before/after sliders live on [urpackage.net/#urgldrv](https://urpackage.net/#urgldrv).
+All shots below were captured live at native **4K (`3840x2160`)** on Linux x86_64 (`AMD Radeon RX 9070 XT`, `URGL_GL_DEBUG=1`, 0 GL errors). Every comparison pairs stock `OpenGLDrv` on the left with `UrGLDrv v0.3.4` on the right using drop-in `TexturesPBR/` character and artist-faithful inverse-rendered map packs, Neutral HDR (`ToneMap=3`), 4x MSAA, linear bloom, GTAO, SSR, and FidelityFX CAS. Stock `.utx` and `.u` packages were left untouched. Drag the interactive 4K before/after sliders live on [urpackage.net/#urgldrv](https://urpackage.net/#urgldrv).
 
-### Unreal Tournament 2004: Iconic Characters (4K, Stock vs UrGLDrv v0.3.3)
+### Unreal Tournament 2004: Iconic Characters (4K, Stock vs UrGLDrv v0.3.4)
 
 ![UT2004 Akasha and Matrix 4K Stock vs UrGLDrv](docs/screenshots/ut2004-akasha-matrix-4k-sbs.jpg)
-*Akasha and Matrix in `DM-Rankin` with both character `.upbr` packs and full map PBR loaded (`2,886` sidecar textures, ~165 FPS at 4K). Left runs stock `OpenGLDrv`; right runs UrGLDrv v0.3.3 with Neutral HDR (`ToneMap=3`), `SkinMaskInOrmAlpha` matte skin, brushed GGX metal, and normal-mapped brick and rafters behind them.*
+*Akasha and Matrix in `DM-Rankin` with both character `.upbr` packs and full map PBR loaded (`2,500` sidecar textures, ~172 FPS at 4K). Left runs stock `OpenGLDrv`; right runs UrGLDrv v0.3.4 with Neutral HDR (`ToneMap=3`), `SkinMaskInOrmAlpha` matte skin, brushed GGX metal, and normal-mapped brick and rafters behind them.*
 
 | Akasha & Matrix (Back, 4K Stock vs UrGLDrv) | Lauren & Reaper (Front, 4K Stock vs UrGLDrv) |
 | :---: | :---: |
 | ![UT2004 Akasha and Matrix Back 4K](docs/screenshots/ut2004-akasha-matrix-back-4k-sbs.jpg) | ![UT2004 Lauren and Reaper 4K](docs/screenshots/ut2004-reaper-lauren-4k-sbs.jpg) |
 
-### Unreal Tournament 2004: Iconic Maps (4K Full Map PBR, Stock vs UrGLDrv v0.3.3)
+### Unreal Tournament 2004: Iconic Maps (4K Full Map PBR, Stock vs UrGLDrv v0.3.4)
 
 ![UT2004 DM-Deck17 4K Stock vs UrGLDrv](docs/screenshots/dm-deck17-4k-sbs.jpg)
 *`DM-Deck17` at 4K with full map `TexturesPBR/` sidecars: GGX specular reflections across the diamond-plate floor, overhead linear bloom, hazard striping, and zero HUD clutter.*
@@ -37,10 +37,10 @@ All shots below were captured live at native **4K (`3840x2160`)** on Linux x86_6
 | :---: | :---: |
 | ![DM-Rankin 4K](docs/screenshots/dm-rankin-4k-sbs.jpg) | ![ONS-Torlan 4K](docs/screenshots/ons-torlan-4k-sbs.jpg) |
 
-### Unreal Tournament (1999): Iconic Maps and `CityIntro` (4K AI-Upscaled PBR, Stock vs UrGLDrv v0.3.3)
+### Unreal Tournament (1999): Iconic Maps and `CityIntro` (4K AI-Upscaled PBR, Stock vs UrGLDrv v0.3.4)
 
 ![UT99 CityIntro 4K Stock vs UrGLDrv](docs/screenshots/ut99-cityintro-4k-sbs.jpg)
-*Unreal Tournament (1999) `CityIntro` at 4K: stock `OpenGLDrv` on the left vs UrGLDrv v0.3.3 with AI-upscaled `TexturesPBR/` normal and roughness maps, 4x MSAA, bloom, and Neutral HDR on the right.*
+*Unreal Tournament (1999) `CityIntro` at 4K: stock `OpenGLDrv` on the left vs UrGLDrv v0.3.4 with artist-faithful AI-upscaled `TexturesPBR/` normal and roughness maps, 4x MSAA, bloom, and Neutral HDR on the right.*
 
 | DM-Deck16][ (4K Stock vs UrGLDrv) | CTF-Coret (4K Stock vs UrGLDrv) |
 | :---: | :---: |
