@@ -531,12 +531,12 @@ DeviceState* StateOf(UUrGLRenderDevice* self) {
 // URenderDevice capability flags; the render target ones need a live GL context.
 void SetRenderDeviceCaps(UUrGLRenderDevice* self, bool hasGl) {
     const UBOOL yes = 1;
+    const UBOOL glCap = hasGl ? 1 : 0;
     WriteOffset(self, kRenderDeviceSupportsCubemapsOffset, yes);
     WriteOffset(self, kRenderDeviceSupportsZTrickOffset, yes);
-    if (!hasGl) return;
-    WriteOffset(self, kRenderDeviceSupportsRenderTargetsOffset, yes);
-    WriteOffset(self, kRenderDeviceSupportsAuxRenderTargetsOffset, yes);
-    WriteOffset(self, kRenderDeviceSupportsNpotOffset, yes);
+    WriteOffset(self, kRenderDeviceSupportsRenderTargetsOffset, glCap);
+    WriteOffset(self, kRenderDeviceSupportsAuxRenderTargetsOffset, glCap);
+    WriteOffset(self, kRenderDeviceSupportsNpotOffset, glCap);
 }
 
 int ViewportInt(UViewport* viewport, std::size_t offset) {
@@ -580,6 +580,7 @@ void CleanupDevice(UUrGLRenderDevice* self) {
     self->Destroyed = 1;
     s->renderInterface.SetCurrentViewport(nullptr);
     DestroyContext(*s);
+    SetRenderDeviceCaps(self, false);
     if (s->glLibraryLoaded) {
         SDL_GL_UnloadLibrary();
         s->glLibraryLoaded = false;
@@ -671,18 +672,23 @@ UBOOL DeviceSetRes(UUrGLRenderDevice* self, UViewport* viewport, INT newX, INT n
     // Keep the context across resizes unless SDL can no longer bind it.
     if (s.context) {
         s.window = window;
-        if (!SDL_GL_MakeCurrent(window, s.context)) DestroyContext(s);
+        if (!SDL_GL_MakeCurrent(window, s.context)) {
+            DestroyContext(s);
+            SetRenderDeviceCaps(self, false);
+        }
     }
     if (!s.context) {
         s.context = SDL_GL_CreateContext(window);
         if (!s.context) {
             Log(SDL_GetError());
+            SetRenderDeviceCaps(self, false);
             RollbackResize(s, viewport, prevX, prevY, saveSize);
             return 0;
         }
         s.window = window;
         if (!SDL_GL_MakeCurrent(window, s.context) || !s.backend.Init(&GetProc)) {
             DestroyContext(s);
+            SetRenderDeviceCaps(self, false);
             RollbackResize(s, viewport, prevX, prevY, saveSize);
             return 0;
         }

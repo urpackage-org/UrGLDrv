@@ -2348,7 +2348,8 @@ void UrGLBackend::PopState() {
         state_.lightmapCacheId != saved.lightmapCacheId ||
         changed(state_.lightmapBounds, saved.lightmapBounds);
     materialDirty_ = materialDirty_ || changed(state_.material, saved.material) ||
-        state_.lightingOnly != saved.lightingOnly || lightsChanged;
+        state_.lightingOnly != saved.lightingOnly || lightsChanged ||
+        state_.lightmapCacheId != saved.lightmapCacheId;
     state_ = saved;
     stack_.pop_back();
     if (modelChanged || viewChanged) UpdateMvpFlags();
@@ -3659,10 +3660,11 @@ void UrGLBackend::BindTexturesAndUniforms(bool hasColor, bool hasUV1) {
     const std::int32_t hasLm = lmTex ? 1 : 0;
     const std::int32_t lmUvSlot = hasUV1 ? 1 : 0;
     const std::int32_t bicubicLm = (bicubicLightmaps_ && state_.allowBicubicLightmap) ? 1 : 0;
+    const std::int32_t float3Uv0 = glState_.float3UV0 ? 1 : 0;
     if (objectLightDirty_ || !objectLightUploaded_ || lastObjectLight_.lightFlags[2] != mod2x ||
         lastObjectLight_.lightFlags[3] != hasLm || lastObjectLight_.objectFlags[0] != lmUvSlot ||
         lastObjectLight_.objectFlags[1] != bicubicLm ||
-        lastObjectLight_.objectFlags[2] != glState_.float3UV0) {
+        lastObjectLight_.objectFlags[2] != float3Uv0) {
         ObjectLightUBO ubo{};
         ubo.model = state_.model;
         ubo.ambientColor[0] = state_.ambientLight.r;

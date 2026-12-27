@@ -1895,9 +1895,12 @@ void EmitTileList(DeviceState& s, const FSceneNode* frame, const FTextureInfo& i
     if (polyFlags & PF_Invisible) return;
     // Fallback UI transition when EndFlash is missing or late; coronas use PF_Translucent and
     // world sprites use Z > 1.01f.
-    if (Z <= 1.01f && !(polyFlags & PF_Translucent) && s.backend.HasPerspectiveDraw()) {
-        FlushBatch(s);
-        s.backend.BeginUiPhase();
+    if (Z <= 1.01f && !(polyFlags & PF_Translucent) && !s.backend.InUiPhase()) {
+        if (s.batch.kind != BatchKind::None && s.batch.kind != BatchKind::Tile) FlushBatch(s);
+        if (s.backend.HasPerspectiveDraw()) {
+            FlushBatch(s);
+            s.backend.BeginUiPhase();
+        }
     }
 
     const bool canClamp = (info.USize > 0 && info.VSize > 0);
