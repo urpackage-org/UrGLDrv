@@ -17,7 +17,7 @@ UrGLDrv drops in next to stock `OpenGLDrv` with zero external libraries and zero
 
 ## Screenshots
 
-All shots below were captured live at native **4K (`3840x2160`)** on Linux x86_64 (`AMD Radeon RX 9070 XT`, `URGL_GL_DEBUG=1`, 0 GL errors). Every comparison pairs stock `OpenGLDrv` on the left with `UrGLDrv v0.3.3` on the right using drop-in `TexturesPBR/` character and map packs, Neutral HDR (`ToneMap=3`), 4x MSAA, linear bloom, GTAO, SSR, and FidelityFX CAS. Stock `.utx` and `.u` packages were left untouched.
+All shots below were captured live at native **4K (`3840x2160`)** on Linux x86_64 (`AMD Radeon RX 9070 XT`, `URGL_GL_DEBUG=1`, 0 GL errors). Every comparison pairs stock `OpenGLDrv` on the left with `UrGLDrv v0.3.3` on the right using drop-in `TexturesPBR/` character and map packs, Neutral HDR (`ToneMap=3`), 4x MSAA, linear bloom, GTAO, SSR, and FidelityFX CAS. Stock `.utx` and `.u` packages were left untouched. Drag the interactive 4K before/after sliders live on [urpackage.net/#urgldrv](https://urpackage.net/#urgldrv).
 
 ### Unreal Tournament 2004: Iconic Characters (4K, Stock vs UrGLDrv v0.3.3)
 
