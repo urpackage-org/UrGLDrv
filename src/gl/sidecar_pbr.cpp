@@ -1,4 +1,5 @@
 #include "sidecar_pbr.h"
+#include "urgl_config.h"
 
 #include <algorithm>
 #include <array>
@@ -9,6 +10,7 @@
 #include <cstring>
 #include <exception>
 #include <fstream>
+#include <set>
 #include <system_error>
 #include <utility>
 
@@ -582,14 +584,6 @@ bool ParseFloat(std::string_view s, float& out) {
     const auto res = std::from_chars(s.data(), s.data() + s.size(), v);
     if (res.ec != std::errc{} || res.ptr != s.data() + s.size() || !std::isfinite(v)) return false;
     out = v;
-    return true;
-}
-
-bool ParseBool(std::string_view s, bool& out) {
-    const std::string v = Lower(s);
-    if (v == "1" || v == "true") out = true;
-    else if (v == "0" || v == "false") out = false;
-    else return false;
     return true;
 }
 
@@ -1505,7 +1499,7 @@ void MaterialOverrides::Merge(const MaterialOverrides& o) {
     if (o.ormFrom) ormFrom = o.ormFrom;
 }
 
-void MaterialsIni::Parse(std::string_view text) {
+void MaterialsIni::Parse(std::string_view text, const InvalidBoolFn& invalidBool) {
     std::string narrowed;
     if (text.substr(0, 2) == "\xFF\xFE") {
         narrowed.reserve(text.size() / 2);
@@ -1534,6 +1528,11 @@ void MaterialsIni::Parse(std::string_view text) {
         MaterialOverrides one;
         float f = 0.0f;
         bool b = false;
+        const auto boolean = [&]() {
+            if (ParseIniBool(value, b)) return true;
+            if (invalidBool) invalidBool(key, value);
+            return false;
+        };
         std::array<float, 3> rgb{};
         const auto number = [&](std::optional<float>& dst, float lo, float hi) {
             if (ParseFloat(value, f)) dst = std::clamp(f, lo, hi);
@@ -1544,11 +1543,11 @@ void MaterialsIni::Parse(std::string_view text) {
         else if (key == "specularscale") number(one.specularScale, 0.0f, 16.0f);
         else if (key == "alphacutout") number(one.alphaCutout, 0.0f, 1.0f);
         else if (key == "pomscale") number(one.pomScale, 0.0f, 0.1f);
-        else if (key == "bareskinmatte" && ParseBool(value, b)) one.bareSkinMatte = b;
-        else if (key == "skinmaskinormalpha" && ParseBool(value, b)) one.skinMaskInOrmAlpha = b;
-        else if (key == "flipnormaly" && ParseBool(value, b)) one.flipNormalY = b;
-        else if (key == "pbrreplacecombiner" && ParseBool(value, b)) one.pbrReplaceCombiner = b;
-        else if (key == "emissiveoverride" && ParseBool(value, b)) one.emissiveOverride = b;
+        else if (key == "bareskinmatte" && boolean()) one.bareSkinMatte = b;
+        else if (key == "skinmaskinormalpha" && boolean()) one.skinMaskInOrmAlpha = b;
+        else if (key == "flipnormaly" && boolean()) one.flipNormalY = b;
+        else if (key == "pbrreplacecombiner" && boolean()) one.pbrReplaceCombiner = b;
+        else if (key == "emissiveoverride" && boolean()) one.emissiveOverride = b;
         else if (key == "emissivescale") number(one.emissiveScale, 0.0f, 16.0f);
         else if (key == "rimcolor" && ParseRgbColor(value, rgb)) one.rimColor = rgb;
         else if (key == "rimstrength") number(one.rimStrength, 0.0f, 4.0f);
@@ -1614,7 +1613,8 @@ static bool safeStr(const fs::path& p, std::string& out) {
     }
 }
 
-void SidecarStore::ScanArchive(const fs::path& archivePath, std::size_t& remainingBudget) {
+void SidecarStore::ScanArchive(const fs::path& archivePath, std::size_t& remainingBudget,
+                               const MaterialsIni::InvalidBoolFn& invalidBool) {
     std::error_code ec;
     const fs::file_status st = fs::symlink_status(archivePath, ec);
     if (ec || fs::is_symlink(st) || !fs::is_regular_file(st)) return;
@@ -1717,7 +1717,7 @@ void SidecarStore::ScanArchive(const fs::path& archivePath, std::size_t& remaini
         std::vector<std::uint8_t> bytes;
         if (ReadZipEntryFromFile(archivePath, *iniEntry, kMaxIniBytes, bytes)) {
             MaterialsIni parsed;
-            parsed.Parse({reinterpret_cast<const char*>(bytes.data()), bytes.size()});
+            parsed.Parse({reinterpret_cast<const char*>(bytes.data()), bytes.size()}, invalidBool);
             if (!parsed.Empty()) inis_.push_back(std::move(parsed));
         } else if (log_) {
             std::string name;
@@ -1801,9 +1801,17 @@ void SidecarStore::Load() {
               });
     // Each pack can add up to 8192 paths. Keep the original aggregate candidate bound.
     std::size_t archiveBudget = kMaxScanEntries * kMaxPackCandidatesPerPath;
+    std::set<std::pair<std::string, std::string>> warned;
+    const MaterialsIni::InvalidBoolFn invalidBool = [&](const std::string& key, std::string_view value) {
+        if (log_ && warned.emplace(key, Lower(value)).second) {
+            const std::string msg = "UrGLDrv: invalid UrGLDrv_Materials.ini boolean for " + key +
+                                    "; keeping previous value";
+            log_(msg.c_str());
+        }
+    };
     for (const DiscoveredArchive& entry : archivePaths) {
         try {
-            ScanArchive(entry.path, archiveBudget);
+            ScanArchive(entry.path, archiveBudget, invalidBool);
         } catch (const fs::filesystem_error& e) {
             LogFailure(entry.lowerName.c_str(), e.code().message().c_str());
         } catch (const std::exception& e) {
@@ -1828,7 +1836,7 @@ void SidecarStore::Load() {
         std::vector<std::uint8_t> bytes;
         if (ReadFile(ini, kMaxIniBytes, bytes)) {
             MaterialsIni parsed;
-            parsed.Parse({reinterpret_cast<const char*>(bytes.data()), bytes.size()});
+            parsed.Parse({reinterpret_cast<const char*>(bytes.data()), bytes.size()}, invalidBool);
             if (!parsed.Empty()) inis_.push_back(std::move(parsed));
         }
     }
@@ -1866,7 +1874,7 @@ void SidecarStore::Forget(std::uint64_t engineCacheId, bool lostUpload) {
         const auto& entry = named->second.result;
         if (entry.diffuseId == lost.diffuseId && entry.normalId == lost.normalId &&
             entry.ormId == lost.ormId && entry.emissiveId == lost.emissiveId) {
-            if (lostUpload) byName_.erase(named);
+            if (lostUpload) named->second = NamedEntry{{}, UploadState::Retry};
             else if (named->second.state == UploadState::Failed) {
                 named->second.state = UploadState::Retry;
             }
@@ -2515,6 +2523,12 @@ const SidecarLookupResult& SidecarStore::Resolve(std::uint64_t engineCacheId,
                                        emissive)) {
                         result.emissiveId = uploadMap(emissive);
                     }
+                }
+            }
+            // Other engine ids can still hold the failed result. Refresh only on recovery.
+            if (named != byName_.end() && state == UploadState::Complete) {
+                for (auto& cached : byCacheId_) {
+                    if (cached.second.nameKey == key) cached.second.result = result;
                 }
             }
             named = byName_.insert_or_assign(key, NamedEntry{std::move(result), state}).first;

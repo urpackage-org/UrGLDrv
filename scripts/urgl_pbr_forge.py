@@ -631,13 +631,25 @@ def export_texture(utx: Path, out_png: Path, tex: str) -> bool:
 # ---------------------------------------------------------------------------
 # TGA Writers (24-bit RGB, uncompressed top-left origin)
 # ---------------------------------------------------------------------------
+def tga_rgb_header(w: int, h: int) -> bytes:
+    return struct.pack("<BBBHHBHHHHBB", 0, 0, 2, 0, 0, 0, 0, 0, w, h, 24, 0x20)
+
+
+def matches_forge_tga(path: Path) -> bool:
+    with path.open("rb") as f:
+        header = f.read(18)
+        if len(header) != 18:
+            return False
+        w, h = struct.unpack_from("<HH", header, 12)
+        return header == tga_rgb_header(w, h) and os.fstat(f.fileno()).st_size == 18 + w * h * 3
+
+
 def save_tga_rgb(path: Path, rgb_u8: np.ndarray):
     h, w, _ = rgb_u8.shape
-    header = struct.pack("<BBBHHBHHHHBB", 0, 0, 2, 0, 0, 0, 0, 0, w, h, 24, 0x20)
     bgr = np.ascontiguousarray(rgb_u8[:, :, ::-1])
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "wb") as f:
-        f.write(header)
+        f.write(tga_rgb_header(w, h))
         f.write(bgr.tobytes())
 
 
@@ -653,9 +665,27 @@ def forge_texture(
     pbr_only_dir: Path,
     full_pbr_dir: Path,
 ) -> dict | None:
+    def update_outputs(normal=None, orm=None, emissive=None, diffuse=None):
+        # Use the same list for writes and cleanup. Only the full tree owns diffuse maps.
+        maps = {"N": normal, "ORM": orm, "E": emissive}
+        for root, outputs in ((pbr_only_dir, maps), (full_pbr_dir, {**maps, "D": diffuse})):
+            folder = root / pkg
+            for suffix, pixels in outputs.items():
+                path = folder / f"{tex}_{suffix}.tga"
+                if pixels is not None:
+                    save_tga_rgb(path, pixels)
+                elif not folder.is_symlink() and not path.is_symlink() and path.is_file():
+                    # A skipped source may never have been forged in this output tree.
+                    if normal is None and not matches_forge_tga(path):
+                        continue
+                    path.unlink(missing_ok=True)
+
+    if any(not name or name == ".." or Path(name).name != name for name in (pkg, tex)):
+        raise ValueError("Expected a single package and texture name")
     raw_im = Image.open(raw_png).convert("RGBA")
     rw, rh = raw_im.size
     if rw < 32 or rh < 32:
+        update_outputs()
         return None
     up_im = Image.open(up_png).convert("RGBA") if up_png.exists() else raw_im
     w, h = up_im.size
@@ -665,6 +695,7 @@ def forge_texture(
     alpha = up_arr[:, :, 3]
     # Skip mostly-transparent foliage/fences/decals
     if float(np.mean(alpha < 0.5)) > 0.35:
+        update_outputs()
         return None
 
     is_char = bool(CHAR_PKG_RE.search(pkg))
@@ -850,21 +881,7 @@ def forge_texture(
             wrote_emissive = True
 
     # Write dual outputs: PBR-Only (_N + _ORM + _E) and Full (+ optional color-locked _D)
-    for out_root, include_d in ((pbr_only_dir, False), (full_pbr_dir, True)):
-        pkg_out = out_root / pkg
-        save_tga_rgb(pkg_out / f"{tex}_N.tga", normal_u8)
-        save_tga_rgb(pkg_out / f"{tex}_ORM.tga", orm_u8)
-        emissive_path = pkg_out / f"{tex}_E.tga"
-        if emiss_u8 is not None:
-            save_tga_rgb(emissive_path, emiss_u8)
-        else:
-            emissive_path.unlink(missing_ok=True)
-        if include_d:
-            diffuse_path = pkg_out / f"{tex}_D.tga"
-            if float(np.min(alpha)) >= 0.95:
-                save_tga_rgb(diffuse_path, d_u8)
-            else:
-                diffuse_path.unlink(missing_ok=True)
+    update_outputs(normal_u8, orm_u8, emiss_u8, d_u8 if float(np.min(alpha)) >= 0.95 else None)
 
     # --- Stage 5: Automated Mathematical QA Metrics ---
     # Decode quantized normal to verify unit invariant

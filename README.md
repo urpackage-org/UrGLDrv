@@ -316,7 +316,7 @@ RimPower=3.0
 ```
 
 Material override keys added in v0.3.2:
-- `SkinMaskInOrmAlpha`: treats the alpha channel of a packed `_ORM` map as a per-pixel skin mask for `BareSkinMatte` and `SkinScatter`, so armor, visors, and eyes on the same atlas stay glossy (automatically disabled when `_ORMH`, `_H`, or split maps are present).
+- `SkinMaskInOrmAlpha` uses the alpha channel of a packed `_ORM` map as a per-pixel skin mask for `BareSkinMatte` and `SkinScatter`, so armor, visors, and eyes on the same atlas stay glossy. `SkinMaskInOrmAlpha=True` takes priority over a separate `_H` map. Both use the same alpha channel. `_ORMH` and split maps cannot supply a skin mask.
 - `PBRReplaceCombiner`: lets sidecar PBR replace safe untinted UE2 combiners while keeping tinted or vertex-colored combiners intact.
 - `EmissiveOverride` and `EmissiveScale`: override emissive output (`0`/`1`) and scale `_E` glow intensity (`0.0` to `16.0`).
 - `RimColor`, `RimStrength`, and `RimPower`: Fresnel rim lighting (`R,G,B` floats `0.0` to `4.0`, strength `0.0` to `4.0`, power `0.5` to `16.0`).

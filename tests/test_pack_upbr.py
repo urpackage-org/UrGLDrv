@@ -50,6 +50,18 @@ class TextureTests(unittest.TestCase):
             self.assertAlmostEqual(image.getpixel((7, 0))[3], 224, delta=2)
 
     @unittest.skipUnless(shutil.which("magick"), "ImageMagick is required for DXT encoding")
+    def test_mixed_case_orm_and_split_height(self):
+        Image.new("RGB", (8, 8), (245, 60, 40)).save(self.source / "Floor_ORM.tga")
+        Image.new("L", (8, 8), 32).save(self.source / "floor_H.tga")
+        packed = self.pack()
+
+        self.assertEqual(list(packed), ["Floor_ORMH.dds"])
+        with Image.open(io.BytesIO(packed["Floor_ORMH.dds"])) as image:
+            self.assertEqual(image.mode, "RGBA")
+            for actual, expected in zip(image.getpixel((0, 0)), (245, 60, 40, 32)):
+                self.assertAlmostEqual(actual, expected, delta=5)
+
+    @unittest.skipUnless(shutil.which("magick"), "ImageMagick is required for DXT encoding")
     def test_orm_alpha_requires_explicit_use(self):
         atlas = Image.new("RGBA", (8, 8), (255, 128, 0, 32))
         atlas.paste((255, 128, 0, 224), (4, 0, 8, 8))
@@ -61,7 +73,7 @@ class TextureTests(unittest.TestCase):
         Image.new("L", (8, 8), 96).save(package / "Masked_H.tga")
         (self.source / "UrGLDrv_Materials.ini").write_text(
             "[Masked]\nskinmaskinormalpha=0\n[ Players.Masked ]\n"
-            "SkinMaskInOrmAlpha=TrUe ; atlas mask\n", encoding="utf-8-sig"
+            "SkinMaskInOrmAlpha=On ; atlas mask\n", encoding="utf-8-sig"
         )
         packed = self.pack()
 
@@ -74,6 +86,45 @@ class TextureTests(unittest.TestCase):
                 with Image.open(io.BytesIO(packed[name])) as image:
                     self.assertAlmostEqual(image.getpixel((0, 0))[3], 32, delta=2)
                     self.assertAlmostEqual(image.getpixel((7, 0))[3], 224, delta=2)
+
+    @unittest.skipUnless(shutil.which("magick"), "ImageMagick is required for DXT encoding")
+    def test_shared_orm_skin_masks(self):
+        atlas = Image.new("RGBA", (8, 8), (255, 128, 0, 64))
+        for pkg in ("Other", "Players"):
+            (self.source / pkg).mkdir()
+        for name in ("Body", "Base", "Shared", "Unused", "Relief", "Other/Armor", "Other/Shared",
+                     "Players/Plate", "Players/Base"):
+            atlas.save(self.source / f"{name}_ORM.tga")
+        Image.new("L", (8, 8), 96).save(self.source / "Relief_H.tga")
+        (self.source / "UrGLDrv_Materials.ini").write_text(
+            "[Players.Body]\nSkinMaskInOrmAlpha=True\n"
+            "[Players.Team]\nOrmFrom=Other.Group.BASE\nSkinMaskInOrmAlpha=Yes\n"
+            "[Variant]\nOrmFrom=Shared\n[Players.Variant]\nSkinMaskInOrmAlpha=1\n"
+            "[UnusedVariant]\nOrmFrom=Unused\nSkinMaskInOrmAlpha=off\n"
+            "[Players.Guard]\nOrmFrom=Other.Armor\nSkinMaskInOrmAlpha=1\n"
+            "[Elite]\nOrmFrom=Plate\n[Players.Elite]\nSkinMaskInOrmAlpha=1\n"
+            "[Players.Relief]\nSkinMaskInOrmAlpha=On\n", encoding="utf-8"
+        )
+        packed = self.pack()
+        for name in ("Body", "Base", "Shared", "Other/Armor", "Players/Plate"):
+            with self.subTest(name=name):
+                data = packed[f"{name}_ORM.dds"]
+                self.assertEqual(data[84:88], b"DXT5")
+                with Image.open(io.BytesIO(data)) as image:
+                    self.assertAlmostEqual(image.getpixel((0, 0))[3], 64, delta=2)
+        for name in ("Unused", "Other/Shared", "Players/Base"):
+            self.assertEqual(packed[f"{name}_ORM.dds"][84:88], b"DXT1", name)
+        with Image.open(io.BytesIO(packed["Relief_ORMH.dds"])) as image:
+            self.assertAlmostEqual(image.getpixel((0, 0))[3], 96, delta=2)
+
+    def test_material_booleans(self):
+        ini = self.source / "UrGLDrv_Materials.ini"
+        values = ("1", "TrUe", "YeS", "oN", "0", "FaLsE", "nO", "OfF")
+        ini.write_text("".join(f"[Tex{i}]\nSkinMaskInOrmAlpha={value}\n"
+                               "SkinMaskInOrmAlpha=invalid\n"
+                               for i, value in enumerate(values)), encoding="utf-16")
+        self.assertEqual(pack_upbr.read_skin_masks(ini),
+                         {f"tex{i}": i < 4 for i in range(len(values))})
 
     def test_high_depth_scalar_modes(self):
         for mode in ("I;16", "I;16B", "I", "F"):
@@ -237,6 +288,45 @@ class TextureTests(unittest.TestCase):
         for output in (pbr_only, full):
             self.assertEqual(sorted(p.name for p in (output / "World").iterdir()),
                              ["Brick_N.tga", "Brick_ORM.tga"])
+
+        keep = [pbr_only / "World/Lamp_D.tga"]
+        for output in (pbr_only, full):
+            keep.extend(output / "World" / name for name in
+                        ("Lamp_H.tga", "Lamp_N.dds", "Lamp2_ORM.tga"))
+        for path in keep:
+            path.write_bytes(b"artist")
+        for size, alpha in (((16, 32), 255), ((32, 32), 0)):
+            with self.subTest(size=size, alpha=alpha):
+                lamp = Image.new("RGBA", (32, 32), (64, 64, 64, 255))
+                lamp.paste((255, 255, 255, 255), (8, 8, 16, 16))
+                lamp.save(raw)
+                args = ("World", "Lamp", raw, raw, self.root / "moge.png", pbr_only, full)
+                self.assertIsNotNone(forge.forge_texture(*args))
+                generated = [output / "World" / f"Lamp_{suffix}.tga"
+                             for output in (pbr_only, full) for suffix in ("N", "ORM", "E")]
+                generated.append(full / "World/Lamp_D.tga")
+                for path in generated:
+                    self.assertTrue(path.is_file(), path)
+
+                Image.new("RGBA", size, (64, 64, 64, alpha)).save(raw)
+                self.assertIsNone(forge.forge_texture(*args))
+                for path in generated:
+                    self.assertFalse(path.exists(), path)
+                for path in keep:
+                    self.assertEqual(path.read_bytes(), b"artist")
+
+        # The forge writes only 24-bit RGB. An artist's RGBA replacement is not its output.
+        custom = full / "World/Lamp_ORM.tga"
+        Image.new("RGBA", (32, 32), (127, 64, 0, 32)).save(custom)
+        original = custom.read_bytes()
+        self.assertIsNone(forge.forge_texture(*args))
+        self.assertTrue(custom.exists())
+        self.assertEqual(custom.read_bytes(), original)
+
+    def test_readme_skin_mask_precedence(self):
+        readme = (ROOT / "README.md").read_text(encoding="utf-8")
+        entry = next(line for line in readme.splitlines() if line.startswith("- `SkinMaskInOrmAlpha`"))
+        self.assertIn("takes priority over a separate `_H` map", entry)
 
     def test_packer_documents_its_codecs(self):
         description = pack_upbr.__doc__.split("Requires:", 1)[0]

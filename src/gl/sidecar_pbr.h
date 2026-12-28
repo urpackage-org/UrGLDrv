@@ -141,8 +141,9 @@ struct MaterialOverrides {
 
 class MaterialsIni {
 public:
+    using InvalidBoolFn = std::function<void(const std::string& key, std::string_view value)>;
     // Later calls override keys set by earlier ones. Names are case-insensitive.
-    void Parse(std::string_view text);
+    void Parse(std::string_view text, const InvalidBoolFn& invalidBool = {});
     // [TexName] overlaid with [Package.TexName].
     MaterialOverrides Find(const std::string& pkg, const std::string& tex) const;
     bool Empty() const { return sections_.empty(); }
@@ -210,7 +211,8 @@ private:
 
     void ConfigureFromEnvironment();
     void Load();
-    void ScanArchive(const std::filesystem::path& archivePath, std::size_t& remainingBudget);
+    void ScanArchive(const std::filesystem::path& archivePath, std::size_t& remainingBudget,
+                     const MaterialsIni::InvalidBoolFn& invalidBool);
     bool HasMap(const std::string& pkg, const std::string& tex, std::string_view suffix) const;
     std::size_t MapRank(const std::string& pkg, const std::string& tex,
                         std::string_view suffix) const;

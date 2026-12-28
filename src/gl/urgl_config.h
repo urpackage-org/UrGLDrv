@@ -54,6 +54,9 @@ bool EnvFlagSet(const char* name);
 // How URGL_* switches are read: trim whitespace, then reject empty values, "0", "false", "off" or "no".
 bool EnvValueEnables(std::string_view value);
 
+// Parses a trimmed boolean in either INI file. Invalid values leave out unchanged.
+bool ParseIniBool(std::string_view s, bool& out);
+
 // Applies the keys of the [UrGLDrv.UrGLRenderDevice] section; invalid values are ignored.
 // Accepts ANSI, UTF-8 and UTF-16LE (with BOM) text.
 void ParseConfigIni(std::string_view text, Config& config);

@@ -313,6 +313,30 @@ void TestIni() {
     CHECK(!ini.Find("Pkg", "None").RequestsPbr());
 }
 
+void TestMaterialBooleans(const fs::path& dir) {
+    for (const std::string word : {"1", "TrUe", "YeS", "oN", "0", "FaLsE", "nO", "OfF"}) {
+        const bool expected = word == "1" || word == "TrUe" || word == "YeS" || word == "oN";
+        MaterialsIni ini;
+        ini.Parse("[Body]\nSkinMaskInOrmAlpha=" + word + "\nFlipNormalY=" + word +
+                  "\nBareSkinMatte=" + word + "\nPbrReplaceCombiner=" + word +
+                  "\nEmissiveOverride=" + word + "\nFlipNormalY=invalid\n");
+        const auto body = ini.Find("Pkg", "Body");
+        CHECK(body.skinMaskInOrmAlpha == expected && body.flipNormalY == expected);
+        CHECK(body.bareSkinMatte == expected && body.pbrReplaceCombiner == expected &&
+              body.emissiveOverride == expected);
+    }
+    const fs::path path = dir / "InvalidBool.ini";
+    const std::string text = "[Body]\nFlipNormalY=1\nFlipNormalY=bad\nFlipNormalY=bad\n";
+    WriteFile(path, Bytes(text.begin(), text.end()));
+    static int warnings = 0;
+    SidecarStore store([](const char* msg) {
+        if (std::strstr(msg, "flipnormaly")) ++warnings;
+    });
+    store.Configure(dir / "missing", {path, path});
+    CHECK(store.Active());
+    CHECK(warnings == 1);
+}
+
 void TestStore(const fs::path& dir) {
     const fs::path root = dir / "TexturesPBR";
     fs::create_directories(root / "Pkg");
@@ -348,6 +372,7 @@ void TestStore(const fs::path& dir) {
     store.Forget(1, true);
     CHECK(!store.Find(1) && store.Find(2));
     CHECK(store.Resolve(1, "Pkg", "Skin", upload).normalId != oldId && uploads == 6);
+    CHECK(store.Find(2) && store.Find(1) && store.Find(2)->normalId == store.Find(1)->normalId);
 
     // Misses are remembered, and the folder is not listed again until Clear().
     const SidecarLookupResult& miss = store.Resolve(3, "Pkg", "Plain", upload);
@@ -368,7 +393,11 @@ void TestStore(const fs::path& dir) {
     const int before = uploads;
     CHECK(!store.Resolve(6, "Pkg", "Skin", upload).normalId && uploads == before);
     store.Forget(5);
-    CHECK(store.Resolve(5, "Pkg", "Skin", upload).normalId && uploads == before + 3);
+    const auto recovered = store.Resolve(5, "Pkg", "Skin", upload);
+    CHECK(recovered.normalId && uploads == before + 3);
+    CHECK(store.Find(6) && store.Find(6)->normalId == recovered.normalId);
+    CHECK(store.Resolve(6, "Pkg", "Skin", upload).normalId == recovered.normalId);
+    CHECK(uploads == before + 3);
 
     // INI only, then nothing at all.
     const fs::path ini = dir / "UrGLDrv_Materials.ini";
@@ -402,10 +431,14 @@ void TestRetryAfterForget(const fs::path& dir) {
         store.Clear();
         calls = 0;
         const auto first = store.Resolve(2, "Pkg", "All", upload);
+        store.Resolve(3, "PKG", "all", upload);
         CHECK(calls == 4);
         store.Forget(2);
         const auto retry = store.Resolve(2, "pkg", "ALL", upload);
         CHECK(retry.diffuseId && retry.normalId && retry.ormId && retry.emissiveId);
+        const auto other = store.Resolve(3, "Pkg", "All", upload);
+        CHECK(other.diffuseId == retry.diffuseId && other.normalId == retry.normalId &&
+              other.ormId == retry.ormId && other.emissiveId == retry.emissiveId);
         CHECK(calls == 5);
         CHECK(!first.diffuseId || first.diffuseId == retry.diffuseId);
         CHECK(!first.normalId || first.normalId == retry.normalId);
@@ -1571,6 +1604,8 @@ void TestV032SidecarFeatures(const fs::path& dir) {
     WriteFile(provRoot / "Pkg" / "SplitArm_R.tga", hTga);
     WriteFile(provRoot / "Pkg" / "SplitArm_M.tga", hTga);
     WriteFile(provRoot / "Pkg" / "Dxt5Single_ORM.dds", dxt5Orm);
+    WriteFile(provRoot / "Body_ORM.dds", dxt5Orm);
+    WriteFile(provRoot / "Base_ORM.dds", dxt5Orm);
     WriteFile(provRoot / "Pkg" / "Dxt5Multi_ORM.dds", dxt5MultiOrm);
     WriteFile(provRoot / "Pkg" / "Dxt3Orm_ORM.dds", dxt3Orm);
     WriteFile(provRoot / "Pkg" / "Tga32Orm_ORM.tga", ormAlpha);
@@ -1583,6 +1618,8 @@ void TestV032SidecarFeatures(const fs::path& dir) {
 
     const fs::path provIni = provRoot / "UrGLDrv_Materials.ini";
     const std::string provIniText =
+        "[Players.Body]\nSkinMaskInOrmAlpha=True\n"
+        "[Players.Team]\nOrmFrom=Other.Group.BASE\nSkinMaskInOrmAlpha=Yes\n"
         "[Pkg.Dxt1Orm]\nSkinMaskInOrmAlpha=true\n"
         "[Pkg.Dxt1Punch]\nSkinMaskInOrmAlpha=true\n"
         "[Pkg.Tga24Orm]\nSkinMaskInOrmAlpha=true\n"
@@ -1626,6 +1663,10 @@ void TestV032SidecarFeatures(const fs::path& dir) {
     CHECK(splitArm.ormId != 0 && !splitArm.ormHasSkinMask);
     // H1: packed _ORM with real alpha channel must have ormHasSkinMask == true.
     CHECK(provStore.Resolve(108, "Pkg", "Dxt5Single", provUp).ormHasSkinMask);
+    CHECK(provStore.Resolve(121, "Players", "Body", provUp).ormHasSkinMask);
+    const auto team = provStore.Resolve(122, "Players", "Team", provUp);
+    CHECK(team.ormHasSkinMask && team.ini.skinMaskInOrmAlpha == true);
+    CHECK(team.ormId && team.ormId == provStore.Resolve(123, "Other", "Base", provUp).ormId);
     CHECK(provStore.Resolve(109, "Pkg", "Dxt5Multi", provUp).ormHasSkinMask);
     CHECK(provStore.Resolve(110, "Pkg", "Dxt3Orm", provUp).ormHasSkinMask);
     CHECK(provStore.Resolve(111, "Pkg", "Tga32Orm", provUp).ormHasSkinMask);
@@ -1671,6 +1712,7 @@ int main() {
         std::printf("FAIL: cannot create temp dir\n");
         return 1;
     }
+    TestMaterialBooleans(dir);
     TestStore(dir);
     TestRetryAfterForget(dir);
     TestSpecular(dir);

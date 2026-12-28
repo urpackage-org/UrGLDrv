@@ -24,6 +24,7 @@ import tempfile
 import zipfile
 from collections import defaultdict
 from pathlib import Path
+from typing import Optional
 
 import numpy as np
 from PIL import Image
@@ -53,20 +54,45 @@ def split_sidecar_name(stem: str):
     return stem[:idx], SUFFIX_MAP[suf]
 
 
-def read_skin_masks(path: Path) -> dict[str, bool]:
+def read_skin_masks(path: Path, *, sources: Optional[set[str]] = None) -> dict[str, bool]:
+    """Read explicit overrides and optionally collect the maps that masked materials share."""
     data = path.read_bytes()
     encoding = "utf-16" if data.startswith(b"\xff\xfe") else "utf-8-sig"
     masks = {}
+    aliases = {}
     section = ""
     for line in data.decode(encoding, errors="replace").splitlines():
         line = line.split(";", 1)[0].split("#", 1)[0].strip().lower()
         if line.startswith("["):
             section = line[1:-1].strip() if line.endswith("]") else ""
             continue
-        key, _, value = line.partition("=")
+        key, sep, value = line.partition("=")
+        if not section or not sep:
+            continue
+        key = key.strip()
         value = value.strip()
-        if section and key.strip() == "skinmaskinormalpha" and value in ("0", "1", "true", "false"):
-            masks[section] = value in ("1", "true")
+        if key == "skinmaskinormalpha":
+            if value in ("1", "true", "yes", "on"):
+                masks[section] = True
+            elif value in ("0", "false", "no", "off"):
+                masks[section] = False
+        elif key == "ormfrom" and 0 < len(value) <= 256:
+            parts = value.split(".")
+            if len(parts) <= 3 and all(parts) and not any(
+                ord(c) <= 32 or c in "\x7f/\\:" for c in value
+            ):
+                aliases[section] = ("" if len(parts) == 1 else parts[0], parts[-1])
+
+    if sources is not None:
+        # The renderer overlays [Package.Texture] on [Texture] and follows one alias. A map without
+        # a package is flat or lies in the package of the texture that asks ("*" if any can).
+        for section in masks.keys() | aliases.keys():
+            package, _, texture = section.rpartition(".")
+            if masks.get(section, masks.get(texture, False)):
+                sources.add(texture)
+                alias = aliases.get(section, aliases.get(texture))
+                if alias:
+                    sources.update((alias[1], f"{alias[0] or package or '*'}.{alias[1]}"))
     return masks
 
 
@@ -288,11 +314,12 @@ def main():
     if not src_root.is_dir():
         raise SystemExit(f"ERROR: input directory does not exist: {src_root}")
 
-    # Group files by (rel_dir, tex_base) -> {suffix: path}
-    groups = defaultdict(dict)
+    # Match the renderer case-insensitively, keeping the first spelling for the archive.
+    groups = {}
     ini_files = []
     input_bytes = 0
-    for root, _, files in os.walk(src_root):
+    for root, dirs, files in os.walk(src_root):
+        dirs.sort()
         rel = Path(root).relative_to(src_root)
         if len(rel.parts) > 1:
             continue
@@ -310,11 +337,14 @@ def main():
             base, suf = split_sidecar_name(p.stem)
             if not base:
                 continue
-            key = ("" if rel == Path(".") else rel.parts[0], base)
-            groups[key][suf] = p
+            pkg = "" if rel == Path(".") else rel.parts[0]
+            key = (pkg.lower(), base.lower())
+            _, _, maps = groups.setdefault(key, (pkg, base, {}))
+            maps[suf] = p
             input_bytes += p.stat().st_size
 
-    skin_masks = read_skin_masks(ini_files[0]) if ini_files else {}
+    mask_sources = set()
+    skin_masks = read_skin_masks(ini_files[0], sources=mask_sources) if ini_files else {}
     out_path = Path(args.output).resolve()
     out_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_dir = Path(tempfile.mkdtemp(prefix="urgl-pack-"))
@@ -326,7 +356,7 @@ def main():
                 zf.write(ini, "UrGLDrv_Materials.ini")
                 counts["ini"] += 1
 
-            for idx, ((pkg, base), maps) in enumerate(sorted(groups.items())):
+            for idx, (pkg, base, maps) in enumerate(sorted(groups.values())):
                 prefix = f"{pkg}/" if pkg else ""
 
                 # Diffuse (_D)
@@ -350,9 +380,14 @@ def main():
                 if "ormh" in maps or "orm" in maps:
                     k = "ormh" if "ormh" in maps else "orm"
                     tex_key = base.lower()
+                    full_key = f"{pkg.lower()}.{tex_key}"
                     mask_requested = k == "orm" and skin_masks.get(
-                        f"{pkg.lower()}.{tex_key}", skin_masks.get(tex_key, False)
+                        full_key, skin_masks.get(tex_key, False)
                     )
+                    # Other materials can share this map, but must not displace a separate height.
+                    names = {full_key, f"*.{tex_key}"} if pkg else {tex_key}
+                    if k == "orm" and "h" not in maps and names & mask_sources:
+                        mask_requested = True
                     has_h = k == "ormh"
                     with Image.open(maps[k]) as source:
                         skin_mask = mask_requested and (

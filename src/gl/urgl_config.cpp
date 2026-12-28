@@ -69,14 +69,6 @@ bool ParseFloat(std::string_view s, float& out) {
     return true;
 }
 
-bool ParseIniBool(std::string_view s, bool& out) {
-    const std::string v = Lower(s);
-    if (v == "1" || v == "true" || v == "yes" || v == "on") out = true;
-    else if (v == "0" || v == "false" || v == "no" || v == "off") out = false;
-    else return false;
-    return true;
-}
-
 // Unreal saves an INI as UTF-16LE once it holds non-ANSI text. The settings are all ASCII.
 std::string NarrowUtf16(std::string_view text) {
     std::string out;
@@ -144,6 +136,14 @@ fs::path FindIni(const fs::path& moduleDir, const char* name) {
 }
 
 } // namespace
+
+bool ParseIniBool(std::string_view s, bool& out) {
+    const std::string v = Lower(s);
+    if (v == "1" || v == "true" || v == "yes" || v == "on") out = true;
+    else if (v == "0" || v == "false" || v == "no" || v == "off") out = false;
+    else return false;
+    return true;
+}
 
 bool EnvValueEnables(std::string_view value) {
     const std::string v = Lower(Trim(value));
