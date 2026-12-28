@@ -1822,7 +1822,9 @@ CachedTexRef CacheComposite(urgl::UrGLBackend& backend, FCompositeTexture* compo
     desc.numMips = 1;
     desc.rectsUpdated = partial;
     if (!partial) desc.mips[0][0] = {pixels.data(), size, desc.width, desc.height};
-    if (!backend.UploadTexture2D(desc)) return {};
+    if (!backend.UploadTexture2D(desc)) {
+        return {desc.cacheId, false, backend.IsTextureCached(desc.cacheId, desc.revision)};
+    }
     gComposites[desc.cacheId] = std::move(next);
     return {desc.cacheId, false, true};
 }
@@ -1947,9 +1949,9 @@ CachedTexRef CacheBaseTexture(urgl::UrGLBackend& backend, FBaseTexture* baseTex)
             UnloadRawMips(toUnload);
             return {};
         }
-        const urgl::GLuint handle = backend.UploadCubemap(desc);
+        backend.UploadCubemap(desc);
         UnloadRawMips(toUnload);
-        return {cacheId, true, handle != 0};
+        return {cacheId, true, backend.IsTextureCached(cacheId, revision)};
     }
 
     FTexture* tex = baseTex->GetTextureInterface();
@@ -1979,9 +1981,11 @@ CachedTexRef CacheBaseTexture(urgl::UrGLBackend& backend, FBaseTexture* baseTex)
     desc.numMips = mips;
     desc.isCubemap = false;
     desc.format = usedRaw ? rawUploadFmt : urgl::TexFormat::RGBA8;
-    const urgl::GLuint handle = backend.UploadTexture2D(desc);
+    backend.UploadTexture2D(desc);
     UnloadRawMips(toUnload);
-    return {cacheId, false, handle != 0};
+    // One that the driver refused counts as cached until its retry, here as in the draws after this
+    // one. It keeps its place in the material, where the backend sees that it is missing.
+    return {cacheId, false, backend.IsTextureCached(cacheId, revision)};
 }
 
 urgl::MaterialDesc TranslateMaterial(urgl::UrGLBackend& backend, urgl::SidecarStore& sidecars,

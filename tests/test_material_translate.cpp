@@ -46,6 +46,7 @@ struct Upload {
 };
 std::vector<Upload> gUploads;
 bool gS3tc = false;
+bool gRefuse = false; // the driver has no memory left
 
 void FakeTexSubImage2D(GLenum target, GLint level, GLint x, GLint y, GLsizei width, GLsizei height,
                        GLenum format, GLenum type, const void* data) {
@@ -64,6 +65,7 @@ void* FakeProc(const char* name) {
         gl.GetStringi = [](GLenum, GLuint) {
             return reinterpret_cast<const GLubyte*>("GL_EXT_texture_compression_s3tc");
         };
+        gl.GetError = []() -> GLenum { return gRefuse ? 0x0505 : 0; }; // GL_OUT_OF_MEMORY
         gl.TexSubImage2D = &FakeTexSubImage2D;
         gl.TexImage2D = [](GLenum target, GLint level, GLint, GLsizei width, GLsizei height, GLint,
                            GLenum format, GLenum type, const void* data) {
@@ -2244,6 +2246,42 @@ void TestOverlayPassFlags(UrGLBackend& backend, SidecarStore& sidecars) {
     CHECK(!translate(glassBoth).overlayPassTwoSided && translate(glassBoth).twoSided);
 }
 
+// The first draw with a picture that the driver refuses is translated like the ones after it. The
+// picture stays in its mix, where the backend can see that it is missing.
+void TestRefusedPicture(UrGLBackend& backend, SidecarStore& sidecars) {
+    FakeTexture solid{}, refused{};
+    solid.cacheId = 0x8501;
+    refused.cacheId = 0x8502;
+    FakeDxtCube cube;
+    cube.cacheId = 0x8503;
+    FakeComposite atlas;
+    atlas.cacheId = 0x8504;
+    atlas.width = atlas.height = 8;
+
+    StubMat base = MakeTexture(solid), extra = MakeTexture(refused);
+    StubMat red = MakeConstant(FColor{0, 0, 255, 255});
+    StubMat mix = MakeCombiner(2, 3, red.Ptr(), extra.Ptr());
+    StubMat shader = MakeShader(base.Ptr(), nullptr, mix.Ptr());
+    CHECK(CacheBaseTexture(backend, &solid).valid);
+    gRefuse = true;
+    for (int draw = 0; draw < 2; ++draw) {
+        const MaterialDesc d =
+            TranslateMaterial(backend, sidecars, shader.Ptr(), nullptr, 0.0f, false);
+        CHECK(d.specularExprRef >= kExprNodeBase);
+        if (d.specularExprRef >= kExprNodeBase) {
+            const int leaf = d.combineNodes[d.specularExprRef - kExprNodeBase].arg2;
+            CHECK(leaf >= 0 && leaf < static_cast<int>(kMaxTexStages) &&
+                  d.stages[leaf].texCacheId == refused.cacheId);
+        }
+        const CachedTexRef sky = CacheBaseTexture(backend, &cube);
+        CHECK(sky.valid && sky.isCubemap);
+        CHECK(CacheBaseTexture(backend, &atlas).valid);
+    }
+    gRefuse = false;
+    CHECK(!backend.LookupTexture(refused.cacheId) && !backend.LookupTexture(cube.cacheId) &&
+          !backend.LookupTexture(atlas.cacheId));
+}
+
 void TestProjectorMaterialAndTexCoordCount(UrGLBackend& backend, SidecarStore& sidecars) {
     FakeTexture projTex{};
     projTex.cacheId = 0x8101;
@@ -2813,6 +2851,7 @@ int main() {
     TestCombinerStockRules(backend, sidecars);
     TestStoredVertexAlpha(backend, sidecars);
     TestOverlayPassFlags(backend, sidecars);
+    TestRefusedPicture(backend, sidecars);
     TestProjectorMaterialAndTexCoordCount(backend, sidecars);
     TestProjectorSurfaceMaterial(backend, sidecars);
     TestWarningsReachLog(backend, sidecars);

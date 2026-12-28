@@ -446,7 +446,7 @@ private:
     bool BindVertexLayout(const StreamLayout& layout, bool* outHasColor, bool* outHasUV1,
                           bool* outHasUV0Z = nullptr);
     bool BindTexturesAndUniforms(bool hasColor, bool hasUV1, bool hasUV0Z = false);
-    bool HasPictures(const MaterialDesc& mat, std::int32_t ref) const;
+    std::uint32_t ReadableStages(const MaterialDesc& mat) const;
     template <typename Draw>
     void DrawPasses(const char* kind, int count, bool hasColor, bool hasUV1, bool hasUV0Z,
                     const Draw& draw);

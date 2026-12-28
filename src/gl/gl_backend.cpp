@@ -165,6 +165,43 @@ bool EyesWithin(const Vec3& a, const Vec3& b, float distance) {
     return dx * dx + dy * dy + dz * dz <= distance * distance;
 }
 
+// Whether an input of a material can be read. `ref` is a kExpr reference, and `readable` has a bit
+// for each stage that gives a color. The steps of a mix only read earlier ones.
+bool CanRead(const MaterialDesc& mat, std::uint32_t readable, std::int32_t ref) {
+    if (ref >= kExprNodeBase && ref < kExprNodeBase + static_cast<int>(kMaxCombineNodes)) {
+        const CombineNode& node = mat.combineNodes[ref - kExprNodeBase];
+        const auto can = [&](std::int32_t arg) {
+            return arg >= ref || CanRead(mat, readable, arg);
+        };
+        return can(node.arg1) && can(node.arg2) && can(node.mask);
+    }
+    if (ref < kExprStageBase || ref >= static_cast<int>(kMaxTexStages)) return true;
+    return ((readable >> ref) & 1u) != 0;
+}
+
+struct Overlays {
+    bool selfIllum = false;
+    bool specular = false;
+};
+
+// Which overlays a Shader can show. A picture that is not there reads as white, so it must neither
+// glow or shine itself nor open the mask for the whole surface.
+Overlays UsableOverlays(const MaterialDesc& mat, std::uint32_t readable) {
+    const auto usable = [&](std::int32_t exprRef, int slot, bool isMask) {
+        if (exprRef >= 0) return CanRead(mat, readable, exprRef);
+        const TexStageDesc& stage = mat.stages[slot];
+        const bool used = ((mat.legacySlotMask >> slot) & 1u) != 0 &&
+                          (stage.isValid || stage.hasConstColor);
+        return used ? ((readable >> slot) & 1u) != 0 : isMask;
+    };
+    Overlays out{};
+    out.selfIllum =
+        usable(mat.selfIllumExprRef, 4, false) && usable(mat.selfIllumMaskExpr, 5, true);
+    out.specular = usable(mat.specularExprRef, 2, false) &&
+                   (mat.modulateSpecular2X || usable(mat.specMaskExpr, 3, true));
+    return out;
+}
+
 bool IsIdentityView(const Mat4& view) {
     const Mat4 identity = Mat4::Identity();
     return std::equal(std::begin(view.m), std::end(view.m), std::begin(identity.m));
@@ -3972,6 +4009,7 @@ bool UrGLBackend::BindTexturesAndUniforms(bool hasColor, bool hasUV1, bool hasUV
     // Resolve and bind active material stages only; unbound units keep frame-start fallbacks.
     std::int32_t resolvedValid[kMaxTexStages]{};
     std::int32_t resolvedIsCube[kMaxTexStages]{};
+    std::uint32_t readable = 0;
     for (std::size_t i = 0; i < kMaxTexStages; ++i) {
         const TexStageDesc& stage = mat.stages[i];
         bool foundIsCube = false;
@@ -3983,6 +4021,7 @@ bool UrGLBackend::BindTexturesAndUniforms(bool hasColor, bool hasUV1, bool hasUV
         const bool isCube = valid ? foundIsCube : stage.isCubemap;
         resolvedValid[i] = valid ? 1 : 0;
         resolvedIsCube[i] = isCube ? 1 : 0;
+        if (valid || stage.hasConstColor) readable |= 1u << i;
 
         if (!valid) continue;
 
@@ -4265,11 +4304,16 @@ bool UrGLBackend::BindTexturesAndUniforms(bool hasColor, bool hasUV1, bool hasUV
     const std::int32_t useVertCol =
         (mat.useVertexColor && hasColor && (!storedLight || state_.useStaticLighting)) ? 1 : 0;
     constexpr std::int32_t kNoSurface = 1 << 9, kNoSpecular = 2 << 9, kNoSelfIllum = 4 << 9;
-    const std::int32_t leaveOut =
-        shaderPass_ == ShaderPass::Specular    ? (kNoSurface | kNoSelfIllum)
-        : shaderPass_ == ShaderPass::SelfIllum ? (kNoSurface | kNoSpecular)
-                                               : ((mat.specularPass ? kNoSpecular : 0) |
-                                                  (mat.selfIllumPass ? kNoSelfIllum : 0));
+    std::int32_t leaveOut = 0;
+    if (shaderPass_ == ShaderPass::Specular) {
+        leaveOut = kNoSurface | kNoSelfIllum;
+    } else if (shaderPass_ == ShaderPass::SelfIllum) {
+        leaveOut = kNoSurface | kNoSpecular;
+    } else if (effMode == static_cast<std::int32_t>(MaterialMode::Shader)) {
+        const Overlays overlays = UsableOverlays(mat, readable);
+        if (mat.specularPass || !overlays.specular) leaveOut |= kNoSpecular;
+        if (mat.selfIllumPass || !overlays.selfIllum) leaveOut |= kNoSelfIllum;
+    }
     const std::int32_t effCombineZ =
         leaveOut | (mat.exprUsesVertexColorRgb ? 1 : 0) |
         ((mat.exprUsesVertexColorAlpha || mat.ignoreVertexAlpha ||
@@ -4356,10 +4400,8 @@ bool UrGLBackend::BindTexturesAndUniforms(bool hasColor, bool hasUV1, bool hasUV
             ubo.extraConstColors[i][3] = mat.extraConstColors[i].a;
         }
         ubo.exprRefs[0] = mat.diffuseExprRef;
-        // A picture that is not there reads as white, which must not shine or glow.
-        ubo.exprRefs[1] = HasPictures(mat, mat.specularExprRef) ? mat.specularExprRef : kExprUnused;
-        ubo.exprRefs[2] =
-            HasPictures(mat, mat.selfIllumExprRef) ? mat.selfIllumExprRef : kExprUnused;
+        ubo.exprRefs[1] = mat.specularExprRef;
+        ubo.exprRefs[2] = mat.selfIllumExprRef;
         ubo.exprRefs[3] = mat.combinerExprRef;
         ubo.exprRefs2[0] = mat.specMaskExpr;
         ubo.exprRefs2[1] = mat.selfIllumMaskExpr;
@@ -4396,17 +4438,17 @@ bool UrGLBackend::BindTexturesAndUniforms(bool hasColor, bool hasUV1, bool hasUV
     return writeGbuf;
 }
 
-// Whether the driver has every picture that an input of the material reads. `ref` is a kExpr
-// reference; the steps of a mix only read earlier ones.
-bool UrGLBackend::HasPictures(const MaterialDesc& mat, std::int32_t ref) const {
-    if (ref >= kExprNodeBase && ref < kExprNodeBase + static_cast<int>(kMaxCombineNodes)) {
-        const CombineNode& node = mat.combineNodes[ref - kExprNodeBase];
-        const auto has = [&](std::int32_t arg) { return arg >= ref || HasPictures(mat, arg); };
-        return has(node.arg1) && has(node.arg2) && has(node.mask);
+// One bit for each stage that gives a color: the driver has its picture, or it is a plain color.
+std::uint32_t UrGLBackend::ReadableStages(const MaterialDesc& mat) const {
+    std::uint32_t readable = 0;
+    for (std::size_t i = 0; i < kMaxTexStages; ++i) {
+        const TexStageDesc& stage = mat.stages[i];
+        if (stage.hasConstColor ||
+            (stage.isValid && LookupTextureInfo(stage.texCacheId, nullptr, nullptr) != 0)) {
+            readable |= 1u << i;
+        }
     }
-    if (ref < kExprStageBase || ref >= static_cast<int>(kMaxTexStages)) return true;
-    const TexStageDesc& stage = mat.stages[ref];
-    return stage.hasConstColor || LookupTexture(stage.texCacheId) != 0;
+    return readable;
 }
 
 // One draw for most materials. A Shader with an Opacity puts its masked self-illumination and then
@@ -4429,10 +4471,7 @@ void UrGLBackend::DrawPasses(const char* kind, int count, bool hasColor, bool ha
         return;
     }
     const MaterialDesc surface = mat;
-    // A picture that could not be uploaded would paint the surface black, so skip its pass.
-    const auto hasInput = [&](std::int32_t exprRef, std::int32_t slot) {
-        return HasPictures(surface, exprRef >= 0 ? exprRef : slot);
-    };
+    const Overlays overlays = UsableOverlays(surface, ReadableStages(surface));
     mat.zTest = true;
     mat.zWrite = false;
     mat.alphaTest = false;
@@ -4444,10 +4483,10 @@ void UrGLBackend::DrawPasses(const char* kind, int count, bool hasColor, bool ha
         materialDirty_ = true;
         pass();
     };
-    if (surface.selfIllumPass && hasInput(surface.selfIllumExprRef, 4)) {
+    if (surface.selfIllumPass && overlays.selfIllum) {
         over(ShaderPass::SelfIllum, BlendMode::AlphaBlend);
     }
-    if (surface.specularPass && hasInput(surface.specularExprRef, 2)) {
+    if (surface.specularPass && overlays.specular) {
         over(ShaderPass::Specular,
              surface.modulateSpecular2X ? BlendMode::Modulate : BlendMode::Additive);
     }

@@ -174,7 +174,8 @@ void TestLitSphere() {
     const auto pushState = reinterpret_cast<void (*)(void*)>(slots[0]);
     const auto popState = reinterpret_cast<void (*)(void*)>(slots[1]);
     const auto enableLighting =
-        reinterpret_cast<void (*)(void*, INT, INT, INT, void*, INT, const FLOAT*)>(slots[9]);
+        reinterpret_cast<void (*)(void*, UBOOL, UBOOL, UBOOL, FBaseTexture*, UBOOL,
+                                  const FSphere&)>(slots[9]);
     const auto setLight =
         reinterpret_cast<void (*)(void*, INT, const FDynamicLight*, FLOAT)>(slots[10]);
     const urgl::LightDesc& got = f.device.Device->backend.State().lights[3];
@@ -189,9 +190,9 @@ void TestLitSphere() {
     };
     CHECK(fade() == -1.0f); // nothing passed yet
 
-    const FLOAT sphere[4] = {0.0f, 40.0f, 0.0f, 20.0f};
-    const FLOAT point[4] = {0.0f, 0.0f, 40.0f, 0.0f};
-    const FLOAT none[4] = {0.0f, 0.0f, 0.0f, -1.0f};
+    const FSphere sphere{0.0f, 40.0f, 0.0f, 20.0f};
+    const FSphere point{0.0f, 0.0f, 40.0f, 0.0f};
+    const FSphere none{0.0f, 0.0f, 0.0f, -1.0f};
     enableLighting(ri, 1, 0, 1, nullptr, 0, sphere);
     CHECK(std::fabs(fade() - 0.989245f) < 1e-3f);
     pushState(ri);

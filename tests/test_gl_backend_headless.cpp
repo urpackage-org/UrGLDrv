@@ -561,6 +561,10 @@ void TestDynamicLightFalloff(UrGLBackend& b) {
     touching.fadeConstant = 0.0f;
     touching.position.z = -0.05f;
     CHECK(renderLit(touching) == 255);
+    // A very dim one too, when it is close enough: 0.00002 / (0.0008 * 0.05 * 0.05) = 10.
+    touching.color = Vec3{2e-5f, 2e-5f, 2e-5f};
+    touching.fadeSlope = 8e-4f;
+    CHECK(renderLit(touching) == 255);
 
     // Light is worked out at the corners and blended in between, as in fixed-function GL: a lamp
     // over the middle of one big square lights its four corners alike, and the middle no better.
@@ -585,6 +589,25 @@ void TestDynamicLightFalloff(UrGLBackend& b) {
     const Vertex lowRight = MakeVertex(1, -1, 0, 0xFF000000u, 1, 1);
     DrawTriangles(b, {topLeft, topRight, lowRight, topLeft, lowRight, lowLeft});
     CHECK(Near(Read(b).At(32, 32).r, 191, 4));
+
+    // With a light picture too: twice full light on the left and none on the right is half in the
+    // middle, on top of what the picture gives.
+    constexpr std::uint64_t kDark = 259;
+    CHECK(UploadSolid(b, kDark, 51, 51, 51) != 0);
+    LightDesc strong = half;
+    strong.color = Vec3{2.0f, 2.0f, 2.0f};
+    std::vector<Vertex> turned{topLeft, topRight, lowRight, topLeft, lowRight, lowLeft};
+    for (Vertex& v : turned) {
+        v.color = kWhite;
+        if (v.pos[0] > 0.0f) v.normal[2] = -v.normal[2];
+    }
+    Begin(b, 0, 0, 0);
+    b.SetLighting(true, false, false, kDark, false);
+    b.SetLight(0, strong);
+    b.SetMaterial(Flat());
+    DrawTriangles(b, turned);
+    CHECK(Near(Read(b).At(32, 32).r, 179, 4));
+    b.SetLighting(false, false, false, 0, false);
 
     // Negative light subtracts from positive light and clamps cleanly at 0.
     LightDesc posDir{};
@@ -6287,6 +6310,57 @@ void TestOverlayPasses(UrGLBackend& b) {
     }
     CHECK(UploadSolid(b, kMissing, 200, 0, 40) != 0);
     EXPECT_PIXEL(render(glow), 32, 32, 178, 142, 112, __LINE__);
+
+    // The same goes for a mask of its own. ModulateSpecular2X has none.
+    constexpr std::uint64_t kNoMask = 19779;
+    maskedGlass = glass;
+    stage(maskedGlass, 3, kNoMask);
+    MaterialDesc maskedGlow = shader(BlendMode::AlphaBlend, kHalf);
+    maskedGlow.specularPass = false;
+    maskedGlow.stages[2] = TexStageDesc{};
+    maskedGlow.selfIllumPass = true;
+    stage(maskedGlow, 4, kGlow);
+    stage(maskedGlow, 5, kNoMask);
+    MaterialDesc onePassGlow = maskedGlow, onePassShine = maskedGlass; // no Opacity
+    for (MaterialDesc* m : {&onePassGlow, &onePassShine}) {
+        m->selfIllumPass = m->specularPass = false;
+        m->stages[1] = TexStageDesc{};
+        m->blendMode = BlendMode::Overwrite;
+    }
+    MaterialDesc timesMask = shader(BlendMode::Additive, kQuarter);
+    timesMask.modulateSpecular2X = true;
+    stage(timesMask, 3, kNoMask);
+    for (const bool expression : {false, true}) {
+        if (expression) {
+            maskedGlass.specMaskExpr = onePassShine.specMaskExpr = timesMask.specMaskExpr =
+                kExprStageBase + 3;
+            maskedGlow.selfIllumMaskExpr = onePassGlow.selfIllumMaskExpr = kExprStageBase + 5;
+        }
+        EXPECT_PIXEL(render(maskedGlass), 32, 32, 95, 85, 105, __LINE__);
+        EXPECT_PIXEL(render(maskedGlow), 32, 32, 90, 70, 110, __LINE__);
+        EXPECT_PIXEL(render(onePassShine), 32, 32, 80, 40, 120, __LINE__);
+        EXPECT_PIXEL(render(onePassGlow), 32, 32, 80, 40, 120, __LINE__);
+        EXPECT_PIXEL(render(timesMask), 32, 32, 85, 99, 52, __LINE__);
+    }
+
+    // The picture that is being drawn into cannot be read, so a mix with it is left out as well.
+    constexpr std::uint64_t kTarget = 19780;
+    MaterialDesc mirror = shader(BlendMode::Overwrite, 0);
+    mirror.stages[1] = TexStageDesc{};
+    mirror.specularPass = false;
+    stage(mirror, 2, kTarget);
+    mirror.specularExprRef = redTimes(mirror, kExprStageBase + 2);
+    begin();
+    CHECK(b.EnsureRenderTarget(kTarget, 64, 64) && b.SetRenderTarget(kTarget, 64, 64));
+    b.SetMaterial(mirror);
+    DrawQuad(b);
+    b.ResolveRenderTarget(kTarget);
+    CHECK(b.SetRenderTarget(0, 0, 0));
+    MaterialDesc copy = Textured(kTarget);
+    copy.useVertexColor = false;
+    b.SetMaterial(copy);
+    DrawQuad(b);
+    EXPECT_PIXEL(Read(b), 32, 32, 80, 40, 120, __LINE__);
 
     // Fog: far away the surface takes the fog color and the shine is gone.
     begin(500.0f);

@@ -145,7 +145,7 @@ vec4 generatedCoord(int idx, bool isCube, vec3 g) {
 // quadratic one (type 2). Like GL's own lights it never ends. A spotlight fades inside its cone too.
 float lampFade(int i, int lightType, float dist, vec3 ldir) {
     float d = (lightType == 2) ? dist * dist : dist;
-    float fade = 1.0 / max(uLightPos[i].w + uLightColor[i].w * d, 1e-4);
+    float fade = 1.0 / max(uLightPos[i].w + uLightColor[i].w * d, 1e-12);
     if (uLightDir[i].w > 0.0) {
         float spotDot = dot(-ldir, safeNormalize(uLightDir[i].xyz, vec3(0.0, 0.0, 1.0)));
         fade *= (spotDot >= uLightDir[i].w) ? spotDot * spotDot : 0.0;
@@ -233,8 +233,8 @@ void main() {
             vCornerLight += uAmbientColor.rgb;
             // UE2 static meshes store baked static lighting in vertex color (GL_EMISSION).
             if (uLightFlags.x != 0 && uMatFlags0.w != 0) vCornerLight += aColor.rgb;
-            vCornerLight = clamp(vCornerLight, vec3(0.0), vec3(1.0));
         }
+        vCornerLight = clamp(vCornerLight, vec3(0.0), vec3(1.0));
     }
     // Signed: a triangle that passes behind the camera interpolates wrongly when each vertex
     // takes the absolute value. The fragment shader takes it per pixel instead.
@@ -754,7 +754,7 @@ vec3 envBrdf(vec3 f0, float r, float nv, vec3 albedo, float metallic) {
     return max(f0 * ab.x + abYColor * ab.y, vec3(0.0));
 }
 
-// As in the vertex shader.
+// As in the vertex shader, but this light is not cut at full brightness, so it needs a lower top.
 float lampFade(int i, int lightType, float dist, vec3 ldir) {
     float d = (lightType == 2) ? dist * dist : dist;
     float fade = 1.0 / max(uLightPos[i].w + uLightColor[i].w * d, 1e-4);

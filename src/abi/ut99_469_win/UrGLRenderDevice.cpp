@@ -1611,7 +1611,10 @@ void SyncViewportBrightness(UViewport* viewport, urgl::UrGLBackend& backend) {
 void DestroyContext(DeviceState& s) {
     DiscardBatch(s);
     s.width = s.height = 0;
-    if (!s.gl.HasContext()) return;
+    if (!s.gl.HasContext()) {
+        s.gl.Destroy(); // a set-up that was cut short may still hold the window
+        return;
+    }
     if (s.gl.MakeCurrent()) {
         s.backend.Shutdown();
     } else {
