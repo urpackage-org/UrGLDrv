@@ -1435,11 +1435,27 @@ void TestV032MaterialFeatures(UrGLBackend& backend) {
         CHECK(glow.stages[5].isValid && glow.stages[5].texCacheId == glow.stages[4].texCacheId);
     }
 
-    // The same for a Shader's own Opacity: the stock pictures go before our glow map.
+    // A Shader's own Opacity of four pictures fits next to our glow map, which is its own mask.
+    const auto holds = [](const MaterialDesc& d, const FakeTexture& tex) {
+        return std::any_of(std::begin(d.stages), std::end(d.stages), [&](const TexStageDesc& s) {
+            return s.isValid && s.texCacheId == tex.cacheId;
+        });
+    };
     StubMat fullShader = MakeShader(combEm.Ptr(), opacity.Ptr());
     masked = TranslateMaterial(backend, sidecars, fullShader.Ptr(), nullptr, 0.0f, false);
     CHECK(masked.mode == MaterialMode::Shader && diffuseAlpha(masked) == 0);
+    CHECK(masked.stages[4].isValid && masked.stages[4].texCacheId >= kSidecarCacheIdBase);
+    CHECK((masked.legacySlotMask & ((1u << 4u) | (1u << 5u))) == (1u << 4u));
+    CHECK(masked.selfIllumMaskExpr == kExprStageBase + 4);
+    for (const FakeTexture* t : {&leaf4Tex, &leaf5Tex, &leaf6Tex, &leaf7Tex}) CHECK(holds(masked, *t));
+
+    // With five there is one too many. The stock pictures go before our glow map.
+    StubMat opacity5 = MakeCombiner(2, 1, opacity.Ptr(), hm.Ptr());
+    StubMat fullShader5 = MakeShader(combEm.Ptr(), opacity5.Ptr());
+    masked = TranslateMaterial(backend, sidecars, fullShader5.Ptr(), nullptr, 0.0f, false);
+    CHECK(masked.mode == MaterialMode::Shader && diffuseAlpha(masked) == 0);
     CHECK((masked.legacySlotMask & ((1u << 4u) | (1u << 5u))) == 0);
+    for (const FakeTexture* t : {&leaf4Tex, &leaf5Tex, &leaf6Tex, &leaf7Tex}) CHECK(holds(masked, *t));
     for (const TexStageDesc& stage : masked.stages) {
         CHECK(!stage.isValid || stage.texCacheId < kSidecarCacheIdBase ||
               &stage == &masked.stages[0]);
@@ -2524,6 +2540,80 @@ void TestShaderMaskExpressions(UrGLBackend& backend, SidecarStore& sidecars) {
     CHECK(desc.stages[3].isValid && desc.stages[3].texCacheId == maskATex.cacheId);
 }
 
+// A mask is often the glow or the skin once more. When the stages run out it must not take one of
+// its own: the Necris skins of the UT3 characters lost their reflection that way.
+void TestMasksShareAPicture(UrGLBackend& backend, SidecarStore& sidecars) {
+    enum : std::size_t { kSkin, kLight, kHeat, kShine, kRoom, kGlow, kExtra, kCount };
+    std::array<FakeTexture, kCount> pictures{};
+    std::deque<StubMat> mats;
+    std::array<UMaterial*, kCount> pic{};
+    for (std::size_t i = 0; i < kCount; ++i) {
+        pictures[i].cacheId = 0x8501 + i;
+        pic[i] = mats.emplace_back(MakeTexture(pictures[i])).Ptr();
+    }
+    const auto refOf = [&](const MaterialDesc& d, std::size_t picture) {
+        std::int32_t ref = kExprUnused;
+        for (std::size_t s = 0; s < kMaxTexStages; ++s) {
+            if (!d.stages[s].isValid || d.stages[s].texCacheId != pictures[picture].cacheId) continue;
+            CHECK(ref == kExprUnused); // one stage is enough
+            ref = kExprStageBase + static_cast<std::int32_t>(s);
+        }
+        return ref;
+    };
+    const auto translate = [&](StubMat& shader, UMaterial* glowMask) {
+        WriteOffset<UMaterial*>(shader.mem, kUShaderSelfIlluminationMaskOffset, glowMask);
+        gLogged.clear();
+        return TranslateMaterial(backend, sidecars, shader.Ptr(), nullptr, 0.0f, false);
+    };
+
+    // The glow is its own mask.
+    StubMat warm = MakeCombiner(2 /* Multiply */, 0, pic[kLight], pic[kHeat]);
+    StubMat warmSkin = MakeCombiner(3 /* Add */, 4, warm.Ptr(), pic[kSkin]);
+    StubMat reflection = MakeCombiner(2, 0, pic[kShine], pic[kRoom]);
+    StubMat necris = MakeShader(warmSkin.Ptr(), nullptr, reflection.Ptr(), nullptr, pic[kGlow]);
+    MaterialDesc d = translate(necris, pic[kGlow]);
+    for (std::size_t i = kSkin; i <= kGlow; ++i) CHECK(refOf(d, i) != kExprUnused);
+    CHECK(d.selfIllumMaskExpr == refOf(d, kGlow));
+    CHECK((d.legacySlotMask & ((1u << 4) | (1u << 5))) == (1u << 4));
+    CHECK(d.specularExprRef >= kExprNodeBase);
+    if (d.specularExprRef >= kExprNodeBase) {
+        const CombineNode& mix = d.combineNodes[d.specularExprRef - kExprNodeBase];
+        CHECK(mix.op == CombineOp::Multiply);
+        CHECK(mix.arg1 == refOf(d, kShine) && mix.arg2 == refOf(d, kRoom));
+    }
+    CHECK(gLogged.empty()); // nothing was left out in the end
+
+    // The glow is the mask of the reflection as well.
+    StubMat shield = MakeShader(warmSkin.Ptr(), nullptr, reflection.Ptr(), pic[kGlow], pic[kGlow]);
+    d = translate(shield, pic[kGlow]);
+    for (std::size_t i = kSkin; i <= kGlow; ++i) CHECK(refOf(d, i) != kExprUnused);
+    CHECK(d.specMaskExpr == refOf(d, kGlow) && d.selfIllumMaskExpr == refOf(d, kGlow));
+    CHECK(gLogged.empty());
+
+    // Both masks are the skin.
+    StubMat blend = MakeCombiner(5 /* AlphaBlend */, 0, pic[kLight], pic[kHeat], pic[kShine]);
+    StubMat fire = MakeCombiner(3, 0, pic[kRoom], pic[kGlow]);
+    StubMat skull = MakeShader(pic[kSkin], nullptr, blend.Ptr(), pic[kSkin], fire.Ptr());
+    d = translate(skull, pic[kSkin]);
+    for (std::size_t i = kSkin; i <= kGlow; ++i) CHECK(refOf(d, i) != kExprUnused);
+    CHECK(d.specMaskExpr == kExprStageBase && d.selfIllumMaskExpr == kExprStageBase);
+    CHECK((d.legacySlotMask & ((1u << 3) | (1u << 5))) == 0);
+    CHECK(gLogged.empty());
+
+    // The masks are alike, but no other picture is.
+    StubMat pair = MakeCombiner(2, 0, pic[kLight], pic[kHeat]);
+    StubMat spark = MakeShader(pic[kSkin], nullptr, pair.Ptr(), pic[kExtra], reflection.Ptr());
+    d = translate(spark, pic[kExtra]);
+    for (std::size_t i = kSkin; i <= kExtra; ++i) CHECK((refOf(d, i) != kExprUnused) == (i != kGlow));
+    CHECK(d.specMaskExpr == refOf(d, kExtra));
+    CHECK(d.selfIllumMaskExpr == kExprUnused && (d.legacySlotMask & (1u << 5)) != 0);
+    CHECK(gLogged.empty());
+
+    // Seven different pictures do not fit. Then the log says so.
+    d = translate(necris, pic[kExtra]);
+    CHECK(gLogged.find("combiner tree exceeds") != std::string::npos);
+}
+
 // True when some node replaces its color input's alpha with the given texture's alpha.
 bool HasOpacityNode(const MaterialDesc& desc, std::uint64_t colorId, std::uint64_t alphaId) {
     const auto holds = [&desc](std::int32_t ref, std::uint64_t id) {
@@ -2648,6 +2738,7 @@ int main() {
     TestProjectorSurfaceMaterial(backend, sidecars);
     TestWarningsReachLog(backend, sidecars);
     TestShaderMaskExpressions(backend, sidecars);
+    TestMasksShareAPicture(backend, sidecars);
     TestDirectShaderOpacityModifier(backend, sidecars);
     TestNestedOpacityModifierInCombiner(backend, sidecars);
 

@@ -1409,23 +1409,48 @@ struct ExprCompiler {
     UViewport* viewport;
     float timeSeconds;
     urgl::MaterialDesc& desc;
-    const UMaterial* root; // only used to report overflow
+    const UMaterial* root; // only used to report what was left out
     int numConsts = 0;
     bool lostPicture = false; // there was no stage left for one of them
+    bool overflow = false;    // a picture, a node or a constant was left out
+
+    void Restart() {
+        numConsts = 0;
+        lostPicture = overflow = false;
+    }
 };
 
 constexpr std::size_t kMaxExprOverflowWarnings = 8;
 std::unordered_set<const UMaterial*> gWarnedOverflowMaterials; // render thread only
 
-// Once per material, and only for the first few materials.
+// Call when the material is done. Once per material, and only for the first few materials.
 void WarnExprOverflow(const ExprCompiler& c) {
-    if (gWarnedOverflowMaterials.size() >= kMaxExprOverflowWarnings ||
+    if (!c.overflow || gWarnedOverflowMaterials.size() >= kMaxExprOverflowWarnings ||
         !gWarnedOverflowMaterials.insert(c.root).second) {
         return;
     }
+    std::string package, name;
+    const bool named = ReadObjectPackageAndName(c.root, package, name);
     c.backend.Log("UrGLDrv: combiner tree exceeds %zu stages, %zu nodes or %zu constants; "
-                  "material simplified",
-                  urgl::kMaxTexStages, urgl::kMaxCombineNodes, urgl::kMaxExtraConstColors);
+                  "material%s simplified",
+                  urgl::kMaxTexStages, urgl::kMaxCombineNodes, urgl::kMaxExtraConstColors,
+                  named ? (" " + package + "." + name).c_str() : "");
+}
+
+// A mask is often another picture once more, such as the glow itself. It can read the stage of that
+// one and give its own back.
+void ShareMaskStages(urgl::MaterialDesc& desc) {
+    const auto share = [&desc](std::size_t slot, std::int32_t& maskRef) {
+        urgl::TexStageDesc& mask = desc.stages[slot];
+        for (std::size_t i = 0; mask.isValid && i < urgl::kMaxTexStages; ++i) {
+            if (i == slot || !SameTexStage(desc.stages[i], mask)) continue;
+            maskRef = urgl::kExprStageBase + static_cast<std::int32_t>(i);
+            mask = urgl::TexStageDesc{};
+        }
+    };
+    // In this order: slot 3 may read slot 5, but only if that one keeps its picture.
+    share(3, desc.specMaskExpr);
+    share(5, desc.selfIllumMaskExpr);
 }
 
 ModifierAccum InheritTexMod(const ModifierAccum* outer) {
@@ -1543,8 +1568,7 @@ int AddExprStage(ExprCompiler& c, const urgl::TexStageDesc& leaf) {
         s = leaf;
         return urgl::kExprStageBase + static_cast<int>(i);
     }
-    c.lostPicture = true;
-    WarnExprOverflow(c);
+    c.lostPicture = c.overflow = true;
     return urgl::kExprUnused;
 }
 
@@ -1556,7 +1580,7 @@ int AddExprConst(ExprCompiler& c, const urgl::Color4f& col) {
         }
     }
     if (c.numConsts >= static_cast<int>(urgl::kMaxExtraConstColors)) {
-        WarnExprOverflow(c);
+        c.overflow = true;
         return urgl::kExprUnused;
     }
     c.desc.extraConstColors[c.numConsts] = col;
@@ -1574,7 +1598,7 @@ int AddExprNode(ExprCompiler& c, const urgl::CombineNode& node) {
         }
     }
     if (c.desc.numCombineNodes >= static_cast<int>(urgl::kMaxCombineNodes)) {
-        WarnExprOverflow(c);
+        c.overflow = true;
         return urgl::kExprUnused;
     }
     c.desc.combineNodes[c.desc.numCombineNodes] = node;
@@ -2001,6 +2025,7 @@ urgl::MaterialDesc TranslateMaterial(urgl::UrGLBackend& backend, urgl::SidecarSt
                 color = urgl::kExprVertexColor;
             }
             const int ref = WithOpacity(expr, color, rootMod.opacityOverride, opacityOuter);
+            WarnExprOverflow(expr);
             if (ref >= 0) {
                 desc.mode = urgl::MaterialMode::Shader;
                 desc.diffuseExprRef = ref;
@@ -2264,13 +2289,21 @@ urgl::MaterialDesc TranslateMaterial(urgl::UrGLBackend& backend, urgl::SidecarSt
         if (effDiffExpr || coverMat || effSpecExpr || effSelfExpr || anyMaskExpr) {
             const urgl::MaterialDesc before = desc;
             compileInputs();
+            if (expr.lostPicture) {
+                desc = before;
+                ShareMaskStages(desc);
+                expr.Restart();
+                compileInputs();
+            }
             if (expr.lostPicture && sidecarEmissive && !selfIllumMat) {
                 // The material's own pictures go before our glow map.
                 desc = before;
                 desc.stages[4] = desc.stages[5] = urgl::TexStageDesc{};
-                expr.numConsts = 0;
+                ShareMaskStages(desc);
+                expr.Restart();
                 compileInputs();
             }
+            WarnExprOverflow(expr);
         }
         ApplySidecarDiffuse(backend, sideState, desc, rootMod, iniAlphaCutout, coverMat != nullptr);
 
@@ -2318,6 +2351,7 @@ urgl::MaterialDesc TranslateMaterial(urgl::UrGLBackend& backend, urgl::SidecarSt
                     desc.zWrite = false;
                 }
             }
+            WarnExprOverflow(expr);
             if (desc.combinerExprRef < 0) {
                 desc = saved;
                 diffuse = ResolvedBitmap{};
@@ -2613,6 +2647,7 @@ urgl::MaterialDesc TranslateMaterial(urgl::UrGLBackend& backend, urgl::SidecarSt
             // Water caustics multiply two moving pictures.
             desc.combinerExprRef = CompileMaterialExpr(expr, projectedMat, &projMod);
         }
+        WarnExprOverflow(expr);
         // Stock always applies the vertex fade to a plain picture. Its longer combiner chains skip
         // it with bProjectOnBackfaces, unless there is a gradient in the fade.
         const bool plainPicture =
