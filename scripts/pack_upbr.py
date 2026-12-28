@@ -5,11 +5,11 @@ Pack a loose TexturesPBR/ folder into a compact GPU-compressed .upbr archive for
 What it does automatically:
 - Normal maps (_N): encodes to real 2-channel BC5 (DX10 DXGI_FORMAT_BC5_UNORM) with a full
   renormalized mip chain using pure NumPy (zero external encoders, zero DXT normal artifacts).
-- Material maps (_A, _R / _S, _M, _H): packs into a single _ORM.dds (3-ch DXT1/BC7) or
-  _ORMH.dds (4-ch DXT5/BC7) with full mip chain (optionally capped via --orm-max-edge).
-- Diffuse maps (_D): encodes to multi-mip DXT1 (opaque) or DXT5 (alpha), or BC7 if an
-  external BC7 encoder (bc7enc / compressonatorcli / texconv) is on PATH.
-- Emissive maps (_E): computes alpha = max(R, G, B) and encodes to multi-mip DXT5/BC7.
+- Material maps (_A, _R / _S, _M, _H): packs into _ORM.dds (DXT1) or _ORMH.dds (DXT5)
+  with a full mip chain (optionally capped via --orm-max-edge). A declared skin mask
+  is stored in _ORM.dds using DXT5.
+- Diffuse maps (_D): encodes to multi-mip DXT1 (opaque) or DXT5 (alpha).
+- Emissive maps (_E): computes alpha = max(R, G, B) and encodes to multi-mip DXT5.
 - Packs all textures + optional UrGLDrv_Materials.ini into a Deflate-9 .upbr ZIP archive.
 
 Requires: Python 3.9+, numpy, Pillow (and ImageMagick `magick` for DXT1/DXT5 encoding).
@@ -51,6 +51,23 @@ def split_sidecar_name(stem: str):
     if suf not in SUFFIX_MAP:
         return None, None
     return stem[:idx], SUFFIX_MAP[suf]
+
+
+def read_skin_masks(path: Path) -> dict[str, bool]:
+    data = path.read_bytes()
+    encoding = "utf-16" if data.startswith(b"\xff\xfe") else "utf-8-sig"
+    masks = {}
+    section = ""
+    for line in data.decode(encoding, errors="replace").splitlines():
+        line = line.split(";", 1)[0].split("#", 1)[0].strip().lower()
+        if line.startswith("["):
+            section = line[1:-1].strip() if line.endswith("]") else ""
+            continue
+        key, _, value = line.partition("=")
+        value = value.strip()
+        if section and key.strip() == "skinmaskinormalpha" and value in ("0", "1", "true", "false"):
+            masks[section] = value in ("1", "true")
+    return masks
 
 
 def encode_bc4_channel(plane: np.ndarray) -> bytes:
@@ -125,17 +142,46 @@ def write_dx10_dds(width: int, height: int, dxgi_format: int, mips: list[bytes])
     return bytes(hdr) + dx10 + b"".join(mips)
 
 
+def capped_size(width: int, height: int, max_edge: int) -> tuple[int, int]:
+    if max_edge <= 0 or max(width, height) <= max_edge:
+        return width, height
+    scale = max_edge / float(max(width, height))
+    return max(1, round(width * scale)), max(1, round(height * scale))
+
+
 def resize_cap(im: Image.Image, max_edge: int) -> Image.Image:
-    if max_edge <= 0 or max(im.width, im.height) <= max_edge:
-        return im
-    scale = max_edge / float(max(im.width, im.height))
-    nw = max(1, int(round(im.width * scale)))
-    nh = max(1, int(round(im.height * scale)))
-    return im.resize((nw, nh), Image.LANCZOS)
+    size = capped_size(im.width, im.height, max_edge)
+    return im if size == im.size else im.resize(size, Image.LANCZOS)
+
+
+def convert_map(im: Image.Image, mode: str) -> Image.Image:
+    if im.mode in ("I", "F") or im.mode.startswith("I;16"):
+        # Pillow clamps high-depth grayscale samples when converting directly to RGB(A).
+        samples = np.asarray(im, dtype=np.float32)
+        scaled = np.rint(np.clip(samples, 0, 65535) / 257)
+        result = Image.fromarray(np.nan_to_num(scaled).astype(np.uint8)).convert(mode)
+        if mode == "RGBA" and "transparency" in im.info:
+            alpha = np.where(samples == im.info["transparency"], 0, 255).astype(np.uint8)
+            result.putalpha(Image.fromarray(alpha))
+        return result
+    return im.convert(mode)
+
+
+def load_map(path: Path, mode: str) -> Image.Image:
+    with Image.open(path) as source:
+        return convert_map(source, mode)
 
 
 def encode_normal_bc5_dds(im: Image.Image, max_edge: int) -> bytes:
-    im = resize_cap(im.convert("RGB"), max_edge)
+    rgb = convert_map(im, "RGB")
+    if im.format == "DDS" and getattr(im, "pixel_format", None) in ("BC5", "BC5S"):
+        # Pillow fills blue with zero for BC5. Recover positive Z before filtering.
+        pixels = np.array(rgb)
+        xy = pixels[:, :, :2].astype(np.float32) * (2.0 / 255.0) - 1.0
+        z = np.sqrt(np.maximum(1.0 - np.sum(xy * xy, axis=2), 0.0))
+        pixels[:, :, 2] = np.rint((z * 0.5 + 0.5) * 255).astype(np.uint8)
+        rgb = Image.fromarray(pixels)
+    im = resize_cap(rgb, max_edge)
     w, h = im.size
     arr = np.asarray(im, dtype=np.uint8)
     mips = []
@@ -189,16 +235,13 @@ def pack_orm_image(paths: dict[str, Path], max_edge: int):
     loaded = {}
     for k in ("a", "r", "s", "m", "h"):
         if k in paths:
-            loaded[k] = Image.open(paths[k]).convert("RGBA")
+            loaded[k] = load_map(paths[k], "RGB")
     if not loaded:
         return None, False
 
     tw = max(im.width for im in loaded.values())
     th = max(im.height for im in loaded.values())
-    if max_edge > 0 and max(tw, th) > max_edge:
-        scale = max_edge / float(max(tw, th))
-        tw = max(1, int(round(tw * scale)))
-        th = max(1, int(round(th * scale)))
+    tw, th = capped_size(tw, th, max_edge)
 
     def get_red(key: str, default: int) -> np.ndarray:
         if key not in loaded:
@@ -271,6 +314,7 @@ def main():
             groups[key][suf] = p
             input_bytes += p.stat().st_size
 
+    skin_masks = read_skin_masks(ini_files[0]) if ini_files else {}
     out_path = Path(args.output).resolve()
     out_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_dir = Path(tempfile.mkdtemp(prefix="urgl-pack-"))
@@ -287,7 +331,7 @@ def main():
 
                 # Diffuse (_D)
                 if "d" in maps:
-                    im = resize_cap(Image.open(maps["d"]).convert("RGBA"), args.max_edge)
+                    im = resize_cap(load_map(maps["d"], "RGBA"), args.max_edge)
                     alpha = np.asarray(im, dtype=np.uint8)[:, :, 3]
                     has_alpha = bool(np.any(alpha < 255) and np.any(alpha > 0))
                     comp = "dxt5" if has_alpha else "dxt1"
@@ -297,19 +341,40 @@ def main():
 
                 # Normal (_N) -> real BC5!
                 if "n" in maps:
-                    im = Image.open(maps["n"])
-                    dds = encode_normal_bc5_dds(im, args.max_edge)
+                    with Image.open(maps["n"]) as im:
+                        dds = encode_normal_bc5_dds(im, args.max_edge)
                     zf.writestr(f"{prefix}{base}_N.dds", dds)
                     counts["n_bc5"] += 1
 
                 # Packed _ORMH / _ORM (or merge split _A/_R/_S/_M/_H)
                 if "ormh" in maps or "orm" in maps:
                     k = "ormh" if "ormh" in maps else "orm"
-                    im = resize_cap(Image.open(maps[k]).convert("RGBA"), args.orm_max_edge)
-                    alpha = np.asarray(im, dtype=np.uint8)[:, :, 3]
-                    has_h = (k == "ormh") or (bool(np.any(alpha < 255) and np.any(alpha > 0)))
-                    comp = "dxt5" if has_h else "dxt1"
-                    dds = encode_dxt_dds(im if has_h else im.convert("RGB"), comp, tmp_dir, f"orm_{idx}")
+                    tex_key = base.lower()
+                    mask_requested = k == "orm" and skin_masks.get(
+                        f"{pkg.lower()}.{tex_key}", skin_masks.get(tex_key, False)
+                    )
+                    has_h = k == "ormh"
+                    with Image.open(maps[k]) as source:
+                        skin_mask = mask_requested and (
+                            "A" in source.getbands() or "transparency" in source.info
+                        )
+                        im = convert_map(source, "RGBA" if has_h or skin_mask else "RGB")
+                    if not has_h and not mask_requested and "h" in maps:
+                        height = load_map(maps["h"], "RGB").getchannel("R")
+                        size = capped_size(max(im.width, height.width),
+                                           max(im.height, height.height), args.orm_max_edge)
+                        im = im.resize(size, Image.LANCZOS)
+                        im.putalpha(height.resize(size, Image.LANCZOS))
+                        has_h = True
+                    elif has_h or skin_mask:
+                        # ORM channels are independent data, so RGB must not be alpha-weighted.
+                        alpha = resize_cap(im.getchannel("A"), args.orm_max_edge)
+                        im = resize_cap(im.convert("RGB"), args.orm_max_edge)
+                        im.putalpha(alpha)
+                    else:
+                        im = resize_cap(im, args.orm_max_edge)
+                    comp = "dxt5" if has_h or skin_mask else "dxt1"
+                    dds = encode_dxt_dds(im, comp, tmp_dir, f"orm_{idx}")
                     out_suf = "ORMH" if has_h else "ORM"
                     zf.writestr(f"{prefix}{base}_{out_suf}.dds", dds)
                     counts["orm"] += 1
@@ -326,7 +391,7 @@ def main():
 
                 # Emissive (_E) -> bake alpha = max(R, G, B), multi-mip DXT5
                 if "e" in maps:
-                    im = resize_cap(Image.open(maps["e"]).convert("RGB"), args.max_edge)
+                    im = resize_cap(load_map(maps["e"], "RGB"), args.max_edge)
                     rgb = np.asarray(im, dtype=np.uint8)
                     alpha = np.max(rgb, axis=2, keepdims=True)
                     rgba = np.concatenate([rgb, alpha], axis=2)
