@@ -1,7 +1,8 @@
 // Headless golden-pixel tests for UrGLBackend on an offscreen EGL OpenGL 4.5 Core context.
 // Needs no EGL/GL headers or link libraries: libEGL.so.1 (and libGL.so.1) are dlopen'ed.
 // Link with gl_loader.cpp, gl_shaders.cpp, gl_backend.cpp, urgl_config.cpp and -ldl.
-// Without a usable context the test prints SKIP and succeeds, unless URGL_REQUIRE_GL_TEST=1.
+// Without a usable context the test prints SKIP and returns 77, which CTest reports as skipped.
+// With URGL_REQUIRE_GL_TEST=1 it fails instead.
 
 #include <dlfcn.h>
 
@@ -13,9 +14,11 @@
 #include <cstring>
 #include <limits>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "../src/gl/gl_backend.h"
+#include "fake_gl.h"
 
 using namespace urgl;
 
@@ -6536,66 +6539,89 @@ std::size_t CountLines(const char* text) {
         }));
 }
 
-// The FPS summary must survive adapters that flush diagnostics every frame, and forgetting the
-// handles of a lost context must not read like a driver fault.
+// A fake driver, for what the real one cannot be told to do.
+GLint g_fakeMinorVersion = 3;
+const char* g_fakeExtension = nullptr;
+GLfloat g_fakeMaxAnisotropy = 0.0f;
+std::unordered_map<GLuint, GLfloat> g_anisotropy; // by sampler
+GLuint g_fakeSampler = 0;                          // on texture unit 0
+
+void* FakeProc(const char* name) {
+    static const GLApi fake = [] {
+        GLApi api = FakeGL();
+        api.GetIntegerv = [](GLenum pname, GLint* out) {
+            *out = pname == GL_MAJOR_VERSION ? 4 : pname == GL_MINOR_VERSION ? g_fakeMinorVersion :
+                   pname == GL_NUM_EXTENSIONS && g_fakeExtension ? 1 : 0;
+        };
+        api.GetStringi = [](GLenum, GLuint) {
+            return reinterpret_cast<const GLubyte*>(g_fakeExtension);
+        };
+        api.GetFloatv = [](GLenum, GLfloat* out) { *out = g_fakeMaxAnisotropy; };
+        api.SamplerParameterf = [](GLuint sampler, GLenum pname, GLfloat value) {
+            if (pname == GL_TEXTURE_MAX_ANISOTROPY) g_anisotropy[sampler] = value;
+        };
+        api.BindSampler = [](GLuint unit, GLuint sampler) {
+            if (unit == 0) g_fakeSampler = sampler;
+        };
+        return api;
+    }();
+    return FindGLProc(fake, name);
+}
+
+// The FPS summary must survive adapters that flush diagnostics every frame. The handles of a lost
+// context are only forgotten: a delete could hit another context, and it is no driver fault.
 void TestDiagnosticsLog(UrGLBackend&) {
     setenv("URGL_FPS_LOG", "1", 1);
     for (const bool contextLost : {false, true}) {
         g_allLines.clear();
         {
             UrGLBackend c(&CaptureAll);
-            CHECK(c.Init(&GetGLProc));
+            CHECK(c.Init(&FakeProc));
+            CHECK(UploadSolid(c, 19725, 10, 20, 30) != 0);
             for (int i = 0; i < 90; ++i) {
                 c.BeginFrame(64, 64);
                 c.EndFrame();
                 c.FlushDiagnostics();
             }
             CHECK(CountLines("FPS summary") == 0);
-            c.Shutdown();
-            if (contextLost) {
-                CHECK(c.Init(&GetGLProc));
-                for (int i = 0; i < 90; ++i) {
-                    c.BeginFrame(64, 64);
-                    c.EndFrame();
-                }
-                g_allLines.clear();
-                c.Shutdown();
-                g_allLines.clear();
-                CHECK(!c.Init(nullptr));
-                CHECK(g_allLines.empty());
-            } else {
-                CHECK(CountLines("FPS summary") == 1);
-            }
+            gGlDeletes = 0;
+            if (contextLost) CHECK(!c.Init(nullptr));
+            else c.Shutdown();
+            CHECK(CountLines("FPS summary") == 1);
         }
-        CHECK(CountLines("missing") == 0);
+        CHECK(CountLines("FPS summary") == 1 && CountLines("missing") == 0);
+        CHECK((gGlDeletes == 0) == contextLost);
     }
     unsetenv("URGL_FPS_LOG");
-    gl.GetError();
 }
 
-// Standalone callers that never call ApplyConfig() still get URGL_ANISOTROPY.
+// Standalone callers that never call ApplyConfig() still get URGL_ANISOTROPY, if the driver has it.
 void TestAnisotropyFromEnvironment(UrGLBackend&) {
-    const auto getSamplerParameterfv = reinterpret_cast<void (*)(GLuint, GLenum, GLfloat*)>(
-        GetGLProc("glGetSamplerParameterfv"));
-    CHECK(getSamplerParameterfv != nullptr);
-    if (!getSamplerParameterfv) return;
-    setenv("URGL_ANISOTROPY", "2", 1);
-    {
+    setenv("URGL_ANISOTROPY", "4", 1);
+    struct Case {
+        GLint minorVersion;
+        const char* extension;
+        GLfloat limit, expected; // 0: not set
+    };
+    constexpr const char* kExtension = "GL_EXT_texture_filter_anisotropic";
+    for (const Case& t : {Case{6, nullptr, 16, 4}, Case{6, nullptr, 2, 2}, Case{6, nullptr, 1, 0},
+                          Case{3, kExtension, 16, 4}, Case{3, nullptr, 16, 0}}) {
+        g_fakeMinorVersion = t.minorVersion;
+        g_fakeExtension = t.extension;
+        g_fakeMaxAnisotropy = t.limit;
+        g_anisotropy.clear();
         UrGLBackend c(&CaptureLog);
-        CHECK(c.Init(&GetGLProc));
+        CHECK(c.Init(&FakeProc));
         Begin(c, 0, 0, 0);
         CHECK(UploadSolid(c, 19731, 10, 20, 30) != 0);
         c.SetMaterial(Textured(19731));
         DrawQuad(c);
-        gl.ActiveTexture(GL_TEXTURE0);
-        GLint sampler = 0;
-        gl.GetIntegerv(0x8919 /* GL_SAMPLER_BINDING */, &sampler);
-        GLfloat level = 0.0f;
-        getSamplerParameterfv(static_cast<GLuint>(sampler), GL_TEXTURE_MAX_ANISOTROPY, &level);
-        CHECK(sampler != 0 && level == 2.0f);
+        CHECK(g_fakeSampler != 0 && g_anisotropy[g_fakeSampler] == t.expected);
         c.EndFrame();
         c.Shutdown();
     }
+    g_fakeMinorVersion = 3;
+    g_fakeExtension = nullptr;
     unsetenv("URGL_ANISOTROPY");
 }
 
@@ -7152,7 +7178,7 @@ int main() {
             return 1;
         }
         std::printf("SKIP: headless GL 4.3+ context unavailable\n");
-        return 0;
+        return 77;
     }
     if (const char* missing = LoadGL(gl, &GetGLProc)) {
         std::fprintf(stderr, "ERROR: missing OpenGL function %s\n", missing);

@@ -150,6 +150,7 @@ else()
     add_executable(test_gl_backend_headless tests/test_gl_backend_headless.cpp)
     target_link_libraries(test_gl_backend_headless PRIVATE urgl_core ${CMAKE_DL_LIBS})
     add_test(NAME gl_backend_headless COMMAND test_gl_backend_headless)
+    set_tests_properties(gl_backend_headless PROPERTIES SKIP_RETURN_CODE 77)
 
     # The scripts run with the python3 on PATH. FindPython3 may pick another install.
     find_program(URGL_PYTHON3 python3)

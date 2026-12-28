@@ -7,6 +7,7 @@
 #include "../src/gl/gl_loader.h"
 
 inline urgl::GLuint gNextGlId = 1;
+inline int gGlDeletes = 0;         // how many objects the backend has deleted
 inline bool gFailNextInit = false; // makes the next backend set-up run out of memory
 
 inline urgl::GLApi FakeGL() {
@@ -33,6 +34,10 @@ inline urgl::GLApi FakeGL() {
         }
         for (int i = 0; i < n; ++i) ids[i] = gNextGlId++;
     };
+    gl.DeleteBuffers = gl.DeleteTextures = gl.DeleteSamplers = gl.DeleteFramebuffers =
+        gl.DeleteRenderbuffers = gl.DeleteVertexArrays =
+            [](GLsizei n, const GLuint*) { gGlDeletes += n; };
+    gl.DeleteProgram = gl.DeleteShader = [](GLuint) { ++gGlDeletes; };
     gl.CheckFramebufferStatus = [](GLenum) { return GL_FRAMEBUFFER_COMPLETE; };
     return gl;
 }

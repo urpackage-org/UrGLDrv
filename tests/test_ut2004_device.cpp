@@ -135,7 +135,9 @@ void TestLostContext() {
     Fixture f;
     f.loseContext();
     failCreate = true;
+    gGlDeletes = 0;
     CHECK(!f.lock() && !f.caps() && liveContexts == 0);
+    CHECK(gGlDeletes == 0); // without a current context, no GL call is safe
     failCreate = false;
     CHECK(f.lock() && f.caps() && liveContexts == 1);
     CHECK(f.device.Device->backend.Ready());

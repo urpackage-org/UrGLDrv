@@ -8,6 +8,7 @@
 
 #include "../include/ue2_abi_3374_linux.h"
 #include "../src/gl/gl_backend.h"
+#include "fake_gl.h"
 
 static int failures = 0;
 #define CHECK(x)                                                          \
@@ -117,7 +118,6 @@ struct FakeGLState {
 
 FakeGLState gFake;
 
-void Noop() {}
 const GLubyte* FakeGetString(GLenum) { return reinterpret_cast<const GLubyte*>("fake"); }
 const GLubyte* FakeGetStringi(GLenum name, GLuint index) {
     if (name == GL_EXTENSIONS && index == 0) {
@@ -431,7 +431,8 @@ void* FakeProc(const char* name) {
         static auto fakeGetError = +[]() -> urgl::GLenum { return 0; };
         return reinterpret_cast<void*>(fakeGetError);
     }
-    return reinterpret_cast<void*>(&Noop);
+    static const GLApi others = FakeGL();
+    return FindGLProc(others, name);
 }
 
 void* MissingProc(const char*) { return nullptr; }

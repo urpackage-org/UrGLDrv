@@ -5,6 +5,7 @@
 #pragma GCC diagnostic ignored "-Wsubobject-linkage"
 #endif
 #include "../src/abi/ut99_469_linux/UrGLRenderDevice.cpp"
+#include "fake_gl.h"
 #include "test_temp_dir.h"
 #if defined(__GNUC__) && !defined(__clang__)
 #pragma GCC diagnostic pop
@@ -43,27 +44,11 @@ bool lastDrawWroteDepth = false;
 float lowestLodBias = 0;
 GLuint drawTarget = 0;
 std::vector<GLuint> tileTargets;
-GLuint nextId = 1;
 int contextAttempts = 0;
 bool failCreate = false, failBind = false;
 
-GLApi FakeGL() {
-    GLApi gl{};
-    // Give each unused entry point a no-op with its actual calling signature.
-#define STUB(ret, name, args) gl.name = [] args -> ret { using R = ret; return R(); };
-    URGL_FUNCTIONS(STUB)
-#undef STUB
-    gl.GetIntegerv = [](GLenum name, GLint* out) {
-        *out = name == GL_MAJOR_VERSION ? 4 : name == GL_MINOR_VERSION ? 3 : 0;
-    };
-    gl.CreateProgram = [] { return nextId++; };
-    gl.CreateShader = [](GLenum) { return nextId++; };
-    gl.GetShaderiv = gl.GetProgramiv = [](GLuint, GLenum, GLint* out) { *out = 1; };
-    gl.GenBuffers = gl.GenVertexArrays = gl.GenTextures = gl.GenSamplers =
-        gl.GenFramebuffers = gl.GenRenderbuffers = [](GLsizei n, GLuint* ids) {
-            for (int i = 0; i < n; ++i) ids[i] = nextId++;
-        };
-    gl.CheckFramebufferStatus = [](GLenum) { return GL_FRAMEBUFFER_COMPLETE; };
+GLApi SpyGL() {
+    GLApi gl = FakeGL();
     gl.DepthMask = [](GLboolean enabled) { depthMask = enabled; };
     gl.SamplerParameterf = [](GLuint, GLenum name, GLfloat value) {
         if (name == GL_TEXTURE_LOD_BIAS) lowestLodBias = std::min(lowestLodBias, value);
@@ -112,12 +97,8 @@ bool SDL_GL_SetSwapInterval(int) { return true; }
 bool SDL_GL_SwapWindow(SDL_Window*) { return true; }
 const char* SDL_GetError() { return "Unexpected SDL error"; }
 void (*SDL_GL_GetProcAddress(const char* proc))() {
-    static const auto gl = FakeGL();
-#define LOOKUP(ret, name, args) \
-    if (!std::strcmp(proc, "gl" #name)) return reinterpret_cast<void (*)()>(gl.name);
-    URGL_FUNCTIONS(LOOKUP)
-#undef LOOKUP
-    return nullptr;
+    static const auto gl = SpyGL();
+    return reinterpret_cast<void (*)()>(FindGLProc(gl, proc));
 }
 
 struct UTexture : UObject {
@@ -237,7 +218,6 @@ struct SidecarFixture : Fixture {
     const fs::path root = MakeTestDir("ut99-draw-");
 
     explicit SidecarFixture(std::initializer_list<const char*> maps) {
-        CHECK(!root.empty());
         for (const char* map : maps) {
             const auto path = root / map;
             auto* file = std::fopen(path.c_str(), "wb");
@@ -407,8 +387,10 @@ void TestLostContext() {
     CHECK(f.s.backend.ResourceCached(id));
     failBind = failCreate = true;
     contextAttempts = 0;
+    gGlDeletes = 0;
     f.lock();
     CHECK(!f.s.frameActive && !f.s.context && !f.s.backend.Ready());
+    CHECK(gGlDeletes == 0); // without a current context, no GL call is safe
     CHECK(f.s.batch.verts.empty() && f.s.texMeta.empty() && f.s.plainTextureClass.empty());
     CHECK(!f.s.sidecars.Find(f.info.CacheID) && !f.s.backend.ResourceCached(id));
     CHECK(f.s.width == 0 && f.s.height == 0);
@@ -440,6 +422,16 @@ void TestLostContext() {
     CHECK(f.s.frameActive && f.gouraud(0).stages[0].texCacheId == f.info.CacheID);
     DeviceFlush(&f.device, 0);
     CHECK(f.gouraud(0).stages[0].texCacheId != f.info.CacheID);
+
+    // Running out of memory in the new context leaves none, so that the next frame starts afresh.
+    gGlDeletes = 0;
+    DestroyContext(f.s);
+    CHECK(gGlDeletes > 0);
+    gFailNextInit = true;
+    f.lock();
+    CHECK(!gFailNextInit && !f.s.context && !f.s.frameActive);
+    f.lock();
+    CHECK(f.s.frameActive && f.s.backend.Ready());
 }
 
 // A _D picture has no clear color, so a masked see-through picture that has one keeps its own.

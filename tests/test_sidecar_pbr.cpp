@@ -1708,10 +1708,6 @@ int main() {
     TestIni();
 
     const auto dir = MakeTestDir("urgl-sidecar-");
-    if (dir.empty()) {
-        std::printf("FAIL: cannot create temp dir\n");
-        return 1;
-    }
     TestMaterialBooleans(dir);
     TestStore(dir);
     TestRetryAfterForget(dir);

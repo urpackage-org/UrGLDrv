@@ -13,26 +13,9 @@
 #include <vector>
 
 #include "../src/abi/linux_3374/material_translate.h"
+#include "fake_gl.h"
 #include "test_temp_dir.h"
-
-extern "C" {
-alignas(16) BYTE gStubUModifierClass[kUClassStorage] __asm__("_ZN9UModifier18PrivateStaticClassE"){};
-alignas(16) BYTE gStubUTexModifierClass[kUClassStorage] __asm__("_ZN12UTexModifier18PrivateStaticClassE"){};
-alignas(16) BYTE gStubUFinalBlendClass[kUClassStorage] __asm__("_ZN11UFinalBlend18PrivateStaticClassE"){};
-alignas(16) BYTE gStubUColorModifierClass[kUClassStorage] __asm__("_ZN14UColorModifier18PrivateStaticClassE"){};
-alignas(16) BYTE gStubUOpacityModifierClass[kUClassStorage] __asm__("_ZN16UOpacityModifier18PrivateStaticClassE"){};
-alignas(16) BYTE gStubUShaderClass[kUClassStorage] __asm__("_ZN7UShader18PrivateStaticClassE"){};
-alignas(16) BYTE gStubUCombinerClass[kUClassStorage] __asm__("_ZN9UCombiner18PrivateStaticClassE"){};
-alignas(16) BYTE gStubUBitmapMaterialClass[kUClassStorage] __asm__("_ZN15UBitmapMaterial18PrivateStaticClassE"){};
-alignas(16) BYTE gStubUTextureClass[kUClassStorage] __asm__("_ZN8UTexture18PrivateStaticClassE"){};
-alignas(16) BYTE gStubUCubemapClass[kUClassStorage] __asm__("_ZN8UCubemap18PrivateStaticClassE"){};
-alignas(16) BYTE gStubUConstantMaterialClass[kUClassStorage] __asm__("_ZN17UConstantMaterial18PrivateStaticClassE"){};
-alignas(16) BYTE gStubUVertexColorClass[kUClassStorage] __asm__("_ZN12UVertexColor18PrivateStaticClassE"){};
-alignas(16) BYTE gStubUTerrainMaterialClass[kUClassStorage] __asm__("_ZN16UTerrainMaterial18PrivateStaticClassE"){};
-alignas(16) BYTE gStubUParticleMaterialClass[kUClassStorage] __asm__("_ZN17UParticleMaterial18PrivateStaticClassE"){};
-alignas(16) BYTE gStubUProjectorMaterialClass[kUClassStorage] __asm__("_ZN18UProjectorMaterial18PrivateStaticClassE"){};
-FArray gStubFNameNames __asm__("_ZN5FName5NamesE"){};
-}
+#include "ut2004_engine_stubs.h"
 
 static int failures = 0;
 #define CHECK(x)                                                          \
@@ -54,16 +37,15 @@ constexpr std::size_t kStubExtraColorOffset = 0x148;
 
 bool Near(float a, float b) { return std::fabs(a - b) < 1e-4f; }
 
-// Minimal fake GL for UrGLBackend::Init and UploadTexture2D.
-GLuint gNextGlId = 1;
-
 struct Upload {
     GLenum target;
     GLint level;
     int x, y, width, height;
     std::vector<BYTE> pixels;
+    GLenum compressedFormat = 0;
 };
 std::vector<Upload> gUploads;
+bool gS3tc = false;
 
 void FakeTexSubImage2D(GLenum target, GLint level, GLint x, GLint y, GLsizei width, GLsizei height,
                        GLenum format, GLenum type, const void* data) {
@@ -72,57 +54,29 @@ void FakeTexSubImage2D(GLenum target, GLint level, GLint x, GLint y, GLsizei wid
     gUploads.push_back({target, level, x, y, width, height, {pixels, pixels + width * height * 4}});
 }
 
-void FakeTexImage2D(GLenum target, GLint level, GLint, GLsizei width, GLsizei height, GLint,
-                    GLenum format, GLenum type, const void* data) {
-    FakeTexSubImage2D(target, level, 0, 0, width, height, format, type, data);
-}
-
-void Noop() {}
-const GLubyte* FakeGetString(GLenum) { return reinterpret_cast<const GLubyte*>("fake"); }
-bool gS3tc = false;
-const GLubyte* FakeGetStringi(GLenum, GLuint) {
-    return gS3tc ? reinterpret_cast<const GLubyte*>("GL_EXT_texture_compression_s3tc") : nullptr;
-}
-void FakeGetIntegerv(GLenum name, GLint* out) {
-    *out = (name == GL_MAJOR_VERSION) ? 4 : (name == GL_MAX_SAMPLES) ? 8 :
-           (name == GL_NUM_EXTENSIONS) ? static_cast<GLint>(gS3tc) : 6;
-}
-void FakeGetFloatv(GLenum, GLfloat* out) { *out = 0.0f; }
-GLenum FakeCheckFramebufferStatus(GLenum) { return GL_FRAMEBUFFER_COMPLETE; }
-void FakeGenIds(GLsizei n, GLuint* out) {
-    for (GLsizei i = 0; i < n; ++i) out[i] = gNextGlId++;
-}
-GLuint FakeCreateShader(GLenum) { return gNextGlId++; }
-GLuint FakeCreateProgram() { return gNextGlId++; }
-void FakeGetShaderiv(GLuint, GLenum pname, GLint* out) {
-    *out = (pname == GL_COMPILE_STATUS) ? 1 : 0;
-}
-void FakeGetProgramiv(GLuint, GLenum pname, GLint* out) {
-    *out = (pname == GL_LINK_STATUS) ? 1 : 0;
-}
-GLint FakeGetUniformLocation(GLuint, const GLchar*) { return 1; }
-GLenum FakeGetError() { return 0; }
-
 void* FakeProc(const char* name) {
-    const auto is = [name](const char* n) { return std::strcmp(name, n) == 0; };
-    if (is("glTexImage2D")) return reinterpret_cast<void*>(&FakeTexImage2D);
-    if (is("glTexSubImage2D")) return reinterpret_cast<void*>(&FakeTexSubImage2D);
-    if (is("glGetString")) return reinterpret_cast<void*>(&FakeGetString);
-    if (is("glGetStringi")) return reinterpret_cast<void*>(&FakeGetStringi);
-    if (is("glGetIntegerv")) return reinterpret_cast<void*>(&FakeGetIntegerv);
-    if (is("glGetFloatv")) return reinterpret_cast<void*>(&FakeGetFloatv);
-    if (is("glCheckFramebufferStatus")) return reinterpret_cast<void*>(&FakeCheckFramebufferStatus);
-    if (is("glGenBuffers") || is("glGenVertexArrays") || is("glGenFramebuffers") ||
-        is("glGenRenderbuffers") || is("glGenTextures") || is("glGenSamplers")) {
-        return reinterpret_cast<void*>(&FakeGenIds);
-    }
-    if (is("glCreateShader")) return reinterpret_cast<void*>(&FakeCreateShader);
-    if (is("glCreateProgram")) return reinterpret_cast<void*>(&FakeCreateProgram);
-    if (is("glGetShaderiv")) return reinterpret_cast<void*>(&FakeGetShaderiv);
-    if (is("glGetProgramiv")) return reinterpret_cast<void*>(&FakeGetProgramiv);
-    if (is("glGetUniformLocation")) return reinterpret_cast<void*>(&FakeGetUniformLocation);
-    if (is("glGetError")) return reinterpret_cast<void*>(&FakeGetError);
-    return reinterpret_cast<void*>(&Noop);
+    static const GLApi fake = [] {
+        GLApi gl = FakeGL();
+        gl.GetIntegerv = [](GLenum pname, GLint* out) {
+            *out = pname == GL_MAJOR_VERSION ? 4 : pname == GL_MAX_SAMPLES ? 8 :
+                   pname == GL_NUM_EXTENSIONS ? static_cast<GLint>(gS3tc) : 6;
+        };
+        gl.GetStringi = [](GLenum, GLuint) {
+            return reinterpret_cast<const GLubyte*>("GL_EXT_texture_compression_s3tc");
+        };
+        gl.TexSubImage2D = &FakeTexSubImage2D;
+        gl.TexImage2D = [](GLenum target, GLint level, GLint, GLsizei width, GLsizei height, GLint,
+                           GLenum format, GLenum type, const void* data) {
+            FakeTexSubImage2D(target, level, 0, 0, width, height, format, type, data);
+        };
+        gl.CompressedTexImage2D = [](GLenum target, GLint level, GLenum format, GLsizei width,
+                                     GLsizei height, GLint, GLsizei size, const void* data) {
+            const auto* blocks = static_cast<const BYTE*>(data);
+            gUploads.push_back({target, level, 0, 0, width, height, {blocks, blocks + size}, format});
+        };
+        return gl;
+    }();
+    return FindGLProc(fake, name);
 }
 
 std::string gLogged;
@@ -332,8 +286,38 @@ void TestDxtFallback(UrGLBackend& backend) {
     UrGLBackend compressed(&Keep);
     CHECK(compressed.Init(&FakeProc) && compressed.SupportsS3tc());
     gUploads.clear();
-    CHECK(CacheBaseTexture(compressed, &cube).valid && gUploads.empty());
-    CHECK(cube.faces[5].unloads == 2);
+    CHECK(CacheBaseTexture(compressed, &cube).valid && gUploads.size() == 6);
+    for (std::size_t i = 0; i < gUploads.size() && i < 6; ++i) {
+        const auto& face = gUploads[i];
+        CHECK(face.target == GL_TEXTURE_CUBE_MAP_POSITIVE_X + i && face.level == 0);
+        CHECK(face.compressedFormat == GL_COMPRESSED_RGBA_S3TC_DXT1_EXT);
+        CHECK(face.width == 4 && face.height == 4);
+        CHECK(face.pixels.size() == 8 && face.pixels[0] == i);
+        CHECK(cube.faces[i].unloads == 2);
+    }
+    for (const auto& [format, glFormat] :
+         {std::pair{TEXF_DXT1, GL_COMPRESSED_RGBA_S3TC_DXT1_EXT},
+          std::pair{TEXF_DXT3, GL_COMPRESSED_RGBA_S3TC_DXT3_EXT},
+          std::pair{TEXF_DXT5, GL_COMPRESSED_RGBA_S3TC_DXT5_EXT}}) {
+        FakeDxt tex;
+        tex.cacheId = 0x7210 + format;
+        tex.format = format;
+        tex.levels = 2;
+        const int blockSize = format == TEXF_DXT1 ? 8 : 16;
+        for (int mip = 0; mip < 2; ++mip) {
+            tex.sizes[mip] = blockSize;
+            tex.blocks[mip][blockSize - 1] = static_cast<BYTE>(mip + 1);
+        }
+        gUploads.clear();
+        CHECK(CacheBaseTexture(compressed, &tex).valid && gUploads.size() == 2);
+        for (std::size_t i = 0; i < gUploads.size() && i < 2; ++i) {
+            const auto& mip = gUploads[i];
+            CHECK(mip.target == GL_TEXTURE_2D && mip.level == static_cast<GLint>(i));
+            CHECK(mip.compressedFormat == glFormat && mip.width == 4 >> i);
+            CHECK(mip.pixels.size() == static_cast<std::size_t>(blockSize));
+            CHECK(!mip.pixels.empty() && mip.pixels.back() == i + 1);
+        }
+    }
     compressed.Shutdown();
     gS3tc = false;
 }
@@ -804,7 +788,6 @@ void WriteTga24(const std::filesystem::path& path, int w, int h, std::uint8_t b,
 
 void TestSidecarDiffuseAlphaAndMasks(UrGLBackend& backend) {
     const auto dir = MakeTestDir("urgl-mat-diff-");
-    CHECK(!dir.empty());
     WriteTga24(dir / "Pkg" / "Wall_D.tga", 4, 4, 20, 40, 60);
 
     // Populate fake FName::Names table: 0="Pkg", 1="Wall".
@@ -1116,7 +1099,6 @@ void WriteTga32(const std::filesystem::path& path, int w, int h, std::uint8_t r,
 
 void TestV032MaterialFeatures(UrGLBackend& backend) {
     const auto dir = MakeTestDir("urgl-mat-v032-");
-    CHECK(!dir.empty());
     WriteTga24(dir / "Pkg" / "Body_D_D.tga", 4, 4, 180, 120, 80);
     WriteTga24(dir / "Pkg" / "Body_D_N.tga", 4, 4, 128, 128, 255);
     WriteTga32(dir / "Pkg" / "Body_D_ORM.tga", 4, 4, 255, 100, 200, 160);
@@ -1470,7 +1452,6 @@ void TestV032MaterialFeatures(UrGLBackend& backend) {
 
 void TestProjectorAndOverlayMaterials(UrGLBackend& backend) {
     const auto dir = MakeTestDir("urgl-mat-v033-");
-    CHECK(!dir.empty());
     WriteTga24(dir / "CharPkg" / "Body_D_D.tga", 4, 4, 180, 120, 80);
     WriteTga24(dir / "CharPkg" / "Body_D_N.tga", 4, 4, 128, 128, 255);
     WriteTga32(dir / "CharPkg" / "Body_D_ORM.tga", 4, 4, 255, 100, 200, 255);
@@ -2483,7 +2464,6 @@ void TestWarningsReachLog(UrGLBackend& backend, SidecarStore& sidecars) {
     CHECK(logged("UrGLDrv: combiner tree exceeds 6 stages, 8 nodes or 4 constants"));
 
     const auto dir = MakeTestDir("urgl-mat-wide-");
-    CHECK(!dir.empty());
     WriteTga24(dir / "Pkg" / "Wide_D.tga", 8, 4, 20, 40, 60);
     FakeNameEntry pkgName{}, wideName{};
     std::copy_n(L"Pkg", 3, pkgName.text);

@@ -334,10 +334,6 @@ int main() {
     TestEnv();
 
     const auto dir = MakeTestDir("urgl-config-");
-    if (dir.empty()) {
-        std::printf("FAIL: cannot create temp dir\n");
-        return 1;
-    }
     TestLoad(dir);
     TestHomeFallback(dir);
     std::error_code ec;
