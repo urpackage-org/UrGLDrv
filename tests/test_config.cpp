@@ -30,6 +30,9 @@ const char* FakeEnv(const char* name) {
     return it == gEnv.end() ? nullptr : it->second.c_str();
 }
 
+std::string gLogged;
+void Keep(const char* line) { gLogged.append(line).push_back('\n'); }
+
 void TestParse() {
     Config c;
     CHECK(c.msaa == 0 && !c.bloom && !c.vsync && c.anisotropy == 8 && c.sidecarPbr &&
@@ -250,6 +253,11 @@ void TestLoad(const fs::path& dir) {
                            dir / "missing.ini"},
                           &FakeEnv);
     CHECK(c.msaa == 8 && c.bloom && !c.vsync);
+
+    // A bad switch is reported once, in the game's log.
+    gLogged.clear();
+    LoadConfig({dir / "UT2004.ini", dir / "UrGLDrv.ini"}, &FakeEnv, &Keep);
+    CHECK(gLogged == "UrGLDrv: invalid INI boolean for usevsync; keeping previous value\n");
 
     gEnv = {{"URGL_MSAA", "4"}};
     c = LoadConfig({dir / "UT2004.ini", dir / "UrGLDrv.ini"}, &FakeEnv);

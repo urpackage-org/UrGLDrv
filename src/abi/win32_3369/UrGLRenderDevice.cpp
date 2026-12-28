@@ -379,7 +379,7 @@ struct DeviceState {
         sidecars.SetHeightEnabled(config.pom);
     }
 
-    urgl::Config config = urgl::LoadConfig();
+    urgl::Config config = urgl::LoadConfig(&Log);
     urgl::UrGLBackend backend{&Log};
     urgl::SidecarStore sidecars{&Log};
     FUrGLRenderInterface renderInterface{backend, sidecars};

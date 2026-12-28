@@ -41,6 +41,8 @@ struct Config {
 
 // Same contract as std::getenv; replaceable so tests need not touch the process environment.
 using EnvFn = const char* (*)(const char*);
+// Receives warnings about bad values; stderr when null.
+using ConfigLogFn = void (*)(const char*);
 
 // Reads a process switch using EnvValueEnables.
 bool EnvFlagSet(const char* name);
@@ -56,10 +58,11 @@ void ParseConfigIni(std::string_view text, Config& config);
 void ApplyConfigEnv(Config& config, EnvFn env = nullptr);
 
 // Reads the INI files in order (missing or over 1 MB: skipped), then the environment.
-Config LoadConfig(const std::vector<std::filesystem::path>& iniFiles, EnvFn env = nullptr);
+Config LoadConfig(const std::vector<std::filesystem::path>& iniFiles, EnvFn env = nullptr,
+                  ConfigLogFn log = nullptr);
 
 // Searches next to this library, then the working directory and its System/ folder,
 // then ~/.ut2004/System/ on Linux.
-Config LoadConfig();
+Config LoadConfig(ConfigLogFn log = nullptr);
 
 } // namespace urgl

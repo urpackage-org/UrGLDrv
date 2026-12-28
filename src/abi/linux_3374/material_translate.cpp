@@ -4,7 +4,6 @@
 #include <array>
 #include <climits>
 #include <cmath>
-#include <cstdio>
 #include <cstring>
 #include <deque>
 #include <exception>
@@ -1204,9 +1203,9 @@ bool ApplySidecarPbr(urgl::UrGLBackend& backend, urgl::SidecarStore& sidecars,
 
 // Applies _D diffuse replacement and alpha preservation AFTER expression compilation finishes,
 // accounting for any outer UFinalBlend alpha/blend overrides.
-void ApplySidecarDiffuse(const SidecarState& state, urgl::MaterialDesc& desc,
-                         const ModifierAccum& rootMod, bool iniAlphaCutout,
-                         bool hasExprOpacity = false) {
+void ApplySidecarDiffuse(const urgl::UrGLBackend& backend, const SidecarState& state,
+                         urgl::MaterialDesc& desc, const ModifierAccum& rootMod,
+                         bool iniAlphaCutout, bool hasExprOpacity = false) {
     if (!state.wantDiff || !state.side || !state.side->diffuseId || !state.bitmap.frame ||
         !state.origStage0.isValid || state.origStage0.isCubemap ||
         !IsPlainStaticTexture(state.bitmap)) {
@@ -1217,11 +1216,10 @@ void ApplySidecarDiffuse(const SidecarState& state, urgl::MaterialDesc& desc,
     if (AspectMismatch(state.bitmap.baseTex->GetWidth(), state.bitmap.baseTex->GetHeight(),
                        side.diffuseWidth, side.diffuseHeight) &&
         gWarnedAspectIds.insert(origStage0.texCacheId).second) {
-        std::fprintf(stderr,
-                     "UrGLDrv: _D sidecar aspect (%dx%d) differs from original (%dx%d)\n",
-                     side.diffuseWidth, side.diffuseHeight,
-                     static_cast<int>(state.bitmap.baseTex->GetWidth()),
-                     static_cast<int>(state.bitmap.baseTex->GetHeight()));
+        backend.Log("UrGLDrv: _D sidecar aspect (%dx%d) differs from original (%dx%d)",
+                    side.diffuseWidth, side.diffuseHeight,
+                    static_cast<int>(state.bitmap.baseTex->GetWidth()),
+                    static_cast<int>(state.bitmap.baseTex->GetHeight()));
     }
     const bool needsAlpha = EffectiveNeedsAlpha(desc, rootMod, iniAlphaCutout);
     const auto isProtectedMaskSlot = [&](std::size_t s) -> bool {
@@ -1410,10 +1408,9 @@ void WarnExprOverflow(const ExprCompiler& c) {
         !gWarnedOverflowMaterials.insert(c.root).second) {
         return;
     }
-    std::fprintf(stderr,
-                 "UrGLDrv: combiner tree exceeds %zu stages, %zu nodes or %zu constants; "
-                 "material simplified\n",
-                 urgl::kMaxTexStages, urgl::kMaxCombineNodes, urgl::kMaxExtraConstColors);
+    c.backend.Log("UrGLDrv: combiner tree exceeds %zu stages, %zu nodes or %zu constants; "
+                  "material simplified",
+                  urgl::kMaxTexStages, urgl::kMaxCombineNodes, urgl::kMaxExtraConstColors);
 }
 
 ModifierAccum InheritTexMod(const ModifierAccum* outer) {
@@ -2241,7 +2238,7 @@ urgl::MaterialDesc TranslateMaterial(urgl::UrGLBackend& backend, urgl::SidecarSt
                 desc.exprUsesVertexColorRgb = true;
             }
         }
-        ApplySidecarDiffuse(sideState, desc, rootMod, iniAlphaCutout, opacityExpr);
+        ApplySidecarDiffuse(backend, sideState, desc, rootMod, iniAlphaCutout, opacityExpr);
 
         // See MaterialDesc::specularPass. A sidecar _E is ours, not stock's: it stays in the surface.
         const auto hasInput = [&desc](std::int32_t expr, std::size_t slot) {
@@ -2344,7 +2341,7 @@ urgl::MaterialDesc TranslateMaterial(urgl::UrGLBackend& backend, urgl::SidecarSt
             SidecarState sideState{};
             iniAlphaCutout = ApplySidecarPbr(backend, sidecars, diffuse, false,
                                              rootMod.colorModAlphaBlend, desc, sideState, false);
-            ApplySidecarDiffuse(sideState, desc, rootMod, iniAlphaCutout, false);
+            ApplySidecarDiffuse(backend, sideState, desc, rootMod, iniAlphaCutout, false);
         }
     } else if (IsMat(base, MT_BitmapMaterial | MT_Texture, &UBitmapMaterialClass) ||
                ClassIsA(reinterpret_cast<const UObject*>(base), &UTextureClass) ||
@@ -2384,7 +2381,7 @@ urgl::MaterialDesc TranslateMaterial(urgl::UrGLBackend& backend, urgl::SidecarSt
         SidecarState sideState{};
         iniAlphaCutout = ApplySidecarPbr(backend, sidecars, diffuse, false,
                                          rootMod.colorModAlphaBlend, desc, sideState);
-        ApplySidecarDiffuse(sideState, desc, rootMod, iniAlphaCutout, false);
+        ApplySidecarDiffuse(backend, sideState, desc, rootMod, iniAlphaCutout, false);
     } else if (IsMat(base, MT_ConstantMaterial, &UConstantMaterialClass)) {
         desc.mode = urgl::MaterialMode::Simple;
         desc.useConstantColor = true;
@@ -2448,7 +2445,7 @@ urgl::MaterialDesc TranslateMaterial(urgl::UrGLBackend& backend, urgl::SidecarSt
             SidecarState sideState{};
             iniAlphaCutout = ApplySidecarPbr(backend, sidecars, layerBitmap, false, true, desc,
                                              sideState);
-            ApplySidecarDiffuse(sideState, desc, rootMod, iniAlphaCutout, false);
+            ApplySidecarDiffuse(backend, sideState, desc, rootMod, iniAlphaCutout, false);
         } else {
             desc.mode = urgl::MaterialMode::Simple;
             desc.useVertexColor = true;

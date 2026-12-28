@@ -157,7 +157,8 @@ bool EnvFlagSet(const char* name) {
 
 namespace {
 
-void ParseConfigIni(std::string_view text, Config& config, std::set<std::string>& warned) {
+void ParseConfigIni(std::string_view text, Config& config, std::set<std::string>& warned,
+                    ConfigLogFn log) {
     std::string narrowed;
     if (text.substr(0, 2) == "\xFF\xFE") {
         narrowed = NarrowUtf16(text);
@@ -183,8 +184,10 @@ void ParseConfigIni(std::string_view text, Config& config, std::set<std::string>
         const std::string_view value = Trim(line.substr(eq + 1));
         const auto parseBool = [&](bool& setting) {
             if (!ParseIniBool(value, setting) && warned.insert(key).second) {
-                std::fprintf(stderr, "UrGLDrv: invalid INI boolean for %s; keeping previous value\n",
-                             key.c_str());
+                const std::string message =
+                    "UrGLDrv: invalid INI boolean for " + key + "; keeping previous value";
+                if (log) log(message.c_str());
+                else std::fprintf(stderr, "%s\n", message.c_str());
             }
         };
         int n = 0;
@@ -253,7 +256,7 @@ void ParseConfigIni(std::string_view text, Config& config, std::set<std::string>
 
 void ParseConfigIni(std::string_view text, Config& config) {
     std::set<std::string> warned;
-    ParseConfigIni(text, config, warned);
+    ParseConfigIni(text, config, warned, nullptr);
 }
 
 void ApplyConfigEnv(Config& config, EnvFn env) {
@@ -336,14 +339,14 @@ void ApplyConfigEnv(Config& config, EnvFn env) {
     }
 }
 
-Config LoadConfig(const std::vector<fs::path>& iniFiles, EnvFn env) {
+Config LoadConfig(const std::vector<fs::path>& iniFiles, EnvFn env, ConfigLogFn log) {
     Config config;
     // No exception may escape into the engine; an unreadable file leaves the defaults.
     try {
         std::set<std::string> warned;
         for (const fs::path& ini : iniFiles) {
             std::string text;
-            if (ReadIni(ini, text)) ParseConfigIni(text, config, warned);
+            if (ReadIni(ini, text)) ParseConfigIni(text, config, warned, log);
         }
     } catch (...) {
     }
@@ -351,7 +354,7 @@ Config LoadConfig(const std::vector<fs::path>& iniFiles, EnvFn env) {
     return config;
 }
 
-Config LoadConfig() {
+Config LoadConfig(ConfigLogFn log) {
     std::vector<fs::path> inis;
     try {
         const fs::path dir = ModuleDir();
@@ -371,7 +374,7 @@ Config LoadConfig() {
 #endif
     } catch (...) {
     }
-    return LoadConfig(inis);
+    return LoadConfig(inis, nullptr, log);
 }
 
 } // namespace urgl

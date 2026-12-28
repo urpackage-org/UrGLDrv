@@ -1,11 +1,15 @@
 // Standalone unit tests for urgl_linux::TranslateMaterial against stub UE2 objects and fake GL.
+#include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <fstream>
+#include <string>
 #include <vector>
 
 #include "../src/abi/linux_3374/material_translate.h"
@@ -121,7 +125,8 @@ void* FakeProc(const char* name) {
     return reinterpret_cast<void*>(&Noop);
 }
 
-void Quiet(const char*) {}
+std::string gLogged;
+void Keep(const char* line) { gLogged.append(line).push_back('\n'); }
 
 template <class Interface>
 struct FakeBaseTexture : Interface {
@@ -324,7 +329,7 @@ void TestDxtFallback(UrGLBackend& backend) {
     }
 
     gS3tc = true;
-    UrGLBackend compressed(&Quiet);
+    UrGLBackend compressed(&Keep);
     CHECK(compressed.Init(&FakeProc) && compressed.SupportsS3tc());
     gUploads.clear();
     CHECK(CacheBaseTexture(compressed, &cube).valid && gUploads.empty());
@@ -2408,6 +2413,46 @@ void TestProjectorSurfaceMaterial(UrGLBackend& backend, SidecarStore& sidecars) 
     CHECK(d.blendMode == BlendMode::Modulate);
 }
 
+// Warnings about content go to the game's log. Nobody sees stderr on Windows.
+void TestWarningsReachLog(UrGLBackend& backend, SidecarStore& sidecars) {
+    const auto logged = [](const char* text) { return gLogged.find(text) != std::string::npos; };
+    std::array<FakeTexture, kMaxTexStages + 1> pictures{};
+    std::deque<StubMat> mats;
+    UMaterial* chain = nullptr;
+    for (std::size_t i = 0; i < pictures.size(); ++i) {
+        pictures[i].cacheId = 0x8401 + i;
+        UMaterial* picture = mats.emplace_back(MakeTexture(pictures[i])).Ptr();
+        chain = chain ? mats.emplace_back(MakeCombiner(2 /* Multiply */, 3, picture, chain)).Ptr()
+                      : picture;
+    }
+    TranslateMaterial(backend, sidecars, chain, nullptr, 0.0f, false);
+    CHECK(logged("UrGLDrv: combiner tree exceeds 6 stages, 8 nodes or 4 constants"));
+
+    const auto dir = MakeTestDir("urgl-mat-wide-");
+    CHECK(!dir.empty());
+    WriteTga24(dir / "Pkg" / "Wide_D.tga", 8, 4, 20, 40, 60);
+    FakeNameEntry pkgName{}, wideName{};
+    std::copy_n(L"Pkg", 3, pkgName.text);
+    std::copy_n(L"Wide", 4, wideName.text);
+    void* names[] = {&pkgName, &wideName};
+    const FArray savedNames = gStubFNameNames;
+    gStubFNameNames = {names, 2, 2};
+    alignas(16) BYTE pkgObj[kStubMatSize]{};
+    WriteOffset<INT>(pkgObj, kUObjectNameOffset, 0);
+    FakeTexture wideTex{};
+    wideTex.cacheId = 0x8410;
+    StubMat wide = MakeTexture(wideTex);
+    WriteOffset<void*>(wide.mem, kUObjectOuterOffset, pkgObj);
+    WriteOffset<INT>(wide.mem, kUObjectNameOffset, 1);
+    SidecarStore store;
+    store.Configure(dir, {});
+    TranslateMaterial(backend, store, wide.Ptr(), nullptr, 0.0f, false);
+    CHECK(logged("UrGLDrv: _D sidecar aspect (8x4) differs from original (4x4)"));
+    gStubFNameNames = savedNames;
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}
+
 void TestShaderMaskExpressions(UrGLBackend& backend, SidecarStore& sidecars) {
     FakeTexture diffTex{}, specTex{}, siTex{}, maskATex{}, maskBTex{};
     diffTex.cacheId = 0x8201;
@@ -2540,7 +2585,7 @@ int main() {
     InitVtables();
     ClearTextureAnalysis();
 
-    UrGLBackend backend(&Quiet);
+    UrGLBackend backend(&Keep);
     CHECK(backend.Init(&FakeProc));
     SidecarStore sidecars;
     sidecars.Configure(std::filesystem::temp_directory_path() / "urgl-test-empty-sidecars", {});
@@ -2567,6 +2612,7 @@ int main() {
     TestOverlayPassFlags(backend, sidecars);
     TestProjectorMaterialAndTexCoordCount(backend, sidecars);
     TestProjectorSurfaceMaterial(backend, sidecars);
+    TestWarningsReachLog(backend, sidecars);
     TestShaderMaskExpressions(backend, sidecars);
     TestDirectShaderOpacityModifier(backend, sidecars);
     TestNestedOpacityModifierInCombiner(backend, sidecars);

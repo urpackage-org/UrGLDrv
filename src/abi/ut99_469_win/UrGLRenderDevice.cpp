@@ -818,7 +818,7 @@ urgl::Config LoadUt99Config(const fs::path& libDir, const fs::path& cwd) {
         inis.push_back(cwd / "UnrealTournament.ini");
         inis.push_back(cwd / "UrGLDrv.ini");
     }
-    return urgl::LoadConfig(inis);
+    return urgl::LoadConfig(inis, nullptr, &Log);
 }
 
 void ConfigureUt99Sidecars(urgl::SidecarStore& sidecars, const fs::path& libDir,

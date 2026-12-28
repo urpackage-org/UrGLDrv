@@ -78,6 +78,8 @@ public:
     bool Ready() const { return ready_; }
     bool TracingDraws() const { return traceDraws_ && frameCounter_ == traceFrame_; }
     void TraceNote(const char* note) const;
+    // To the LogFn of the constructor, or stderr without one.
+    void Log(const char* fmt, ...) const;
 
     // Post-processing settings. They survive Init() and take effect at the next BeginFrame().
     // Stock UT2004 identity is brightness 0.5, contrast 0.5, gamma 1.0.
@@ -381,7 +383,6 @@ private:
     static constexpr std::size_t kSamplerCount = 10;
     static constexpr std::uint64_t kUploadRetryFrames = 60;
 
-    void Log(const char* fmt, ...) const;
     bool HasGLExtension(const char* name) const;
     bool InitPipelineObjects();
     void DestroyPipelineObjects();
