@@ -1,11 +1,69 @@
-// Pure display-mode selection, pixel-format validation, and UT99 BLIT flag helpers.
+// Portable display-mode, context recovery, and device lifecycle helpers.
 // Kept free of <windows.h> so both Linux and Windows unit tests exercise the exact same logic.
 #pragma once
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 
 namespace urgl_win32 {
+
+inline unsigned PreferredRefreshHz(unsigned registryHz, unsigned currentHz,
+                                   std::optional<unsigned> rollbackHz = std::nullopt) noexcept {
+    if (rollbackHz) return *rollbackHz; // Zero preserves the driver's default.
+    // The current mode may be a slower fullscreen mode we applied ourselves.
+    return registryHz > 1 ? registryHz : currentHz;
+}
+
+struct ViewportRollback {
+    int width = 0;
+    int height = 0;
+    bool hasMode = false;
+    bool fullscreen = false;
+    int saveSize = 0;
+    bool resized = false;
+
+    template <typename Resize>
+    bool Restore(bool displayRestored, Resize resize) const {
+        if (!resized || width <= 0 || height <= 0) return true;
+        // Without a prior working mode, restore windowed without saving a fallback size.
+        const bool restoreMode = hasMode && displayRestored;
+        return resize(restoreMode && fullscreen, width, height, restoreMode ? saveSize : 0);
+    }
+};
+
+class ContextRecovery {
+public:
+    using Clock = std::chrono::steady_clock;
+
+    template <typename Ensure, typename SetCaps>
+    bool TryLock(bool hasMode, bool hasContext, Clock::time_point now, Ensure ensure,
+                 SetCaps setCaps) {
+        if (!hasMode || (failed_ && now < retryAt_)) return false;
+        if (!ensure()) {
+            // Retry a transient failure next frame, then at most once per second.
+            retryAt_ = failed_ ? now + std::chrono::seconds(1) : now;
+            failed_ = true;
+            setCaps(false);
+            return false;
+        }
+        if (failed_ || !hasContext) setCaps(true);
+        failed_ = false;
+        return true;
+    }
+
+private:
+    Clock::time_point retryAt_{};
+    bool failed_ = false;
+};
+
+template <typename Device, typename Cleanup, typename Destroy>
+void* DeleteRenderDevice(Device* self, unsigned flags, Cleanup cleanup, Destroy destroy) {
+    // WinDrv's TryRenderDevice deletes a failed device without calling Exit.
+    cleanup(self);
+    return destroy(self, flags);
+}
 
 struct DisplayModeInfo {
     int width = 0;
@@ -13,6 +71,15 @@ struct DisplayModeInfo {
     int bpp = 0;
     unsigned refreshHz = 0;
 };
+
+inline DisplayModeInfo SelectDesktopMode(DisplayModeInfo current, DisplayModeInfo registry,
+                                         DisplayModeInfo metrics, DisplayModeInfo owned) noexcept {
+    const bool ourMode = current.width == owned.width && current.height == owned.height;
+    if (!ourMode && current.width > 0 && current.height > 0) return current;
+    if (registry.width > 0 && registry.height > 0) return registry;
+    if (current.width > 0 && current.height > 0) return current;
+    return metrics;
+}
 
 struct SelectedDisplayMode {
     bool found = false;

@@ -18,6 +18,7 @@
 #include "../../../include/ue2_abi_3374_win64.h"
 #include "../../gl/gl_backend.h"
 #include "../linux_3374/material_translate.h"
+#include "../win32_3369/win32_mode_select.h"
 #include "../win32_3369/win32_platform.h"
 
 extern "C" {
@@ -381,6 +382,9 @@ struct DeviceState {
     urgl::SidecarStore sidecars{&Log};
     FUrGLRenderInterface renderInterface{backend, sidecars};
     urgl_win32::WglContext gl;
+    bool hasMode = false;
+    urgl_win32::ContextRecovery recovery;
+    bool fullscreen = false;
     // Invalidations that arrived while the context could not be bound.
     bool pendingFlushAll = false;
     std::vector<std::uint64_t> pendingFlushIds;
@@ -475,6 +479,7 @@ bool BindContext(DeviceState& s, UViewport* viewport) {
 void CleanupDevice(UUrGLRenderDevice* self) {
     if (!self || !self->Device) return;
     DeviceState* s = self->Device;
+    s->hasMode = false;
     s->renderInterface.SetCurrentViewport(nullptr);
     if (s->gl.HasContext()) {
         // The window may be gone already; then the handles die with the context.
@@ -518,10 +523,29 @@ UBOOL DeviceSetRes(UUrGLRenderDevice* self, UViewport* viewport, INT newX, INT n
     urgl_win32::FullscreenSnapshot prevFullscreen{};
     DeviceState* devicePtr = nullptr;
     bool displayChanged = false;
+    urgl_win32::ViewportRollback previous{};
+    const auto resize = [viewport](bool full, int x, int y, int save) {
+        using ResizeFn = INT (*)(UViewport*, DWORD, INT, INT, INT);
+        return reinterpret_cast<ResizeFn>(VTableSlot(viewport, kViewportResizeSlot))(
+                   viewport, kBlitOpenGL | (full ? kBlitFullscreen : 0u), x, y, save) != 0;
+    };
+    const auto rollback = [&]() {
+        try {
+            const bool restored = !displayChanged ||
+                urgl_win32::RollbackFullscreenState(devicePtr, prevFullscreen, &Log);
+            if (!previous.Restore(restored, resize)) {
+                Log("UrGLDrv: could not restore the previous viewport size");
+            }
+        } catch (...) {
+            Log("UrGLDrv: exception during SetRes rollback");
+        }
+    };
     try {
         if (!viewport) return 0;
         DeviceState& s = StateOf(self);
         devicePtr = &s;
+        previous = {ViewportInt(viewport, kViewportSizeXOffset),
+                    ViewportInt(viewport, kViewportSizeYOffset), s.hasMode, s.fullscreen, saveSize};
 
         // As the stock driver does, the display mode is ours to change, not WinDrv's.
         prevFullscreen = urgl_win32::SaveFullscreenState();
@@ -539,38 +563,45 @@ UBOOL DeviceSetRes(UUrGLRenderDevice* self, UViewport* viewport, INT newX, INT n
             displayChanged = (prevFullscreen.owner == &s);
         }
 
-        using ResizeFn = INT (*)(UViewport*, DWORD, INT, INT, INT);
-        if (!reinterpret_cast<ResizeFn>(VTableSlot(viewport, kViewportResizeSlot))(
-                viewport, kBlitOpenGL | (fullscreen ? kBlitFullscreen : 0u), newX, newY,
-                saveSize)) {
+        if (!resize(fullscreen != 0, newX, newY, saveSize)) {
             Log("UrGLDrv: ResizeViewport returned 0");
-            (void)urgl_win32::RollbackFullscreenState(&s, prevFullscreen, &Log);
+            rollback();
             return 0;
         }
+        previous.resized = true;
 
         void* window = ViewportWindow(viewport);
         if (!window || !EnsureContext(s, window)) {
             Log(window ? "UrGLDrv: SetRes failed" : "UrGLDrv: viewport has no window");
             if (!s.gl.HasContext()) SetRenderDeviceCaps(self, false);
-            (void)urgl_win32::RollbackFullscreenState(&s, prevFullscreen, &Log);
+            rollback();
             return 0;
         }
         s.backend.Resize(ViewportInt(viewport, kViewportSizeXOffset),
                          ViewportInt(viewport, kViewportSizeYOffset));
+        s.hasMode = true;
+        s.recovery = {};
+        s.fullscreen = fullscreen != 0;
         SetRenderDeviceCaps(self, true);
         if (gImports.isOpenGL) *gImports.isOpenGL = 1;
         if (gImports.isPixomatic) *gImports.isPixomatic = 0;
         return 1;
     } catch (...) {
         Log("UrGLDrv: exception during SetRes");
-        if (displayChanged && devicePtr) {
-            (void)urgl_win32::RollbackFullscreenState(devicePtr, prevFullscreen, &Log);
-        }
+        rollback();
         return 0;
     }
 }
 
 void DeviceExit(UUrGLRenderDevice* self, UViewport*) { CleanupDevice(self); }
+
+constexpr int kDeletingDtorSlot = 0;
+using DeletingDtorFn = void* (*)(UUrGLRenderDevice*, unsigned);
+DeletingDtorFn gBaseDeletingDtor = nullptr;
+
+void* DeviceDeletingDtor(UUrGLRenderDevice* self, unsigned flags) {
+    return urgl_win32::DeleteRenderDevice(self, flags, &CleanupDevice, gBaseDeletingDtor);
+}
 
 using DestroyFn = void (*)(UUrGLRenderDevice*);
 DestroyFn gBaseDestroy = nullptr;
@@ -643,13 +674,19 @@ void DeviceRestoreGamma(UUrGLRenderDevice* self) {
 
 FRenderInterface* DeviceLock(UUrGLRenderDevice* self, UViewport* viewport, BYTE*, INT* hitSize) {
     if (hitSize) *hitSize = 0;
-    DeviceState& s = StateOf(self);
+    if (!self || !self->Device) return nullptr;
+    DeviceState& s = *self->Device;
     s.renderInterface.SetCurrentViewport(nullptr);
-    if (!viewport || !s.gl.HasContext()) return nullptr;
+    if (!viewport || !s.hasMode) return nullptr;
+    auto* window = ViewportWindow(viewport);
+    if (!window) return nullptr;
+    if (!s.recovery.TryLock(s.hasMode, s.gl.HasContext(), urgl_win32::ContextRecovery::Clock::now(),
+                            [&] { return EnsureContext(s, window) && s.backend.Ready(); },
+                            [&](bool ready) { SetRenderDeviceCaps(self, ready); })) {
+        return nullptr;
+    }
     // Before BeginFrame(), which decides whether the post-processing pass is needed.
     SyncViewportGamma(viewport, s.backend);
-    void* window = ViewportWindow(viewport);
-    if (!window || !EnsureContext(s, window) || !s.backend.Ready()) return nullptr;
     ReplayPendingFlushes(s);
     s.backend.BeginFrame(ViewportInt(viewport, kViewportSizeXOffset),
                          ViewportInt(viewport, kViewportSizeYOffset));
@@ -781,6 +818,8 @@ void BuildVTables() {
     gExecVTable[0] = reinterpret_cast<void*>(&DeviceExec);
 
     const auto set = [](int slot, auto* fn) { gVTable[slot] = reinterpret_cast<void*>(fn); };
+    gBaseDeletingDtor = reinterpret_cast<DeletingDtorFn>(gVTable[kDeletingDtorSlot]);
+    set(kDeletingDtorSlot, &DeviceDeletingDtor);
     gBaseDestroy = reinterpret_cast<DestroyFn>(gVTable[SLOT_Destroy]);
     set(SLOT_Destroy, &DeviceDestroy);
     set(SLOT_Init, &DeviceInit);
@@ -816,10 +855,7 @@ void StaticConstructor(void*) {}
 template <typename T>
 bool Resolve(T& out, const wchar_t* module, const char* name) {
     out = reinterpret_cast<T>(urgl_win32::FindExport(module, name));
-    if (!out) {
-        urgl_win32::DebugOut("UrGLDrv: missing engine export:");
-        urgl_win32::DebugOut(name);
-    }
+    if (!out) urgl_win32::ReportMissingExport(name);
     return out != nullptr;
 }
 

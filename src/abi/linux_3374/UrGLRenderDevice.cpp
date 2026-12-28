@@ -23,6 +23,7 @@
 
 #include "../../../include/ue2_abi_3374_linux.h"
 #include "../../gl/gl_backend.h"
+#include "../win32_3369/win32_mode_select.h"
 #include "material_translate.h"
 
 // --- SDL3 (the copy shipped with the game) ----------------------------------
@@ -466,6 +467,7 @@ struct DeviceState {
     bool glLibraryLoaded = false;
     // Last successful SetRes, for rollback.
     bool hasMode = false;
+    urgl_win32::ContextRecovery recovery;
     UBOOL fullscreen = 0;
     // Invalidations that arrived while the context could not be bound.
     bool pendingFlushAll = false;
@@ -627,20 +629,7 @@ void RollbackResize(const DeviceState& s, UViewport* viewport, INT prevX, INT pr
     }
 }
 
-UBOOL DeviceSetRes(UUrGLRenderDevice* self, UViewport* viewport, INT newX, INT newY,
-                   UBOOL fullscreen, INT /*colorBytes*/, UBOOL saveSize) {
-    if (!viewport) return 0;
-    DeviceState* state = StateOf(self);
-    if (!state) return 0;
-    DeviceState& s = *state;
-
-    if (!s.glLibraryLoaded) {
-        if (!SDL_GL_LoadLibrary(nullptr)) {
-            Log(SDL_GetError());
-            return 0;
-        }
-        s.glLibraryLoaded = true;
-    }
+void ConfigureContext() {
     SDL_GL_ResetAttributes();
     SDL_GL_SetAttribute(kSdlMajorVersion, 4);
     SDL_GL_SetAttribute(kSdlMinorVersion, 3);
@@ -655,6 +644,47 @@ UBOOL DeviceSetRes(UUrGLRenderDevice* self, UViewport* viewport, INT newX, INT n
     SDL_GL_SetAttribute(kSdlDepthSize, 24);
     SDL_GL_SetAttribute(kSdlStencilSize, 8);
     SDL_GL_SetAttribute(kSdlDoubleBuffer, 1);
+}
+
+bool EnsureContext(DeviceState& s, SDL_Window* window, bool settingMode) {
+    if (s.context) {
+        s.window = window;
+        if (SDL_GL_MakeCurrent(window, s.context)) {
+            if (settingMode) SDL_GL_SetSwapInterval(s.config.vsync ? 1 : 0);
+            return true;
+        }
+        DestroyContext(s);
+    }
+    if (!settingMode) ConfigureContext();
+    s.context = SDL_GL_CreateContext(window);
+    if (!s.context) {
+        Log(SDL_GetError());
+        return false;
+    }
+    s.window = window;
+    if (!SDL_GL_MakeCurrent(window, s.context) || !s.backend.Init(&GetProc)) {
+        DestroyContext(s);
+        return false;
+    }
+    SDL_GL_SetSwapInterval(s.config.vsync ? 1 : 0);
+    return true;
+}
+
+UBOOL DeviceSetRes(UUrGLRenderDevice* self, UViewport* viewport, INT newX, INT newY,
+                   UBOOL fullscreen, INT /*colorBytes*/, UBOOL saveSize) {
+    if (!viewport) return 0;
+    DeviceState* state = StateOf(self);
+    if (!state) return 0;
+    DeviceState& s = *state;
+
+    if (!s.glLibraryLoaded) {
+        if (!SDL_GL_LoadLibrary(nullptr)) {
+            Log(SDL_GetError());
+            return 0;
+        }
+        s.glLibraryLoaded = true;
+    }
+    ConfigureContext();
 
     const INT prevX = ViewportInt(viewport, kViewportSizeXOffset);
     const INT prevY = ViewportInt(viewport, kViewportSizeYOffset);
@@ -669,34 +699,15 @@ UBOOL DeviceSetRes(UUrGLRenderDevice* self, UViewport* viewport, INT newX, INT n
         RollbackResize(s, viewport, prevX, prevY, saveSize);
         return 0;
     }
-    // Keep the context across resizes unless SDL can no longer bind it.
-    if (s.context) {
-        s.window = window;
-        if (!SDL_GL_MakeCurrent(window, s.context)) {
-            DestroyContext(s);
-            SetRenderDeviceCaps(self, false);
-        }
+    if (!EnsureContext(s, window, true)) {
+        SetRenderDeviceCaps(self, false);
+        RollbackResize(s, viewport, prevX, prevY, saveSize);
+        return 0;
     }
-    if (!s.context) {
-        s.context = SDL_GL_CreateContext(window);
-        if (!s.context) {
-            Log(SDL_GetError());
-            SetRenderDeviceCaps(self, false);
-            RollbackResize(s, viewport, prevX, prevY, saveSize);
-            return 0;
-        }
-        s.window = window;
-        if (!SDL_GL_MakeCurrent(window, s.context) || !s.backend.Init(&GetProc)) {
-            DestroyContext(s);
-            SetRenderDeviceCaps(self, false);
-            RollbackResize(s, viewport, prevX, prevY, saveSize);
-            return 0;
-        }
-    }
-    SDL_GL_SetSwapInterval(s.config.vsync ? 1 : 0);
     s.backend.Resize(ViewportInt(viewport, kViewportSizeXOffset),
                      ViewportInt(viewport, kViewportSizeYOffset));
     s.hasMode = true;
+    s.recovery = {};
     s.fullscreen = fullscreen;
     SetRenderDeviceCaps(self, true);
     GIsOpenGL = 1;
@@ -825,16 +836,19 @@ UBOOL DeviceExec(UUrGLRenderDevice*, const TCHAR* cmd, FOutputDevice* ar) {
 
 FRenderInterface* DeviceLock(UUrGLRenderDevice* self, UViewport* viewport, BYTE*, INT* hitSize) {
     if (hitSize) *hitSize = 0;
-    DeviceState* state = StateOf(self);
-    if (!state) return nullptr;
-    DeviceState& s = *state;
+    if (!self || !self->Device) return nullptr;
+    DeviceState& s = *self->Device;
     s.renderInterface.SetCurrentViewport(nullptr);
-    if (!viewport || !s.context) return nullptr;
+    if (!viewport || !s.hasMode) return nullptr;
+    auto* window = ViewportWindow(viewport);
+    if (!window) return nullptr;
+    if (!s.recovery.TryLock(s.hasMode, s.context != nullptr, urgl_win32::ContextRecovery::Clock::now(),
+                            [&] { return EnsureContext(s, window, false) && s.backend.Ready(); },
+                            [&](bool ready) { SetRenderDeviceCaps(self, ready); })) {
+        return nullptr;
+    }
     // Before BeginFrame(), which decides whether the post-processing pass is needed.
     SyncViewportGamma(viewport, s.backend);
-    SDL_Window* window = ViewportWindow(viewport);
-    if (!window || !SDL_GL_MakeCurrent(window, s.context) || !s.backend.Ready()) return nullptr;
-    s.window = window;
     ReplayPendingFlushes(s);
     s.backend.BeginFrame(ViewportInt(viewport, kViewportSizeXOffset),
                          ViewportInt(viewport, kViewportSizeYOffset));

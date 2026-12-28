@@ -277,23 +277,33 @@ FullscreenSnapshot SaveFullscreenState() {
                               static_cast<unsigned>(gModeRefresh)};
 }
 
-static bool SetFullscreenMode(const void* owner, int width, int height, int bpp, DWORD preferredHz,
-                              bool allowSnap, int* outWidth, int* outHeight, LogFn log) {
+static DisplayModeInfo DisplaySettings(DWORD which) {
+    DEVMODEW dm{};
+    dm.dmSize = sizeof(dm);
+    if (!EnumDisplaySettingsW(nullptr, which, &dm)) return {};
+    return {static_cast<int>(dm.dmPelsWidth), static_cast<int>(dm.dmPelsHeight),
+            static_cast<int>(dm.dmBitsPerPel), static_cast<unsigned>(dm.dmDisplayFrequency)};
+}
+
+static bool SetFullscreenMode(const void* owner, int width, int height, int bpp,
+                              std::optional<unsigned> rollbackHz, int* outWidth, int* outHeight,
+                              LogFn log) {
     if (width <= 0 || height <= 0 || bpp <= 0) return false;
     // The WGL context is always 32-bit RGBA; modern Windows rejects 16bpp modes (UT99 v436 default).
     const int targetBpp = (bpp < 32) ? 32 : bpp;
 
-    DEVMODEW cur{};
-    cur.dmSize = sizeof(cur);
-    if (!preferredHz && EnumDisplaySettingsW(nullptr, ENUM_CURRENT_SETTINGS, &cur)) {
-        preferredHz = cur.dmDisplayFrequency;
-    }
+    const bool allowSnap = !rollbackHz.has_value();
+    const unsigned registryHz = allowSnap ? DisplaySettings(ENUM_REGISTRY_SETTINGS).refreshHz : 0;
+    const unsigned currentHz = allowSnap && registryHz <= 1
+                                   ? DisplaySettings(ENUM_CURRENT_SETTINGS).refreshHz
+                                   : 0;
+    const unsigned preferredHz = PreferredRefreshHz(registryHz, currentHz, rollbackHz);
 
     // Stream available display modes with zero heap allocation and snap to the closest mode
     // when allowSnap is true and the requested resolution (e.g. UT99 default 1024x768) is not
     // listed by the display driver.
-    DisplayModeSelector selector(width, height, targetBpp, static_cast<unsigned>(preferredHz));
-    for (DWORD i = 0; i < 4096; ++i) {
+    DisplayModeSelector selector(width, height, targetBpp, preferredHz);
+    for (DWORD i = 0; allowSnap && i < 4096; ++i) {
         DEVMODEW candidate{};
         candidate.dmSize = sizeof(candidate);
         if (!EnumDisplaySettingsW(nullptr, i, &candidate)) break;
@@ -321,8 +331,6 @@ static bool SetFullscreenMode(const void* owner, int width, int height, int bpp,
                           width, height, targetWidth, targetHeight);
             log(buf);
         }
-    } else if (!allowSnap && preferredHz <= 1 && selected.found && selected.exactSize) {
-        bestHz = static_cast<DWORD>(selected.refreshHz);
     }
 
     DEVMODEW mode{};
@@ -386,8 +394,7 @@ static bool SetFullscreenMode(const void* owner, int width, int height, int bpp,
 
 bool ApplyFullscreenMode(const void* owner, int width, int height, int bpp,
                          int* outWidth, int* outHeight, LogFn log) {
-    return SetFullscreenMode(owner, width, height, bpp, 0, /*allowSnap=*/true, outWidth, outHeight,
-                             log);
+    return SetFullscreenMode(owner, width, height, bpp, std::nullopt, outWidth, outHeight, log);
 }
 
 bool RestoreFullscreenMode(const void* owner, LogFn log, bool releaseOwnerOnFailure) {
@@ -424,7 +431,7 @@ bool RollbackFullscreenState(const void* caller, const FullscreenSnapshot& prev,
         // fullscreen from another device instance). Never silently snap during rollback.
         if (gModeOwner != caller && gModeOwner != nullptr) return true;
         if (SetFullscreenMode(prev.owner, prev.width, prev.height, prev.bpp, prev.refreshHz,
-                              /*allowSnap=*/false, nullptr, nullptr, log)) {
+                              nullptr, nullptr, log)) {
             return true;
         }
         EmitLog(log, "UrGLDrv: rollback failed to restore previous fullscreen mode; restoring desktop");
@@ -450,26 +457,16 @@ bool RollbackFullscreenState(const void* caller, const FullscreenSnapshot& prev,
     return true;
 }
 
-void DesktopSize(int* width, int* height) {
+void DesktopSize(int* width, int* height, const void* requester) {
     if (!width || !height) return;
-    DEVMODEW dm{};
-    dm.dmSize = sizeof(dm);
-    if (EnumDisplaySettingsW(nullptr, ENUM_REGISTRY_SETTINGS, &dm) &&
-        dm.dmPelsWidth > 0 && dm.dmPelsHeight > 0) {
-        *width = static_cast<int>(dm.dmPelsWidth);
-        *height = static_cast<int>(dm.dmPelsHeight);
-        return;
-    }
-    dm = {};
-    dm.dmSize = sizeof(dm);
-    if (EnumDisplaySettingsW(nullptr, ENUM_CURRENT_SETTINGS, &dm) &&
-        dm.dmPelsWidth > 0 && dm.dmPelsHeight > 0) {
-        *width = static_cast<int>(dm.dmPelsWidth);
-        *height = static_cast<int>(dm.dmPelsHeight);
-        return;
-    }
-    *width = GetSystemMetrics(SM_CXSCREEN);
-    *height = GetSystemMetrics(SM_CYSCREEN);
+    DisplayModeInfo owned{};
+    if (requester && requester == gModeOwner) owned = {gModeWidth, gModeHeight};
+    const auto mode = SelectDesktopMode(DisplaySettings(ENUM_CURRENT_SETTINGS),
+                                        DisplaySettings(ENUM_REGISTRY_SETTINGS),
+                                        {GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)},
+                                        owned);
+    *width = mode.width;
+    *height = mode.height;
 }
 
 bool WglContext::Create(void* hwnd, LogFn log, bool requireStencil) {

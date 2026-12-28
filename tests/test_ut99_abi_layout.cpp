@@ -1,12 +1,14 @@
 // UT99 v469f ABI invariants (static_asserts) and headless fake-GL tests for UE1 extensions.
 #include <cstdio>
 #include <cstring>
+#include <iterator>
 #include <type_traits>
 #include <unordered_map>
 #include <vector>
 
 #include "../include/ue1_abi_469_linux.h"
 #include "../src/abi/win32_3369/win32_mode_select.h"
+#include "../src/abi/win32_3369/win32_platform.h"
 #include "../src/gl/gl_backend.h"
 
 // Exercise the adapter's actual draw rules without linking SDL or registering a UClass.
@@ -825,6 +827,146 @@ void TestBatch2Helpers() {
     }
 }
 
+void TestFullscreenRefreshRoundTrip() {
+    using namespace urgl_win32;
+    const DisplayModeInfo modes[] = {
+        {640, 480, 32, 60},    {640, 480, 32, 75},    {2560, 1440, 32, 60},
+        {2560, 1440, 32, 120}, {2560, 1440, 32, 144}, {2560, 1440, 32, 165},
+    };
+    const auto low = SelectClosestDisplayMode(modes, std::size(modes), 640, 480, 32,
+                                              PreferredRefreshHz(165, 165));
+    CHECK(low.refreshHz == 75);
+    const auto native = SelectClosestDisplayMode(modes, std::size(modes), 2560, 1440, 32,
+                                                 PreferredRefreshHz(165, low.refreshHz));
+    CHECK(native.refreshHz == 165);
+    CHECK(PreferredRefreshHz(165, 75, 120) == 120);
+    CHECK(PreferredRefreshHz(165, 75, 0) == 0);
+    CHECK(PreferredRefreshHz(0, 75) == 75);
+    CHECK(PreferredRefreshHz(1, 75) == 75);
+}
+
+void TestViewportRollback() {
+    urgl_win32::ViewportRollback previous{1280, 720, true, true, 1};
+    int width = 1920, height = 1080, saved = 0;
+    bool fullscreen = false;
+    int calls = 0;
+    const auto resize = [&](bool full, int x, int y, int save) {
+        ++calls;
+        width = x;
+        height = y;
+        fullscreen = full;
+        saved = save;
+        return true;
+    };
+    // A failed ResizeViewport needs no second resize. A later context failure does.
+    CHECK(previous.Restore(true, resize));
+    CHECK(calls == 0);
+    previous.resized = true;
+    CHECK(previous.Restore(true, resize));
+    CHECK(width == 1280 && height == 720 && fullscreen && saved == 1);
+    CHECK(calls == 1);
+
+    CHECK(previous.Restore(false, resize));
+    CHECK(!fullscreen && saved == 0);
+    previous.hasMode = false;
+    CHECK(previous.Restore(true, resize));
+    CHECK(!fullscreen && saved == 0);
+    previous.hasMode = true;
+    previous.fullscreen = false;
+    previous.saveSize = 0;
+    CHECK(previous.Restore(true, resize));
+    CHECK(!fullscreen && saved == 0 && calls == 4);
+    previous.width = 0;
+    CHECK(previous.Restore(true, resize));
+    CHECK(calls == 4);
+}
+
+void TestLockContextRecovery() {
+    using Recovery = urgl_win32::ContextRecovery;
+    Recovery recovery;
+    Recovery::Clock::time_point now{};
+    bool hasMode = false, context = false, caps = false;
+    int attempts = 0;
+    bool canCreate = false;
+    const auto lock = [&] {
+        return recovery.TryLock(hasMode, context, now, [&] {
+            ++attempts;
+            // Binding and rebinding failed. Only a replacement context can work.
+            context = canCreate;
+            return context;
+        }, [&](bool ready) { caps = ready; });
+    };
+    CHECK(!lock() && attempts == 0);
+    hasMode = context = caps = true;
+    CHECK(!lock() && !context && !caps);
+    canCreate = true;
+    CHECK(lock() && context && caps && attempts == 2);
+
+    canCreate = false;
+    CHECK(!lock() && !caps);
+    CHECK(!lock() && attempts == 4);
+    now += std::chrono::milliseconds(999);
+    CHECK(!lock() && attempts == 4);
+    now += std::chrono::milliseconds(1);
+    CHECK(!lock() && attempts == 5);
+    CHECK(!lock() && attempts == 5);
+    canCreate = true;
+    now += std::chrono::seconds(1);
+    CHECK(lock() && caps && attempts == 6);
+
+    // A failed SetRes can also leave an established mode without a context.
+    context = caps = false;
+    CHECK(lock() && caps && attempts == 7);
+    hasMode = context = caps = false;
+    CHECK(!lock() && attempts == 7);
+}
+
+void TestDesktopSizeSelection() {
+    using namespace urgl_win32;
+    const DisplayModeInfo active{1280, 720}, saved{1920, 1080}, metrics{800, 600};
+    // After a failed switch, another owner may still control the active display.
+    const auto fallback = SelectDesktopMode(active, saved, metrics, {});
+    CHECK(fallback.width == 1280 && fallback.height == 720);
+    // A request for desktop resolution should ignore our own temporary mode.
+    const auto desktop = SelectDesktopMode(active, saved, metrics, active);
+    CHECK(desktop.width == 1920 && desktop.height == 1080);
+    const auto changed = SelectDesktopMode({2560, 1440}, saved, metrics, active);
+    CHECK(changed.width == 2560 && changed.height == 1440);
+    CHECK(SelectDesktopMode(active, {}, metrics, active).width == 1280);
+    CHECK(SelectDesktopMode({1280, 0}, saved, metrics, {}).width == 1920);
+    CHECK(SelectDesktopMode({}, {}, metrics, {}).width == 800);
+}
+
+void TestMissingExportDiagnostic() {
+    char output[256]{};
+    std::FILE* errors = fmemopen(output, sizeof(output), "w");
+    CHECK(errors != nullptr);
+    if (!errors) return;
+    urgl_win32::ReportMissingExport("MissingSymbol", [](const char*) {}, errors);
+    std::fclose(errors);
+    CHECK(std::strstr(output, "UrGLDrv: missing engine export: MissingSymbol") != nullptr);
+}
+
+void TestDeviceDeletion() {
+    struct Device {
+        bool live = true;
+        int releases = 0;
+    };
+    const auto cleanup = [](Device* device) {
+        if (device->live) ++device->releases;
+        device->live = false;
+    };
+    const auto destroy = [](Device* device, unsigned flags) -> void* {
+        CHECK(!device->live && device->releases == 1);
+        CHECK(flags == 1);
+        return device;
+    };
+    Device failedInit, afterExit;
+    CHECK(urgl_win32::DeleteRenderDevice(&failedInit, 1, cleanup, destroy) == &failedInit);
+    cleanup(&afterExit);
+    CHECK(urgl_win32::DeleteRenderDevice(&afterExit, 1, cleanup, destroy) == &afterExit);
+}
+
 void TestWin32ModeSelectionAndBlitParity() {
     // Legion Go 16:10 enumerated modes: default UT99 1024x768 is absent and must snap cleanly
     // instead of failing fullscreen startup.
@@ -896,6 +1038,12 @@ int main() {
     TestPolyFlags();
     TestBackendUe1Extensions();
     TestBatch2Helpers();
+    TestFullscreenRefreshRoundTrip();
+    TestViewportRollback();
+    TestLockContextRecovery();
+    TestDesktopSizeSelection();
+    TestMissingExportDiagnostic();
+    TestDeviceDeletion();
     TestWin32ModeSelectionAndBlitParity();
     if (failures) {
         std::printf("%d failure(s)\n", failures);

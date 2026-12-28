@@ -1693,7 +1693,7 @@ UBOOL URGL_HOOK DeviceSetRes(UUrGLRenderDevice* self URGL_EDX_COMMA INT newX, IN
         int reqY = newY;
         if (reqX <= 0 || reqY <= 0) {
             if (fullscreen) {
-                urgl_win32::DesktopSize(&reqX, &reqY);
+                urgl_win32::DesktopSize(&reqX, &reqY, self);
             } else {
                 reqX = prevX;
                 reqY = prevY;
@@ -3161,10 +3161,7 @@ void URGL_HOOK StaticConstructor(void* URGL_EDX) {}
 template <typename T>
 bool Resolve(T& out, const wchar_t* module, const char* name) {
     out = reinterpret_cast<T>(urgl_win32::FindExport(module, name));
-    if (!out) {
-        urgl_win32::DebugOut("UrGLDrv: missing engine export:");
-        urgl_win32::DebugOut(name);
-    }
+    if (!out) urgl_win32::ReportMissingExport(name);
     return out != nullptr;
 }
 

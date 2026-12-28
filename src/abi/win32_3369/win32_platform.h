@@ -2,6 +2,8 @@
 // used next to include/ue2_abi_3369_win32.h.
 #pragma once
 
+#include <cstdio>
+
 namespace urgl_win32 {
 
 using LogFn = void (*)(const char*);
@@ -9,6 +11,14 @@ using LogFn = void (*)(const char*);
 // GetProcAddress on an already loaded module; nullptr when either is missing.
 void* FindExport(const wchar_t* module, const char* name);
 void DebugOut(const char* message);
+
+// Imports are resolved inside DllMain, before we can rely on the engine logger.
+inline void ReportMissingExport(const char* name, LogFn debugOut = DebugOut,
+                                std::FILE* errors = stderr) {
+    debugOut("UrGLDrv: missing engine export:");
+    debugOut(name);
+    if (errors) std::fprintf(errors, "UrGLDrv: missing engine export: %s\n", name);
+}
 
 // wglGetProcAddress with the opengl32.dll fallback for GL 1.x names.
 void* GetGLProc(const char* name);
@@ -38,7 +48,9 @@ bool RestoreFullscreenMode(const void* owner, LogFn log = nullptr,
                            bool releaseOwnerOnFailure = false);
 bool RollbackFullscreenState(const void* caller, const FullscreenSnapshot& prev,
                              LogFn log = nullptr);
-void DesktopSize(int* width, int* height);
+// After a failed switch, size the viewport to the active display. For a new desktop-sized
+// request, pass the requesting device to ignore its own temporary fullscreen mode.
+void DesktopSize(int* width, int* height, const void* requester = nullptr);
 
 // One OpenGL 4.3+ Core context bound to one window.
 class WglContext {
