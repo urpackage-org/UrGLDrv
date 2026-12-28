@@ -542,8 +542,12 @@ vec3 sampleLightmap(vec2 uv) {
         return texture(uLightmap, uv).rgb;
     }
     vec2 invSize = 1.0 / texSize;
-    vec2 tc = uv * texSize - 0.5;
-    vec2 base = floor(tc);
+    // First and last dot of this surface's part of the page. Its real edges lie on dots. A side cut
+    // by the screen or a BSP plane lies between two, and the outer one is still its own.
+    vec2 lo = clamp(floor(uLightmapBounds.xy * texSize - 0.45), vec2(0.0), texSize - 1.0);
+    vec2 hi = clamp(ceil(uLightmapBounds.zw * texSize - 0.55), lo, texSize - 1.0);
+    vec2 tc = clamp(uv * texSize - 0.5, lo, hi);
+    vec2 base = clamp(floor(tc), lo, max(hi - 1.0, lo));
     vec2 f = tc - base;
     vec2 f2 = f * f;
     vec2 f3 = f2 * f;
@@ -554,10 +558,21 @@ vec3 sampleLightmap(vec2 uv) {
     vec2 w2 = (-3.0 * f3 + 3.0 * f2 + 3.0 * f + 1.0) * (1.0 / 6.0);
     vec2 w3 = f3 * (1.0 / 6.0);
 
+    // Beyond the edge dots the light goes on in a straight line, so the edge keeps its own dot's
+    // light and neighbours in one plane, which share that dot, meet without a step.
+    vec2 pastLo = w0 * vec2(lessThan(base - 0.5, lo));
+    vec2 pastHi = w3 * vec2(greaterThan(base + 1.5, hi));
+    w0 -= pastLo;
+    w1 += 2.0 * pastLo - pastHi;
+    w2 += 2.0 * pastHi - pastLo;
+    w3 -= pastHi;
+
     vec2 s0 = w0 + w1;
     vec2 s1 = w2 + w3;
-    vec2 t0 = clamp((base - 0.5 + w1 / s0) * invSize, uLightmapBounds.xy, uLightmapBounds.zw);
-    vec2 t1 = clamp((base + 1.5 + w3 / s1) * invSize, uLightmapBounds.xy, uLightmapBounds.zw);
+    vec2 first = (lo + 0.5) * invSize;
+    vec2 last = (hi + 0.5) * invSize;
+    vec2 t0 = clamp((base - 0.5 + w1 / max(s0, vec2(1e-5))) * invSize, first, last);
+    vec2 t1 = clamp((base + 1.5 + w3 / max(s1, vec2(1e-5))) * invSize, first, last);
 
     vec3 c00 = texture(uLightmap, vec2(t0.x, t0.y)).rgb;
     vec3 c10 = texture(uLightmap, vec2(t1.x, t0.y)).rgb;

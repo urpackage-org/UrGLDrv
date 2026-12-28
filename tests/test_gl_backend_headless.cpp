@@ -1487,18 +1487,18 @@ void TestPhase32Shading(UrGLBackend& b) {
 
     // 7. 4-Tap Bicubic Lightmap Filtering: smooth C1 difference vs bilinear, zero ringing,
     //    strict chart-bounds clamping (zero atlas bleed), and allowBicubic=false fallback.
-    const std::uint8_t lmChecker[16] = {0, 0, 0, 255, 255, 255, 255, 255,
-                                        255, 255, 255, 255, 0, 0, 0, 255};
-    CHECK(Upload(b, 306, 2, 2, TexFormat::RGBA8, lmChecker, sizeof(lmChecker)) != 0);
+    std::uint8_t lmDot[4 * 4 * 4]; // one black dot at (1, 1), white around it
+    for (int i = 0; i < 64; ++i) lmDot[i] = (i / 4 == 5 && i % 4 != 3) ? 0 : 255;
+    CHECK(Upload(b, 306, 4, 4, TexFormat::RGBA8, lmDot, sizeof(lmDot)) != 0);
     const auto renderLm = [&](bool bicubic, bool allowBicubic = true, bool clampBounds = false) {
         b.SetBicubicLightmaps(bicubic);
         Begin(b, 0, 0, 0);
         b.SetLighting(false, true, false, 306, false, allowBicubic);
-        if (clampBounds) b.SetLightmapBounds(0.25f, 0.25f, 0.25f, 0.25f);
+        if (clampBounds) b.SetLightmapBounds(0.375f, 0.375f, 0.375f, 0.375f);
         b.SetMaterial(Flat());
         QuadDesc q;
-        q.u0 = q.u1 = 0.25f;
-        q.v0 = q.v1 = 0.25f; // exact center of top-left black texel: bilinear=0, B-spline blends neighbors!
+        q.u0 = q.u1 = 0.375f;
+        q.v0 = q.v1 = 0.375f; // exact center of the black texel: bilinear=0, B-spline blends neighbors!
         DrawQuad(b, q);
         return Read(b).At(32, 32).r;
     };
@@ -5477,6 +5477,87 @@ void TestDetailTextureDistance(UrGLBackend& b) {
     CHECK(Near(render(true, 3, 1000.0f), 80, 2));
 }
 
+// UT99 packs the light of many surfaces into one page, so the smooth lightmap filter must stay
+// inside each surface's own part. Neighbours in one plane share their edge dot and must meet without
+// a step, and a surface cut by the screen or a BSP plane must look the same as the whole one.
+void TestLightmapFilterEdges(UrGLBackend& b) {
+    b.SetBicubicLightmaps(true);
+    const auto page = [&](std::uint64_t id, const std::uint8_t (&light)[16], bool vertical) {
+        std::uint8_t texels[32 * 4];
+        for (int i = 0; i < 32; ++i) {
+            const std::uint8_t v = light[vertical ? i / 2 : i % 16];
+            texels[i * 4] = texels[i * 4 + 1] = texels[i * 4 + 2] = v;
+            texels[i * 4 + 3] = 255;
+        }
+        CHECK(Upload(b, id, vertical ? 2 : 16, vertical ? 16 : 2, TexFormat::RGBA8, texels,
+                     sizeof(texels)) != 0);
+    };
+    // Draws the part of a surface between screen shares a and b (0 to 1), lit by dots first to last.
+    const auto strip = [&](std::uint64_t id, bool vertical, float a, float c, float first, float last) {
+        b.SetLighting(false, true, false, id, false, true);
+        const float lo = (first + 0.5f) / 16.0f;
+        const float hi = (last + 0.5f) / 16.0f;
+        QuadDesc q;
+        if (vertical) {
+            b.SetLightmapBounds(0.25f, lo, 0.75f, hi);
+            q.y1 = 1.0f - 2.0f * a;
+            q.y0 = 1.0f - 2.0f * c;
+            q.u0 = 0.25f, q.u1 = 0.75f, q.v0 = lo, q.v1 = hi;
+        } else {
+            b.SetLightmapBounds(lo, 0.25f, hi, 0.75f);
+            q.x0 = -1.0f + 2.0f * a;
+            q.x1 = -1.0f + 2.0f * c;
+            q.u0 = lo, q.u1 = hi, q.v0 = 0.25f, q.v1 = 0.75f;
+        }
+        b.SetMaterial(Flat());
+        DrawQuad(b, q);
+    };
+    for (const bool vertical : {false, true}) {
+        const auto at = [&](const Image& img, int i) {
+            return static_cast<int>((vertical ? img.At(32, i) : img.At(i, 32)).r);
+        };
+        // Two neighbours: the light rises evenly over both, dot 7 of the first is dot 8 of the page.
+        std::uint8_t ramp[16];
+        for (int i = 0; i < 16; ++i) ramp[i] = static_cast<std::uint8_t>(16 * (i < 8 ? i : i - 1));
+        const std::uint64_t rampId = vertical ? 19861 : 19860;
+        page(rampId, ramp, vertical);
+        Begin(b, 0, 0, 0);
+        strip(rampId, vertical, 0.0f, 0.5f, 0.0f, 7.0f);
+        strip(rampId, vertical, 0.5f, 1.0f, 8.0f, 15.0f);
+        const Image both = Read(b);
+        for (int i = 0; i < 64; ++i) {
+            const int want = static_cast<int>(3.5f * (static_cast<float>(i) + 0.5f) + 0.5f);
+            if (std::abs(at(both, i) - want) > 1) {
+                std::fprintf(stderr, "FAIL: light step at %s %d: got %d want %d\n",
+                             vertical ? "row" : "column", i, at(both, i), want);
+                ++g_failures;
+            }
+        }
+        // Whole surface on dots 2 to 13, between two white ones, against the same one cut at dot 7.4.
+        const std::uint8_t soft[16] = {255, 255, 20,  30,  45,  70,  110, 150,
+                                       180, 195, 200, 190, 170, 140, 255, 255};
+        const std::uint64_t softId = vertical ? 19863 : 19862;
+        page(softId, soft, vertical);
+        Begin(b, 0, 0, 0);
+        strip(softId, vertical, 0.0f, 1.0f, 2.0f, 13.0f);
+        const Image whole = Read(b);
+        CHECK(Near(at(whole, 0), 21, 1) && Near(at(whole, 63), 141, 2)); // no light from next door
+        const float cut = 5.4f / 11.0f;
+        Begin(b, 0, 0, 0);
+        strip(softId, vertical, 0.0f, cut, 2.0f, 7.4f);
+        strip(softId, vertical, cut, 1.0f, 7.4f, 13.0f);
+        const Image parts = Read(b);
+        for (int i = 0; i < 64; ++i) {
+            if (std::abs(at(parts, i) - at(whole, i)) > 1) {
+                std::fprintf(stderr, "FAIL: cut surface at %s %d: got %d want %d\n",
+                             vertical ? "row" : "column", i, at(parts, i), at(whole, i));
+                ++g_failures;
+            }
+        }
+    }
+    b.SetLighting(false, false, false, 0, false);
+}
+
 // A detail texture with its own coordinates ignores those of the surface.
 // v469 HUD tiles: the picture gets more contrast, and its brightness hides what is behind it.
 void TestUe1AlphaHud(UrGLBackend& b) {
@@ -7074,6 +7155,7 @@ int main() {
                           {"generated coordinates", TestGeneratedCoordinates},
                           {"detail texture distance", TestDetailTextureDistance},
                           {"UE1 alpha HUD", TestUe1AlphaHud},
+                          {"lightmap filter at surface edges", TestLightmapFilterEdges},
                           {"detail own coordinates", TestDetailOwnCoordinates},
                           {"specular modulate 2X", TestSpecularModulate2X},
                           {"glow and shine passes", TestOverlayPasses},
