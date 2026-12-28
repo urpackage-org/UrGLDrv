@@ -54,12 +54,14 @@ constexpr int kMaxSidecarDimension = 4096;
 constexpr int kMaxSidecarDimension = 8192;
 #endif
 
-// Uncompressed or RLE TGA: 24-bit, 32-bit or 8-bit grayscale.
+// Uncompressed or RLE TGA: 24/32-bit color or 8/16-bit grayscale with optional alpha.
 bool DecodeTGA(const std::uint8_t* data, std::size_t size, Image& out);
-// Top mip of a DDS file: DXT1/DXT3/DXT5/BC4/BC5 (legacy or DX10) or uncompressed 32/24/8-bit.
+// Top mip of a DDS file: DXT1/DXT3/DXT5/BC4/BC5, legacy raw 32/24/8-bit or L8A8,
+// or DX10 RGBA8/BGRA8/R8.
 bool DecodeDDS(const std::uint8_t* data, std::size_t size, Image& out);
-// Compressed 2D DDS (DXT1/DXT3/DXT5/BC4/BC5/BC7, legacy FourCC or DX10) with full mip chain.
-bool ParseCompressedDDS(const std::uint8_t* data, std::size_t size, SidecarTextureData& out);
+// Compressed 2D DDS (DXT1/DXT3/DXT5/BC4/BC5/BC7, legacy FourCC or DX10) with fitting mips.
+bool ParseCompressedDDS(const std::uint8_t* data, std::size_t size, SidecarTextureData& out,
+                        int maxDimension = sizeof(void*) == 4 ? 2048 : kMaxSidecarDimension);
 
 // Bits for the ORM channels that came from a real map.
 constexpr std::uint8_t kOrmHasAo = 1;
@@ -218,8 +220,6 @@ private:
                         std::uint8_t allowedCompressedMask, bool forceOpaqueZeroAlpha,
                         bool emissiveMode, SidecarTextureData& out,
                         std::size_t* outLoadedRank = nullptr) const;
-    std::uint64_t Upload(Image image, const UploadFn& upload);
-    std::uint64_t UploadTexture(const SidecarTextureData& tex, const UploadFn& upload);
     void LogFailure(const char* what, const char* error) const;
 
     struct CacheEntry {
@@ -242,7 +242,12 @@ private:
     std::unordered_map<std::string, std::vector<ZipMapEntry>> zipFiles_;
     // Per-source INI tables, ordered lowest-priority pack -> highest-priority pack -> loose files.
     std::vector<MaterialsIni> inis_;
-    std::unordered_map<std::string, SidecarLookupResult> byName_;
+    enum class UploadState { Complete, Failed, Retry };
+    struct NamedEntry {
+        SidecarLookupResult result;
+        UploadState state;
+    };
+    std::unordered_map<std::string, NamedEntry> byName_;
     struct SharedOrmEntry {
         std::uint64_t ormId = 0;
         std::uint8_t ormChannels = 0;

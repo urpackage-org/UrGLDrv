@@ -119,6 +119,53 @@ void TestTga() {
     CHECK(empty.width == 0 && empty.height == 0 && empty.bgra.empty());
 }
 
+void TestLegacyDdsMasks() {
+    Image img;
+    Bytes gray = DdsHeader(3, 1);
+    Put32(gray, 80, 0x20000);
+    Put32(gray, 88, 8);
+    for (int offset : {92, 96, 100}) Put32(gray, offset, 0xff000000u); // Pillow L
+    gray.insert(gray.end(), {0, 97, 255});
+    CHECK(DecodeDDS(gray.data(), gray.size(), img) && Pixel(img, 0, 0, 0, 0, 0, 255) &&
+          Pixel(img, 1, 0, 97, 97, 97, 255) && Pixel(img, 2, 0, 255, 255, 255, 255));
+
+    Bytes la = DdsHeader(1, 1);
+    Put32(la, 80, 0x20001);
+    Put32(la, 88, 16);
+    Put32(la, 92, 0xff);
+    la.insert(la.end(), {81, 33});
+    for (auto alpha : {0xff00u, 0xff000000u}) {
+        Put32(la, 104, alpha);
+        Put32(la, 96, alpha == 0xff00u ? 0 : 0xff);
+        Put32(la, 100, alpha == 0xff00u ? 0 : 0xff);
+        CHECK(DecodeDDS(la.data(), la.size(), img) && Pixel(img, 0, 0, 81, 81, 81, 33));
+        CHECK(!DecodeDDS(la.data(), la.size() - 1, img));
+    }
+
+    for (int bits : {24, 32}) {
+        Bytes rgb = DdsHeader(1, 1);
+        Put32(rgb, 80, bits == 24 ? 0x40 : 0x41);
+        Put32(rgb, 88, bits);
+        Put32(rgb, 92, 0xff0000);
+        Put32(rgb, 96, 0xff00);
+        Put32(rgb, 100, 0xff);
+        rgb.insert(rgb.end(), {7, 8, 9});
+        if (bits == 32) {
+            Put32(rgb, 104, 0xff000000u);
+            rgb.push_back(10);
+        }
+        CHECK(DecodeDDS(rgb.data(), rgb.size(), img) &&
+              Pixel(img, 0, 0, 7, 8, 9, bits == 24 ? 255 : 10));
+        if (bits == 24) {
+            Put32(rgb, 80, 0x41); // claims alpha, but 24-bit pixels have no room for it
+            Put32(rgb, 104, 0xff000000u);
+            CHECK(DecodeDDS(rgb.data(), rgb.size(), img) && Pixel(img, 0, 0, 7, 8, 9, 255));
+            Put32(rgb, 92, 0xff000000u);
+            CHECK(!DecodeDDS(rgb.data(), rgb.size(), img));
+        }
+    }
+}
+
 void TestDds() {
     Image img;
     for (int bits : {24, 8}) {
@@ -320,6 +367,8 @@ void TestStore(const fs::path& dir) {
     CHECK(!store.Resolve(5, "Pkg", "Skin", failing).normalId && store.Find(5) != nullptr);
     const int before = uploads;
     CHECK(!store.Resolve(6, "Pkg", "Skin", upload).normalId && uploads == before);
+    store.Forget(5);
+    CHECK(store.Resolve(5, "Pkg", "Skin", upload).normalId && uploads == before + 3);
 
     // INI only, then nothing at all.
     const fs::path ini = dir / "UrGLDrv_Materials.ini";
@@ -329,6 +378,43 @@ void TestStore(const fs::path& dir) {
     CHECK(store.Resolve(4, "Pkg", "S", upload).ini.metallic.has_value());
     store.Configure(dir / "missing", {});
     CHECK(!store.Active());
+}
+
+void TestRetryAfterForget(const fs::path& dir) {
+    const fs::path root = dir / "Retry";
+    fs::create_directories(root);
+    const Bytes map = Tga(2, 1, 1, 24, 0, {1, 2, 3});
+    WriteFile(root / "One_N.tga", map);
+    for (const char* name : {"All_D.tga", "All_N.tga", "All_ORM.tga", "All_E.tga"}) {
+        WriteFile(root / name, map);
+    }
+    SidecarStore store;
+    store.Configure(root, {});
+    int calls = 0;
+    int failAt = 1;
+    const auto upload = [&](std::uint64_t, const SidecarTextureData&) { return ++calls != failAt; };
+    CHECK(!store.Resolve(1, "Pkg", "One", upload).normalId);
+    CHECK(!store.Resolve(1, "Pkg", "One", upload).normalId && calls == 1);
+    store.Forget(1);
+    CHECK(store.Resolve(1, "Pkg", "One", upload).normalId && calls == 2);
+
+    for (failAt = 1; failAt <= 4; ++failAt) {
+        store.Clear();
+        calls = 0;
+        const auto first = store.Resolve(2, "Pkg", "All", upload);
+        CHECK(calls == 4);
+        store.Forget(2);
+        const auto retry = store.Resolve(2, "pkg", "ALL", upload);
+        CHECK(retry.diffuseId && retry.normalId && retry.ormId && retry.emissiveId);
+        CHECK(calls == 5);
+        CHECK(!first.diffuseId || first.diffuseId == retry.diffuseId);
+        CHECK(!first.normalId || first.normalId == retry.normalId);
+        CHECK(!first.ormId || first.ormId == retry.ormId);
+        CHECK(!first.emissiveId || first.emissiveId == retry.emissiveId);
+        store.Forget(2);
+        store.Resolve(2, "Pkg", "All", upload);
+        CHECK(calls == 5);
+    }
 }
 
 // _S is inverted into roughness, and only when there is no _R.
@@ -450,6 +536,40 @@ Bytes BuildZip(const std::vector<ZipBuildEntry>& entries) {
     PushLe32(zip, cdOff);
     PushLe16(zip, 0);
     return zip;
+}
+
+void TestPackLimits(const fs::path& dir) {
+    const fs::path root = dir / "PackLimits";
+    fs::create_directories(root);
+    const Bytes early = Tga(2, 1, 1, 24, 0, {11, 11, 11});
+    const Bytes late = Tga(2, 1, 1, 24, 0, {22, 22, 22});
+    WriteFile(root / "B.UPBR", BuildZip({{"pKg/Extra_N.TGA", late, 0, {}},
+                                        {"pkg/t0_n.tga", late, 0, {}}}));
+    std::vector<ZipBuildEntry> entries;
+    for (int i = 0; i < 8192; ++i) {
+        entries.push_back({"Pkg/T" + std::to_string(i) + "_N.tga", early, 0, {}});
+    }
+    WriteFile(root / "a.upbr", BuildZip(entries));
+    SidecarStore store;
+    store.Configure(root, {});
+    int pixel = 0;
+    const auto upload = [&](std::uint64_t, const SidecarTextureData& tex) {
+        pixel = tex.mips.front().bytes.front();
+        return true;
+    };
+    CHECK(store.Resolve(1, "Pkg", "T8191", upload).normalId && pixel == 11);
+    CHECK(store.Resolve(2, "Pkg", "Extra", upload).normalId && pixel == 22);
+    CHECK(store.Resolve(3, "Pkg", "T0", upload).normalId && pixel == 22);
+
+    entries.push_back({"Pkg/Over_N.tga", early, 0, {}});
+    WriteFile(root / "a.upbr", BuildZip(entries));
+    static int refusals = 0;
+    SidecarStore capped([](const char* msg) {
+        if (std::strstr(msg, "limit")) ++refusals;
+    });
+    capped.Configure(root, {});
+    CHECK(!capped.Resolve(4, "Pkg", "Over", upload).normalId && refusals == 1);
+    CHECK(capped.Resolve(5, "Pkg", "Extra", upload).normalId && pixel == 22);
 }
 
 void TestZipAndDiffuseHeight(const fs::path& dir) {
@@ -735,6 +855,58 @@ Bytes DdsDx10(int w, int h, std::uint32_t dxgi, std::uint32_t mipCount, const By
     return out;
 }
 
+void TestRawLayouts() {
+    Image img;
+    for (unsigned fmt : {28u, 29u, 87u, 91u}) {
+        const bool rgba = fmt == 28 || fmt == 29;
+        Bytes pixels = DdsDx10(4, 4, fmt, 1, Bytes(64, 0));
+        Put32(pixels, pixels.size() - 4, 0x281e140au);
+        CHECK(DecodeDDS(pixels.data(), pixels.size(), img) &&
+              Pixel(img, 3, 3, rgba ? 30 : 10, 20, rgba ? 10 : 30, 40));
+        CHECK(!DecodeDDS(pixels.data(), pixels.size() - 1, img));
+    }
+    Bytes gray = DdsDx10(1, 2, 61, 1, {17, 0, 0, 0, 83});
+    Put32(gray, 8, 8);
+    Put32(gray, 20, 4);
+    CHECK(DecodeDDS(gray.data(), gray.size(), img) && Pixel(img, 0, 1, 83, 83, 83, 255));
+    CHECK(!DecodeDDS(gray.data(), 147, img));
+    for (int at : {132, 136, 140}) {
+        Bytes bad = gray;
+        Put32(bad, at, 4);
+        CHECK(!DecodeDDS(bad.data(), bad.size(), img));
+    }
+
+    const Bytes la = Tga(3, 2, 1, 16, 0x28, {30, 70, 90, 120});
+    CHECK(DecodeTGA(la.data(), la.size(), img) && Pixel(img, 0, 0, 30, 30, 30, 70) &&
+          Pixel(img, 1, 0, 90, 90, 90, 120));
+    CHECK(!DecodeTGA(la.data(), la.size() - 1, img));
+    const Bytes rle = Tga(11, 2, 1, 16, 8, {0x81, 44, 99});
+    CHECK(DecodeTGA(rle.data(), rle.size(), img) && Pixel(img, 1, 0, 44, 44, 44, 99));
+    CHECK(!DecodeTGA(rle.data(), rle.size() - 1, img));
+}
+
+void TestCompressedMipLimit() {
+    SidecarTextureData parsed;
+    const Bytes single = DdsFourCC(4096, 1, "ATI1", 1, Bytes(8192, 17));
+    CHECK(!ParseCompressedDDS(single.data(), single.size(), parsed, 2048));
+    CHECK(parsed.mips.empty());
+    Bytes payload(8192 + 4096, 17);
+    payload[8192] = 42;
+    const Bytes chain = DdsFourCC(1, 4096, "ATI1", 2, payload);
+    CHECK(!ParseCompressedDDS(chain.data(), chain.size() - 1, parsed, 2048));
+    CHECK(!ParseCompressedDDS(chain.data(), chain.size(), parsed, 1024));
+    CHECK(ParseCompressedDDS(chain.data(), chain.size(), parsed, 2048) &&
+          parsed.mips.size() == 1 && parsed.mips[0].height == 2048 &&
+          parsed.mips[0].width == 1 && parsed.mips[0].bytes.front() == 42);
+
+    // BC7 cannot be shrunk on the CPU: the smallest mip in the file is used, not dropped.
+    const Bytes bc7 = DdsDx10(4096, 1, 98, 2, Bytes(16384 + 8192, 0x40));
+    CHECK(ParseCompressedDDS(bc7.data(), bc7.size(), parsed, 1024) && parsed.mips.size() == 1 &&
+          parsed.mips[0].width == 2048);
+    CHECK(ParseCompressedDDS(bc7.data(), bc7.size() - 1, parsed, 1024) &&
+          parsed.mips.size() == 1 && parsed.mips[0].width == 4096);
+}
+
 void TestCompressedAndPackedOrm(const fs::path& dir) {
     // 1. ParseCompressedDDS: legacy FourCC + DX10 + full mip chains + rejection cases.
     {
@@ -993,6 +1165,13 @@ void TestCompressedAndPackedOrm(const fs::path& dir) {
     const Bytes dxt1Multi = DdsFourCC(4, 4, "DXT1", 3, dxt1MultiPayload);
     WriteFile(root / "Pkg" / "S3tcSingle_D.dds", dxt1Opaque);
     WriteFile(root / "Pkg" / "S3tcMulti_D.dds", dxt1Multi);
+    Bytes opaqueRed;
+    for (int i = 0; i < 3; ++i) {
+        opaqueRed.insert(opaqueRed.end(), {255, 255, 255, 255, 255, 255, 255, 255,
+                                           0, 0xf8, 0, 0, 0, 0, 0, 0});
+    }
+    WriteFile(root / "Pkg" / "Dxt3_D.dds", DdsFourCC(4, 4, "DXT3", 3, opaqueRed));
+    WriteFile(root / "Pkg" / "Dxt5_D.dds", DdsDx10(4, 4, 77, 3, opaqueRed));
     store.Clear();
     store.SetS3tcUploadEnabled(true);
     const SidecarLookupResult& singleDxt = store.Resolve(110, "Pkg", "S3tcSingle", upFn);
@@ -1006,6 +1185,12 @@ void TestCompressedAndPackedOrm(const fs::path& dir) {
     store.SetS3tcUploadEnabled(false);
     const SidecarLookupResult& noS3tc = store.Resolve(112, "Pkg", "S3tcMulti", upFn);
     CHECK(noS3tc.diffuseId && ups[noS3tc.diffuseId].format == SidecarPixelFormat::BGRA8);
+    for (const auto id : {noS3tc.diffuseId, store.Resolve(114, "Pkg", "Dxt3", upFn).diffuseId,
+                          store.Resolve(115, "Pkg", "Dxt5", upFn).diffuseId}) {
+        const auto& decoded = ups[id];
+        CHECK(id && decoded.format == SidecarPixelFormat::BGRA8 && decoded.mips.size() == 3 &&
+              decoded.mips.back().bytes == Bytes({0, 0, 255, 255}));
+    }
     const SidecarLookupResult& keepBc = store.Resolve(113, "Pkg", "Armor", upFn);
     CHECK(keepBc.normalId && ups[keepBc.normalId].format == SidecarPixelFormat::BC5);
     CHECK(keepBc.diffuseId && ups[keepBc.diffuseId].format == SidecarPixelFormat::BC7);
@@ -1149,7 +1334,7 @@ void TestV032SidecarFeatures(const fs::path& dir) {
         "OrmFrom=a..b\n"
         "[Bad3]\n"
         "RimColor=x,y,z\n"
-        "NormalFrom=Pkg.Grp.Tex\n"
+        "NormalFrom=Pkg.Grp.Sub.Tex\n"
         "OrmFrom=.leading\n"
         "[Bad4]\n"
         "NormalFrom=trailing.\n"
@@ -1242,6 +1427,9 @@ void TestV032SidecarFeatures(const fs::path& dir) {
         "[Pkg.CrossVar]\n"
         "NormalFrom=Other.Shared\n"
         "OrmFrom=Other.Shared\n"
+        "[Pkg.GroupVar]\n"
+        "NormalFrom=OTHER.Body.shared\n"
+        "OrmFrom=other.Body.SHARED\n"
         "[Pkg.HasOwn]\n"
         "NormalFrom=Reaper_Body_D\n"
         "OrmFrom=Reaper_Body_D\n"
@@ -1290,6 +1478,11 @@ void TestV032SidecarFeatures(const fs::path& dir) {
     const SidecarLookupResult crossBase = store.Resolve(4, "Other", "Shared", upFn);
     CHECK(crossVar.normalId != 0 && crossVar.normalId == crossBase.normalId);
     CHECK(crossVar.ormId != 0 && crossVar.ormId == crossBase.ormId);
+    const int beforeGroup = uploads;
+    const auto group = store.Resolve(30, "pkg", "GroupVar", upFn);
+    CHECK(group.normalId == crossBase.normalId);
+    CHECK(group.ormId == crossBase.ormId);
+    CHECK(uploads == beforeGroup);
 
     // Own maps always win over NormalFrom / OrmFrom.
     const SidecarLookupResult own = store.Resolve(5, "Pkg", "HasOwn", upFn);
@@ -1466,6 +1659,9 @@ int main() {
     TestNames();
     TestTga();
     TestDds();
+    TestLegacyDdsMasks();
+    TestRawLayouts();
+    TestCompressedMipLimit();
     TestMalformed();
     TestOrm();
     TestIni();
@@ -1476,8 +1672,10 @@ int main() {
         return 1;
     }
     TestStore(dir);
+    TestRetryAfterForget(dir);
     TestSpecular(dir);
     TestZipAndDiffuseHeight(dir);
+    TestPackLimits(dir);
     TestCompressedAndPackedOrm(dir);
     TestV032SidecarFeatures(dir);
     std::error_code ec;
