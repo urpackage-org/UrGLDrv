@@ -33,7 +33,8 @@ const char* FakeEnv(const char* name) {
 void TestParse() {
     Config c;
     CHECK(c.msaa == 0 && !c.bloom && !c.vsync && c.anisotropy == 8 && c.sidecarPbr &&
-          c.sidecarDiffuse && !c.pom && c.pomScale > 0.034f && c.pomScale < 0.036f &&
+          c.sidecarDiffuse && c.menuPreviewPbr && !c.pom && c.pomScale > 0.034f &&
+          c.pomScale < 0.036f &&
           c.specularAA && c.skinScatter && !c.ambientIbl && c.bicubicLightmaps &&
           c.toneMap == 0 && c.exposure > 0.99f && c.exposure < 1.01f && !c.softParticles &&
           c.softParticleDepth > 23.9f && c.softParticleDepth < 24.1f && !c.gtao &&
@@ -46,7 +47,8 @@ void TestParse() {
     ParseConfigIni("\xEF\xBB\xBF[Engine.Engine]\r\nMSAA=8\r\n[ urgldrv.URGLRENDERDEVICE ]\r\n"
                    "; comment\r\nMSAA = 4\r\nBloom=True\r\nBloomThreshold=1.25\r\n"
                    "BloomIntensity=0.35\r\nUseVSync=1\r\nAnisotropy=16\r\n"
-                   "SidecarPBR=false\r\nSidecarDiffuse=false\r\nPOM=true\r\nPOMScale=0.05\r\n"
+                   "SidecarPBR=false\r\nSidecarDiffuse=false\r\nMenuPreviewPBR=false\r\n"
+                   "POM=true\r\nPOMScale=0.05\r\n"
                    "SpecularAA=0\r\nSkinScatter=false\r\nAmbientIBL=1\r\n"
                    "BicubicLightmaps=false\r\nToneMap=3\r\nExposure=1.75\r\n"
                    "SoftParticles=true\r\nSoftParticleDepth=48.5\r\n"
@@ -57,7 +59,8 @@ void TestParse() {
                    c);
     CHECK(c.msaa == 4 && c.bloom && c.bloomThreshold > 1.24f && c.bloomThreshold < 1.26f &&
           c.bloomIntensity > 0.34f && c.bloomIntensity < 0.36f && c.vsync && c.anisotropy == 16 &&
-          !c.sidecarPbr && !c.sidecarDiffuse && c.pom && c.pomScale > 0.049f &&
+          !c.sidecarPbr && !c.sidecarDiffuse && !c.menuPreviewPbr && c.pom &&
+          c.pomScale > 0.049f &&
           c.pomScale < 0.051f && !c.specularAA && !c.skinScatter && c.ambientIbl &&
           !c.bicubicLightmaps && c.toneMap == 3 && c.exposure > 1.74f && c.exposure < 1.76f &&
           c.softParticles && c.softParticleDepth > 48.4f && c.softParticleDepth < 48.6f &&
@@ -67,6 +70,7 @@ void TestParse() {
 
     // Invalid values leave the current setting alone; out-of-range floats clamp to bounds.
     ParseConfigIni("[UrGLDrv.UrGLRenderDevice]\nMSAA=3\nBloom=maybe\n"
+                   "MenuPreviewPBR=maybe\n"
                    "BloomThreshold=nan\nBloomThreshold=99.0\nBloomIntensity=inf\n"
                    "BloomIntensity=9.0\nAnisotropy=17\n"
                    "Anisotropy=0\nAnisotropy=4x\nPOMScale=nan\nPOMScale=9.0\n"
@@ -77,7 +81,8 @@ void TestParse() {
                    "FXAA=maybe\nSharpen=nan\nSharpen=3.0\n"
                    "OneXBlending=maybe\nDetailMax=0\nDetailMax=bad\n",
                    c);
-    CHECK(c.msaa == 4 && c.bloom && c.bloomThreshold >= 15.99f && c.bloomThreshold <= 16.01f &&
+    CHECK(c.msaa == 4 && c.bloom && !c.menuPreviewPbr &&
+          c.bloomThreshold >= 15.99f && c.bloomThreshold <= 16.01f &&
           c.bloomIntensity >= 3.99f && c.bloomIntensity <= 4.01f && c.anisotropy == 16 &&
           c.pomScale > 0.099f && c.pomScale <= 0.1001f && c.toneMap == 3 && c.exposure > 7.99f &&
           c.exposure <= 8.001f && c.softParticles && c.softParticleDepth >= 0.999f &&
@@ -197,12 +202,12 @@ void TestEnv() {
           c.ssrStrength >= 0.999f && c.sharpen == 0.0f);
 
     // UE1 OneXBlending and DetailMax env overrides.
-    gEnv = {{"URGL_ONE_X_BLENDING", "1"}, {"URGL_DETAIL_MAX", "3"}};
+    gEnv = {{"URGL_ONE_X_BLENDING", "1"}, {"URGL_DETAIL_MAX", "3"}, {"URGL_MENU_PREVIEW_PBR", "0"}};
     ApplyConfigEnv(c, &FakeEnv);
-    CHECK(c.oneXBlending && c.detailMax == 3);
-    gEnv = {{"URGL_ONE_X_BLENDING", "off"}, {"URGL_DETAIL_MAX", "99"}};
+    CHECK(c.oneXBlending && c.detailMax == 3 && !c.menuPreviewPbr);
+    gEnv = {{"URGL_ONE_X_BLENDING", "off"}, {"URGL_DETAIL_MAX", "99"}, {"URGL_MENU_PREVIEW_PBR", "yes"}};
     ApplyConfigEnv(c, &FakeEnv);
-    CHECK(!c.oneXBlending && c.detailMax == 3);
+    CHECK(!c.oneXBlending && c.detailMax == 3 && c.menuPreviewPbr);
     gEnv = {{"URGL_DETAIL_MAX", "-5"}};
     ApplyConfigEnv(c, &FakeEnv);
     CHECK(c.detailMax == 1);
@@ -226,6 +231,16 @@ void TestLoad(const fs::path& dir) {
     gEnv = {{"URGL_MSAA", "4"}};
     c = LoadConfig({dir / "UT2004.ini", dir / "UrGLDrv.ini"}, &FakeEnv);
     CHECK(c.msaa == 4 && c.bloom);
+
+    // Explicit MenuPreviewPBR INI-vs-env precedence in both directions.
+    std::ofstream(dir / "MenuOff.ini") << "[UrGLDrv.UrGLRenderDevice]\nMenuPreviewPBR=False\n";
+    std::ofstream(dir / "MenuOn.ini") << "[UrGLDrv.UrGLRenderDevice]\nMenuPreviewPBR=True\n";
+    gEnv = {{"URGL_MENU_PREVIEW_PBR", "1"}};
+    c = LoadConfig({dir / "MenuOff.ini"}, &FakeEnv);
+    CHECK(c.menuPreviewPbr);
+    gEnv = {{"URGL_MENU_PREVIEW_PBR", "0"}};
+    c = LoadConfig({dir / "MenuOn.ini"}, &FakeEnv);
+    CHECK(!c.menuPreviewPbr);
 }
 
 void TestHomeFallback(const fs::path& dir) {

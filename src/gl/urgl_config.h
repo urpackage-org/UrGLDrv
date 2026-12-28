@@ -15,6 +15,7 @@ struct Config {
     int anisotropy = 8; // 1..16
     bool sidecarPbr = true;
     bool sidecarDiffuse = true;
+    bool menuPreviewPbr = true; // studio PBR lighting for 3D UI/menu previews (SpinnyDude/SpinnyWeap)
     bool pom = false;
     float pomScale = 0.035f; // 0..0.1
     bool specularAA = true;

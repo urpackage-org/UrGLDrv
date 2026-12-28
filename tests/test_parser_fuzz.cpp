@@ -160,7 +160,8 @@ bool IsDefault(const Config& c) {
     const Config d;
     return c.msaa == d.msaa && c.bloom == d.bloom && c.vsync == d.vsync &&
            c.anisotropy == d.anisotropy && c.sidecarPbr == d.sidecarPbr &&
-           c.sidecarDiffuse == d.sidecarDiffuse && c.pom == d.pom && c.pomScale == d.pomScale &&
+           c.sidecarDiffuse == d.sidecarDiffuse && c.menuPreviewPbr == d.menuPreviewPbr &&
+           c.pom == d.pom && c.pomScale == d.pomScale &&
            c.specularAA == d.specularAA && c.skinScatter == d.skinScatter &&
            c.ambientIbl == d.ambientIbl && c.bicubicLightmaps == d.bicubicLightmaps;
 }

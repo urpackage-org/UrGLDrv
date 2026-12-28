@@ -95,6 +95,8 @@ public:
     bool SidecarPbrEnabled() const { return sidecarPbr_; }
     void SetSidecarDiffuse(bool enable) { sidecarDiffuse_ = enable; }
     bool SidecarDiffuseEnabled() const { return sidecarDiffuse_; }
+    void SetMenuPreviewPbr(bool enable);
+    bool MenuPreviewPbrEnabled() const { return menuPreviewPbr_; }
     bool SupportsS3tc() const { return hasS3tc_; }
     void SetPom(bool enable, float scale);
     void SetSpecularAA(bool enable);
@@ -390,6 +392,7 @@ private:
                             bool resolveMsaa = true);
     void GradeTexture(GLuint dstFbo, GLuint srcTex);
     void CheckUiPhaseTransition();
+    bool HasValidVertexLayout(const StreamLayout& layout) const;
     bool WillUsePbr() const;
     bool IsSoftParticleEligible(bool wantPbr) const;
     void PrepareSoftDepth();
@@ -442,6 +445,7 @@ private:
     int anisotropy_ = 8;
     bool sidecarPbr_ = true;
     bool sidecarDiffuse_ = true;
+    bool menuPreviewPbr_ = true;
     bool pomEnabled_ = false;
     float pomScale_ = 0.035f;
     bool specularAA_ = true;
@@ -492,6 +496,8 @@ private:
     bool uiPhase_ = false;
     bool segmentFlushedForUi_ = false;
     bool hasPerspectiveDraw_ = false;
+    bool hasMainWorldPerspective_ = false;
+    bool hasPreSceneUiDraw_ = false;
     bool hasPerspBounds_ = false;
     int perspMinX_ = 0;
     int perspMinY_ = 0;

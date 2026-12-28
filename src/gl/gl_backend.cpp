@@ -277,6 +277,11 @@ void UrGLBackend::SetAnisotropy(int level) {
     anisotropy_ = std::clamp(level, 1, 16);
 }
 
+void UrGLBackend::SetMenuPreviewPbr(bool enable) {
+    menuPreviewPbr_ = enable;
+    materialDirty_ = true;
+}
+
 void UrGLBackend::SetPom(bool enable, float scale) {
     pomEnabled_ = enable;
     if (std::isfinite(scale)) pomScale_ = std::clamp(scale, 0.0f, 0.1f);
@@ -350,6 +355,7 @@ void UrGLBackend::ApplyConfig(const Config& config) {
     SetAnisotropy(config.anisotropy);
     SetSidecarPbr(config.sidecarPbr);
     SetSidecarDiffuse(config.sidecarDiffuse);
+    SetMenuPreviewPbr(config.menuPreviewPbr);
     SetPom(config.pom, config.pomScale);
     SetSpecularAA(config.specularAA);
     SetSkinScatter(config.skinScatter);
@@ -630,6 +636,8 @@ bool UrGLBackend::Init(GetProcFn getProc) {
     uiPhase_ = false;
     segmentFlushedForUi_ = false;
     hasPerspectiveDraw_ = false;
+    hasMainWorldPerspective_ = false;
+    hasPreSceneUiDraw_ = false;
     hasPerspBounds_ = false;
     perspMinX_ = perspMinY_ = perspMaxX_ = perspMaxY_ = 0;
     minPerspectiveDepth_ = kMaxStateDepth + 1;
@@ -755,6 +763,7 @@ bool UrGLBackend::Init(GetProcFn getProc) {
         envCfg.anisotropy = anisotropy_;
         envCfg.sidecarPbr = sidecarPbr_;
         envCfg.sidecarDiffuse = sidecarDiffuse_;
+        envCfg.menuPreviewPbr = menuPreviewPbr_;
         envCfg.pom = pomEnabled_;
         envCfg.pomScale = pomScale_;
         envCfg.specularAA = specularAA_;
@@ -774,6 +783,7 @@ bool UrGLBackend::Init(GetProcFn getProc) {
         SetSharpen(envCfg.sharpen);
         SetSidecarPbr(envCfg.sidecarPbr);
         SetSidecarDiffuse(envCfg.sidecarDiffuse);
+        SetMenuPreviewPbr(envCfg.menuPreviewPbr);
         SetPom(envCfg.pom, envCfg.pomScale);
         SetSpecularAA(envCfg.specularAA);
         SetSkinScatter(envCfg.skinScatter);
@@ -1687,7 +1697,7 @@ void UrGLBackend::CompositeFromScene(GLuint dstFbo, bool applyGrade, GLuint srcC
         gl_.DrawArrays(GL_TRIANGLES, 0, 3);
     };
 
-    const bool hasScene = hasPerspectiveDraw_;
+    const bool hasScene = hasPerspectiveDraw_ && (hasMainWorldPerspective_ || !hasPreSceneUiDraw_);
     const bool clippedBloom =
         hasPerspBounds_ && (perspMinX_ > 0 || perspMinY_ > 0 || perspMaxX_ < width_ ||
                             perspMaxY_ < height_);
@@ -1786,19 +1796,26 @@ void UrGLBackend::GradeTexture(GLuint dstFbo, GLuint srcTex) {
 }
 
 void UrGLBackend::BeginUiPhase() {
-    if (!ready_ || uiPhase_ || state_.offscreenTarget || !scene_.fbo) return;
+    if (!ready_ || uiPhase_ || state_.offscreenTarget) return;
+    if (!scene_.fbo) {
+        uiPhase_ = true;
+        materialDirty_ = true;
+        return;
+    }
     if (segmentHasPerspective_ && !segmentFlushedForUi_) {
         FlushSegmentEffects(/*endingInDepthClear=*/false);
     }
     segmentFlushedForUi_ = true;
     if (!ui_.fbo) {
         uiPhase_ = true;
+        materialDirty_ = true;
         return;
     }
     if (TracingDraws()) TraceNote("BeginUiPhase");
+    const bool hasScene = hasPerspectiveDraw_ && (hasMainWorldPerspective_ || !hasPreSceneUiDraw_);
     const bool runFxaa =
-        hasPerspectiveDraw_ && scene_.active.needLdr && ldr_.fbo && fxaaEnabled_ && post_.fxaa != 0;
-    const bool runCas = hasPerspectiveDraw_ && scene_.active.needLdr && ldr_.fbo &&
+        hasScene && scene_.active.needLdr && ldr_.fbo && fxaaEnabled_ && post_.fxaa != 0;
+    const bool runCas = hasScene && scene_.active.needLdr && ldr_.fbo &&
                         (sharpen_ > 0.0f) && post_.cas != 0;
     if (runFxaa && runCas) {
         CompositeFromScene(ui_.fbo, /*applyGrade=*/false);
@@ -1836,11 +1853,42 @@ void UrGLBackend::UpdateMvpFlags() {
 
 void UrGLBackend::CheckUiPhaseTransition() {
     if (state_.offscreenTarget || uiPhase_ || !finiteMvp_) return;
-    // UT99 also queries this flag when rendering directly to the default framebuffer.
-    if (!affineMvp_) hasPerspectiveDraw_ = true;
-    if (!scene_.fbo) return;
+    // UT99 also queries this flag when rendering directly to the default framebuffer,
+    // and MenuPreviewPBR uses it under default UrGLDrv.ini (scene_.fbo == 0).
     if (!affineMvp_) {
+        // On 2D-first UI screens (e.g. UT2004 Main Menu / Entry.ut2 / Settings -> Player
+        // with bRenderWorld=False), opaque/alpha-blended 2D GUI quads draw before any 3D
+        // geometry, followed by a 3D menu preview actor (SpinnyDude/SpinnyWeap). Promote
+        // into uiPhase_ only when MenuPreviewPBR + SidecarPBR are active and this sub-viewport
+        // unlit opaque mesh actually binds PBR maps, so non-PBR or disabled-toggle draws never
+        // trap later world draws in UI mode. Auxiliary non-preview sub-viewport sections (e.g.
+        // translucent/unlit hair or visor passes) leave hasMainWorldPerspective_ false so the
+        // immediately following opaque PBR body can still promote cleanly.
+        const MaterialDesc& mat = state_.material;
+        const bool hasLm = state_.lightmapCacheId != 0 &&
+            LookupTextureInfo(state_.lightmapCacheId, nullptr, nullptr) != 0;
+        const bool isLit = !mat.unlit &&
+            (state_.useDynamicLighting || state_.useStaticLighting || hasLm || mat.ue1BakedPbr);
+        const bool subViewport =
+            state_.viewport.x > 0 || state_.viewport.y > 0 ||
+            state_.viewport.w < width_ || state_.viewport.h < height_;
+        if (hasPreSceneUiDraw_ && !hasMainWorldPerspective_) {
+            const bool previewSurface = mat.zWrite &&
+                (mat.blendMode == BlendMode::Overwrite ||
+                 (mat.blendMode == BlendMode::AlphaBlend &&
+                  (mat.alphaTest || mat.alphaCutout > 0.0f)));
+            if (menuPreviewPbr_ && sidecarPbr_ && subViewport && !isLit && !mat.unlit &&
+                previewSurface && WillUsePbr()) {
+                BeginUiPhase();
+                return;
+            }
+        }
+        if (!subViewport || isLit) {
+            hasMainWorldPerspective_ = true;
+        }
+        hasPerspectiveDraw_ = true;
         minPerspectiveDepth_ = std::min(minPerspectiveDepth_, StateDepth());
+        if (!scene_.fbo) return;
         const Rect& vp = state_.viewport;
         const auto x0 = static_cast<int>(std::clamp<std::int64_t>(vp.x, 0, width_));
         const auto x1 = static_cast<int>(
@@ -1888,15 +1936,27 @@ void UrGLBackend::CheckUiPhaseTransition() {
         if (drawEligible) segmentHadAoEligible_ = true;
         return;
     }
-    if (!hasPerspectiveDraw_) return;
+    const BlendMode b = state_.material.blendMode;
+    // Skybox portal stencil/depth quads (Invisible), additive/screen sprites (coronas,
+    // muzzle flashes), and modulate/darken decals/shadows must not mark or end the 3D phase.
+    if (b == BlendMode::Invisible || b == BlendMode::Translucent ||
+        b == BlendMode::Brighten || b == BlendMode::Additive ||
+        b == BlendMode::Modulate || b == BlendMode::Darken) {
+        return;
+    }
+    // Pure 2D frames stay outside uiPhase_ until a 3D UI preview follows (preserving tests
+    // that assert !InUiPhase() on pure 2D frames), while recording that 2D GUI already drew
+    // so a subsequent SpinnyDude/SpinnyWeap preview promotes into uiPhase_ automatically.
+    if (!hasPerspectiveDraw_) {
+        hasPreSceneUiDraw_ = true;
+        return;
+    }
     // In-world UE2 sprites (DT_Sprite via FCanvasUtil inside RenderLevel) push state deeper
     // than the enclosing 3D scene scope; wait until the stack unwinds to HUD depth.
     if (StateDepth() > minPerspectiveDepth_) return;
-    const BlendMode b = state_.material.blendMode;
-    // Skybox portal stencil/depth quads (Invisible) and additive/screen sprites (coronas,
-    // muzzle flashes) must not prematurely end the 3D phase.
-    if (b == BlendMode::Invisible || b == BlendMode::Translucent ||
-        b == BlendMode::Brighten || b == BlendMode::Additive) {
+    if (!scene_.fbo) {
+        uiPhase_ = true;
+        materialDirty_ = true;
         return;
     }
     if (ui_.fbo) {
@@ -1907,6 +1967,7 @@ void UrGLBackend::CheckUiPhaseTransition() {
         }
         segmentFlushedForUi_ = true;
         uiPhase_ = true;
+        materialDirty_ = true;
     }
 }
 
@@ -2064,6 +2125,8 @@ void UrGLBackend::BeginFrame(int w, int h) {
     uiPhase_ = false;
     segmentFlushedForUi_ = false;
     hasPerspectiveDraw_ = false;
+    hasMainWorldPerspective_ = false;
+    hasPreSceneUiDraw_ = false;
     hasPerspBounds_ = false;
     perspMinX_ = perspMinY_ = perspMaxX_ = perspMaxY_ = 0;
     minPerspectiveDepth_ = kMaxStateDepth + 1;
@@ -2209,6 +2272,11 @@ void UrGLBackend::Clear(bool useColor, float r, float g, float b, float a, bool 
     ApplyActiveFramebuffer();
     GLbitfield mask = 0;
     if (useColor) {
+        if (!state_.offscreenTarget && !uiPhase_ && !hasPerspectiveDraw_ &&
+            state_.viewport.x == 0 && state_.viewport.y == 0 &&
+            state_.viewport.w == width_ && state_.viewport.h == height_) {
+            hasPreSceneUiDraw_ = false;
+        }
         if (!state_.offscreenTarget && (!uiPhase_ || !ui_.fbo)) sceneColorResolved_ = false;
         if (!glState_.valid || !glState_.colorMask) {
             gl_.ColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
@@ -2373,9 +2441,11 @@ void UrGLBackend::ReadPixels(int w, int h, std::uint8_t* out_bgra, bool flipped)
                     runSsr = false;
                 }
             }
-            const bool runFxaa = hasPerspectiveDraw_ && scene_.active.needLdr && ldr_.fbo &&
+            const bool hasScene =
+                hasPerspectiveDraw_ && (hasMainWorldPerspective_ || !hasPreSceneUiDraw_);
+            const bool runFxaa = hasScene && scene_.active.needLdr && ldr_.fbo &&
                                  fxaaEnabled_ && post_.fxaa != 0;
-            const bool runCas = hasPerspectiveDraw_ && scene_.active.needLdr && ldr_.fbo &&
+            const bool runCas = hasScene && scene_.active.needLdr && ldr_.fbo &&
                                 (sharpen_ > 0.0f) && post_.cas != 0;
             if ((runFxaa || runCas) && EnsureReadbackLdrTarget()) {
                 if (runFxaa && runCas) {
@@ -3503,6 +3573,34 @@ void UrGLBackend::ApplyRenderState(bool writeGbuf) {
     glState_.valid = true;
 }
 
+bool UrGLBackend::HasValidVertexLayout(const StreamLayout& layout) const {
+    if (!vao_ || layout.streamCount == 0) return false;
+    const std::uint32_t streamCount =
+        std::min(layout.streamCount, static_cast<std::uint32_t>(kMaxVertexStreams));
+    for (std::uint32_t s = 0; s < streamCount; ++s) {
+        const StreamBinding& sb = layout.streams[s];
+        if (!sb.vbo || sb.stride <= 0 || sb.baseOffset < 0 || sb.attribCount == 0) continue;
+        const std::uint32_t attribCount =
+            std::min(sb.attribCount, static_cast<std::uint32_t>(kMaxVertexAttribs));
+        for (std::uint32_t a = 0; a < attribCount; ++a) {
+            const VertexAttribDesc& attr = sb.attribs[a];
+            if (attr.func >= kMaxVertexAttribs) continue;
+            switch (static_cast<VertexAttribType>(attr.type)) {
+            case VertexAttribType::Float1:
+            case VertexAttribType::Float2:
+            case VertexAttribType::Float3:
+            case VertexAttribType::Float4:
+            case VertexAttribType::Color:
+            case VertexAttribType::ColorRGBA:
+                return true;
+            default:
+                continue;
+            }
+        }
+    }
+    return false;
+}
+
 bool UrGLBackend::BindVertexLayout(const StreamLayout& layout, bool* outHasColor,
                                    bool* outHasUV1, bool* outHasUV0Z) {
     if (outHasColor) *outHasColor = false;
@@ -3863,6 +3961,24 @@ bool UrGLBackend::BindTexturesAndUniforms(bool hasColor, bool hasUV1, bool hasUV
     }
 
     // UBO 2: MaterialBlock
+    const bool isLit = !mat.unlit &&
+        (state_.useDynamicLighting || state_.useStaticLighting || lmTex != 0 || mat.ue1BakedPbr);
+    const bool menuPreviewPbr =
+        menuPreviewPbr_ && sidecarPbr_ && uiPhase_ && !state_.offscreenTarget &&
+        !affineMvp_ && wantPbr && !isLit && !mat.unlit && mat.zWrite &&
+        (mat.blendMode == BlendMode::Overwrite ||
+         (mat.blendMode == BlendMode::AlphaBlend && (mat.alphaTest || mat.alphaCutout > 0.0f)));
+    const std::int32_t effCombineW =
+        ((mat.hasMacro && resolvedValid[2]) ? 1 : 0) |
+        ((mat.hasFogMap && resolvedValid[3]) ? 2 : 0) |
+        (mat.useVertexFog ? 4 : 0) |
+        (mat.detailUsesTexCoord ? 8 : 0) |
+        (mat.ue1BakedPbr ? 16 : 0) |
+        (specularAA_ ? 32 : 0) |
+        (hasRm ? 64 : 0) |
+        (mat.preserveSpecularOverlay ? 128 : 0) |
+        (menuPreviewPbr ? 256 : 0);
+    const float effIbl = (ambientIbl_ && hasRm && (isLit || menuPreviewPbr)) ? 1.0f : 0.0f;
     const std::int32_t skinFlag =
         mat.bareSkinMatte
             ? 1
@@ -3870,7 +3986,9 @@ bool UrGLBackend::BindTexturesAndUniforms(bool hasColor, bool hasUV1, bool hasUV
     bool stageMetaChanged = lastMaterial_.matFlags3[0] != hasDetail ||
                             lastMaterial_.matFlags3[1] != hasNormalMap ||
                             lastMaterial_.matFlags3[2] != pbrBits ||
-                            lastMaterial_.matFlags3[3] != skinFlag;
+                            lastMaterial_.matFlags3[3] != skinFlag ||
+                            lastMaterial_.combineInfo[3] != effCombineW ||
+                            lastMaterial_.fxParams[3] != effIbl;
     for (std::size_t i = 0; i < kMaxTexStages; ++i) {
         if (lastMaterial_.texValid[i >> 2][i & 3] != resolvedValid[i] ||
             lastMaterial_.texIsCube[i >> 2][i & 3] != resolvedIsCube[i]) {
@@ -3963,24 +4081,15 @@ bool UrGLBackend::BindTexturesAndUniforms(bool hasColor, bool hasUV1, bool hasUV
         ubo.combineInfo[2] = (mat.exprUsesVertexColorRgb ? 1 : 0) |
                              (mat.exprUsesVertexColorAlpha ? 2 : 0) |
                              (mat.hasColorMod ? 4 : 0);
-        ubo.combineInfo[3] = ((mat.hasMacro && resolvedValid[2]) ? 1 : 0) |
-                             ((mat.hasFogMap && resolvedValid[3]) ? 2 : 0) |
-                             (mat.useVertexFog ? 4 : 0) |
-                             (mat.detailUsesTexCoord ? 8 : 0) |
-                             (mat.ue1BakedPbr ? 16 : 0) |
-                             (specularAA_ ? 32 : 0) |
-                             (hasRm ? 64 : 0) |
-                             (mat.preserveSpecularOverlay ? 128 : 0);
+        ubo.combineInfo[3] = effCombineW;
         const float effPomScale = (pomEnabled_ && (pbrBits & 16) != 0)
             ? (mat.pomScale >= 0.0f ? std::clamp(mat.pomScale, 0.0f, 0.1f) : pomScale_)
             : 0.0f;
-        const bool isLit = !mat.unlit &&
-            (state_.useDynamicLighting || state_.useStaticLighting || lmTex != 0 || mat.ue1BakedPbr);
         ubo.fxParams[0] = effPomScale;
         ubo.fxParams[1] = mat.detailUsesTexCoord
             ? clampFinite(mat.detailScaleV, 0.0f, 65536.0f, 0.0f) : 0.0f;
         ubo.fxParams[2] = skinScatter_ ? 0.35f : 0.0f;
-        ubo.fxParams[3] = (ambientIbl_ && hasRm && isLit) ? 1.0f : 0.0f;
+        ubo.fxParams[3] = effIbl;
         ubo.fxParams2[0] = effSoftDepth;
         ubo.fxParams2[1] = clampFinite(mat.emissiveScale, 0.0f, 16.0f, 1.0f);
         const float rimStrength = clampFinite(mat.rimStrength, 0.0f, 4.0f, 0.0f);
@@ -4012,6 +4121,7 @@ void UrGLBackend::DrawPrimitive(PrimitiveType type, std::int32_t firstIndex,
     GLenum glMode = GL_TRIANGLES;
     GLsizei indexCount = 0;
     if (!MapPrimitive(type, numPrimitives, &glMode, &indexCount)) return;
+    if (!HasValidVertexLayout(state_.streams)) return;
 
     CheckUiPhaseTransition();
     PrepareSoftDepth();
@@ -4086,6 +4196,7 @@ void UrGLBackend::DrawDynQuads(std::int32_t numQuads, std::int32_t vertexStride,
     addComp(0x10u, VertexAttribFunc::TexCoord0, VertexAttribType::Float2, 8);
     addComp(0x20u, VertexAttribFunc::TexCoord1, VertexAttribType::Float2, 8);
     if (sb.attribCount == 0) return;
+    if (!HasValidVertexLayout(layout)) return;
 
     CheckUiPhaseTransition();
     PrepareSoftDepth();
@@ -4110,6 +4221,7 @@ void UrGLBackend::DrawQuads(std::int32_t firstVertex, std::int32_t numQuads) {
 
     const std::int32_t clampedQuads =
         std::min<std::int32_t>(numQuads, static_cast<std::int32_t>(kMaxQuads));
+    if (!HasValidVertexLayout(state_.streams)) return;
 
     CheckUiPhaseTransition();
     PrepareSoftDepth();

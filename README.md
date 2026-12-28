@@ -220,6 +220,7 @@ Sharpen=0.25
 | `Anisotropy` | `URGL_ANISOTROPY` | `8` | `1` to `16` (anisotropic filtering, clamped to driver max). |
 | `SidecarPBR` | `URGL_SIDECAR_PBR` | `True` | `True`/`False` (load `TexturesPBR/` sidecars, `.zip`/`.upbr` packs, and `UrGLDrv_Materials.ini`). |
 | `SidecarDiffuse` | `URGL_SIDECAR_DIFFUSE` | `True` | `True`/`False` (enable `_D` high-resolution diffuse replacement; preserves stock alpha/mask). |
+| `MenuPreviewPBR` | `URGL_MENU_PREVIEW_PBR` | `True` | `True`/`False` (camera-relative 3-point studio PBR lighting for 3D UI/menu previews such as Character Select). |
 | `POM` | `URGL_POM` | `False` | `True`/`False` (Parallax Occlusion Mapping from `_H` height maps). |
 | `POMScale` | `URGL_POM_SCALE` | `0.035` | `0.0` to `0.1` (parallax depth scale). |
 | `SpecularAA` | `URGL_SPECULAR_AA` | `True` | `True`/`False` (Kaplanyan-Hill geometric specular antialiasing). |

@@ -767,6 +767,65 @@ vec3 computePbrLighting(vec3 n, vec3 nGeo, vec3 albedo, float roughness, float m
         return outBaked;
     }
 
+    if (!useLights && (uCombineInfo.w & 256) != 0) {
+        // Camera-relative 3-point studio rig for 3D UI/menu preview PBR meshes
+        // (e.g. UT2004 SpinnyDude/SpinnyWeap). Derive screen right/up from uView
+        // and projection axis signs so orientation holds for any camera basis.
+        vec3 baseTint = (useVertexColor != 0 && (uCombineInfo.z & 1) == 0) ? vColor.rgb : vec3(1.0);
+        vec3 v = safeNormalize(uCamWorldPos.xyz - vWorldPos, n);
+        float nv = max(dot(n, v), 1e-4);
+        float rough = clamp(roughness, 0.045, 1.0);
+        float a2 = rough * rough * rough * rough;
+        vec3 f0 = mix(vec3(0.04), albedo, metallic);
+
+        mat3 invViewRot = transpose(mat3(uView));
+        float rightSign = (uProj[0][0] < 0.0) ? -1.0 : 1.0;
+        float upSign = (uProj[1][1] < 0.0) ? -1.0 : 1.0;
+        vec3 camRight = safeNormalize(invViewRot * vec3(rightSign, 0.0, 0.0), vec3(1.0, 0.0, 0.0));
+        vec3 camUp = safeNormalize(invViewRot * vec3(0.0, upSign, 0.0), vec3(0.0, 0.0, 1.0));
+
+        // Key: warm-neutral upper-right-front; Fill: cool-neutral lower-left-front;
+        // Back-rim: cool-neutral upper-left-behind to separate silhouette from dark menu backdrop.
+        vec3 lightDirs[3];
+        vec3 lightCols[3];
+        lightDirs[0] = safeNormalize(v * 0.72 + camRight * 0.48 + camUp * 0.50, v);
+        lightCols[0] = vec3(0.90, 0.86, 0.80);
+        lightDirs[1] = safeNormalize(v * 0.76 - camRight * 0.56 - camUp * 0.30, v);
+        lightCols[1] = vec3(0.33, 0.36, 0.42);
+        lightDirs[2] = safeNormalize(-v * 0.68 - camRight * 0.36 + camUp * 0.63, camUp);
+        lightCols[2] = vec3(0.72, 0.80, 0.94);
+
+        float hemiT = smoothstep(-0.6, 0.6, dot(n, camUp));
+        vec3 hemiAmb = mix(vec3(0.24, 0.25, 0.28), vec3(0.34, 0.35, 0.39), hemiT);
+        vec3 studioDiff = hemiAmb * (1.0 - metallic);
+        vec3 studioSpec = vec3(0.0);
+        for (int i = 0; i < 3; ++i) {
+            vec3 ldir = lightDirs[i];
+            float ndl = dot(n, ldir);
+            float nl = max(ndl, 0.0);
+            float wlRaw = (wrap > 0.0) ? clamp((ndl + wrap) / (1.0 + wrap), 0.0, 1.0) : nl;
+            float wl = mix(nl, wlRaw, skinMask);
+            if (wl <= 0.0) continue;
+            vec3 h = safeNormalize(ldir + v, n);
+            float nh = clamp(dot(n, h), 0.0, 1.0);
+            float vh = max(dot(v, h), 0.0);
+            vec3 f = f0 + (vec3(1.0) - f0) * pow(clamp(1.0 - vh, 0.0, 1.0), 5.0);
+            vec3 diffNlWrap = vec3(nl) + (wlRaw - nl) * vec3(1.0, 0.6, 0.45);
+            vec3 diffNl = mix(vec3(nl), diffNlWrap, skinMask);
+            float fLuma = clamp(dot(f, vec3(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
+            studioDiff += lightCols[i] * diffNl * (1.0 - fLuma) * (1.0 - metallic);
+            if (nl > 0.0) {
+                float d = nh * nh * (a2 - 1.0) + 1.0;
+                float dTimesPi = a2 / max(d * d, 1e-12);
+                float vis = 0.5 / max(nl * sqrt(nv * nv * (1.0 - a2) + a2)
+                                      + nv * sqrt(nl * nl * (1.0 - a2) + a2), 1e-5);
+                studioSpec += lightCols[i] * nl * f * (dTimesPi * vis);
+            }
+        }
+        specular = studioSpec * baseTint;
+        return studioDiff * baseTint;
+    }
+
     if (!useLights) {
         return (useVertexColor != 0 && (uCombineInfo.z & 1) == 0) ? vColor.rgb : vec3(1.0);
     }
@@ -1004,36 +1063,73 @@ void main() {
             albedo = clamp(albedo * SAMPLE_STAGE(2, 1.0).rgb, 0.0, 1.0);
         }
         lighting = computePbrLighting(n, nGeo, albedo, roughness, metallic, skinMask, pbrSpec) * ao;
-        pbrSpec *= specScale * ao;
-
         bool hasCube = any(notEqual(uTexValid[0] * uTexIsCube[0], ivec4(0))) ||
                        any(notEqual(uTexValid[1] * uTexIsCube[1], ivec4(0)));
         bool isOverlay = (uCombineInfo.w & 128) != 0;
+        bool menuPreview = (uCombineInfo.w & 256) != 0;
         bool isLit = (uLightFlags.x != 0 || uLightFlags.y != 0 || uLightFlags.w != 0 || (uCombineInfo.w & 16) != 0);
-        if (isLit && !isOverlay && uFxParams.w > 0.0 && !hasCube && (blendMode == 0 || blendMode == 2)) {
+        bool studioOrLit = isLit || menuPreview;
+        // On menu previews, do not crush conductor reflections with a low dielectric SpecularScale
+        // (e.g. SpecularScale=0.35), because diffuse vanishes as metallic -> 1.0.
+        float effSpecScale = menuPreview ? mix(specScale, max(specScale, 1.0), metallic) : specScale;
+        vec3 menuBaseTint = menuPreview
+            ? ((useVertexColor != 0 && (uCombineInfo.z & 1) == 0) ? vColor.rgb : vec3(1.0))
+            : vec3(1.0);
+        pbrSpec *= effSpecScale * ao;
+        if (studioOrLit && !isOverlay && uFxParams.w > 0.0 && !hasCube && (blendMode == 0 || blendMode == 2)) {
             vec3 V = safeNormalize(-vRelWorldPos, n);
             vec3 F = envBrdf(mix(vec3(0.04), albedo, metallic), roughness, max(dot(n, V), 1e-4),
                              albedo, metallic);
             float band = mix(0.05, 0.5, roughness);
             vec3 R = reflect(-V, n);
-            vec3 env = mix(vec3(0.45), vec3(1.0),
+            vec3 env = mix(vec3(menuPreview ? 0.50 : 0.45), vec3(menuPreview ? 1.05 : 1.0),
                            smoothstep(-band, band, dot(R, uUpDir.xyz)));
             vec3 keyDir = safeNormalize(uUpDir.xyz * 0.85 + V * 0.35, uUpDir.xyz);
             float lobe = pow(max(dot(R, keyDir), 0.0), mix(18.0, 2.0, roughness))
                        * (1.0 - roughness) * 0.45;
             env += vec3(1.0) * lobe;
-            float level = max(dot(lighting, vec3(0.2126, 0.7152, 0.0722)), 0.12);
-            pbrSpecExtra += env * F * level * uFxParams.w * specScale * ao;
+            float baseLuma = dot(lighting, vec3(0.2126, 0.7152, 0.0722));
+            float level = menuPreview
+                ? mix(max(baseLuma, 0.25), max(baseLuma, 0.98), metallic)
+                : max(baseLuma, 0.12);
+            pbrSpecExtra += env * F * level * uFxParams.w * effSpecScale * ao * menuBaseTint;
             float fLuma = clamp(dot(F, vec3(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
-            lighting *= max(1.0 - fLuma * uFxParams.w * min(specScale, 1.0), 0.0);
+            lighting *= max(1.0 - fLuma * uFxParams.w * min(effSpecScale, 1.0), 0.0);
+        } else if (menuPreview && !isOverlay && !hasCube && (blendMode == 0 || blendMode == 2) &&
+                   metallic > 0.0) {
+            // Studio softbox cyclorama bounce keeps brushed/satin metals luminous when AmbientIBL is off,
+            // gated identically to AmbientIBL so cubemap/overlay materials never double-reflect.
+            vec3 V = safeNormalize(-vRelWorldPos, n);
+            float nv = max(dot(n, V), 1e-4);
+            float rough = clamp(roughness, 0.045, 1.0);
+            vec3 f0 = mix(vec3(0.04), albedo, metallic);
+            mat3 invViewRot = transpose(mat3(uView));
+            float rightSign = (uProj[0][0] < 0.0) ? -1.0 : 1.0;
+            float upSign = (uProj[1][1] < 0.0) ? -1.0 : 1.0;
+            vec3 camRight = safeNormalize(invViewRot * vec3(rightSign, 0.0, 0.0), vec3(1.0, 0.0, 0.0));
+            vec3 camUp = safeNormalize(invViewRot * vec3(0.0, upSign, 0.0), vec3(0.0, 0.0, 1.0));
+            vec3 keyDir = safeNormalize(V * 0.72 + camRight * 0.48 + camUp * 0.50, V);
+            vec3 r = reflect(-V, n);
+            float skyT = smoothstep(-0.45, 0.55, dot(r, camUp));
+            vec3 softbox = mix(vec3(0.45, 0.46, 0.50), vec3(1.05, 1.08, 1.12), skyT);
+            float keyLobe = pow(max(dot(r, keyDir), 0.0), mix(14.0, 2.5, rough))
+                          * (1.0 - 0.5 * rough) * 0.35;
+            softbox += vec3(1.0, 0.97, 0.93) * keyLobe;
+            vec3 fEnv = envBrdf(f0, rough, nv, albedo, metallic);
+            pbrSpecExtra += softbox * fEnv * metallic * menuBaseTint * effSpecScale * ao;
         }
-        if (isLit && !isOverlay && (blendMode == 0 || blendMode == 2) && dot(uRimParams.xyz, vec3(1.0)) > 0.0) {
+        if (studioOrLit && !isOverlay && (blendMode == 0 || blendMode == 2) && dot(uRimParams.xyz, vec3(1.0)) > 0.0) {
             vec3 V = safeNormalize(-vRelWorldPos, n);
             float nv = max(dot(n, V), 1e-4);
             // lighting already includes ao; keep ao applied once (including the dark-room floor).
+            // During menu preview, scale the dark-room floor by menuBaseTint so black vertex-color
+            // fadeouts never leave a grazing rim silhouette.
             float luma = dot(lighting, vec3(0.2126, 0.7152, 0.0722));
+            float rimFloor = menuPreview
+                ? (0.05 * ao * dot(menuBaseTint, vec3(0.2126, 0.7152, 0.0722)))
+                : (0.05 * ao);
             vec3 rimTerm = uRimParams.xyz * pow(clamp(1.0 - nv, 0.0, 1.0), uRimParams.w)
-                         * max(luma, 0.05 * ao);
+                         * max(luma, rimFloor);
             pbrSpecExtra += rimTerm;
         }
     }
@@ -1041,6 +1137,7 @@ void main() {
     runCombineNodes();
     lighting = (mode == 5) ? vec3(1.0) : computeLighting();
 #endif
+)GLSL" R"GLSL(
     float vertAlpha = (useVertexColor != 0 && (uCombineInfo.z & 2) == 0) ? vColor.a : 1.0;
     vec4 outColor = vec4(1.0);
     float cutAlpha = 1.0; // texture/opacity alpha only, so fading or tinting never cuts hair away
@@ -1175,6 +1272,14 @@ void main() {
         discard;
     }
 
+#ifdef URGL_PBR
+    if ((uCombineInfo.w & 256) != 0 && uViewFlags.w == 0) {
+        float luma = dot(max(outColor.rgb, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722));
+        if (luma > 0.85) {
+            outColor.rgb /= (1.0 + (luma - 0.85));
+        }
+    }
+#endif
     float hi = (uViewFlags.w != 0 && (blendMode == 0 || blendMode == 2)) ? 16.0 : 1.0;
     outColor = vec4(clamp(outColor.rgb, 0.0, hi), clamp(outColor.a, 0.0, 1.0));
 

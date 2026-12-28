@@ -190,6 +190,8 @@ void ParseConfigIni(std::string_view text, Config& config) {
             ParseIniBool(value, config.sidecarPbr);
         } else if (key == "sidecardiffuse") {
             ParseIniBool(value, config.sidecarDiffuse);
+        } else if (key == "menupreviewpbr") {
+            ParseIniBool(value, config.menuPreviewPbr);
         } else if (key == "pom") {
             ParseIniBool(value, config.pom);
         } else if (key == "pomscale") {
@@ -258,6 +260,8 @@ void ApplyConfigEnv(Config& config, EnvFn env) {
     if (const auto v = get("URGL_SIDECAR_PBR"); !v.empty()) config.sidecarPbr = EnvValueEnables(v);
     if (const auto v = get("URGL_SIDECAR_DIFFUSE"); !v.empty())
         config.sidecarDiffuse = EnvValueEnables(v);
+    if (const auto v = get("URGL_MENU_PREVIEW_PBR"); !v.empty())
+        config.menuPreviewPbr = EnvValueEnables(v);
     if (const auto v = get("URGL_POM"); !v.empty()) config.pom = EnvValueEnables(v);
     if (const auto v = get("URGL_POM_SCALE"); !v.empty()) {
         float f = 0.0f;

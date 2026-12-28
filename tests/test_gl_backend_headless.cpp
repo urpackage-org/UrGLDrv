@@ -4284,6 +4284,946 @@ void TestUe1ParityAndRg8(UrGLBackend& b) {
     b.SetTransform(TransformType::CameraToScreen, Mat4::Identity());
 }
 
+void TestMenuPreviewPbr(UrGLBackend& b) {
+    const auto makePersp = [] {
+        Mat4 p{};
+        p.m[0] = 1.0f;
+        p.m[5] = 1.0f;
+        p.m[10] = -1.0f;
+        p.m[11] = -1.0f;
+        p.m[14] = -0.2f;
+        p.m[15] = 0.0f;
+        return p;
+    };
+    const auto solidBgra = [](std::uint8_t r, std::uint8_t g, std::uint8_t bl, std::uint8_t a) {
+        std::vector<std::uint8_t> px(4 * 4 * 4);
+        for (std::size_t i = 0; i < px.size(); i += 4) {
+            px[i] = bl;
+            px[i + 1] = g;
+            px[i + 2] = r;
+            px[i + 3] = a;
+        }
+        return px;
+    };
+
+    const auto albedo = solidBgra(180, 180, 180, 255);
+    const auto rightNormal = solidBgra(218, 128, 224, 255); // tilted +X (toward upper-right key)
+    const auto leftNormal = solidBgra(38, 128, 224, 255);   // tilted -X (away from key)
+    const auto flatNormal = solidBgra(128, 128, 255, 255);
+    const auto emissiveOrange = solidBgra(255, 64, 16, 255);
+    const auto whiteMask = solidBgra(255, 255, 255, 255);
+    const auto metalOrm = solidBgra(255, 51, 255, 255); // AO=1, roughness=0.2, metallic=1.0
+    const auto matteOrm = solidBgra(255, 217, 0, 255);  // AO=1, roughness=0.85, metallic=0.0
+    const auto darkAlbedo = solidBgra(100, 100, 100, 255);
+
+    const std::uint64_t kAlbedo = 8801, kRightN = 8802, kLeftN = 8803, kFlatN = 8804;
+    const std::uint64_t kMetalOrm = 8805, kMatteOrm = 8806, kEmissive = 8807, kMask = 8808;
+    const std::uint64_t kDarkAlbedo = 8809;
+    CHECK(Upload(b, kAlbedo, 4, 4, TexFormat::RGBA8, albedo.data(), albedo.size()) != 0);
+    CHECK(Upload(b, kRightN, 4, 4, TexFormat::RGBA8, rightNormal.data(), rightNormal.size()) != 0);
+    CHECK(Upload(b, kLeftN, 4, 4, TexFormat::RGBA8, leftNormal.data(), leftNormal.size()) != 0);
+    CHECK(Upload(b, kFlatN, 4, 4, TexFormat::RGBA8, flatNormal.data(), flatNormal.size()) != 0);
+    CHECK(Upload(b, kMetalOrm, 4, 4, TexFormat::RGBA8, metalOrm.data(), metalOrm.size()) != 0);
+    CHECK(Upload(b, kMatteOrm, 4, 4, TexFormat::RGBA8, matteOrm.data(), matteOrm.size()) != 0);
+    CHECK(Upload(b, kEmissive, 4, 4, TexFormat::RGBA8, emissiveOrange.data(), emissiveOrange.size()) != 0);
+    CHECK(Upload(b, kMask, 4, 4, TexFormat::RGBA8, whiteMask.data(), whiteMask.size()) != 0);
+    CHECK(Upload(b, kDarkAlbedo, 4, 4, TexFormat::RGBA8, darkAlbedo.data(), darkAlbedo.size()) != 0);
+
+    const Mat4 persp = makePersp();
+    const auto renderCase = [&](bool menuPbrCfg, bool sidecarPbrCfg, bool enterUi, bool usePersp,
+                                bool isLit, bool matUnlit, bool zWrite, BlendMode blend,
+                                bool alphaTest, std::uint64_t nId, std::uint64_t ormId,
+                                bool iblOn = false, Vec3 rimColor = {0.0f, 0.0f, 0.0f},
+                                float rimStrength = 0.0f, bool emissive = false,
+                                float emissiveScale = 1.0f, std::uint64_t diffId = 8801,
+                                float quadZ = -2.0f) {
+        b.SetMenuPreviewPbr(menuPbrCfg);
+        b.SetSidecarPbr(sidecarPbrCfg);
+        b.SetAmbientIbl(iblOn);
+        b.SetToneMap(3, 1.0f);
+        Begin(b, 0, 0, 0);
+        b.SetTransform(TransformType::LocalToWorld, Mat4::Identity());
+        b.SetTransform(TransformType::WorldToCamera, Mat4::Identity());
+        b.SetTransform(TransformType::CameraToScreen, usePersp ? persp : Mat4::Identity());
+        if (enterUi) {
+            b.BeginUiPhase();
+            CHECK(b.InUiPhase());
+        }
+        b.SetLighting(isLit, false, false, 0, false);
+        b.SetAmbientLight({0.25f, 0.25f, 0.25f, 1.0f});
+        MaterialDesc m = Textured(diffId);
+        m.blendMode = blend;
+        m.zWrite = zWrite;
+        m.zTest = false;
+        m.twoSided = true;
+        m.unlit = matUnlit;
+        m.alphaTest = alphaTest;
+        m.alphaRef = alphaTest ? 10 : 0;
+        m.hasNormalMap = (nId != 0);
+        m.normalMapCacheId = nId;
+        m.hasPbrOrm = (ormId != 0);
+        m.pbrOrmCacheId = ormId;
+        m.ormChannels = (ormId != 0) ? 7 : 0;
+        m.hasPbrRm = (ormId != 0);
+        m.rimColor = rimColor;
+        m.rimStrength = rimStrength;
+        m.rimPower = 1.0f;
+        if (emissive) {
+            m.mode = MaterialMode::Shader;
+            m.stages[4].texCacheId = kEmissive;
+            m.stages[4].isValid = true;
+            m.stages[5].texCacheId = kMask;
+            m.stages[5].isValid = true;
+            m.legacySlotMask = (1u << 0) | (1u << 4) | (1u << 5);
+            m.emissiveScale = emissiveScale;
+        }
+        b.SetMaterial(m);
+        DrawQuad(b, {-1.5f, -1.5f, 1.5f, 1.5f, usePersp ? quadZ : 0.0f});
+        return Read(b).At(32, 32);
+    };
+
+    const auto eq = [](Rgb a, Rgb b) { return a.r == b.r && a.g == b.g && a.b == b.b; };
+
+    // 1. Active in uiPhase_ + !affineMvp_ + !isLit + !unlit + zWrite + Overwrite:
+    //    Right-tilted normal faces upper-right key light and must be brighter than left-tilted normal.
+    const Rgb offFlat = renderCase(false, true, true, true, false, false, true,
+                                   BlendMode::Overwrite, false, kRightN, kMatteOrm);
+    const Rgb onRight = renderCase(true, true, true, true, false, false, true,
+                                   BlendMode::Overwrite, false, kRightN, kMatteOrm);
+    const Rgb onLeft = renderCase(true, true, true, true, false, false, true,
+                                  BlendMode::Overwrite, false, kLeftN, kMatteOrm);
+    CHECK(Near(offFlat.r, 180, 2) && Near(offFlat.g, 180, 2) && Near(offFlat.b, 180, 2));
+    CHECK(onRight.r > onLeft.r + 25);
+    std::printf("menuPreview: off=(%d,%d,%d) right=(%d,%d,%d) left=(%d,%d,%d)\n",
+                offFlat.r, offFlat.g, offFlat.b, onRight.r, onRight.g, onRight.b,
+                onLeft.r, onLeft.g, onLeft.b);
+
+    // 2. Alpha-tested cutout (e.g. hair) with zWrite also activates studio PBR.
+    const Rgb hairOff = renderCase(false, true, true, true, false, false, true,
+                                   BlendMode::AlphaBlend, true, kRightN, kMatteOrm);
+    const Rgb hairOn = renderCase(true, true, true, true, false, false, true,
+                                  BlendMode::AlphaBlend, true, kRightN, kMatteOrm);
+    CHECK(!eq(hairOff, hairOn));
+
+    // 3. Strictly gated off for 2D affineMvp_, !uiPhase_ world bUnlit, mat.unlit, !zWrite,
+    //    non-alphaTest AlphaBlend, Translucent FX, and SidecarPBR=false.
+    const Rgb ui2dOff = renderCase(false, true, true, false, false, false, true,
+                                   BlendMode::Overwrite, false, kRightN, kMatteOrm);
+    const Rgb ui2dOn = renderCase(true, true, true, false, false, false, true,
+                                  BlendMode::Overwrite, false, kRightN, kMatteOrm);
+    CHECK(eq(ui2dOff, ui2dOn) && Near(ui2dOn.r, 180, 2));
+
+    const Rgb worldUnlitOff = renderCase(false, true, false, true, false, false, true,
+                                         BlendMode::Overwrite, false, kRightN, kMatteOrm);
+    const Rgb worldUnlitOn = renderCase(true, true, false, true, false, false, true,
+                                        BlendMode::Overwrite, false, kRightN, kMatteOrm);
+    CHECK(eq(worldUnlitOff, worldUnlitOn) && Near(worldUnlitOn.r, 180, 2));
+
+    const Rgb matUnlitOff = renderCase(false, true, true, true, false, true, true,
+                                       BlendMode::Overwrite, false, kRightN, kMatteOrm);
+    const Rgb matUnlitOn = renderCase(true, true, true, true, false, true, true,
+                                      BlendMode::Overwrite, false, kRightN, kMatteOrm);
+    CHECK(eq(matUnlitOff, matUnlitOn));
+
+    const Rgb noZWriteOff = renderCase(false, true, true, true, false, false, false,
+                                       BlendMode::Overwrite, false, kRightN, kMatteOrm);
+    const Rgb noZWriteOn = renderCase(true, true, true, true, false, false, false,
+                                      BlendMode::Overwrite, false, kRightN, kMatteOrm);
+    CHECK(eq(noZWriteOff, noZWriteOn));
+
+    const Rgb alphaNoTestOff = renderCase(false, true, true, true, false, false, true,
+                                          BlendMode::AlphaBlend, false, kRightN, kMatteOrm);
+    const Rgb alphaNoTestOn = renderCase(true, true, true, true, false, false, true,
+                                         BlendMode::AlphaBlend, false, kRightN, kMatteOrm);
+    CHECK(eq(alphaNoTestOff, alphaNoTestOn));
+
+    const Rgb transOff = renderCase(false, true, true, true, false, false, true,
+                                    BlendMode::Translucent, false, kRightN, kMatteOrm);
+    const Rgb transOn = renderCase(true, true, true, true, false, false, true,
+                                   BlendMode::Translucent, false, kRightN, kMatteOrm);
+    CHECK(eq(transOff, transOn));
+
+    const Rgb sidecarOff = renderCase(true, false, true, true, false, false, true,
+                                      BlendMode::Overwrite, false, kRightN, kMatteOrm);
+    CHECK(Near(sidecarOff.r, 180, 2));
+
+    // 4. Lit draws are unchanged by MenuPreviewPBR toggle.
+    const Rgb litOff = renderCase(false, true, true, true, true, false, true,
+                                  BlendMode::Overwrite, false, kRightN, kMatteOrm);
+    const Rgb litOn = renderCase(true, true, true, true, true, false, true,
+                                 BlendMode::Overwrite, false, kRightN, kMatteOrm);
+    CHECK(eq(litOff, litOn));
+
+    // 5. Metallic vs matte shading, AmbientIBL activation, and RimColor activation on menu previews.
+    const Rgb metalNoIbl = renderCase(true, true, true, true, false, false, true,
+                                      BlendMode::Overwrite, false, kFlatN, kMetalOrm, false);
+    const Rgb metalIbl = renderCase(true, true, true, true, false, false, true,
+                                    BlendMode::Overwrite, false, kFlatN, kMetalOrm, true);
+    CHECK(!eq(metalNoIbl, metalIbl));
+    CHECK(!eq(metalNoIbl, onRight));
+
+    // Sample off-center pixel at grazing view angle for RimColor check.
+    b.SetMenuPreviewPbr(true);
+    b.SetSidecarPbr(true);
+    b.SetAmbientIbl(false);
+    const auto renderRimAtEdge = [&](float rimStrength) {
+        Begin(b, 0, 0, 0);
+        b.SetTransform(TransformType::LocalToWorld, Mat4::Identity());
+        b.SetTransform(TransformType::WorldToCamera, Mat4::Identity());
+        b.SetTransform(TransformType::CameraToScreen, persp);
+        b.BeginUiPhase();
+        b.SetLighting(false, false, false, 0, false);
+        MaterialDesc m = Textured(kDarkAlbedo);
+        m.zTest = false;
+        m.zWrite = true;
+        m.twoSided = true;
+        m.hasNormalMap = true;
+        m.normalMapCacheId = kFlatN;
+        m.hasPbrOrm = true;
+        m.pbrOrmCacheId = kMatteOrm;
+        m.ormChannels = 7;
+        m.hasPbrRm = true;
+        m.rimColor = {0.0f, 0.5f, 1.0f};
+        m.rimStrength = rimStrength;
+        m.rimPower = 1.0f;
+        b.SetMaterial(m);
+        DrawQuad(b, {-4.0f, -4.0f, 4.0f, 4.0f, -2.0f});
+        return Read(b).At(60, 32);
+    };
+    const Rgb rimOff = renderRimAtEdge(0.0f);
+    const Rgb rimOn = renderRimAtEdge(2.0f);
+    CHECK(rimOn.b > rimOff.b + 15);
+
+    // 6. Soft LDR shoulder keeps midtones untouched and tempers EmissiveScale=3.02 highlights
+    //    without blowing out to flat white.
+    const Rgb emLow = renderCase(true, true, true, true, false, false, true,
+                                 BlendMode::Overwrite, false, kFlatN, kMatteOrm, false,
+                                 {0.0f, 0.0f, 0.0f}, 0.0f, true, 3.02f);
+    CHECK(emLow.r >= 245 && emLow.g < 220 && emLow.b < 100);
+    // Neutral white emissive with scale 2.0 stays below 255 because of the luma shoulder.
+    const auto emissiveWhite = solidBgra(255, 255, 255, 255);
+    CHECK(Upload(b, 8810, 4, 4, TexFormat::RGBA8, emissiveWhite.data(), emissiveWhite.size()) != 0);
+    Begin(b, 0, 0, 0);
+    b.SetTransform(TransformType::LocalToWorld, Mat4::Identity());
+    b.SetTransform(TransformType::WorldToCamera, Mat4::Identity());
+    b.SetTransform(TransformType::CameraToScreen, persp);
+    b.BeginUiPhase();
+    b.SetLighting(false, false, false, 0, false);
+    MaterialDesc mw = Textured(kAlbedo);
+    mw.mode = MaterialMode::Shader;
+    mw.zTest = false;
+    mw.zWrite = true;
+    mw.twoSided = true;
+    mw.hasNormalMap = true;
+    mw.normalMapCacheId = kFlatN;
+    mw.stages[4].texCacheId = 8810;
+    mw.stages[4].isValid = true;
+    mw.stages[5].texCacheId = kMask;
+    mw.stages[5].isValid = true;
+    mw.legacySlotMask = (1u << 0) | (1u << 4) | (1u << 5);
+    mw.emissiveScale = 2.0f;
+    b.SetMaterial(mw);
+    DrawQuad(b, {-1.5f, -1.5f, 1.5f, 1.5f, -2.0f});
+    const Rgb whiteEm = Read(b).At(32, 32);
+    // luma=2.0 -> 2.0 / (1.0 + 1.15) = 0.930 -> ~237 (never clipped flat 255).
+    CHECK(whiteEm.r >= 230 && whiteEm.r <= 245);
+
+    // Midtone emissive below shoulder threshold (luma=0.70 <= 0.85) stays exact under menuPreviewPbr.
+    mw.emissiveScale = 0.7f;
+    mw.specularScale = 0.0f;
+    Begin(b, 0, 0, 0);
+    b.SetTransform(TransformType::LocalToWorld, Mat4::Identity());
+    b.SetTransform(TransformType::WorldToCamera, Mat4::Identity());
+    b.SetTransform(TransformType::CameraToScreen, persp);
+    b.BeginUiPhase();
+    b.SetLighting(false, false, false, 0, false);
+    b.SetMaterial(mw);
+    DrawQuad(b, {-1.5f, -1.5f, 1.5f, 1.5f, -2.0f});
+    const Rgb midOn = Read(b).At(32, 32);
+    CHECK(Near(midOn.r, 179, 2) && Near(midOn.g, 179, 2) && Near(midOn.b, 179, 2));
+    std::printf("menuPreview shoulder: white2x=(%d,%d,%d) orange3x=(%d,%d,%d) mid0.7=(%d,%d,%d)\n",
+                whiteEm.r, whiteEm.g, whiteEm.b, emLow.r, emLow.g, emLow.b,
+                midOn.r, midOn.g, midOn.b);
+
+    // Midtone below shoulder threshold (luma <= 0.85) stays exact when disabled.
+    const Rgb midOff = renderCase(false, true, true, true, false, false, true,
+                                  BlendMode::Overwrite, false, kFlatN, kMatteOrm, false,
+                                  {0.0f, 0.0f, 0.0f}, 0.0f, false, 1.0f, kDarkAlbedo);
+    CHECK(Near(midOff.r, 100, 2));
+
+    // 7. Default UrGLDrv.ini path (scene_.fbo == 0: all FBO post/MSAA off, neutral grade):
+    //    world !uiPhase_ bUnlit stays flat; 2D affine UI after a 3D draw opens uiPhase_
+    //    without FBO overhead, activating MenuPreviewPBR on subsequent 3D menu previews.
+    b.SetMenuPreviewPbr(true);
+    b.SetSidecarPbr(true);
+    b.SetAmbientIbl(false);
+    b.SetMsaaSamples(0);
+    b.SetBloom(false, 0.8f, 0.5f);
+    b.SetToneMap(0, 1.0f);
+    b.SetSoftParticles(false, 24.0f);
+    b.SetGtao(false, 0.75f, 24.0f);
+    b.SetSsr(false, 1.0f);
+    b.SetFxaa(false);
+    b.SetSharpen(0.0f);
+    b.SetColorCorrection(0.5f, 0.5f, 1.0f);
+    {
+        MaterialDesc mRight = Textured(kAlbedo);
+        mRight.zTest = false;
+        mRight.zWrite = true;
+        mRight.twoSided = true;
+        mRight.hasNormalMap = true;
+        mRight.normalMapCacheId = kRightN;
+        mRight.hasPbrOrm = true;
+        mRight.pbrOrmCacheId = kMatteOrm;
+        mRight.ormChannels = 7;
+        mRight.hasPbrRm = true;
+        MaterialDesc mLeft = mRight;
+        mLeft.normalMapCacheId = kLeftN;
+
+        Begin(b, 0, 0, 0);
+        CHECK(!b.InUiPhase());
+        b.SetTransform(TransformType::LocalToWorld, Mat4::Identity());
+        b.SetTransform(TransformType::WorldToCamera, Mat4::Identity());
+        b.SetTransform(TransformType::CameraToScreen, persp);
+        b.SetLighting(false, false, false, 0, false);
+        b.SetMaterial(mRight);
+        DrawQuad(b, {-1.5f, -1.5f, 1.5f, 1.5f, -2.0f});
+        const Rgb worldNoFbo = Read(b).At(32, 32);
+        CHECK(!b.InUiPhase() && Near(worldNoFbo.r, 180, 2));
+
+        // Nested in-world affine sprite deeper than perspective scope must NOT open uiPhase_.
+        b.PushState();
+        b.SetTransform(TransformType::CameraToScreen, Mat4::Identity());
+        b.SetMaterial(Flat());
+        DrawQuad(b, {-1.0f, -1.0f, 1.0f, 1.0f, 0.0f});
+        CHECK(!b.InUiPhase());
+        b.PopState();
+
+        // Outer-depth Modulate and Darken quads (decals/shadows) must NOT open uiPhase_.
+        b.SetTransform(TransformType::CameraToScreen, Mat4::Identity());
+        b.SetMaterial(Flat(BlendMode::Modulate));
+        DrawQuad(b, {-1.0f, -1.0f, 1.0f, 1.0f, 0.0f});
+        CHECK(!b.InUiPhase());
+        b.SetMaterial(Flat(BlendMode::Darken));
+        DrawQuad(b, {-1.0f, -1.0f, 1.0f, 1.0f, 0.0f});
+        CHECK(!b.InUiPhase());
+
+        // Outer-depth opaque 2D UI draw opens uiPhase_ on the no-FBO path.
+        b.SetTransform(TransformType::CameraToScreen, Mat4::Identity());
+        b.SetMaterial(Flat());
+        DrawQuad(b, {-1.0f, -1.0f, 1.0f, 1.0f, 0.0f});
+        CHECK(b.InUiPhase());
+
+        // Subsequent 3D preview draw activates MenuPreviewPBR with zero FBO.
+        b.SetTransform(TransformType::CameraToScreen, persp);
+        b.SetLighting(false, false, false, 0, false);
+        b.SetMaterial(mRight);
+        DrawQuad(b, {-1.5f, -1.5f, 1.5f, 1.5f, -2.0f});
+        const Rgb noFboRight = Read(b).At(32, 32);
+        b.SetMaterial(mLeft);
+        DrawQuad(b, {-1.5f, -1.5f, 1.5f, 1.5f, -2.0f});
+        const Rgb noFboLeft = Read(b).At(32, 32);
+        CHECK(noFboRight.r > noFboLeft.r + 25);
+
+        // Next BeginFrame() resets uiPhase_ back to false.
+        Begin(b, 0, 0, 0);
+        CHECK(!b.InUiPhase());
+    }
+
+    // 8. SpecularScale=0.35 metallic preservation: conductors keep full studio reflection energy
+    //    (matching SpecularScale=1.0), while dielectrics still obey SpecularScale=0.35.
+    const auto renderSpecCase = [&](bool metallic, float specScale) {
+        Begin(b, 0, 0, 0);
+        b.SetTransform(TransformType::LocalToWorld, Mat4::Identity());
+        b.SetTransform(TransformType::WorldToCamera, Mat4::Identity());
+        b.SetTransform(TransformType::CameraToScreen, persp);
+        b.BeginUiPhase();
+        b.SetLighting(false, false, false, 0, false);
+        MaterialDesc m = Textured(kAlbedo);
+        m.zTest = false;
+        m.zWrite = true;
+        m.twoSided = true;
+        m.hasNormalMap = true;
+        m.normalMapCacheId = kFlatN;
+        m.hasPbrOrm = true;
+        m.pbrOrmCacheId = kMetalOrm;
+        m.ormChannels = 0; // isolate scalar roughness/metallic cleanly
+        m.hasPbrRm = true;
+        m.roughness = 0.45f;
+        m.metallic = metallic ? 1.0f : 0.0f;
+        m.specularScale = specScale;
+        b.SetMaterial(m);
+        DrawQuad(b, {-1.5f, -1.5f, 1.5f, 1.5f, -2.0f});
+        return Read(b).At(32, 32);
+    };
+    const Rgb metalS035 = renderSpecCase(true, 0.35f);
+    const Rgb metalS100 = renderSpecCase(true, 1.0f);
+    const Rgb dielS035 = renderSpecCase(false, 0.35f);
+    const Rgb dielS100 = renderSpecCase(false, 1.0f);
+    CHECK(Near(metalS035.r, metalS100.r, 1) && Near(metalS035.g, metalS100.g, 1) &&
+          Near(metalS035.b, metalS100.b, 1));
+    CHECK(metalS035.r > 110);
+    CHECK(dielS035.r < dielS100.r);
+
+    // 9. Extra gating regressions (M2/M3/M4):
+    //    (a) Translucent, Additive, and Modulate with alphaTest=true must stay flat unlit.
+    for (BlendMode bm : {BlendMode::Translucent, BlendMode::Additive, BlendMode::Modulate}) {
+        const Rgb bmOff = renderCase(false, true, true, true, false, false, true,
+                                     bm, true, kRightN, kMatteOrm);
+        const Rgb bmOn = renderCase(true, true, true, true, false, false, true,
+                                    bm, true, kRightN, kMatteOrm);
+        CHECK(eq(bmOff, bmOn));
+    }
+
+    //    (b) offscreenTarget draw must NOT activate MenuPreviewPBR.
+    {
+        Begin(b, 0, 0, 0);
+        b.SetMenuPreviewPbr(true);
+        b.SetSidecarPbr(true);
+        b.SetAmbientIbl(false);
+        b.BeginUiPhase();
+        CHECK(b.SetRenderTarget(8820, 64, 64));
+        b.SetTransform(TransformType::LocalToWorld, Mat4::Identity());
+        b.SetTransform(TransformType::WorldToCamera, Mat4::Identity());
+        b.SetTransform(TransformType::CameraToScreen, persp);
+        b.SetLighting(false, false, false, 0, false);
+        MaterialDesc m = Textured(kAlbedo);
+        m.zTest = false;
+        m.zWrite = true;
+        m.twoSided = true;
+        m.hasNormalMap = true;
+        m.normalMapCacheId = kRightN;
+        m.hasPbrOrm = true;
+        m.pbrOrmCacheId = kMatteOrm;
+        m.ormChannels = 7;
+        m.hasPbrRm = true;
+        b.SetMaterial(m);
+        DrawQuad(b, {-1.5f, -1.5f, 1.5f, 1.5f, -2.0f});
+        CHECK(b.SetRenderTarget(0, 0, 0));
+        // Sample the offscreen RT back onto the main framebuffer (RT Y is flipped vs screen).
+        b.SetTransform(TransformType::WorldToCamera, Mat4::Identity());
+        b.SetTransform(TransformType::CameraToScreen, Mat4::Identity());
+        b.SetMaterial(Textured(8820));
+        DrawQuad(b);
+        const Rgb rtPx = Read(b).At(32, 32);
+        CHECK(Near(rtPx.r, 180, 2) && Near(rtPx.g, 180, 2) && Near(rtPx.b, 180, 2));
+    }
+
+    //    (c) hasCube and preserveSpecularOverlay with AmbientIBL=0 get ZERO softbox double-reflection.
+    const auto blackCubeFace = solidBgra(0, 0, 0, 255);
+    TextureUploadDesc cubeDesc;
+    cubeDesc.cacheId = 8821;
+    cubeDesc.revision = 1;
+    cubeDesc.width = 4;
+    cubeDesc.height = 4;
+    cubeDesc.numMips = 1;
+    cubeDesc.isCubemap = true;
+    cubeDesc.format = TexFormat::RGBA8;
+    for (int f = 0; f < 6; ++f) {
+        cubeDesc.mips[f][0].data = blackCubeFace.data();
+        cubeDesc.mips[f][0].size = blackCubeFace.size();
+        cubeDesc.mips[f][0].width = 4;
+        cubeDesc.mips[f][0].height = 4;
+    }
+    CHECK(b.UploadCubemap(cubeDesc) != 0);
+    const auto renderSoftboxGate = [&](bool withCube, bool withOverlay) {
+        Begin(b, 0, 0, 0);
+        b.SetMenuPreviewPbr(true);
+        b.SetSidecarPbr(true);
+        b.SetAmbientIbl(false);
+        b.BeginUiPhase();
+        b.SetTransform(TransformType::LocalToWorld, Mat4::Identity());
+        b.SetTransform(TransformType::WorldToCamera, Mat4::Identity());
+        b.SetTransform(TransformType::CameraToScreen, persp);
+        b.SetLighting(false, false, false, 0, false);
+        MaterialDesc m = Textured(kAlbedo);
+        m.mode = MaterialMode::Shader;
+        m.zTest = false;
+        m.zWrite = true;
+        m.twoSided = true;
+        m.hasNormalMap = true;
+        m.normalMapCacheId = kFlatN;
+        m.hasPbrOrm = true;
+        m.pbrOrmCacheId = kMetalOrm;
+        m.ormChannels = 0;
+        m.hasPbrRm = true;
+        m.roughness = 0.45f;
+        m.metallic = 1.0f;
+        m.preserveSpecularOverlay = withOverlay;
+        m.legacySlotMask = 1u << 0;
+        if (withCube) {
+            m.stages[2].texCacheId = 8821;
+            m.stages[2].isCubemap = true;
+            m.stages[2].isValid = true;
+            m.legacySlotMask |= 1u << 2;
+        }
+        b.SetMaterial(m);
+        DrawQuad(b, {-1.5f, -1.5f, 1.5f, 1.5f, -2.0f});
+        return Read(b).At(32, 32);
+    };
+    const Rgb softboxOn = renderSoftboxGate(false, false);
+    const Rgb softboxCube = renderSoftboxGate(true, false);
+    const Rgb softboxOverlay = renderSoftboxGate(false, true);
+    CHECK(softboxOn.r > softboxCube.r + 30);
+    CHECK(softboxOn.r > softboxOverlay.r + 30);
+
+    //    (d) Independent uView rotation (180 deg yaw), uProj[0][0] < 0, and uProj[1][1] < 0
+    //        each keep the studio key light on camera-upper-right (no cancelling double flips).
+    const auto renderAxis = [&](const Mat4& view, const Mat4& proj, std::uint64_t nId, float z) {
+        Begin(b, 0, 0, 0);
+        b.SetMenuPreviewPbr(true);
+        b.SetSidecarPbr(true);
+        b.SetAmbientIbl(false);
+        b.BeginUiPhase();
+        b.SetTransform(TransformType::LocalToWorld, Mat4::Identity());
+        b.SetTransform(TransformType::WorldToCamera, view);
+        b.SetTransform(TransformType::CameraToScreen, proj);
+        b.SetLighting(false, false, false, 0, false);
+        MaterialDesc m = Textured(kAlbedo);
+        m.zTest = false;
+        m.zWrite = true;
+        m.twoSided = true;
+        m.hasNormalMap = true;
+        m.normalMapCacheId = nId;
+        m.hasPbrOrm = true;
+        m.pbrOrmCacheId = kMatteOrm;
+        m.ormChannels = 7;
+        m.hasPbrRm = true;
+        b.SetMaterial(m);
+        DrawQuad(b, {-1.5f, -1.5f, 1.5f, 1.5f, z});
+        return Read(b).At(32, 32);
+    };
+    {
+        // Pure 180 deg Y rotation (unflipped persp): world -X is screen-right, so kLeftN faces key.
+        Mat4 rotView = Mat4::Identity();
+        rotView.m[0] = -1.0f;
+        rotView.m[10] = -1.0f;
+        CHECK(renderAxis(rotView, persp, kLeftN, 2.0f).r >
+              renderAxis(rotView, persp, kRightN, 2.0f).r + 25);
+
+        // Pure uProj[0][0] < 0 flip (identity view): world -X is screen-right, so kLeftN faces key.
+        Mat4 flipX = persp;
+        flipX.m[0] = -1.0f;
+        CHECK(renderAxis(Mat4::Identity(), flipX, kLeftN, -2.0f).r >
+              renderAxis(Mat4::Identity(), flipX, kRightN, -2.0f).r + 25);
+
+        // Pure uProj[1][1] < 0 flip (identity view): DrawQuad v grows toward world -Y (= screen-up
+        // under flipped Y), so kUpN faces screen-up key while unflipped Y favors kDownN.
+        const auto upNormal = solidBgra(128, 218, 224, 255);
+        const auto downNormal = solidBgra(128, 38, 224, 255);
+        CHECK(Upload(b, 8822, 4, 4, TexFormat::RGBA8, upNormal.data(), upNormal.size()) != 0);
+        CHECK(Upload(b, 8823, 4, 4, TexFormat::RGBA8, downNormal.data(), downNormal.size()) != 0);
+        Mat4 flipY = persp;
+        flipY.m[5] = -1.0f;
+        CHECK(renderAxis(Mat4::Identity(), flipY, 8822, -2.0f).r >
+              renderAxis(Mat4::Identity(), flipY, 8823, -2.0f).r + 25);
+        CHECK(renderAxis(Mat4::Identity(), persp, 8823, -2.0f).r >
+              renderAxis(Mat4::Identity(), persp, 8822, -2.0f).r + 25);
+    }
+
+    //    (e) Consecutive projection-only switches (2D -> 3D -> 2D) with the SAME bound material
+    //        (no SetMaterial re-apply) toggle bit 256 cleanly both ways via stageMetaChanged.
+    {
+        Begin(b, 0, 0, 0);
+        b.SetMenuPreviewPbr(true);
+        b.SetSidecarPbr(true);
+        b.SetAmbientIbl(false);
+        b.BeginUiPhase();
+        CHECK(b.InUiPhase());
+        b.SetTransform(TransformType::LocalToWorld, Mat4::Identity());
+        b.SetTransform(TransformType::WorldToCamera, Mat4::Identity());
+        b.SetLighting(false, false, false, 0, false);
+        MaterialDesc m = Textured(kAlbedo);
+        m.zTest = false;
+        m.zWrite = true;
+        m.twoSided = true;
+        m.hasNormalMap = true;
+        m.normalMapCacheId = kRightN;
+        m.hasPbrOrm = true;
+        m.pbrOrmCacheId = kMatteOrm;
+        m.ormChannels = 7;
+        m.hasPbrRm = true;
+        b.SetMaterial(m);
+
+        b.SetTransform(TransformType::CameraToScreen, Mat4::Identity());
+        DrawQuad(b, {-1.5f, -1.5f, 1.5f, 1.5f, 0.0f});
+        const Rgb p2dA = Read(b).At(32, 32);
+
+        b.SetTransform(TransformType::CameraToScreen, persp);
+        DrawQuad(b, {-1.5f, -1.5f, 1.5f, 1.5f, -2.0f});
+        const Rgb p3d = Read(b).At(32, 32);
+
+        b.SetTransform(TransformType::CameraToScreen, Mat4::Identity());
+        DrawQuad(b, {-1.5f, -1.5f, 1.5f, 1.5f, 0.0f});
+        const Rgb p2dB = Read(b).At(32, 32);
+
+        CHECK(Near(p2dA.r, 180, 2) && Near(p2dB.r, 180, 2));
+        CHECK(!Near(p3d.r, 180, 5));
+    }
+
+    //    (f) Metallic menu preview with black vertex color stays dark under both AmbientIBL=1 and 0.
+    for (bool ibl : {true, false}) {
+        Begin(b, 0, 0, 0);
+        b.SetMenuPreviewPbr(true);
+        b.SetSidecarPbr(true);
+        b.SetAmbientIbl(ibl);
+        b.BeginUiPhase();
+        b.SetTransform(TransformType::LocalToWorld, Mat4::Identity());
+        b.SetTransform(TransformType::WorldToCamera, Mat4::Identity());
+        b.SetTransform(TransformType::CameraToScreen, persp);
+        b.SetLighting(false, false, false, 0, false);
+        MaterialDesc m = Textured(kAlbedo);
+        m.zTest = false;
+        m.zWrite = true;
+        m.twoSided = true;
+        m.useVertexColor = true;
+        m.hasNormalMap = true;
+        m.normalMapCacheId = kFlatN;
+        m.hasPbrOrm = true;
+        m.pbrOrmCacheId = kMetalOrm;
+        m.ormChannels = 0;
+        m.hasPbrRm = true;
+        m.roughness = 0.45f;
+        m.metallic = 1.0f;
+        m.rimColor = {1.0f, 1.0f, 1.0f};
+        m.rimStrength = 2.0f;
+        m.rimPower = 1.0f;
+        b.SetMaterial(m);
+        // Include a grazing-angle normal (kRightN) with nonzero rim strength so rimFloor cannot
+        // leave a visible silhouette during a black vertex-color fadeout.
+        m.normalMapCacheId = kRightN;
+        b.SetMaterial(m);
+        DrawQuad(b, {-1.5f, -1.5f, 1.5f, 1.5f, -2.0f, 0xff000000u});
+        const Rgb blackTint = Read(b).At(32, 32);
+        CHECK(blackTint.r == 0 && blackTint.g == 0 && blackTint.b == 0);
+    }
+
+    //    (g) Explicit BeginUiPhase() works on a 2D-only frame (hasPerspectiveDraw_ == false)
+    //        even with no FBO (default UrGLDrv.ini).
+    {
+        b.SetToneMap(0, 1.0f);
+        b.SetAmbientIbl(false);
+        Begin(b, 0, 0, 0);
+        CHECK(!b.HasPerspectiveDraw() && !b.InUiPhase());
+        b.BeginUiPhase();
+        CHECK(b.InUiPhase());
+        b.SetTransform(TransformType::LocalToWorld, Mat4::Identity());
+        b.SetTransform(TransformType::WorldToCamera, Mat4::Identity());
+        b.SetTransform(TransformType::CameraToScreen, persp);
+        b.SetLighting(false, false, false, 0, false);
+        MaterialDesc m = Textured(kAlbedo);
+        m.zTest = false;
+        m.zWrite = true;
+        m.twoSided = true;
+        m.hasNormalMap = true;
+        m.normalMapCacheId = kRightN;
+        m.hasPbrOrm = true;
+        m.pbrOrmCacheId = kMatteOrm;
+        m.ormChannels = 7;
+        m.hasPbrRm = true;
+        b.SetMaterial(m);
+        DrawQuad(b, {-1.5f, -1.5f, 1.5f, 1.5f, -2.0f});
+        const Rgb rExplicit = Read(b).At(32, 32);
+        m.normalMapCacheId = kLeftN;
+        b.SetMaterial(m);
+        DrawQuad(b, {-1.5f, -1.5f, 1.5f, 1.5f, -2.0f});
+        const Rgb lExplicit = Read(b).At(32, 32);
+        CHECK(rExplicit.r > lExplicit.r + 25);
+    }
+
+    //    (h) 2D-first menu frame (e.g. UT2004 Entry.ut2 / Settings -> Player with bRenderWorld=False):
+    //        opaque/alpha-blended 2D GUI draws first (hasPerspectiveDraw_ == false), followed by a
+    //        depth-only sub-viewport clear and 3D SpinnyDude preview -> automatically promotes to
+    //        uiPhase_, activates MenuPreviewPBR on both no-FBO and HDR+MSAA+Bloom FBO paths,
+    //        preserves bright 2D UI colors un-tonemapped/un-bloomed through EndFrame(), preserves
+    //        depth testing inside ui_.fbo, and rejects every non-preview negative case.
+    for (int modeIdx = 0; modeIdx < 2; ++modeIdx) {
+        const bool hdrMsaa = (modeIdx == 1);
+        b.SetMsaaSamples(hdrMsaa ? 4 : 0);
+        b.SetToneMap(hdrMsaa ? 3 : 0, 1.0f);
+        b.SetBloom(hdrMsaa, 0.5f, 1.0f);
+        b.SetAmbientIbl(false);
+        Begin(b, 0, 0, 0);
+        // Leading bright 2D GUI strip at top-left (would bloom & ACES-compress if treated as 3D)
+        // plus dark adjacent margin to detect any bloom bleed.
+        b.SetTransform(TransformType::LocalToWorld, Mat4::Identity());
+        b.SetTransform(TransformType::WorldToCamera, Mat4::Identity());
+        b.SetTransform(TransformType::CameraToScreen, Mat4::Identity());
+        b.SetLighting(false, false, false, 0, false);
+        b.SetMaterial(Flat(BlendMode::AlphaBlend));
+        DrawQuad(b, {-1.0f, 0.5f, -0.5f, 1.0f, 0.0f, 0xffffffffu});
+        CHECK(!b.HasPerspectiveDraw() && !b.InUiPhase());
+
+        // Depth-only sub-viewport clear (exact Canvas.DrawActorClipped sequence).
+        b.SetViewport(16, 16, 32, 32);
+        b.Clear(false, 0.0f, 0.0f, 0.0f, 1.0f, true, 1.0f, false, 0);
+        b.SetTransform(TransformType::CameraToScreen, persp);
+        MaterialDesc m = Textured(kAlbedo);
+        m.zTest = true;
+        m.zWrite = true;
+        m.twoSided = true;
+        m.hasNormalMap = true;
+        m.normalMapCacheId = kRightN;
+        m.hasPbrOrm = true;
+        m.pbrOrmCacheId = kMatteOrm;
+        m.ormChannels = 7;
+        m.hasPbrRm = true;
+        b.SetMaterial(m);
+        DrawQuad(b, {-1.5f, -1.5f, 1.5f, 1.5f, -2.0f});
+        CHECK(b.InUiPhase());
+        // Verify depth test works cleanly in ui_.fbo after MSAA depth blit: a farther red quad
+        // behind z=-2.0 must NOT overwrite the nearer menu preview quad.
+        MaterialDesc backMat = Flat(BlendMode::Overwrite);
+        backMat.zTest = true;
+        backMat.zWrite = true;
+        b.SetMaterial(backMat);
+        DrawQuad(b, {-1.5f, -1.5f, 1.5f, 1.5f, -4.0f, 0xffff0000u});
+        const Image imgR = Read(b);
+        CHECK(imgR.At(32, 32).g > 80); // nearer neutral preview survived farther red quad
+
+        b.Clear(false, 0.0f, 0.0f, 0.0f, 1.0f, true, 1.0f, false, 0);
+        m.normalMapCacheId = kLeftN;
+        b.SetMaterial(m);
+        DrawQuad(b, {-1.5f, -1.5f, 1.5f, 1.5f, -2.0f});
+        const Image imgL = Read(b);
+        CHECK(imgR.At(32, 32).r > imgL.At(32, 32).r + 25);
+
+        b.SetViewport(0, 0, 64, 64);
+        b.EndFrame();
+        const Image presented = Read(b);
+        // Bright 2D GUI survived un-tonemapped (255, not ACES-compressed) and dark neighbor has 0 bloom.
+        EXPECT_PIXEL(presented, 4, 4, 255, 255, 255, __LINE__, 2);
+        EXPECT_PIXEL(presented, 4, 48, 0, 0, 0, __LINE__, 2);
+    }
+    b.SetMsaaSamples(0);
+    b.SetToneMap(0, 1.0f);
+    b.SetBloom(false, 1.0f, 0.0f);
+
+    // Negative guards for 2D-first promotion:
+    {
+        auto drawLeading2d = [&]() {
+            b.SetTransform(TransformType::LocalToWorld, Mat4::Identity());
+            b.SetTransform(TransformType::WorldToCamera, Mat4::Identity());
+            b.SetTransform(TransformType::CameraToScreen, Mat4::Identity());
+            b.SetLighting(false, false, false, 0, false);
+            b.SetMaterial(Flat(BlendMode::AlphaBlend));
+            DrawQuad(b, {-1.0f, -1.0f, 1.0f, 1.0f, 0.0f});
+        };
+        MaterialDesc solid3d = Flat(BlendMode::Overwrite);
+        solid3d.zTest = true;
+        solid3d.zWrite = true;
+        MaterialDesc pbrPreview = Textured(kAlbedo);
+        pbrPreview.zTest = true;
+        pbrPreview.zWrite = true;
+        pbrPreview.twoSided = true;
+        pbrPreview.hasNormalMap = true;
+        pbrPreview.normalMapCacheId = kRightN;
+        pbrPreview.hasPbrOrm = true;
+        pbrPreview.pbrOrmCacheId = kMatteOrm;
+        pbrPreview.ormChannels = 7;
+        pbrPreview.hasPbrRm = true;
+
+        // 1) Full-viewport color clear wipes leading 2D state -> sub-viewport preview does NOT promote.
+        Begin(b, 0, 0, 0);
+        drawLeading2d();
+        b.Clear(true, 0.0f, 0.0f, 0.0f, 1.0f, true, 1.0f, false, 0);
+        b.SetViewport(16, 16, 32, 32);
+        b.SetTransform(TransformType::CameraToScreen, persp);
+        b.SetMaterial(pbrPreview);
+        DrawQuad(b, {-1.5f, -1.5f, 1.5f, 1.5f, -2.0f});
+        CHECK(!b.InUiPhase() && b.HasPerspectiveDraw());
+        b.SetViewport(0, 0, 64, 64);
+        b.EndFrame();
+
+        // 2) Full-viewport !isLit && !mat.unlit 3D world draw must NOT promote.
+        Begin(b, 0, 0, 0);
+        drawLeading2d();
+        b.SetTransform(TransformType::CameraToScreen, persp);
+        b.SetMaterial(pbrPreview);
+        DrawQuad(b, {-1.5f, -1.5f, 1.5f, 1.5f, -2.0f});
+        CHECK(!b.InUiPhase() && b.HasPerspectiveDraw());
+        b.EndFrame();
+
+        // 3) Sub-viewport LIT 3D draw (split-screen/shrunken viewport) must NOT promote.
+        Begin(b, 0, 0, 0);
+        drawLeading2d();
+        b.SetViewport(16, 16, 32, 32);
+        b.SetTransform(TransformType::CameraToScreen, persp);
+        b.SetAmbientLight({0.5f, 0.5f, 0.5f, 1.0f});
+        b.SetLighting(true, false, false, 0, false);
+        b.SetMaterial(pbrPreview);
+        DrawQuad(b, {-1.5f, -1.5f, 1.5f, 1.5f, -2.0f});
+        CHECK(!b.InUiPhase() && b.HasPerspectiveDraw());
+        b.SetViewport(0, 0, 64, 64);
+        b.EndFrame();
+
+        // 4) Sub-viewport translucent / invisible / !zWrite / mat.unlit 3D draws must NOT promote.
+        for (int badKind = 0; badKind < 4; ++badKind) {
+            Begin(b, 0, 0, 0);
+            drawLeading2d();
+            b.SetViewport(16, 16, 32, 32);
+            b.SetTransform(TransformType::CameraToScreen, persp);
+            MaterialDesc badMat = pbrPreview;
+            if (badKind == 0) badMat.blendMode = BlendMode::Translucent;
+            else if (badKind == 1) badMat.blendMode = BlendMode::Invisible;
+            else if (badKind == 2) badMat.zWrite = false;
+            else badMat.unlit = true;
+            b.SetMaterial(badMat);
+            DrawQuad(b, {-1.5f, -1.5f, 1.5f, 1.5f, -2.0f});
+            CHECK(!b.InUiPhase() && b.HasPerspectiveDraw());
+            b.SetViewport(0, 0, 64, 64);
+            b.EndFrame();
+        }
+
+        // 5) Leading Additive/Modulate affine quad does NOT mark hasPreSceneUiDraw_.
+        Begin(b, 0, 0, 0);
+        b.SetTransform(TransformType::CameraToScreen, Mat4::Identity());
+        b.SetMaterial(Flat(BlendMode::Additive));
+        DrawQuad(b, {-1.0f, -1.0f, 1.0f, 1.0f, 0.0f});
+        b.SetMaterial(Flat(BlendMode::Modulate));
+        DrawQuad(b, {-1.0f, -1.0f, 1.0f, 1.0f, 0.0f});
+        b.SetViewport(16, 16, 32, 32);
+        b.SetTransform(TransformType::CameraToScreen, persp);
+        b.SetMaterial(pbrPreview);
+        DrawQuad(b, {-1.5f, -1.5f, 1.5f, 1.5f, -2.0f});
+        CHECK(!b.InUiPhase() && b.HasPerspectiveDraw());
+        b.SetViewport(0, 0, 64, 64);
+        b.EndFrame();
+
+        // 6) Offscreen render target 2D draw does NOT mark main framebuffer hasPreSceneUiDraw_.
+        Begin(b, 0, 0, 0);
+        const std::uint64_t rtId = 0xfeedface1234ull;
+        CHECK(b.EnsureRenderTarget(rtId, 32, 32));
+        CHECK(b.SetRenderTarget(rtId, 32, 32));
+        drawLeading2d();
+        CHECK(b.SetRenderTarget(0, 0, 0));
+        b.SetViewport(16, 16, 32, 32);
+        b.SetTransform(TransformType::CameraToScreen, persp);
+        b.SetMaterial(pbrPreview);
+        DrawQuad(b, {-1.5f, -1.5f, 1.5f, 1.5f, -2.0f});
+        CHECK(!b.InUiPhase() && b.HasPerspectiveDraw());
+        b.SetViewport(0, 0, 64, 64);
+        b.EndFrame();
+
+        // 7) A pure 2D frame followed by a fresh 3D frame resets hasPreSceneUiDraw_ on BeginFrame().
+        Begin(b, 0, 0, 0);
+        drawLeading2d();
+        CHECK(!b.InUiPhase());
+        b.EndFrame();
+        Begin(b, 0, 0, 0);
+        b.SetViewport(16, 16, 32, 32);
+        b.SetTransform(TransformType::CameraToScreen, persp);
+        b.SetMaterial(pbrPreview);
+        DrawQuad(b, {-1.5f, -1.5f, 1.5f, 1.5f, -2.0f});
+        CHECK(!b.InUiPhase() && b.HasPerspectiveDraw());
+        b.SetViewport(0, 0, 64, 64);
+        b.EndFrame();
+
+        // 8) H1 regression: unlit sub-viewport non-PBR mesh OR PBR mesh with MenuPreviewPBR=False
+        //    must NOT promote into uiPhase_ or trap a subsequent lit world draw in UI mode.
+        for (int h1Case = 0; h1Case < 2; ++h1Case) {
+            b.SetMenuPreviewPbr(h1Case == 0);
+            b.SetSidecarPbr(true);
+            Begin(b, 0, 0, 0);
+            drawLeading2d();
+            b.SetViewport(16, 16, 32, 32);
+            b.SetTransform(TransformType::CameraToScreen, persp);
+            b.SetLighting(false, false, false, 0, false);
+            b.SetMaterial(h1Case == 0 ? solid3d : pbrPreview);
+            DrawQuad(b, {-1.5f, -1.5f, 1.5f, 1.5f, -2.0f});
+            CHECK(!b.InUiPhase() && b.HasPerspectiveDraw());
+            // Subsequent lit full-viewport world draw remains outside uiPhase_.
+            b.SetViewport(0, 0, 64, 64);
+            b.SetAmbientLight({0.5f, 0.5f, 0.5f, 1.0f});
+            b.SetLighting(true, false, false, 0, false);
+            b.SetMaterial(solid3d);
+            DrawQuad(b, {-1.5f, -1.5f, 1.5f, 1.5f, -2.0f});
+            CHECK(!b.InUiPhase());
+            b.EndFrame();
+        }
+        b.SetMenuPreviewPbr(true);
+
+        // 9) M1 regression: an ineligible auxiliary sub-viewport section (e.g. translucent hair/visor)
+        //    drawn before the opaque PBR body must NOT prevent the body from promoting cleanly.
+        {
+            b.SetMsaaSamples(4);
+            b.SetToneMap(3, 1.0f);
+            b.SetBloom(true, 0.5f, 1.0f);
+            Begin(b, 0, 0, 0);
+            b.SetTransform(TransformType::LocalToWorld, Mat4::Identity());
+            b.SetTransform(TransformType::WorldToCamera, Mat4::Identity());
+            b.SetTransform(TransformType::CameraToScreen, Mat4::Identity());
+            b.SetLighting(false, false, false, 0, false);
+            b.SetMaterial(Flat(BlendMode::AlphaBlend));
+            DrawQuad(b, {-1.0f, 0.5f, -0.5f, 1.0f, 0.0f, 0xffffffffu});
+            b.SetViewport(16, 16, 32, 32);
+            b.Clear(false, 0.0f, 0.0f, 0.0f, 1.0f, true, 1.0f, false, 0);
+            b.SetTransform(TransformType::CameraToScreen, persp);
+            MaterialDesc aux = pbrPreview;
+            aux.blendMode = BlendMode::Translucent;
+            aux.zWrite = false;
+            b.SetMaterial(aux);
+            DrawQuad(b, {-1.5f, -1.5f, 1.5f, 1.5f, -2.5f});
+            CHECK(!b.InUiPhase());
+            b.SetMaterial(pbrPreview);
+            DrawQuad(b, {-1.5f, -1.5f, 1.5f, 1.5f, -2.0f});
+            CHECK(b.InUiPhase());
+            b.SetViewport(0, 0, 64, 64);
+            b.EndFrame();
+            const Image m1Presented = Read(b);
+            EXPECT_PIXEL(m1Presented, 4, 4, 255, 255, 255, __LINE__, 2);
+            EXPECT_PIXEL(m1Presented, 4, 48, 0, 0, 0, __LINE__, 2);
+            b.SetMsaaSamples(0);
+            b.SetToneMap(0, 1.0f);
+            b.SetBloom(false, 1.0f, 0.0f);
+        }
+
+        // 10) M2 regression: after FlushAllResources() clears vertex streams, rejected DrawPrimitive
+        //     and DrawQuads calls must NOT mutate HasPerspectiveDraw() or InUiPhase().
+        {
+            Begin(b, 0, 0, 0);
+            b.FlushAllResources();
+            b.SetTransform(TransformType::LocalToWorld, Mat4::Identity());
+            b.SetTransform(TransformType::WorldToCamera, Mat4::Identity());
+            b.SetTransform(TransformType::CameraToScreen, persp);
+            b.SetLighting(true, false, false, 0, false);
+            b.SetMaterial(solid3d);
+            b.DrawPrimitive(PrimitiveType::TriangleList, 0, 2, 0, 3);
+            b.DrawQuads(0, 1);
+            CHECK(!b.HasPerspectiveDraw() && !b.InUiPhase());
+            // A subsequent valid 2D -> PBR sub-viewport sequence still promotes cleanly.
+            drawLeading2d();
+            b.SetViewport(16, 16, 32, 32);
+            b.SetTransform(TransformType::CameraToScreen, persp);
+            b.SetLighting(false, false, false, 0, false);
+            b.SetMaterial(pbrPreview);
+            DrawQuad(b, {-1.5f, -1.5f, 1.5f, 1.5f, -2.0f});
+            CHECK(b.InUiPhase());
+            b.SetViewport(0, 0, 64, 64);
+            b.EndFrame();
+        }
+    }
+
+    // Restore all modified backend state cleanly so later tests see defaults.
+    b.SetMenuPreviewPbr(true);
+    b.SetSidecarPbr(true);
+    b.SetAmbientIbl(false);
+    b.SetMsaaSamples(0);
+    b.SetBloom(false, 0.8f, 0.5f);
+    b.SetToneMap(0, 1.0f);
+    b.SetSoftParticles(false, 24.0f);
+    b.SetGtao(false, 0.75f, 24.0f);
+    b.SetSsr(false, 1.0f);
+    b.SetFxaa(false);
+    b.SetSharpen(0.0f);
+    b.SetColorCorrection(0.5f, 0.5f, 1.0f);
+    b.SetRenderTarget(0, 0, 0);
+    b.SetLighting(false, false, false, 0, false);
+    b.SetTransform(TransformType::LocalToWorld, Mat4::Identity());
+    b.SetTransform(TransformType::WorldToCamera, Mat4::Identity());
+    b.SetTransform(TransformType::CameraToScreen, Mat4::Identity());
+}
+
 } // namespace
 
 int main() {
@@ -4291,7 +5231,7 @@ int main() {
     // Keep the caller's player settings from changing golden pixels.
     for (const char* name : {"URGL_MSAA", "URGL_BLOOM", "URGL_BLOOM_THRESHOLD",
                              "URGL_BLOOM_INTENSITY", "URGL_ANISOTROPY", "URGL_SIDECAR_PBR",
-                             "URGL_SIDECAR_DIFFUSE", "URGL_POM", "URGL_POM_SCALE",
+                             "URGL_SIDECAR_DIFFUSE", "URGL_MENU_PREVIEW_PBR", "URGL_POM", "URGL_POM_SCALE",
                              "URGL_SPECULAR_AA", "URGL_SKIN_SCATTER", "URGL_AMBIENT_IBL",
                              "URGL_BICUBIC_LIGHTMAPS", "URGL_TONEMAP", "URGL_EXPOSURE",
                              "URGL_SOFT_PARTICLES", "URGL_SOFT_PARTICLE_DEPTH",
@@ -4352,6 +5292,7 @@ int main() {
                           {"release gate audit fixes", TestReleaseGateAuditFixes},
                           {"compressed sidecars and BC5 normal", TestCompressedSidecars},
                           {"v0.3.2 PBR upgrades", TestV032PbrUpgrades},
+                          {"menu preview PBR", TestMenuPreviewPbr},
                           {"neutral HDR and perf passes", TestNeutralHdrAndPerfPasses},
                           {"projector and overlay parity", TestProjectorAndOverlayParity},
                           {"metallic IBL, SSR, overlay, and projector parity",
