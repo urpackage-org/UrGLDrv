@@ -305,7 +305,10 @@ constexpr std::size_t kUTerrainMaterialRenderMethodOffset = 0x50;
 constexpr std::size_t kUTerrainMaterialFlagsOffset = 0x54;
 
 constexpr std::size_t kUParticleMaterialBlendingOffset = 0x44;
+// Order verified against Engine.dll USpriteEmitter::RenderParticles (0x104f130d..0x104f138d).
+constexpr std::size_t kUParticleMaterialBlendFramesOffset = 0x48;
 constexpr std::size_t kUParticleMaterialRenderTwoSidedOffset = 0x4c;
+constexpr std::size_t kUParticleMaterialUseTFactorOffset = 0x50;
 constexpr std::size_t kUParticleMaterialBitmapMaterialOffset = 0x54;
 constexpr std::size_t kUParticleMaterialAlphaTestOffset = 0x58;
 constexpr std::size_t kUParticleMaterialAlphaRefOffset = 0x5c;

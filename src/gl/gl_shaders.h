@@ -26,7 +26,8 @@ struct alignas(16) ObjectLightUBO {
     float ambientColor[4]{};
     float globalColor[4]{};
     std::int32_t lightFlags[4]{};  // x = useStatic, y = useDynamic, z = mod2X, w = hasLightmap
-    std::int32_t objectFlags[4]{}; // x = lightmapUVSlot, y = bicubicLightmaps, z = Float3 UV0
+    // x = lightmapUVSlot, y = bicubicLightmaps, z = Float3 UV0, w = globalColor replaces colorModTint
+    std::int32_t objectFlags[4]{};
     float lightPos[kMaxLights][4]{};
     float lightDir[kMaxLights][4]{}; // xyz = direction, w = spotlight cosine cutoff
     float lightColor[kMaxLights][4]{};
@@ -62,7 +63,9 @@ struct alignas(16) MaterialUBO {
     std::int32_t combineArgs[kMaxCombineNodes][4]{}; // x = arg1, y = arg2, z = mask
     float extraConstColors[kMaxExtraConstColors][4]{};
     std::int32_t exprRefs[4]{};    // x = diffuse, y = specular, z = selfIllum, w = combiner
-    std::int32_t combineInfo[4]{}; // x = numCombineNodes, y = legacySlotMask, z = vcFlags, w = flags
+    // x = numCombineNodes, y = legacySlotMask, w = flags, z = color flags: 1/2 = an expression
+    // already used the vertex color/alpha, 4 = ColorModifier, 8 = particle frames blend, 16 = global tint
+    std::int32_t combineInfo[4]{};
     float fxParams[4]{};           // x = POM scale, y = detailScaleV (UT99 POM), z = skin wrap, w = IBL strength
     float fxParams2[4]{0.0f, 1.0f, 0.0f, 0.0f}; // x = softParticleDepth (0 = off), y = emissiveScale, zw = reserved
     float rimParams[4]{0.0f, 0.0f, 0.0f, 3.0f}; // xyz = rimColor * rimStrength, w = rimPower

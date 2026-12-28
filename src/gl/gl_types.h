@@ -226,6 +226,7 @@ enum class MaterialMode : std::uint8_t {
     LightingOnly = 3,
     Terrain = 4,
     Projector = 5,
+    Particle = 6,
 };
 
 enum class BlendMode : std::uint8_t {
@@ -299,6 +300,11 @@ struct MaterialDesc {
     bool ue1BakedPbr = false; // UE1 CPU-lit surface/mesh with sidecar normal/ORM PBR
     bool unlit = false; // explicitly unlit surface (suppresses Ambient IBL)
     bool softParticle = false; // eligible for depth-faded soft particle shader (URGL_SOFT)
+    // MaterialMode::Particle. Blended frames: stages 0 and 1 hold two frames of a sprite sheet and
+    // the vertex alpha is the mix between them. Tint from global: the global color takes the place
+    // of the vertex color (mesh particles).
+    bool particleBlendFrames = false;
+    bool particleTintFromGlobal = false;
     bool modulateLighting2X = true;
     bool useVertexColor = true;
     bool exprUsesVertexColorRgb = false;

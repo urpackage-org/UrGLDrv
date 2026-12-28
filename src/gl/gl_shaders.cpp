@@ -965,7 +965,7 @@ void main() {
     bool pbr = (uMatFlags3.y != 0 || uMatFlags3.z != 0) && (mode <= 2 || mode == 4);
     if (!pbr) {
         runCombineNodes();
-        lighting = (mode == 5) ? vec3(1.0) : computeLighting();
+        lighting = (mode >= 5) ? vec3(1.0) : computeLighting();
     } else {
         vec3 nVert = safeNormalize(vWorldNormal, vec3(0.0, 0.0, 1.0));
         // Compute all screen-space derivatives unconditionally in uniform control flow.
@@ -1139,12 +1139,15 @@ void main() {
     }
 #else
     runCombineNodes();
-    lighting = (mode == 5) ? vec3(1.0) : computeLighting();
+    lighting = (mode >= 5) ? vec3(1.0) : computeLighting();
 #endif
 )GLSL" R"GLSL(
     float vertAlpha = (useVertexColor != 0 && (uCombineInfo.z & 2) == 0) ? vColor.a : 1.0;
     vec4 outColor = vec4(1.0);
     float cutAlpha = 1.0; // texture/opacity alpha only, so fading or tinting never cuts hair away
+    // Stock keeps one constant color per material: the ColorModifier's, or the global color when
+    // that was set after it. Materials without a ColorModifier ignore the global color.
+    vec4 colorMod = (uObjectFlags.w != 0) ? uGlobalColor : uColorModTint;
 
     if (mode == 0) {
         vec4 base = (useConstantColor != 0) ? uConstantColor : SAMPLE_STAGE(0, 1.0);
@@ -1236,13 +1239,30 @@ void main() {
         }
         fade = clamp(fade, 0.0, 1.0);
         if (blendMode == 1) {
-            outColor = vec4(mix(vec3(0.5), proj.rgb * uColorModTint.rgb * uGlobalColor.rgb, fade), 1.0);
+            outColor = vec4(mix(vec3(0.5), proj.rgb * colorMod.rgb, fade), 1.0);
         } else if (blendMode == 2) {
             outColor = vec4(proj.rgb, proj.a * fade);
         } else {
             outColor = vec4(proj.rgb * fade, 1.0);
         }
         cutAlpha = outColor.a;
+    } else if (mode == 6) {
+        // UParticleMaterial as OpenGLDrv SetParticleMaterial combines it: never lit, tinted by the
+        // vertex color or, for mesh particles (UseTFactor), by the global color.
+        float vertMix = (useVertexColor != 0) ? vColor.a : 1.0;
+        vec4 tint = (useVertexColor != 0) ? vColor : vec4(1.0);
+        if ((uCombineInfo.z & 16) != 0) tint = uGlobalColor;
+        outColor = SAMPLE_STAGE(0, 1.0);
+        if ((uCombineInfo.z & 8) != 0) {
+            // Vertex alpha blends this frame of the sheet into the next one; it is not the opacity.
+            outColor = mix(outColor, SAMPLE_STAGE(1, 1.0), vertMix);
+            outColor.rgb *= tint.rgb;
+        } else if (blendMode == 1) {
+            outColor = mix(tint, outColor, vertMix); // fades to the color, which is neutral gray
+        } else {
+            outColor *= tint;
+        }
+        colorMod = vec4(1.0);
     } else {
         outColor = vec4(lighting, 1.0);
     }
@@ -1264,8 +1284,7 @@ void main() {
     }
     outColor.rgb += pbrSpec + pbrSpecExtra;
 #endif
-    vec4 colorMod = uColorModTint * uGlobalColor;
-    if ((uCombineInfo.z & 4) != 0 && uLightFlags.z != 0 && mode != 5) {
+    if ((uCombineInfo.z & 4) != 0 && uLightFlags.z != 0 && mode < 5) {
         colorMod.rgb *= 2.0;
     }
     if (mode == 5 && blendMode == 1) {

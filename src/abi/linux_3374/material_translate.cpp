@@ -2113,14 +2113,23 @@ urgl::MaterialDesc TranslateMaterial(urgl::UrGLBackend& backend, urgl::SidecarSt
             desc.useVertexColor = true;
         }
     } else if (IsMat(base, MT_ParticleMaterial, &UParticleMaterialClass)) {
-        desc.mode = urgl::MaterialMode::Simple;
+        desc.mode = urgl::MaterialMode::Particle;
         desc.useVertexColor = true;
+        desc.unlit = true;
         desc.softParticle = true;
         UMaterial* bitmapMat = ReadOffset<UMaterial*>(base, kUParticleMaterialBitmapMaterialOffset);
         if (bitmapMat) {
             ResolveStage(backend, bitmapMat, viewport, timeSeconds, &rootMod, desc.stages[0],
                          nullptr, nullptr, nullptr);
         }
+        if (ReadOffset<UBOOL>(base, kUParticleMaterialBlendFramesOffset) != 0) {
+            // USpriteEmitter puts the next frame of the sprite sheet in the second UV set.
+            desc.particleBlendFrames = true;
+            desc.stages[1] = desc.stages[0];
+            desc.stages[1].coordSource = 1;
+        }
+        desc.particleTintFromGlobal =
+            ReadOffset<UBOOL>(base, kUParticleMaterialUseTFactorOffset) != 0;
         desc.blendMode =
             MapParticleBlending(ReadOffset<INT>(base, kUParticleMaterialBlendingOffset));
         desc.twoSided =

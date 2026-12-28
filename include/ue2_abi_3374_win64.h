@@ -310,7 +310,9 @@ constexpr std::size_t kUTerrainMaterialRenderMethodOffset = 0x88;
 constexpr std::size_t kUTerrainMaterialFlagsOffset = 0x8c;
 
 constexpr std::size_t kUParticleMaterialBlendingOffset = 0x78;
+constexpr std::size_t kUParticleMaterialBlendFramesOffset = 0x7c;
 constexpr std::size_t kUParticleMaterialRenderTwoSidedOffset = 0x80;
+constexpr std::size_t kUParticleMaterialUseTFactorOffset = 0x84;
 constexpr std::size_t kUParticleMaterialBitmapMaterialOffset = 0x88;
 constexpr std::size_t kUParticleMaterialAlphaTestOffset = 0x90;
 constexpr std::size_t kUParticleMaterialAlphaRefOffset = 0x94;

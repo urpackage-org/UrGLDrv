@@ -6032,6 +6032,184 @@ void TestEffectsStayBehindForeground(UrGLBackend& b) {
     ResetPostEffects(b);
 }
 
+// UParticleMaterial, checked against OpenGLDrv SetParticleMaterial: sprite sheets blend two frames
+// by vertex alpha, Modulated fades toward gray, and no particle is ever lit.
+void TestParticleMaterial(UrGLBackend& b) {
+    constexpr std::uint64_t kFrames = 0x76001u, kDark = 0x76002u, kTan = 0x76003u;
+    const std::uint8_t frames[8] = {0, 0, 255, 255, 0, 255, 0, 128}; // opaque red, half clear green
+    CHECK(Upload(b, kFrames, 2, 1, TexFormat::RGBA8, frames, sizeof(frames)) != 0);
+    CHECK(UploadSolid(b, kDark, 64, 64, 64) != 0);
+    CHECK(UploadSolid(b, kTan, 200, 100, 50) != 0);
+    b.SetMsaaSamples(0);
+    ResetPostEffects(b);
+
+    struct SpriteVertex { // like the engine: the second UV set is the next frame of the sheet
+        float pos[3];
+        std::uint32_t color;
+        float uv0[2], uv1[2];
+    };
+    const auto drawSprite = [&b](std::uint32_t color, float z = 0.0f, float half = 1.0f,
+                                 bool withColor = true) {
+        const auto v = [&](float x, float y) {
+            return SpriteVertex{{x * half, y * half, z}, color, {0.1f, 0.5f}, {0.9f, 0.5f}};
+        };
+        const SpriteVertex quad[6] = {v(-1, 1), v(1, 1), v(1, -1), v(-1, 1), v(1, -1), v(-1, -1)};
+        std::int32_t offset = 0;
+        const GLuint vbo = b.UploadDynamicVertexBuffer(quad, sizeof(quad), &offset);
+        CHECK(vbo != 0);
+        StreamLayout layout{};
+        layout.streamCount = 1;
+        StreamBinding& s = layout.streams[0];
+        s.vbo = vbo;
+        s.stride = static_cast<std::int32_t>(sizeof(SpriteVertex));
+        s.baseOffset = offset;
+        const auto add = [&s](VertexAttribFunc func, VertexAttribType type, std::size_t off) {
+            s.attribs[s.attribCount++] = {static_cast<std::uint8_t>(func),
+                                          static_cast<std::uint8_t>(type),
+                                          static_cast<std::uint16_t>(off)};
+        };
+        add(VertexAttribFunc::Position, VertexAttribType::Float3, offsetof(SpriteVertex, pos));
+        if (withColor)
+            add(VertexAttribFunc::Diffuse, VertexAttribType::Color, offsetof(SpriteVertex, color));
+        add(VertexAttribFunc::TexCoord0, VertexAttribType::Float2, offsetof(SpriteVertex, uv0));
+        add(VertexAttribFunc::TexCoord1, VertexAttribType::Float2, offsetof(SpriteVertex, uv1));
+        b.BindVertexStreams(layout);
+        b.BindIndexBuffer(0, 0, 2, 0);
+        b.DrawPrimitive(PrimitiveType::TriangleList, 0, 2, 0, 5);
+    };
+    const auto particle = [](std::uint64_t tex, BlendMode blend) {
+        MaterialDesc m = Textured(tex);
+        m.mode = MaterialMode::Particle;
+        m.blendMode = blend;
+        m.unlit = true;
+        return m;
+    };
+
+    // Blended frames: vertex alpha mixes the two frames. It is not the opacity, which comes from
+    // the frames alone.
+    MaterialDesc blended = particle(kFrames, BlendMode::AlphaBlend);
+    blended.stages[1] = blended.stages[0];
+    blended.stages[1].coordSource = 1;
+    blended.particleBlendFrames = true;
+    const auto overBlue = [&](const MaterialDesc& m, std::uint32_t color) {
+        Begin(b, 0, 0, 255);
+        b.SetMaterial(m);
+        drawSprite(color);
+        return Read(b);
+    };
+    EXPECT_PIXEL(overBlue(blended, 0x00ffffffu), 32, 32, 255, 0, 0, __LINE__);
+    EXPECT_PIXEL(overBlue(blended, 0x40ffffffu), 32, 32, 167, 56, 32, __LINE__);
+    EXPECT_PIXEL(overBlue(blended, 0xffffffffu), 32, 32, 0, 128, 127, __LINE__);
+    EXPECT_PIXEL(overBlue(blended, 0xff808080u), 32, 32, 0, 64, 127, __LINE__);
+    // Without blended frames the vertex alpha is the opacity.
+    EXPECT_PIXEL(overBlue(particle(kFrames, BlendMode::AlphaBlend), 0x40ffffffu), 32, 32, 64, 0,
+                 191, __LINE__);
+
+    // Modulated: vertex alpha goes from the color (which the engine fades to neutral gray) to the
+    // texture, so a faded particle leaves the picture behind it alone.
+    const auto modulated = [&](std::uint32_t color) {
+        Begin(b, 100, 150, 200);
+        b.SetMaterial(particle(kDark, BlendMode::Modulate));
+        drawSprite(color);
+        return Read(b);
+    };
+    EXPECT_PIXEL(modulated(0xff7f7f7fu), 32, 32, 50, 75, 100, __LINE__);
+    EXPECT_PIXEL(modulated(0x807f7f7fu), 32, 32, 75, 112, 150, __LINE__);
+    EXPECT_PIXEL(modulated(0x007f7f7fu), 32, 32, 100, 150, 200, __LINE__);
+
+    // Unlit: neither the ambient light, dynamic lights nor Modulate2X reach a particle. Sprites
+    // take the vertex color and mesh particles the global color, never both.
+    LightDesc sun{};
+    sun.enabled = true;
+    sun.directional = true;
+    sun.direction = {0.0f, 0.0f, 1.0f};
+    sun.color = {1.0f, 1.0f, 1.0f};
+    const auto lit = [&](const MaterialDesc& m, bool withColor) {
+        Begin(b, 0, 0, 0);
+        b.SetLighting(true, true, true, 0, false);
+        b.SetAmbientLight({0.5f, 0.5f, 0.5f, 1.0f});
+        b.SetLight(0, sun);
+        b.SetMaterial(m);
+        b.SetGlobalColor({0.5f, 1.0f, 0.25f, 0.5f});
+        drawSprite(0xff808080u, 0.0f, 1.0f, withColor);
+        const Image img = Read(b);
+        b.SetGlobalColor({1.0f, 1.0f, 1.0f, 1.0f});
+        b.SetLighting(false, false, false, 0, false);
+        b.SetAmbientLight({0.0f, 0.0f, 0.0f, 1.0f});
+        b.SetLight(0, LightDesc{});
+        return img;
+    };
+    EXPECT_PIXEL(lit(particle(kTan, BlendMode::Overwrite), true), 32, 32, 100, 50, 25, __LINE__);
+    MaterialDesc mesh = particle(kTan, BlendMode::Overwrite);
+    mesh.particleTintFromGlobal = true;
+    EXPECT_PIXEL(lit(mesh, false), 32, 32, 100, 100, 13, __LINE__);
+    mesh.blendMode = BlendMode::AlphaBlend; // the global alpha fades the particle
+    EXPECT_PIXEL(lit(mesh, false), 32, 32, 50, 50, 6, __LINE__);
+
+    // The soft particle shader knows blended frames too, and still fades close to a wall.
+    b.SetSoftParticles(true, 24.0f);
+    const auto soft = [&](float z) {
+        Begin(b, 0, 0, 0);
+        b.SetTransform(TransformType::CameraToScreen, MakePerspectiveZ(true, 1.0f, 1000.0f));
+        MaterialDesc wall = Flat();
+        wall.zTest = wall.zWrite = true;
+        b.SetMaterial(wall);
+        DrawQuad(b, QuadDesc{-200.0f, -200.0f, 200.0f, 200.0f, 100.0f, 0xff000040u});
+        MaterialDesc m = blended;
+        m.zTest = m.softParticle = true;
+        b.SetMaterial(m);
+        drawSprite(0x40ffffffu, z, 200.0f);
+        CHECK(b.ActiveProgramHandle() == b.SoftShaderHandle());
+        b.EndFrame();
+        return Read(b);
+    };
+    EXPECT_PIXEL(soft(50.0f), 32, 32, 167, 56, 8, __LINE__, 3);
+    EXPECT_PIXEL(soft(99.0f), 32, 32, 0, 0, 64, __LINE__, 6);
+    b.SetSoftParticles(false, 24.0f);
+}
+
+// Stock keeps one constant color (GL_TEXTURE_ENV_COLOR) per material. SetMaterial loads it from the
+// ColorModifier, a later SetGlobalColor replaces it, and materials without one never read it. The
+// engine relies on that: UMeshEmitter sets every particle's color even when it is not to be used.
+void TestGlobalColorNeedsColorModifier(UrGLBackend& b) {
+    constexpr std::uint64_t kTan = 0x76011u;
+    CHECK(UploadSolid(b, kTan, 200, 100, 50) != 0);
+    b.SetMsaaSamples(0);
+    ResetPostEffects(b);
+    const Color4f tint{0.25f, 1.0f, 0.5f, 0.0f};
+    const auto draw = [&](const MaterialDesc& m, bool setGlobal) {
+        Begin(b, 0, 0, 0);
+        b.SetMaterial(m);
+        if (setGlobal) b.SetGlobalColor(tint);
+        DrawQuad(b);
+        return Read(b);
+    };
+    MaterialDesc plain = Textured(kTan);
+    EXPECT_PIXEL(draw(plain, true), 32, 32, 200, 100, 50, __LINE__);
+    plain.alphaTest = true; // a faded color must not cut the mesh away either
+    EXPECT_PIXEL(draw(plain, true), 32, 32, 200, 100, 50, __LINE__);
+
+    MaterialDesc modifier = Textured(kTan);
+    modifier.hasColorMod = true;
+    modifier.colorModTint = {0.5f, 0.5f, 0.5f, 1.0f};
+    EXPECT_PIXEL(draw(modifier, false), 32, 32, 100, 50, 25, __LINE__);
+    EXPECT_PIXEL(draw(modifier, true), 32, 32, 50, 100, 25, __LINE__);
+    EXPECT_PIXEL(draw(modifier, false), 32, 32, 100, 50, 25, __LINE__); // SetMaterial resets it
+
+    // PushState and PopState bring the modifier's own color back.
+    Begin(b, 0, 0, 0);
+    b.SetMaterial(modifier);
+    b.PushState();
+    b.SetGlobalColor(tint);
+    DrawQuad(b, QuadDesc{-1.0f, -1.0f, 0.0f, 1.0f});
+    b.PopState();
+    DrawQuad(b, QuadDesc{0.0f, -1.0f, 1.0f, 1.0f});
+    const Image popped = Read(b);
+    EXPECT_PIXEL(popped, 16, 32, 50, 100, 25, __LINE__);
+    EXPECT_PIXEL(popped, 48, 32, 100, 50, 25, __LINE__);
+    b.SetGlobalColor({1.0f, 1.0f, 1.0f, 1.0f});
+}
+
 } // namespace
 
 int main() {
@@ -6121,6 +6299,8 @@ int main() {
                           {"diagnostics log", TestDiagnosticsLog},
                           {"anisotropy from environment", TestAnisotropyFromEnvironment},
                           {"failed upload is retried", TestFailedUploadIsRetried},
+                          {"particle material", TestParticleMaterial},
+                          {"global color needs a ColorModifier", TestGlobalColorNeedsColorModifier},
                           {"combiner tree", TestCombinerTree},
                           {"render target", TestRenderTarget},
                           {"post process", TestPostProcess},

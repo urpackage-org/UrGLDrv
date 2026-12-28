@@ -415,7 +415,9 @@ constexpr std::size_t kUTerrainMaterialFlagsOffset = 0x84;        // bit 0: Firs
 
 // UParticleMaterial verified against OpenGLDrv.so SetParticleMaterial.
 constexpr std::size_t kUParticleMaterialBlendingOffset = 0x70;       // INT EParticleDrawStyle (0..6)
+constexpr std::size_t kUParticleMaterialBlendFramesOffset = 0x74;    // UBOOL BlendBetweenSubdivisions
 constexpr std::size_t kUParticleMaterialRenderTwoSidedOffset = 0x78; // UBOOL
+constexpr std::size_t kUParticleMaterialUseTFactorOffset = 0x7c;     // UBOOL
 constexpr std::size_t kUParticleMaterialBitmapMaterialOffset = 0x80; // UBitmapMaterial*
 constexpr std::size_t kUParticleMaterialAlphaTestOffset = 0x88;      // UBOOL
 constexpr std::size_t kUParticleMaterialAlphaRefOffset = 0x8c;       // BYTE

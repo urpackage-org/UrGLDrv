@@ -837,6 +837,23 @@ void TestParticleMaterialSoftFlag(UrGLBackend& backend, SidecarStore& sidecars) 
     MaterialDesc pDesc = TranslateMaterial(backend, sidecars, pm.Ptr(), nullptr, 0.0f, false);
     CHECK(pDesc.softParticle);
     CHECK(pDesc.zTest && !pDesc.zWrite && pDesc.blendMode == BlendMode::Additive);
+
+    // Particles are unlit, and sprites take their color from the vertices.
+    CHECK(pDesc.mode == MaterialMode::Particle && pDesc.unlit && pDesc.useVertexColor);
+    CHECK(!pDesc.particleBlendFrames && !pDesc.particleTintFromGlobal && !pDesc.stages[1].isValid);
+
+    // BlendBetweenSubdivisions: the next frame is the same texture on the second UV set.
+    WriteOffset<UBOOL>(pm.mem, kUParticleMaterialBlendFramesOffset, 1);
+    pDesc = TranslateMaterial(backend, sidecars, pm.Ptr(), nullptr, 0.0f, false);
+    CHECK(pDesc.particleBlendFrames && !pDesc.particleTintFromGlobal);
+    CHECK(pDesc.stages[1].isValid && pDesc.stages[1].texCacheId == pDesc.stages[0].texCacheId);
+    CHECK(pDesc.stages[0].coordSource == 0 && pDesc.stages[1].coordSource == 1);
+
+    // UseTFactor: UMeshEmitter passes the color of every particle through SetGlobalColor.
+    WriteOffset<UBOOL>(pm.mem, kUParticleMaterialBlendFramesOffset, 0);
+    WriteOffset<UBOOL>(pm.mem, kUParticleMaterialUseTFactorOffset, 1);
+    pDesc = TranslateMaterial(backend, sidecars, pm.Ptr(), nullptr, 0.0f, false);
+    CHECK(!pDesc.particleBlendFrames && pDesc.particleTintFromGlobal);
 }
 
 void WriteTga32(const std::filesystem::path& path, int w, int h, std::uint8_t r, std::uint8_t g,

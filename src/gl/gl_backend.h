@@ -27,6 +27,7 @@ struct RenderState {
     int cullMode = 0;
     int zBias = 0;
     std::uint32_t globalColor = 0xffffffffu;
+    bool globalColorAfterMaterial = false; // set since SetMaterial: replaces a ColorModifier's tint
     bool offscreenTarget = false;
 
     Mat4 model = Mat4::Identity();

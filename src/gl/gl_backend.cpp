@@ -2714,6 +2714,7 @@ void UrGLBackend::SetTransform(TransformType type, const Mat4& matrix) {
 }
 
 void UrGLBackend::SetGlobalColor(const Color4f& color) {
+    state_.globalColorAfterMaterial = true;
     const std::uint32_t bgra = color.ToBGRA();
     if (state_.globalColor == bgra) return;
     state_.globalColor = bgra;
@@ -2812,6 +2813,7 @@ void UrGLBackend::SetMaterial(const MaterialDesc& material) {
         objectLightDirty_ = true;
     }
     state_.material = material;
+    state_.globalColorAfterMaterial = false;
     materialDirty_ = true;
 }
 
@@ -4132,10 +4134,12 @@ bool UrGLBackend::BindTexturesAndUniforms(bool hasColor, bool hasUV1, bool hasUV
     const std::int32_t lmUvSlot = hasUV1 ? 1 : 0;
     const std::int32_t bicubicLm = (bicubicLightmaps_ && state_.allowBicubicLightmap) ? 1 : 0;
     const std::int32_t uv0HasZ = hasUV0Z ? 1 : 0;
+    const std::int32_t globalTint = (mat.hasColorMod && state_.globalColorAfterMaterial) ? 1 : 0;
     if (objectLightDirty_ || !objectLightUploaded_ || lastObjectLight_.lightFlags[2] != mod2x ||
         lastObjectLight_.lightFlags[3] != hasLm || lastObjectLight_.objectFlags[0] != lmUvSlot ||
         lastObjectLight_.objectFlags[1] != bicubicLm ||
-        lastObjectLight_.objectFlags[2] != uv0HasZ) {
+        lastObjectLight_.objectFlags[2] != uv0HasZ ||
+        lastObjectLight_.objectFlags[3] != globalTint) {
         ObjectLightUBO ubo{};
         ubo.model = state_.model;
         ubo.ambientColor[0] = state_.ambientLight.r;
@@ -4154,6 +4158,7 @@ bool UrGLBackend::BindTexturesAndUniforms(bool hasColor, bool hasUV1, bool hasUV
         ubo.objectFlags[0] = lmUvSlot;
         ubo.objectFlags[1] = bicubicLm;
         ubo.objectFlags[2] = uv0HasZ;
+        ubo.objectFlags[3] = globalTint;
         for (std::size_t i = 0; i < kMaxLights; ++i) {
             const LightDesc& l = state_.lights[i];
             ubo.lightPos[i][0] = l.position.x;
@@ -4305,7 +4310,9 @@ bool UrGLBackend::BindTexturesAndUniforms(bool hasColor, bool hasUV1, bool hasUV
         ubo.combineInfo[1] = static_cast<std::int32_t>(mat.legacySlotMask);
         ubo.combineInfo[2] = (mat.exprUsesVertexColorRgb ? 1 : 0) |
                              (mat.exprUsesVertexColorAlpha ? 2 : 0) |
-                             (mat.hasColorMod ? 4 : 0);
+                             (mat.hasColorMod ? 4 : 0) |
+                             (mat.particleBlendFrames ? 8 : 0) |
+                             (mat.particleTintFromGlobal ? 16 : 0);
         ubo.combineInfo[3] = effCombineW;
         const float effPomScale = (pomEnabled_ && (pbrBits & 16) != 0)
             ? (mat.pomScale >= 0.0f ? std::clamp(mat.pomScale, 0.0f, 0.1f) : pomScale_)
