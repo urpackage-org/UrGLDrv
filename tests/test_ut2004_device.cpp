@@ -129,6 +129,7 @@ struct Fixture {
         return ReadOffset<UBOOL>(&device, kRenderDeviceSupportsRenderTargetsOffset) != 0;
     }
     void loseContext() { device.Device->context->lost = true; }
+    void* renderInterface() { return DeviceLock(&device, &viewport, nullptr, nullptr); }
 };
 
 void TestLostContext() {
@@ -162,6 +163,45 @@ void TestFailedContextSetup() {
     CHECK(f.setRes(1024, 768, true, 1) && f.viewport.fullscreen && f.viewport.saved);
     CHECK(f.lock() && f.device.Device->backend.Width() == 1024);
 }
+
+// The engine hands the bounding sphere of a mesh to EnableLighting as a pointer to a copy (its
+// FSphere has a copy constructor), and stock keeps the sphere in the state it pushes and pops.
+void TestLitSphere() {
+    Fixture f;
+    void* ri = f.renderInterface();
+    CHECK(ri);
+    void** slots = *static_cast<void***>(ri);
+    const auto pushState = reinterpret_cast<void (*)(void*)>(slots[0]);
+    const auto popState = reinterpret_cast<void (*)(void*)>(slots[1]);
+    const auto enableLighting =
+        reinterpret_cast<void (*)(void*, INT, INT, INT, void*, INT, const FLOAT*)>(slots[9]);
+    const auto setLight =
+        reinterpret_cast<void (*)(void*, INT, const FDynamicLight*, FLOAT)>(slots[10]);
+    const urgl::LightDesc& got = f.device.Device->backend.State().lights[3];
+
+    FDynamicLight light{};
+    light.ColorR = light.Alpha = 1.0f;
+    light.Radius = 100.0f;
+    const auto fade = [&] {
+        setLight(ri, 3, &light, 1.0f);
+        CHECK(got.enabled);
+        return got.quadratic ? -1.0f : got.fadeConstant + got.fadeSlope * 40.0f;
+    };
+    CHECK(fade() == -1.0f); // nothing passed yet
+
+    const FLOAT sphere[4] = {0.0f, 40.0f, 0.0f, 20.0f};
+    const FLOAT point[4] = {0.0f, 0.0f, 40.0f, 0.0f};
+    const FLOAT none[4] = {0.0f, 0.0f, 0.0f, -1.0f};
+    enableLighting(ri, 1, 0, 1, nullptr, 0, sphere);
+    CHECK(std::fabs(fade() - 0.989245f) < 1e-3f);
+    pushState(ri);
+    enableLighting(ri, 1, 0, 1, nullptr, 0, point);
+    CHECK(std::fabs(fade() - 0.771605f) < 1e-3f);
+    popState(ri);
+    CHECK(std::fabs(fade() - 0.989245f) < 1e-3f);
+    enableLighting(ri, 1, 0, 1, nullptr, 0, none);
+    CHECK(fade() == -1.0f);
+}
 } // namespace
 
 int main() {
@@ -173,4 +213,5 @@ int main() {
     }
     TestLostContext();
     TestFailedContextSetup();
+    TestLitSphere();
 }

@@ -1,4 +1,4 @@
-// Material & texture translator for UrGLDrv, shared by the v3374 Linux, v3374 Win64, and
+// Material, texture and light translator for UrGLDrv, shared by the v3374 Linux, v3374 Win64, and
 // v3369 Win32 adapters. All layout differences live in the ABI headers.
 #pragma once
 
@@ -32,5 +32,9 @@ void ClearTextureAnalysis();
 urgl::MaterialDesc TranslateMaterial(urgl::UrGLBackend& backend, urgl::SidecarStore& sidecars,
                                      UMaterial* material, UViewport* viewport, float timeSeconds,
                                      bool lightingOnly, bool detailTextures = true);
+
+// litSphere is the bounding sphere the engine passed to EnableLighting.
+urgl::LightDesc TranslateLight(const FDynamicLight* light, float scale,
+                               const urgl::LitSphere& litSphere);
 
 } // namespace urgl_linux

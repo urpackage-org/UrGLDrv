@@ -137,7 +137,8 @@ public:
     void SetCullMode(ECullMode Mode) override { B.State().cullMode = Mode; }
     void SetAmbientLight(FColor C) override { B.SetAmbientLight(ToColor4f(C)); }
     void EnableLighting(UBOOL UseDynamic, UBOOL UseStatic, UBOOL Modulate2X,
-                        FBaseTexture* LightmapTexture, UBOOL LightingOnly, FSphere) override {
+                        FBaseTexture* LightmapTexture, UBOOL LightingOnly,
+                        FSphere LitSphere) override {
         std::uint64_t lmCacheId = 0;
         if (LightmapTexture) {
             const urgl_linux::CachedTexRef ref =
@@ -148,46 +149,10 @@ public:
         // UV bounds, so disable 4-tap bicubic filtering on UT2004 lightmaps to avoid atlas bleed.
         B.SetLighting(UseDynamic != 0, UseStatic != 0, Modulate2X != 0, lmCacheId,
                       LightingOnly != 0, false);
+        B.State().litSphere = {{LitSphere.X, LitSphere.Y, LitSphere.Z}, LitSphere.W};
     }
     void SetLight(INT LightIndex, FDynamicLight* Light, FLOAT Scale) override {
-        urgl::LightDesc desc{};
-        if (Light && Scale != 0.0f) {
-            const BYTE effect = LightEffectOf(Light);
-            float k = Light->Alpha * Scale;
-            desc.enabled = true;
-            if (effect == LE_Sunlight) {
-                k *= 2.25f;
-                desc.directional = true;
-                // gl_shaders.cpp negates uLightDir[i] to form the surface-to-light vector.
-                desc.direction = {Light->Direction.X, Light->Direction.Y, Light->Direction.Z};
-            } else if (effect == LE_QuadraticNonIncidence) {
-                desc.directional = false;
-                desc.quadratic = true;
-                desc.position = {Light->Position.X, Light->Position.Y, Light->Position.Z};
-                desc.radius = Light->Radius;
-            } else {
-                k *= 1.25f;
-                desc.directional = false;
-                desc.position = {Light->Position.X, Light->Position.Y, Light->Position.Z};
-                desc.radius = Light->Radius;
-            }
-            // Stock OpenGLDrv LE_StaticSpot (8) / LE_Spotlight (12): point light plus cone.
-            if (effect == 8 || effect == 12) {
-                const BYTE lightCone = ReadOffset<BYTE>(Light->Actor, kActorLightConeOffset);
-                const float cutoffDeg =
-                    std::clamp(static_cast<float>(lightCone) * (90.0f / 256.0f), 0.0f, 90.0f);
-                desc.spotCosCutoff =
-                    std::cos(cutoffDeg * (3.14159265358979323846f / 180.0f));
-                const float x = Light->Direction.X;
-                const float y = Light->Direction.Y;
-                const float z = Light->Direction.Z;
-                const float length = std::sqrt(x * x + y * y + z * z);
-                if (length > 0.0f) desc.direction = {x / length, y / length, z / length};
-            }
-            if (effect == LE_Negative) k = -k;
-            desc.color = {Light->ColorR * k, Light->ColorG * k, Light->ColorB * k};
-        }
-        B.SetLight(LightIndex, desc);
+        B.SetLight(LightIndex, urgl_linux::TranslateLight(Light, Scale, B.State().litSphere));
     }
     void SetNPatchTesselation(FLOAT) override {}
     void SetDistanceFog(UBOOL Enable, FLOAT FogStart, FLOAT FogEnd, FColor C) override {

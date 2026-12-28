@@ -188,12 +188,21 @@ constexpr std::size_t kMaxLights = 8;
 struct LightDesc {
     bool enabled = false;
     bool directional = false;
-    bool quadratic = false; // LE_QuadraticNonIncidence: 1/(1 + 8*(d/r)^2)
+    bool quadratic = false; // the fade grows with the square of the distance
     Vec3 position{};
     Vec3 direction{0.0f, 0.0f, -1.0f};
     Vec3 color{};
-    float radius = 0.0f;
+    // Fade at distance d, as in fixed-function GL: 1 / (fadeConstant + fadeSlope * d), with d * d
+    // for a quadratic light.
+    float fadeConstant = 1.0f;
+    float fadeSlope = 0.0f;
     float spotCosCutoff = 0.0f;
+};
+
+// Bounding sphere of the mesh being lit, as the engine passes it. A radius of -1 means none.
+struct LitSphere {
+    Vec3 center{};
+    float radius = -1.0f;
 };
 
 constexpr std::size_t kMaxTexStages = 6;

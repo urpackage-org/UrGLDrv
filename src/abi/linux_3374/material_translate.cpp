@@ -2691,4 +2691,63 @@ urgl::MaterialDesc TranslateMaterial(urgl::UrGLBackend& backend, urgl::SidecarSt
     return desc;
 }
 
+// The numbers of the stock SetLight (OpenGLDrv.so v3374 0x43140, the same in both Windows drivers).
+// Stock does not use the engine's light curve itself: it takes the curve at the near and the far
+// side of the lit mesh and lets OpenGL fade the light between them as 1 / (constant + slope * d).
+urgl::LightDesc TranslateLight(const FDynamicLight* light, float scale,
+                               const urgl::LitSphere& litSphere) {
+    urgl::LightDesc desc{};
+    if (!light) return desc;
+    const BYTE effect = LightEffectOf(light);
+    const float radius = light->Radius;
+    float brightness = light->Alpha * scale;
+    desc.position = {light->Position.X, light->Position.Y, light->Position.Z};
+    if (effect == LE_Sunlight) {
+        brightness *= 2.25f;
+        desc.directional = true;
+        // The shader negates this to get the way to the light.
+        desc.direction = {light->Direction.X, light->Direction.Y, light->Direction.Z};
+    } else if (!(radius > 0.0f) || !std::isfinite(radius)) {
+        return desc;
+    } else if (effect == LE_QuadraticNonIncidence || litSphere.radius == -1.0f) {
+        desc.quadratic = true;
+        desc.fadeConstant = effect == LE_QuadraticNonIncidence ? 0.0f : 1.0f;
+        desc.fadeSlope = 8.0f / (radius * radius);
+    } else {
+        brightness *= 1.25f;
+        if (effect == LE_StaticSpot || effect == LE_Spotlight) {
+            const float cone = ReadOffset<BYTE>(light->Actor, kActorLightConeOffset) / 256.0f;
+            desc.spotCosCutoff = std::cos(cone * (3.14159265358979323846f / 2.0f));
+            desc.direction = {light->Direction.X, light->Direction.Y, light->Direction.Z};
+        }
+        const auto curve = [radius](float distance) {
+            const float t = distance / radius;
+            return 2.0f * (1.0f - 3.0f * t * t + 2.0f * t * t * t);
+        };
+        const float x = litSphere.center.x - desc.position.x;
+        const float y = litSphere.center.y - desc.position.y;
+        const float z = litSphere.center.z - desc.position.z;
+        const float distance = std::max(0.1f, std::sqrt(x * x + y * y + z * z));
+        if (!std::isfinite(litSphere.radius + x + y + z)) return desc;
+        const float nearSide =
+            std::clamp(distance - litSphere.radius, 0.1f * radius, 0.95f * radius);
+        const float farSide =
+            std::clamp(distance + litSphere.radius, 0.05f * radius, 0.9f * radius);
+        const float nearFade = 1.0f / curve(nearSide);
+        const float farFade = 1.0f / curve(farSide);
+        if (std::fabs(nearFade - farFade) < 1e-8f) {
+            desc.fadeConstant = nearFade;
+        } else {
+            const float slope = (farFade - nearFade) / (farSide - nearSide);
+            desc.fadeConstant = std::max(0.01f, nearFade - slope * nearSide);
+            desc.fadeSlope = std::max(0.0f, (nearFade - desc.fadeConstant) / nearSide);
+        }
+    }
+    if (effect == LE_Negative) brightness = -brightness;
+    desc.color = {light->ColorR * brightness, light->ColorG * brightness,
+                  light->ColorB * brightness};
+    desc.enabled = true;
+    return desc;
+}
+
 } // namespace urgl_linux

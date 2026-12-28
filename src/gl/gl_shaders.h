@@ -28,11 +28,11 @@ struct alignas(16) ObjectLightUBO {
     std::int32_t lightFlags[4]{};  // x = useStatic, y = useDynamic, z = mod2X, w = hasLightmap
     // x = lightmapUVSlot, y = bicubicLightmaps, z = Float3 UV0, w = globalColor replaces colorModTint
     std::int32_t objectFlags[4]{};
-    float lightPos[kMaxLights][4]{};
-    float lightDir[kMaxLights][4]{}; // xyz = direction, w = spotlight cosine cutoff
-    float lightColor[kMaxLights][4]{};
+    float lightPos[kMaxLights][4]{};   // xyz = position, w = constant part of the fade
+    float lightDir[kMaxLights][4]{};   // xyz = direction, w = spotlight cosine cutoff
+    float lightColor[kMaxLights][4]{}; // rgb = color, w = slope of the fade
     std::int32_t lightEnabled[2][4]{};
-    std::int32_t lightDirectional[2][4]{};
+    std::int32_t lightDirectional[2][4]{}; // 1 = directional, 2 = quadratic fade
     float lightmapBounds[4]{0.0f, 0.0f, 1.0f, 1.0f}; // xy = minUV, zw = maxUV (atlas chart clamp)
 };
 static_assert(offsetof(ObjectLightUBO, objectFlags) == 112);

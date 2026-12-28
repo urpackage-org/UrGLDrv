@@ -517,47 +517,74 @@ void TestFog(UrGLBackend& b) {
                  4);
 }
 
-void DrawLit(UrGLBackend& b, std::uint32_t color);
+void DrawLit(UrGLBackend& b, std::uint32_t color, int cells = 1);
 
 void TestDynamicLightFalloff(UrGLBackend& b) {
-    const auto renderLit = [&b](const LightDesc& l0, const LightDesc* l1 = nullptr) {
+    // Cut into small squares, so that a corner sits right in the middle.
+    const auto renderLit = [&b](const LightDesc& l0, const LightDesc* l1 = nullptr,
+                                int cells = 32) {
         Begin(b, 0, 0, 0);
         b.SetLighting(true, false, false, 0, false);
         b.SetLight(0, l0);
         if (l1) b.SetLight(1, *l1);
         b.SetMaterial(Flat());
-        DrawLit(b, kWhite);
+        DrawLit(b, kWhite, cells);
         return Read(b).At(32, 32).r;
     };
 
-    // Hermite point light: 2*(1 - 3t^2 + 2t^3). At dist=0.5, radius=1.0 -> t=0.5 -> atten=1.0.
-    LightDesc hermite{};
-    hermite.enabled = true;
-    hermite.position = Vec3{0.0f, 0.0f, -0.5f};
-    hermite.radius = 1.0f;
-    hermite.color = Vec3{0.5f, 0.5f, 0.5f};
-    const int hermiteHalf = renderLit(hermite);
-    CHECK(Near(hermiteHalf, 128, 4));
+    // 1 / (0.5 + distance), like a fixed-function GL light: it gets weaker but has no end.
+    LightDesc fading{};
+    fading.enabled = true;
+    fading.position = Vec3{0.0f, 0.0f, -0.5f};
+    fading.color = Vec3{0.5f, 0.5f, 0.5f};
+    fading.fadeConstant = 0.5f;
+    fading.fadeSlope = 1.0f;
+    CHECK(Near(renderLit(fading), 128, 2));
+    LightDesc fadingFar = fading;
+    fadingFar.position.z = -1.5f;
+    CHECK(Near(renderLit(fadingFar), 64, 2));
 
-    // Outside Hermite radius (dist=1.5 > radius=1.0) -> 0.
-    LightDesc hermiteFar = hermite;
-    hermiteFar.position = Vec3{0.0f, 0.0f, -1.5f};
-    CHECK(renderLit(hermiteFar) == 0);
-
-    // QuadraticNonIncidence: 1/(1 + 8t^2). At t=0.5 -> 1/3 (~85 for color=1.0);
-    // beyond radius (t=1.0 -> 1/9 ~28) it still illuminates.
+    // 1 / (1 + 8 * distance squared).
     LightDesc quad{};
     quad.enabled = true;
     quad.quadratic = true;
     quad.position = Vec3{0.0f, 0.0f, -0.5f};
-    quad.radius = 1.0f;
     quad.color = Vec3{1.0f, 1.0f, 1.0f};
-    const int quadHalf = renderLit(quad);
-    CHECK(Near(quadHalf, 85, 4));
-    LightDesc quadBeyond = quad;
-    quadBeyond.position = Vec3{0.0f, 0.0f, -1.0f};
-    const int quadAtRadius = renderLit(quadBeyond);
-    CHECK(Near(quadAtRadius, 28, 4));
+    quad.fadeSlope = 8.0f;
+    CHECK(Near(renderLit(quad), 85, 2));
+    LightDesc quadFar = quad;
+    quadFar.position.z = -1.0f;
+    CHECK(Near(renderLit(quadFar), 28, 2));
+
+    // Without a constant part it is as bright as can be right at the light, and nothing breaks.
+    LightDesc touching = quad;
+    touching.fadeConstant = 0.0f;
+    touching.position.z = -0.05f;
+    CHECK(renderLit(touching) == 255);
+
+    // Light is worked out at the corners and blended in between, as in fixed-function GL: a lamp
+    // over the middle of one big square lights its four corners alike, and the middle no better.
+    // Corners are 1.5 away at a slant of 1/3: 3 * 1/3 / (0.5 + 1.5).
+    LightDesc over = fading;
+    over.color = Vec3{3.0f, 3.0f, 3.0f};
+    CHECK(Near(renderLit(over, nullptr, 1), 128, 2));
+
+    // Each corner stops at full brightness before the blend: left 1 + 0.5, right 0 + 0.5.
+    LightDesc half{};
+    half.enabled = true;
+    half.directional = true;
+    half.direction = Vec3{0.0f, 0.0f, 1.0f};
+    half.color = Vec3{0.5f, 0.5f, 0.5f};
+    Begin(b, 0, 0, 0);
+    b.SetLighting(true, true, false, 0, false);
+    b.SetLight(0, half);
+    b.SetMaterial(Flat());
+    const Vertex topLeft = MakeVertex(-1, 1, 0, kWhite, 0, 0);
+    const Vertex lowLeft = MakeVertex(-1, -1, 0, kWhite, 0, 1);
+    const Vertex topRight = MakeVertex(1, 1, 0, 0xFF000000u, 1, 0);
+    const Vertex lowRight = MakeVertex(1, -1, 0, 0xFF000000u, 1, 1);
+    DrawTriangles(b, {topLeft, topRight, lowRight, topLeft, lowRight, lowLeft});
+    CHECK(Near(Read(b).At(32, 32).r, 191, 4));
 
     // Negative light subtracts from positive light and clamps cleanly at 0.
     LightDesc posDir{};
@@ -610,19 +637,18 @@ void TestSpotlightAndInvalidLight(UrGLBackend& b) {
     spot.enabled = true;
     spot.position = {0.0f, 0.0f, -0.5f};
     spot.direction = {0.0f, 0.0f, 1.0f};
-    spot.radius = 1.0f;
     spot.color = {0.5f, 0.25f, 0.75f};
     spot.spotCosCutoff = 0.9f;
     b.SetLight(0, spot);
-    DrawLit(b, kWhite);
+    DrawLit(b, kWhite, 32);
     const Image cone = Read(b);
     EXPECT_PIXEL(cone, 32, 32, 127, 64, 190, __LINE__);
     EXPECT_PIXEL(cone, 48, 32, 0, 0, 0, __LINE__);
 
-    // The outside sample is still within the point light's radius.
+    // Without the cone the light reaches the outer sample too.
     spot.spotCosCutoff = 0.0f;
     b.SetLight(0, spot);
-    DrawLit(b, kWhite);
+    DrawLit(b, kWhite, 32);
     const Image point = Read(b);
     CHECK(point.At(48, 32).r > 20);
     LightDesc invalid = spot;
@@ -633,9 +659,14 @@ void TestSpotlightAndInvalidLight(UrGLBackend& b) {
     b.SetAmbientLight({0.5f, 0.25f, 0.75f, 1.0f});
     DrawLit(b, kWhite);
     EXPECT_PIXEL(Read(b), 32, 32, 128, 64, 191, __LINE__);
-    b.SetLight(0, invalid);
-    DrawLit(b, kWhite);
-    EXPECT_PIXEL(Read(b), 32, 32, 128, 64, 191, __LINE__);
+    for (int bad = 0; bad < 3; ++bad) {
+        b.SetLight(0, invalid);
+        DrawLit(b, kWhite);
+        EXPECT_PIXEL(Read(b), 32, 32, 128, 64, 191, __LINE__);
+        invalid = spot;
+        if (bad == 0) invalid.color.y = std::numeric_limits<float>::infinity();
+        else invalid.fadeSlope = std::numeric_limits<float>::quiet_NaN();
+    }
 }
 
 void TestNonFiniteInputs(UrGLBackend& b) {
@@ -752,13 +783,28 @@ void TestTextures(UrGLBackend& b) {
 }
 
 // A camera-facing quad at world z = 0 with the eye at z = -0.5.
-void DrawLit(UrGLBackend& b, std::uint32_t color) {
+void DrawLit(UrGLBackend& b, std::uint32_t color, int cells) {
     Mat4 view = Mat4::Identity();
     view.m[14] = 0.5f;
     b.SetTransform(TransformType::WorldToCamera, view);
-    QuadDesc q;
-    q.color = color;
-    DrawQuad(b, q);
+    if (cells == 1) {
+        QuadDesc q;
+        q.color = color;
+        DrawQuad(b, q);
+        return;
+    }
+    std::vector<Vertex> triangles;
+    const auto corner = [&](int x, int y) {
+        const float u = static_cast<float>(x) / cells, v = static_cast<float>(y) / cells;
+        return MakeVertex(u * 2.0f - 1.0f, 1.0f - v * 2.0f, 0.0f, color, u, v);
+    };
+    for (int y = 0; y < cells; ++y) {
+        for (int x = 0; x < cells; ++x) {
+            for (const auto& [dx, dy] : {std::pair{0, 0}, {1, 0}, {1, 1}, {0, 0}, {1, 1}, {0, 1}})
+                triangles.push_back(corner(x + dx, y + dy));
+        }
+    }
+    DrawTriangles(b, triangles);
 }
 
 constexpr std::uint64_t kAlbedo = 30, kFlatN = 31, kTiltN = 32, kOrmSmooth = 33, kOrmRough = 34,
@@ -799,6 +845,26 @@ void TestDynamicPbr(UrGLBackend& b) {
     };
     MaterialDesc diffuseOnly = Pbr(kAlbedo, kFlatN, kOrmSmooth);
     diffuseOnly.specularScale = 0.0f;
+
+    // A light fades the same on a surface with a PBR pack as on one without.
+    const auto lumAt = [&](float distance, bool quadratic) {
+        Begin(b, 0, 0, 0);
+        b.SetLighting(true, false, false, 0, false);
+        LightDesc light;
+        light.enabled = true;
+        light.quadratic = quadratic;
+        light.position = Vec3{0.0f, 0.0f, -distance};
+        light.color = Vec3{1.0f, 1.0f, 1.0f};
+        light.fadeSlope = quadratic ? 8.0f : 1.0f;
+        b.SetLight(0, light);
+        b.SetMaterial(diffuseOnly);
+        DrawLit(b, kWhite);
+        return Read(b).At(32, 32).g;
+    };
+    const int fadeOne = lumAt(1.0f, false); // 1/2
+    CHECK(fadeOne > 45);
+    CHECK(Near(lumAt(3.0f, false) * 2, fadeOne, 3));              // 1/4
+    CHECK(Near(lumAt(0.5f, true) * 3, fadeOne * 2, 4));           // 1/3
     MaterialDesc tilted = diffuseOnly;
     tilted.normalMapCacheId = kTiltN;
     MaterialDesc skin = Pbr(kAlbedo, kFlatN, kOrmSmooth);

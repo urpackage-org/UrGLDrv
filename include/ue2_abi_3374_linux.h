@@ -182,6 +182,8 @@ enum EDynBufferComponent : DWORD {
 };
 
 enum ELightEffect : BYTE {
+    LE_StaticSpot = 8,             // 0x08
+    LE_Spotlight = 12,             // 0x0c
     LE_Negative = 19,              // 0x13
     LE_Sunlight = 20,              // 0x14
     LE_QuadraticNonIncidence = 21, // 0x15
@@ -556,9 +558,11 @@ struct FRenderInterface {
     virtual void PopHit(INT Count, UBOOL Force) = 0;
     virtual void SetCullMode(ECullMode CullMode) = 0;
     virtual void SetAmbientLight(FColor Color) = 0;
+    // The engine passes LitSphere by value, but its FSphere has a copy constructor, so what arrives
+    // is a pointer to a copy. A plain struct by value would be read from the SSE registers.
     virtual void EnableLighting(UBOOL UseDynamic, UBOOL UseStatic, UBOOL Modulate2X,
                                 FBaseTexture* LightmapTexture, UBOOL LightingOnly,
-                                FSphere LitSphere) = 0;
+                                const FSphere& LitSphere) = 0;
     virtual void SetLight(INT LightIndex, FDynamicLight* Light, FLOAT Scale) = 0;
     virtual void SetNPatchTesselation(FLOAT Tesselation) = 0;
     virtual void SetDistanceFog(UBOOL Enable, FLOAT FogStart, FLOAT FogEnd, FColor Color) = 0;

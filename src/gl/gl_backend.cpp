@@ -2788,7 +2788,15 @@ void UrGLBackend::SetLightmapBounds(float minU, float minV, float maxU, float ma
 
 void UrGLBackend::SetLight(int index, const LightDesc& light) {
     if (index < 0 || index >= static_cast<int>(kMaxLights)) return;
-    state_.lights[static_cast<std::size_t>(index)] = light;
+    LightDesc& slot = state_.lights[static_cast<std::size_t>(index)];
+    slot = light;
+    // One bad number would spread over everything the light reaches.
+    for (const float value :
+         {light.position.x, light.position.y, light.position.z, light.direction.x,
+          light.direction.y, light.direction.z, light.color.x, light.color.y, light.color.z,
+          light.fadeConstant, light.fadeSlope, light.spotCosCutoff}) {
+        if (!std::isfinite(value)) slot.enabled = false;
+    }
     objectLightDirty_ = true;
 }
 
@@ -4198,7 +4206,7 @@ bool UrGLBackend::BindTexturesAndUniforms(bool hasColor, bool hasUV1, bool hasUV
             ubo.lightPos[i][0] = l.position.x;
             ubo.lightPos[i][1] = l.position.y;
             ubo.lightPos[i][2] = l.position.z;
-            ubo.lightPos[i][3] = l.radius;
+            ubo.lightPos[i][3] = l.fadeConstant;
             ubo.lightDir[i][0] = l.direction.x;
             ubo.lightDir[i][1] = l.direction.y;
             ubo.lightDir[i][2] = l.direction.z;
@@ -4206,7 +4214,7 @@ bool UrGLBackend::BindTexturesAndUniforms(bool hasColor, bool hasUV1, bool hasUV
             ubo.lightColor[i][0] = l.color.x;
             ubo.lightColor[i][1] = l.color.y;
             ubo.lightColor[i][2] = l.color.z;
-            ubo.lightColor[i][3] = 1.0f;
+            ubo.lightColor[i][3] = l.fadeSlope;
             ubo.lightEnabled[i >> 2][i & 3] = l.enabled ? 1 : 0;
             ubo.lightDirectional[i >> 2][i & 3] = l.directional ? 1 : (l.quadratic ? 2 : 0);
         }

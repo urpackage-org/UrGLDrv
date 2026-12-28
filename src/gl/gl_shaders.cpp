@@ -98,8 +98,8 @@ layout(location = 1) out vec3 vRelWorldPos; // camera-relative, so screen deriva
 layout(location = 2) out vec3 vWorldNormal;
 layout(location = 3) out vec4 vColor;
 layout(location = 4) out vec4 vSpecular;
-layout(location = 5) out vec2 vLightUV;
-layout(location = 6) out vec2 vBaseUV;
+layout(location = 5) out vec4 vLightBaseUV; // xy = light picture, zw = first texture coordinate
+layout(location = 6) out vec3 vCornerLight;
 layout(location = 7) out float vFogDepth;
 layout(location = 8) out vec4 vStageUV[6];
 
@@ -139,6 +139,34 @@ vec4 generatedCoord(int idx, bool isCube, vec3 g) {
     if (isCube || uMatFlags0.x == 4 || (uTexProjected.x & (1 << idx)) != 0) return vec4(g, 1.0);
     bool has3 = ((uTexProjected.y >> (4 * idx)) & 15) != 0;
     return vec4(g.xy, has3 ? g.z + 1.0 : 1.0, 0.0);
+}
+
+// Fade of a lamp at a distance: 1 / (constant + slope * distance), with the distance squared for a
+// quadratic one (type 2). Like GL's own lights it never ends. A spotlight fades inside its cone too.
+float lampFade(int i, int lightType, float dist, vec3 ldir) {
+    float d = (lightType == 2) ? dist * dist : dist;
+    float fade = 1.0 / max(uLightPos[i].w + uLightColor[i].w * d, 1e-4);
+    if (uLightDir[i].w > 0.0) {
+        float spotDot = dot(-ldir, safeNormalize(uLightDir[i].xyz, vec3(0.0, 0.0, 1.0)));
+        fade *= (spotDot >= uLightDir[i].w) ? spotDot * spotDot : 0.0;
+    }
+    return fade;
+}
+
+// All lamps at one corner. The stock renderers leave this to fixed-function GL, which lights the
+// corners and blends between them. Surfaces with a PBR pack do it per pixel (computePbrLighting).
+vec3 lampLight(vec3 pos, vec3 n) {
+    vec3 light = vec3(0.0);
+    for (int i = 0; i < 8; ++i) {
+        if (getPackedInt(uLightEnabled[0], uLightEnabled[1], i) == 0) continue;
+        int lightType = getPackedInt(uLightDirectional[0], uLightDirectional[1], i);
+        vec3 toLight = (lightType == 1) ? -uLightDir[i].xyz : uLightPos[i].xyz - pos;
+        vec3 ldir = safeNormalize(toLight, vec3(0.0, 0.0, 1.0));
+        float amount = max(dot(n, ldir), 0.0);
+        if (lightType != 1) amount *= lampFade(i, lightType, length(toLight), ldir);
+        light += uLightColor[i].rgb * amount;
+    }
+    return light;
 }
 
 void main() {
@@ -197,8 +225,17 @@ void main() {
     vWorldNormal = worldNormal;
     vColor = aColor;
     vSpecular = aSpecular;
-    vLightUV = (uObjectFlags.x != 0) ? aTexCoord1 : aTexCoord0.xy;
-    vBaseUV = aTexCoord0.xy;
+    vLightBaseUV = vec4((uObjectFlags.x != 0) ? aTexCoord1 : aTexCoord0.xy, aTexCoord0.xy);
+    vCornerLight = vec3(0.0);
+    if (uLightFlags.y != 0) {
+        vCornerLight = lampLight(worldPos.xyz, worldNormal);
+        if (uLightFlags.w == 0) {
+            vCornerLight += uAmbientColor.rgb;
+            // UE2 static meshes store baked static lighting in vertex color (GL_EMISSION).
+            if (uLightFlags.x != 0 && uMatFlags0.w != 0) vCornerLight += aColor.rgb;
+            vCornerLight = clamp(vCornerLight, vec3(0.0), vec3(1.0));
+        }
+    }
     // Signed: a triangle that passes behind the camera interpolates wrongly when each vertex
     // takes the absolute value. The fragment shader takes it per pixel instead.
     vFogDepth = camPos.z;
@@ -213,8 +250,8 @@ layout(location = 1) in vec3 vRelWorldPos;
 layout(location = 2) in vec3 vWorldNormal;
 layout(location = 3) in vec4 vColor;
 layout(location = 4) in vec4 vSpecular;
-layout(location = 5) in vec2 vLightUV;
-layout(location = 6) in vec2 vBaseUV;
+layout(location = 5) in vec4 vLightBaseUV;
+layout(location = 6) in vec3 vCornerLight;
 layout(location = 7) in float vFogDepth;
 layout(location = 8) in vec4 vStageUV[6];
 
@@ -581,12 +618,6 @@ vec3 sampleLightmap(vec2 uv) {
     return mix(mix(c00, c10, s1.x), mix(c01, c11, s1.x), s1.y);
 }
 
-float spotAttenuation(int i, vec3 ldir) {
-    if (!(uLightDir[i].w > 0.0)) return 1.0;
-    float spotDot = dot(-ldir, safeNormalize(uLightDir[i].xyz, vec3(0.0, 0.0, 1.0)));
-    return (spotDot >= uLightDir[i].w) ? pow(max(spotDot, 0.0), 2.0) : 0.0;
-}
-
 vec3 computeLighting() {
     int mode = uMatFlags0.x;
     int useVertexColor = uMatFlags0.w;
@@ -602,50 +633,18 @@ vec3 computeLighting() {
 
     vec3 lighting = vec3(0.0);
     if (hasLightmap != 0) {
-        lighting = sampleLightmap(vLightUV);
+        lighting = sampleLightmap(vLightBaseUV.xy);
         if (useStaticLighting != 0 && useVertexColor != 0) {
             lighting *= vColor.rgb;
         }
+        lighting += vCornerLight;
     } else if (useDynamicLighting != 0) {
-        lighting = uAmbientColor.rgb;
-        if (useStaticLighting != 0 && useVertexColor != 0) {
-            // UE2 static meshes store baked static lighting in vertex color (GL_EMISSION).
-            lighting += vColor.rgb;
-        }
+        lighting = vCornerLight;
     } else {
         // Stock switches GL lighting off here, and ambient light with it. What is left is the
         // vertex color, or plain white for a mesh without any.
         lighting = (useVertexColor == 0) ? vec3(1.0)
                                          : ((useStaticLighting != 0) ? vColor.rgb : vec3(0.0));
-    }
-
-    if (useDynamicLighting != 0) {
-        vec3 n = safeNormalize(vWorldNormal, vec3(0.0, 0.0, 1.0));
-        for (int i = 0; i < 8; ++i) {
-            if (getPackedInt(uLightEnabled[0], uLightEnabled[1], i) == 0) continue;
-            int lightType = getPackedInt(uLightDirectional[0], uLightDirectional[1], i);
-            if (lightType == 1) {
-                vec3 d = uLightDir[i].xyz;
-                vec3 ldir = safeNormalize(-d, vec3(0.0, 0.0, 1.0));
-                float ndl = max(dot(n, ldir), 0.0);
-                lighting += uLightColor[i].rgb * ndl;
-            } else {
-                vec3 toLight = uLightPos[i].xyz - vWorldPos;
-                float dist = length(toLight);
-                if (isnan(dist) || isinf(dist)) continue;
-                float radius = uLightPos[i].w;
-                if (radius > 0.0 && (lightType == 2 || dist < radius)) {
-                    vec3 ldir = (dist > 1e-5) ? (toLight / dist) : vec3(0.0, 0.0, 1.0);
-                    float ndl = max(dot(n, ldir), 0.0);
-                    float t = dist / radius;
-                    float atten = (lightType == 2)
-                        ? (1.0 / (1.0 + 8.0 * t * t))
-                        : (2.0 * (1.0 - 3.0 * t * t + 2.0 * t * t * t));
-                    atten *= spotAttenuation(i, ldir);
-                    lighting += uLightColor[i].rgb * (ndl * atten);
-                }
-            }
-        }
     }
 
     lighting = clamp(lighting, vec3(0.0), vec3(1.0));
@@ -755,6 +754,17 @@ vec3 envBrdf(vec3 f0, float r, float nv, vec3 albedo, float metallic) {
     return max(f0 * ab.x + abYColor * ab.y, vec3(0.0));
 }
 
+// As in the vertex shader.
+float lampFade(int i, int lightType, float dist, vec3 ldir) {
+    float d = (lightType == 2) ? dist * dist : dist;
+    float fade = 1.0 / max(uLightPos[i].w + uLightColor[i].w * d, 1e-4);
+    if (uLightDir[i].w > 0.0) {
+        float spotDot = dot(-ldir, safeNormalize(uLightDir[i].xyz, vec3(0.0, 0.0, 1.0)));
+        fade *= (spotDot >= uLightDir[i].w) ? spotDot * spotDot : 0.0;
+    }
+    return fade;
+}
+
 // Same light model as computeLighting(), plus GGX specular, skin wrap, and energy conservation.
 vec3 computePbrLighting(vec3 n, vec3 nGeo, vec3 albedo, float roughness, float metallic,
                         float skinMask, out vec3 specular) {
@@ -770,7 +780,7 @@ vec3 computePbrLighting(vec3 n, vec3 nGeo, vec3 albedo, float roughness, float m
     bool useLights = (useStaticLighting != 0 || useDynamicLighting != 0 || hasLightmap != 0 || mode == 3);
     vec3 lighting = vec3(0.0);
     if (hasLightmap != 0) {
-        lighting = sampleLightmap(vLightUV);
+        lighting = sampleLightmap(vLightBaseUV.xy);
         if (useStaticLighting != 0 && useVertexColor != 0) {
             lighting *= vColor.rgb;
         }
@@ -913,14 +923,8 @@ vec3 computePbrLighting(vec3 n, vec3 nGeo, vec3 albedo, float roughness, float m
                 vec3 toLight = uLightPos[i].xyz - vWorldPos;
                 float dist = length(toLight);
                 if (isnan(dist) || isinf(dist)) continue;
-                float radius = uLightPos[i].w;
-                if (!(radius > 0.0 && (lightType == 2 || dist < radius))) continue;
                 ldir = (dist > 1e-5) ? (toLight / dist) : vec3(0.0, 0.0, 1.0);
-                float t = dist / radius;
-                atten = (lightType == 2)
-                    ? (1.0 / (1.0 + 8.0 * t * t))
-                    : (2.0 * (1.0 - 3.0 * t * t + 2.0 * t * t * t));
-                atten *= spotAttenuation(i, ldir);
+                atten = lampFade(i, lightType, dist, ldir);
             }
             float ndl = dot(n, ldir);
             float nl = max(ndl, 0.0);
@@ -1312,7 +1316,7 @@ void main() {
     } else if (mode == 4) {
         // Terrain: stage[0] diffuse with vStageUV[0], stage[1] alpha weight with aTexCoord0.
         vec4 diff = SAMPLE_STAGE(0, 1.0);
-        float alpha = (STAGE_VALID(1) != 0 && STAGE_IS_CUBE(1) == 0) ? texture(uTex2D[1], vBaseUV).a : diff.a;
+        float alpha = (STAGE_VALID(1) != 0 && STAGE_IS_CUBE(1) == 0) ? texture(uTex2D[1], vLightBaseUV.zw).a : diff.a;
         vec3 terrainRgb = diff.rgb * lighting;
         if (uViewFlags.w == 2) terrainRgb = clamp(terrainRgb, 0.0, 1.0);
         if (STAGE_VALID(4) != 0 && uFxParams2.y > 0.0) {

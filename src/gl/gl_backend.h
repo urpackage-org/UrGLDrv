@@ -43,6 +43,7 @@ struct RenderState {
     std::uint64_t lightmapCacheId = 0;
     float lightmapBounds[4]{0.0f, 0.0f, 1.0f, 1.0f};
     std::array<LightDesc, kMaxLights> lights{};
+    LitSphere litSphere{}; // for the adapters: stock keeps it in the state it pushes and pops
 
     FogDesc fog{};
     bool clipPlaneEnabled = false;

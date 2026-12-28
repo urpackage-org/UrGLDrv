@@ -2703,6 +2703,85 @@ void TestNestedOpacityModifierInCombiner(UrGLBackend& backend, SidecarStore& sid
     CHECK(desc.combinerExprRef >= 0);
 }
 
+// Expected numbers worked out by hand from the stock SetLight.
+void TestLights() {
+    alignas(8) BYTE actor[0x100]{};
+    FDynamicLight light{};
+    light.Actor = actor;
+    light.ColorR = 1.0f;
+    light.ColorG = 0.5f;
+    light.ColorB = 0.25f;
+    light.Alpha = 0.5f;
+    light.Radius = 100.0f;
+    light.Position = {10.0f, 20.0f, 30.0f};
+    light.Direction = {0.0f, 0.0f, -2.0f};
+    const auto lit = [&light](float distance, float size) {
+        return TranslateLight(&light, 2.0f, {{10.0f, 20.0f + distance, 30.0f}, size});
+    };
+    const auto close = [](float value, float expected) {
+        return std::fabs(value - expected) <= 1e-3f * std::fabs(expected);
+    };
+
+    // The fade is fitted to the size of the mesh and to how far away it is.
+    struct Fit {
+        float distance, size, constant, slope;
+    };
+    for (const Fit& fit : {Fit{40.0f, 20.0f, 0.1268263f, 0.02156047f}, // 20 to 60 away
+                           Fit{40.0f, 0.0f, 0.7716049f, 0.0f},         // no size
+                           Fit{10.0f, 50.0f, 0.3331925f, 0.01812104f}, // the light is inside it
+                           Fit{200.0f, 20.0f, 0.01f, 0.7258475f}}) {   // out of reach: dark
+        const LightDesc desc = lit(fit.distance, fit.size);
+        CHECK(desc.enabled && !desc.directional && !desc.quadratic && desc.spotCosCutoff == 0.0f);
+        CHECK(close(desc.fadeConstant, fit.constant) && close(desc.fadeSlope, fit.slope));
+        CHECK(desc.position.x == 10.0f && desc.position.y == 20.0f && desc.position.z == 30.0f);
+        CHECK(Near(desc.color.x, 1.25f) && Near(desc.color.y, 0.625f) &&
+              Near(desc.color.z, 0.3125f));
+    }
+
+    // Without a sphere: 1 / (1 + 8 t^2), no extra brightness and no cone.
+    actor[kActorLightEffectOffset] = LE_Spotlight;
+    actor[kActorLightConeOffset] = 128;
+    LightDesc desc = TranslateLight(&light, 2.0f, LitSphere{});
+    CHECK(desc.enabled && desc.quadratic && desc.spotCosCutoff == 0.0f);
+    CHECK(desc.fadeConstant == 1.0f && close(desc.fadeSlope, 0.0008f) && Near(desc.color.x, 1.0f));
+
+    // A cone of 128 / 256 * 90 degrees.
+    for (const BYTE effect : {LE_Spotlight, LE_StaticSpot}) {
+        actor[kActorLightEffectOffset] = effect;
+        desc = lit(40.0f, 20.0f);
+        CHECK(Near(desc.spotCosCutoff, 0.7071068f) && desc.direction.z < 0.0f);
+        CHECK(!desc.quadratic && Near(desc.color.x, 1.25f));
+    }
+
+    actor[kActorLightEffectOffset] = LE_Negative;
+    CHECK(Near(lit(40.0f, 20.0f).color.x, -1.25f));
+    CHECK(Near(TranslateLight(&light, 2.0f, LitSphere{}).color.x, -1.0f));
+
+    actor[kActorLightEffectOffset] = LE_QuadraticNonIncidence;
+    desc = lit(40.0f, 20.0f);
+    CHECK(desc.enabled && desc.quadratic && desc.fadeConstant == 0.0f);
+    CHECK(close(desc.fadeSlope, 0.0008f) && Near(desc.color.x, 1.0f));
+
+    actor[kActorLightEffectOffset] = LE_Sunlight;
+    light.Radius = 0.0f; // the sun has none
+    desc = lit(40.0f, 20.0f);
+    CHECK(desc.enabled && desc.directional && desc.direction.z == -2.0f);
+    CHECK(Near(desc.color.x, 2.25f));
+
+    // Nothing that could spread garbage over the mesh.
+    CHECK(!TranslateLight(nullptr, 1.0f, LitSphere{}).enabled);
+    actor[kActorLightEffectOffset] = 0;
+    CHECK(!lit(40.0f, 20.0f).enabled && !TranslateLight(&light, 1.0f, LitSphere{}).enabled);
+    for (const float bad : {-1.0f, std::nanf(""), HUGE_VALF}) {
+        light.Radius = bad;
+        CHECK(!lit(40.0f, 20.0f).enabled);
+    }
+    light.Radius = 100.0f;
+    CHECK(!lit(std::nanf(""), 20.0f).enabled && !lit(40.0f, std::nanf("")).enabled);
+    light.Position.X = std::nanf("");
+    CHECK(!lit(40.0f, 20.0f).enabled);
+}
+
 } // namespace
 
 int main() {
@@ -2741,6 +2820,7 @@ int main() {
     TestMasksShareAPicture(backend, sidecars);
     TestDirectShaderOpacityModifier(backend, sidecars);
     TestNestedOpacityModifierInCombiner(backend, sidecars);
+    TestLights();
 
     backend.Shutdown();
     if (failures) return 1;
