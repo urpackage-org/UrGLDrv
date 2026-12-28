@@ -60,7 +60,7 @@ All shots below were captured live at native **4K (`3840x2160`)** on Linux x86_6
 
 - Full material translation for `UShader`, `UCombiner` (including nested combiner trees), `UFinalBlend`, `UTexModifier` (panners, rotators, oscillated/projected coords, envmaps), `UColorModifier`, `UOpacityModifier`, `UTexture`, `UCubemap`, `UTerrainMaterial`, `UParticleMaterial`, and `UProjectorMaterial`.
 - UT2004 parity for `CT_Color` vertex streams, sequential multi-stream static mesh UVs, `OB_Translucent`/`OB_Brighten` and `bMasked` blend state, and `LE_Sunlight`, `LE_QuadraticNonIncidence`, and `LE_Negative` dynamic lights.
-- Distance-faded `Detail` textures (`UTexture::Detail` and `UShader::Detail`), distance fog, lightmaps, dynamic lights, stencil shadows and portals, WarpZone clip planes, and FBO-backed `ReadPixels` screenshots.
+- `Detail` textures (`UTexture::Detail` and `UShader::Detail`; UT99 fades them out with distance like its stock renderers, UT2004 does not), distance fog, lightmaps, dynamic lights, stencil shadows and portals, UT99 WarpZone clip planes, and FBO-backed `ReadPixels` screenshots.
 - OpenGL 4.3+ Core pipeline with 3 `std140` uniform buffers, dirty-flagged state shadowing, double-buffered dynamic ring buffers, and configurable anisotropic filtering (8x default with `-0.5` LOD bias).
 
 ### Modern rendering and sidecar PBR (v0.3.0+)
@@ -166,13 +166,22 @@ RenderDevice=UrGLDrv.UrGLRenderDevice
 
 ## Configuration
 
-Settings live under `[UrGLDrv.UrGLRenderDevice]` in `UrGLDrv.ini` (or `UT2004.ini`). Load order from lowest to highest priority:
+Settings live under `[UrGLDrv.UrGLRenderDevice]` in `UrGLDrv.ini` (or the game's own `UT2004.ini` / `UnrealTournament.ini`). Load order from lowest to highest priority:
+
+**UT2004**
 
 1. `System/UT2004.ini` (next to the driver or working directory)
 2. `~/.ut2004/System/UT2004.ini` (Linux only)
 3. `System/UrGLDrv.ini` (next to the driver or working directory)
 4. `~/.ut2004/System/UrGLDrv.ini` (Linux only)
 5. `URGL_*` environment variables
+
+**UT99**
+
+1. `System/UnrealTournament.ini`, then `System/UrGLDrv.ini` (next to the driver)
+2. The same two files in the working directory, if that is a different folder
+3. `~/.utpg/System/UnrealTournament.ini`, then `~/.utpg/System/UrGLDrv.ini` (Linux only)
+4. `URGL_*` environment variables
 
 ### Recommended Modern Visuals preset
 
@@ -220,7 +229,7 @@ Sharpen=0.25
 | `Anisotropy` | `URGL_ANISOTROPY` | `8` | `1` to `16` (anisotropic filtering, clamped to driver max). |
 | `SidecarPBR` | `URGL_SIDECAR_PBR` | `True` | `True`/`False` (load `TexturesPBR/` sidecars, `.zip`/`.upbr` packs, and `UrGLDrv_Materials.ini`). |
 | `SidecarDiffuse` | `URGL_SIDECAR_DIFFUSE` | `True` | `True`/`False` (enable `_D` high-resolution diffuse replacement; preserves stock alpha/mask). |
-| `MenuPreviewPBR` | `URGL_MENU_PREVIEW_PBR` | `True` | `True`/`False` (camera-relative 3-point studio PBR lighting for 3D UI/menu previews such as Character Select). |
+| `MenuPreviewPBR` | `URGL_MENU_PREVIEW_PBR` | `True` | `True`/`False` (UT2004: camera-relative 3-point studio PBR lighting for 3D UI/menu previews such as Character Select; UT99 previews keep the engine's own vertex lighting). |
 | `POM` | `URGL_POM` | `False` | `True`/`False` (Parallax Occlusion Mapping from `_H` height maps). |
 | `POMScale` | `URGL_POM_SCALE` | `0.035` | `0.0` to `0.1` (parallax depth scale). |
 | `SpecularAA` | `URGL_SPECULAR_AA` | `True` | `True`/`False` (Kaplanyan-Hill geometric specular antialiasing). |
@@ -250,7 +259,8 @@ Engine-level keys such as `HighDetailActors=True`, `SuperHighDetailActors=True`,
 | `URGL_SIDECAR_DIR` | `../TexturesPBR` | Override path to the `TexturesPBR/` sidecar directory. |
 | `URGL_GL_DEBUG` | `0` | Enable OpenGL `KHR_debug` error logging in the game log (`1`/`0`). |
 | `URGL_FPS_LOG` | `0` | Log an FPS summary when the renderer shuts down (`1`/`0`). |
-| `URGL_DUMP_FRAME` | `0` | Frame index to dump via `ReadPixels` (pair with `URGL_DUMP_PATH`). |
+| `URGL_DUMP_PATH` | unset | Write one frame to this file as a PPM picture. Nothing is dumped while it is unset. |
+| `URGL_DUMP_FRAME` | `90` | Which frame `URGL_DUMP_PATH` saves, counted from the start of the game. |
 | `URGL_TRACE_DRAWS` | `0` | Log draw calls on frame `URGL_TRACE_FRAME` (default `30`) for debugging (`1`/`0`). |
 
 ## Sidecar `TexturesPBR/` format and packs
