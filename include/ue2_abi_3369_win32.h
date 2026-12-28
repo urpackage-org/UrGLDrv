@@ -156,6 +156,11 @@ struct FTexture : FBaseTexture { // 18 slots: v3369 has no IsValidMip
     virtual UTexture* GetUTexture() = 0; // [17]
 };
 
+struct FCompositeTexture : FBaseTexture {
+    virtual INT GetNumChildren() = 0; // [14]
+    virtual FTexture* GetChild(INT index, INT* x, INT* y) = 0; // [15]
+};
+
 struct FCubemap : FBaseTexture {
     virtual FTexture* GetFace(INT FaceIndex) = 0; // [14]
 };
@@ -245,6 +250,9 @@ constexpr std::size_t kUClientGammaOffset = 0x88;
 constexpr std::size_t kUTextureDetailOffset = 0x60;
 constexpr std::size_t kUTextureDetailScaleOffset = 0x64;
 constexpr std::size_t kUTextureFlagsOffset = 0x88; // bit 0 bMasked, 1 bAlphaTexture, 2 bTwoSided
+constexpr std::size_t kUTextureMipsOffset = 0xb4;
+constexpr std::size_t kMipmapStride = 0x28;
+constexpr std::size_t kMipmapDataOffset = 0x1c; // FArray in the lazy byte array
 
 constexpr std::size_t kUObjectClassOffset = 0x28;
 constexpr std::size_t kUClassSuperClassOffset = 0x2c;
@@ -429,7 +437,7 @@ inline FLOAT ViewportTimeSeconds(const UViewport* vp) {
 inline bool TextureMipValid(FTexture* tex, INT mip) {
     if (!tex || mip < 0 || mip >= tex->GetNumMips()) return false;
     if (const UTexture* utex = tex->GetUTexture()) {
-        const auto mips = ReadOffset<FArray>(utex, 0xb4);
+        const auto mips = ReadOffset<FArray>(utex, kUTextureMipsOffset);
         if (mips.ArrayNum > 0 && mip >= mips.ArrayNum) return false;
     }
     return true;

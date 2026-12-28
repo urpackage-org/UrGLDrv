@@ -3029,6 +3029,16 @@ GLuint UrGLBackend::UploadTexture2D(const TextureUploadDesc& desc) {
         return it->second.handle;
     }
 
+    if (desc.rectsUpdated) {
+        if (it == texCache_.end()) return 0;
+        auto& entry = it->second;
+        if (!entry.handle || entry.isCubemap || entry.width != desc.width ||
+            entry.height != desc.height || entry.format != desc.format ||
+            entry.numMips != desc.numMips) return 0;
+        entry.revision = desc.revision;
+        return entry.handle;
+    }
+
     const GLTexFormatInfo fmt = MapTexFormat(desc.format, hasS3tc_);
     if (!fmt.supported) {
         Log("UrGLDrv: unsupported 2D texture format %d (cacheId %llu)",

@@ -53,11 +53,35 @@ bool Near(float a, float b) { return std::fabs(a - b) < 1e-4f; }
 // Minimal fake GL for UrGLBackend::Init and UploadTexture2D.
 GLuint gNextGlId = 1;
 
+struct Upload {
+    GLenum target;
+    GLint level;
+    int x, y, width, height;
+    std::vector<BYTE> pixels;
+};
+std::vector<Upload> gUploads;
+
+void FakeTexSubImage2D(GLenum target, GLint level, GLint x, GLint y, GLsizei width, GLsizei height,
+                       GLenum format, GLenum type, const void* data) {
+    if (!data || format != GL_BGRA || type != GL_UNSIGNED_BYTE) return;
+    const auto* pixels = static_cast<const BYTE*>(data);
+    gUploads.push_back({target, level, x, y, width, height, {pixels, pixels + width * height * 4}});
+}
+
+void FakeTexImage2D(GLenum target, GLint level, GLint, GLsizei width, GLsizei height, GLint,
+                    GLenum format, GLenum type, const void* data) {
+    FakeTexSubImage2D(target, level, 0, 0, width, height, format, type, data);
+}
+
 void Noop() {}
 const GLubyte* FakeGetString(GLenum) { return reinterpret_cast<const GLubyte*>("fake"); }
-const GLubyte* FakeGetStringi(GLenum, GLuint) { return nullptr; }
+bool gS3tc = false;
+const GLubyte* FakeGetStringi(GLenum, GLuint) {
+    return gS3tc ? reinterpret_cast<const GLubyte*>("GL_EXT_texture_compression_s3tc") : nullptr;
+}
 void FakeGetIntegerv(GLenum name, GLint* out) {
-    *out = (name == GL_MAJOR_VERSION) ? 4 : (name == GL_MAX_SAMPLES) ? 8 : (name == GL_NUM_EXTENSIONS) ? 0 : 6;
+    *out = (name == GL_MAJOR_VERSION) ? 4 : (name == GL_MAX_SAMPLES) ? 8 :
+           (name == GL_NUM_EXTENSIONS) ? static_cast<GLint>(gS3tc) : 6;
 }
 void FakeGetFloatv(GLenum, GLfloat* out) { *out = 0.0f; }
 GLenum FakeCheckFramebufferStatus(GLenum) { return GL_FRAMEBUFFER_COMPLETE; }
@@ -77,6 +101,8 @@ GLenum FakeGetError() { return 0; }
 
 void* FakeProc(const char* name) {
     const auto is = [name](const char* n) { return std::strcmp(name, n) == 0; };
+    if (is("glTexImage2D")) return reinterpret_cast<void*>(&FakeTexImage2D);
+    if (is("glTexSubImage2D")) return reinterpret_cast<void*>(&FakeTexSubImage2D);
     if (is("glGetString")) return reinterpret_cast<void*>(&FakeGetString);
     if (is("glGetStringi")) return reinterpret_cast<void*>(&FakeGetStringi);
     if (is("glGetIntegerv")) return reinterpret_cast<void*>(&FakeGetIntegerv);
@@ -97,18 +123,18 @@ void* FakeProc(const char* name) {
 
 void Quiet(const char*) {}
 
-struct FakeTexture : FTexture {
+template <class Interface>
+struct FakeBaseTexture : Interface {
     QWORD cacheId = 0;
     INT revision = 1;
     INT width = 4;
     INT height = 4;
-    std::uint8_t bgra[4]{128, 128, 128, 255};
 
     QWORD GetCacheId() override { return cacheId; }
     INT GetRevision() override { return revision; }
     FBaseTexture* GetBaseTextureInterface() override { return this; }
     FCubemap* GetCubemapInterface() override { return nullptr; }
-    FTexture* GetTextureInterface() override { return this; }
+    FTexture* GetTextureInterface() override { return nullptr; }
     FCompositeTexture* GetCompositeTextureInterface() override { return nullptr; }
     FRenderTarget* GetRenderTargetInterface() override { return nullptr; }
     INT GetWidth() override { return width; }
@@ -118,8 +144,15 @@ struct FakeTexture : FTexture {
     ETextureFormat GetFormat() override { return TEXF_RGBA8; }
     ETexClampMode GetUClamp() override { return TC_Wrap; }
     ETexClampMode GetVClamp() override { return TC_Wrap; }
+};
+
+struct FakeTexture : FakeBaseTexture<FTexture> {
+    std::uint8_t bgra[4]{128, 128, 128, 255};
+    int reads = 0;
+    FTexture* GetTextureInterface() override { return this; }
     void* GetRawTextureData(INT) override { return nullptr; }
     void GetTextureData(INT, void* dest, INT destStride, ETextureFormat, UBOOL) override {
+        ++reads;
         auto* out = static_cast<std::uint8_t*>(dest);
         for (INT y = 0; y < height; ++y) {
             for (INT x = 0; x < width; ++x) {
@@ -131,6 +164,174 @@ struct FakeTexture : FTexture {
     UTexture* GetUTexture() override { return nullptr; }
     UBOOL IsValidMip(INT mip) override { return mip == 0 ? 1 : 0; }
 };
+
+struct FakeComposite : FakeBaseTexture<FCompositeTexture> {
+    FakeTexture children[2];
+    int secondX = 3;
+    FCompositeTexture* GetCompositeTextureInterface() override { return this; }
+    INT GetNumChildren() override { return 2; }
+    FTexture* GetChild(INT index, INT* x, INT* y) override {
+        if (index < 0 || index >= 2) return nullptr;
+        *x = index ? secondX : 1;
+        *y = index ? 2 : 0;
+        return &children[index];
+    }
+};
+
+void TestCompositeLightmap(UrGLBackend& backend) {
+    FakeComposite atlas;
+    atlas.cacheId = 0x7001;
+    atlas.width = 5;
+    for (auto& child : atlas.children) child.width = child.height = 2;
+    auto& first = atlas.children[0];
+    auto& second = atlas.children[1];
+    first.bgra[0] = 11;
+    second.bgra[0] = 22;
+    gUploads.clear();
+    const auto ref = CacheBaseTexture(backend, &atlas);
+    CHECK(ref.valid && ref.cacheId == atlas.cacheId && !ref.isCubemap);
+    CHECK(gUploads.size() == 1);
+    if (gUploads.size() != 1) return;
+    const auto& image = gUploads.front();
+    CHECK(image.width == 5 && image.height == 4);
+    CHECK(image.pixels.size() == 80);
+    if (image.pixels.size() != 80) return;
+    CHECK(image.pixels[0] == 0 && image.pixels[4] == 11 && image.pixels[7 * 4] == 11);
+    CHECK(image.pixels[13 * 4] == 22 && image.pixels[19 * 4] == 22);
+    gUploads.clear();
+    ++second.revision;
+    second.bgra[0] = 33;
+    CHECK(CacheBaseTexture(backend, &atlas).valid && gUploads.empty());
+    ++atlas.revision;
+    CHECK(CacheBaseTexture(backend, &atlas).valid);
+    CHECK(backend.IsTextureCached(atlas.cacheId, atlas.revision));
+    CHECK(first.reads == 1 && second.reads == 2);
+    CHECK(gUploads.size() == 1);
+    if (gUploads.size() == 1) {
+        const auto& rect = gUploads.front();
+        CHECK(rect.x == 3 && rect.y == 2 && rect.width == 2 && rect.height == 2);
+        CHECK(rect.pixels.size() == 16 && rect.pixels[0] == 33);
+    }
+    ++atlas.revision;
+    ++second.revision;
+    atlas.secondX = 4;
+    CHECK(!CacheBaseTexture(backend, &atlas).valid);
+    CHECK(!backend.IsTextureCached(atlas.cacheId, atlas.revision));
+    atlas.secondX = 3;
+    CHECK(CacheBaseTexture(backend, &atlas).valid);
+    CHECK(second.reads == 3);
+    gUploads.clear();
+    ++atlas.revision;
+    CHECK(CacheBaseTexture(backend, &atlas).valid && gUploads.empty());
+    CHECK(backend.IsTextureCached(atlas.cacheId, atlas.revision));
+    ForgetTextureAnalysis(atlas.cacheId);
+    ++atlas.revision;
+    CHECK(CacheBaseTexture(backend, &atlas).valid && gUploads.size() == 1);
+    CHECK(first.reads == 2 && second.reads == 4);
+}
+
+struct FakeDxt : FakeTexture {
+    ETextureFormat format = TEXF_DXT1;
+    INT levels = 1;
+    int unloads = 0;
+    BYTE blocks[2][32]{};
+    BYTE owner[0x110]{};
+    BYTE mips[2][0x40]{};
+    INT sizes[2]{8, 8};
+    enum { Known, NoMips, OtherBytes } layout = Known;
+    ETextureFormat GetFormat() override { return format; }
+    INT GetNumMips() override { return levels; }
+    UBOOL IsValidMip(INT mip) override { return mip >= 0 && mip < levels; }
+    UTexture* GetUTexture() override { return reinterpret_cast<UTexture*>(owner); }
+    void* GetRawTextureData(INT mip) override {
+        // Linux FStaticTexture exposes the loaded byte count in UTexture::Mips.
+        void* bytes = layout == OtherBytes ? owner : blocks[mip];
+        WriteOffset<FArray>(owner, 0x100, {layout == NoMips ? nullptr : mips, levels, levels});
+        WriteOffset<FArray>(mips[mip], 0x30, {bytes, sizes[mip], sizes[mip]});
+        return blocks[mip];
+    }
+    void UnloadRawTextureData(INT) override { ++unloads; }
+};
+
+struct FakeDxtCube : FakeBaseTexture<FCubemap> {
+    FakeDxt faces[6];
+    ETextureFormat GetFormat() override { return TEXF_DXT1; }
+    FCubemap* GetCubemapInterface() override { return this; }
+    FTexture* GetFace(INT index) override { return &faces[index]; }
+};
+
+void TestDxtFallback(UrGLBackend& backend) {
+    CHECK(!backend.SupportsS3tc());
+    for (ETextureFormat fmt : {TEXF_DXT1, TEXF_DXT3, TEXF_DXT5}) {
+        FakeDxt tex;
+        tex.cacheId = 0x7100 + fmt;
+        tex.format = fmt;
+        tex.width = 5;
+        tex.height = 3;
+        tex.levels = 2;
+        const int blockSize = fmt == TEXF_DXT1 ? 8 : 16;
+        tex.sizes[0] = blockSize * 2;
+        tex.sizes[1] = blockSize;
+        BYTE* red = tex.blocks[0] + blockSize - 8;
+        red[1] = 0xf8;
+        red[blockSize] = 0x1f; // blue partial block at x=4
+        if (fmt == TEXF_DXT3) tex.blocks[0][0] = 0x7a;
+        if (fmt == TEXF_DXT5) tex.blocks[0][0] = 123;
+        if (fmt == TEXF_DXT1) tex.blocks[1][4] = 3; // transparent first texel
+        gUploads.clear();
+        const auto ref = CacheBaseTexture(backend, &tex);
+        CHECK(ref.valid && !ref.isCubemap && gUploads.size() == 2);
+        CHECK(tex.unloads == 2 && tex.reads == 0);
+        if (gUploads.size() != 2) continue;
+        const auto& top = gUploads[0];
+        CHECK(top.width == 5 && top.height == 3 && top.pixels.size() == 60);
+        if (top.pixels.size() != 60) continue;
+        CHECK(top.pixels[0] == 0 && top.pixels[2] == 255 && top.pixels[56] == 255);
+        CHECK(top.pixels[3] == (fmt == TEXF_DXT1 ? 255 : fmt == TEXF_DXT3 ? 170 : 123));
+        const auto& tail = gUploads[1];
+        CHECK(tail.level == 1 && tail.width == 2 && tail.height == 1);
+        CHECK(tail.pixels.size() == 8 && tail.pixels[3] == 0);
+
+        ++tex.revision;
+        --tex.sizes[1];
+        gUploads.clear();
+        CHECK(CacheBaseTexture(backend, &tex).valid && gUploads.size() == 1);
+        ++tex.revision;
+        --tex.sizes[0];
+        gUploads.clear();
+        CHECK(!CacheBaseTexture(backend, &tex).valid && gUploads.empty());
+        CHECK(tex.unloads == 5 && tex.reads == 0);
+
+        // Only the engine's own count may reject a texture. Other sources still upload.
+        for (auto layout : {FakeDxt::NoMips, FakeDxt::OtherBytes}) {
+            tex.layout = layout;
+            ++tex.revision;
+            gUploads.clear();
+            CHECK(CacheBaseTexture(backend, &tex).valid && gUploads.size() == 2);
+        }
+    }
+
+    FakeDxtCube cube;
+    cube.cacheId = 0x7200;
+    for (int i = 0; i < 6; ++i) cube.faces[i].blocks[0][0] = static_cast<BYTE>(i);
+    gUploads.clear();
+    const auto ref = CacheBaseTexture(backend, &cube);
+    CHECK(ref.valid && ref.isCubemap && gUploads.size() == 6);
+    for (std::size_t i = 0; i < gUploads.size() && i < 6; ++i) {
+        CHECK(gUploads[i].target == GL_TEXTURE_CUBE_MAP_POSITIVE_X + i);
+        CHECK(gUploads[i].pixels.size() == 64 && gUploads[i].pixels[0] == (i * 8 + i / 4));
+        CHECK(cube.faces[i].unloads == 1);
+    }
+
+    gS3tc = true;
+    UrGLBackend compressed(&Quiet);
+    CHECK(compressed.Init(&FakeProc) && compressed.SupportsS3tc());
+    gUploads.clear();
+    CHECK(CacheBaseTexture(compressed, &cube).valid && gUploads.empty());
+    CHECK(cube.faces[5].unloads == 2);
+    compressed.Shutdown();
+    gS3tc = false;
+}
 
 void StubPreSet(UMaterial*, FLOAT) {}
 UMaterial* StubCheckFallback(UMaterial*) { return nullptr; }
@@ -407,6 +608,22 @@ void TestDetailOnTextureSubclass(UrGLBackend& backend, SidecarStore& sidecars) {
         TranslateMaterial(backend, sidecars, subTex.Ptr(), nullptr, 0.0f, false);
     CHECK(desc.hasNormalMap);
     CHECK(desc.normalMapCacheId == normalTex.cacheId);
+
+    const auto withFlags = [&](DWORD flags) {
+        WriteOffset<DWORD>(subTex.mem, kUTextureFlagsOffset, flags);
+        return TranslateMaterial(backend, sidecars, subTex.Ptr(), nullptr, 0.0f, false);
+    };
+    const auto masked = withFlags(0x01);
+    CHECK(masked.alphaTest && masked.alphaRef == 127 && masked.zWrite);
+    const auto alpha = withFlags(0x02);
+    CHECK(alpha.blendMode == BlendMode::AlphaBlend && alpha.alphaTest && alpha.alphaRef == 0 &&
+          alpha.zWrite);
+    const auto both = withFlags(0x03);
+    CHECK(both.blendMode == BlendMode::Overwrite && both.alphaTest && both.alphaRef == 127);
+    const auto twoSided = withFlags(0x05);
+    CHECK(twoSided.twoSided && twoSided.alphaTest && twoSided.alphaRef == 127);
+    StubMat wrapped = MakeColorMod(subTex.Ptr(), FColor{255, 255, 255, 255});
+    CHECK(!TranslateMaterial(backend, sidecars, wrapped.Ptr(), nullptr, 0.0f, false).twoSided);
 }
 
 void TestSimpleOpacityExprOverride(UrGLBackend& backend, SidecarStore& sidecars) {
@@ -1543,6 +1760,49 @@ bool HasOpacityNode(const MaterialDesc& desc, std::uint64_t colorId, std::uint64
     return false;
 }
 
+void TestDirectShaderOpacityModifier(UrGLBackend& backend, SidecarStore& sidecars) {
+    FakeTexture diffuse{}, opaque{}, transparent{};
+    diffuse.cacheId = 0x8401;
+    opaque.cacheId = 0x8402;
+    transparent.cacheId = 0x8403;
+    transparent.bgra[3] = 0;
+    StubMat a = MakeTexture(diffuse);
+    StubMat b = MakeTexture(opaque);
+    StubMat c = MakeTexture(transparent);
+    StubMat modifier = MakeOpacityMod(b.Ptr(), c.Ptr());
+    StubMat shader = MakeShader(a.Ptr(), modifier.Ptr());
+    MaterialDesc desc = TranslateMaterial(backend, sidecars, shader.Ptr(), nullptr, 0.0f, false);
+
+    // Follow the actual alpha inputs from each output, ignoring disconnected nodes.
+    const auto alphaOf = [&](int ref) -> int {
+        for (int i = 0; i < desc.numCombineNodes && ref >= kExprNodeBase; ++i) {
+            if (ref - kExprNodeBase >= desc.numCombineNodes) return -1;
+            const auto& node = desc.combineNodes[ref - kExprNodeBase];
+            if (node.alphaOp != AlphaOp::UseAlphaMat2) return -1;
+            ref = node.arg2;
+        }
+        if (ref < kExprStageBase || ref >= kExprStageBase + static_cast<int>(kMaxTexStages))
+            return -1;
+        const auto& stage = desc.stages[ref - kExprStageBase];
+        if (!stage.isValid) return -1;
+        for (const auto* tex : {&diffuse, &opaque, &transparent}) {
+            if (stage.texCacheId == tex->cacheId) return tex->bgra[3];
+        }
+        return -1;
+    };
+    CHECK(alphaOf(desc.diffuseExprRef) == 0);
+    CHECK(HasOpacityNode(desc, opaque.cacheId, transparent.cacheId));
+    CHECK((desc.legacySlotMask & (1u << 1)) == 0);
+    CHECK(desc.blendMode == BlendMode::AlphaBlend && !desc.zWrite);
+
+    StubMat masks = MakeShader(a.Ptr(), nullptr, a.Ptr(), modifier.Ptr(), a.Ptr());
+    WriteOffset<UMaterial*>(masks.mem, kUShaderSelfIlluminationMaskOffset, modifier.Ptr());
+    desc = TranslateMaterial(backend, sidecars, masks.Ptr(), nullptr, 0.0f, false);
+    CHECK(alphaOf(desc.specMaskExpr) == 0);
+    CHECK(alphaOf(desc.selfIllumMaskExpr) == 0);
+    CHECK((desc.legacySlotMask & ((1u << 3) | (1u << 5))) == 0);
+}
+
 void TestNestedOpacityModifierInCombiner(UrGLBackend& backend, SidecarStore& sidecars) {
     FakeTexture colorTex{}, alphaTex{}, otherTex{};
     colorTex.cacheId = 0x8301;
@@ -1584,6 +1844,8 @@ int main() {
     SidecarStore sidecars;
     sidecars.Configure(std::filesystem::temp_directory_path() / "urgl-test-empty-sidecars", {});
 
+    TestCompositeLightmap(backend);
+    TestDxtFallback(backend);
     TestVertexColorDetection(backend, sidecars);
     TestConstantDiffuseWithOpacityExpr(backend, sidecars);
     TestResolveStageAndOpacityStage(backend, sidecars);
@@ -1597,6 +1859,7 @@ int main() {
     TestDetailNormalMapNeedsSidecarPbr(backend, sidecars);
     TestProjectorMaterialAndTexCoordCount(backend, sidecars);
     TestShaderMaskExpressions(backend, sidecars);
+    TestDirectShaderOpacityModifier(backend, sidecars);
     TestNestedOpacityModifierInCombiner(backend, sidecars);
 
     backend.Shutdown();

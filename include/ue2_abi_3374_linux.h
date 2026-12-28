@@ -236,6 +236,11 @@ struct FTexture : FBaseTexture {
     virtual UBOOL IsValidMip(INT MipIndex) = 0;          // [18] +0x90
 };
 
+struct FCompositeTexture : FBaseTexture {
+    virtual INT GetNumChildren() = 0; // [14]
+    virtual FTexture* GetChild(INT index, INT* x, INT* y) = 0; // [15]
+};
+
 struct FCubemap : FBaseTexture {
     virtual FTexture* GetFace(INT FaceIndex) = 0; // [14] +0x70
 };
@@ -349,6 +354,9 @@ constexpr std::size_t kUTextureDetailOffset = 0x90;      // UMaterial*
 constexpr std::size_t kUTextureDetailScaleOffset = 0x98; // FLOAT
 // Verified against Engine.so UTexture::IsTransparent/RequiresSorting and OpenGLDrv.so 0x2e383.
 constexpr std::size_t kUTextureFlagsOffset = 0xc8; // bit 0 bMasked, 1 bAlphaTexture, 2 bTwoSided
+constexpr std::size_t kUTextureMipsOffset = 0x100;
+constexpr std::size_t kMipmapStride = 0x40;
+constexpr std::size_t kMipmapDataOffset = 0x30; // FArray in the lazy byte array
 
 // UObject / UClass / UMaterial verified v3374 Linux x86_64 RTTI & field offsets.
 constexpr std::size_t kUObjectClassOffset = 0x48;

@@ -180,6 +180,7 @@ struct TextureUploadDesc {
     TexClamp uClamp = TexClamp::Wrap;
     TexClamp vClamp = TexClamp::Wrap;
     MipData mips[kMaxCubemapFaces][kMaxTexMips]{};
+    bool rectsUpdated = false; // Commit a new revision after UpdateTextureRect calls.
 };
 
 constexpr std::size_t kMaxLights = 8;

@@ -117,6 +117,43 @@ bool RawMipSize(ETextureFormat fmt, int w, int h, std::size_t* outSize) {
     }
 }
 
+bool IsDxt(ETextureFormat fmt) {
+    return fmt == TEXF_DXT1 || fmt == TEXF_DXT3 || fmt == TEXF_DXT5;
+}
+
+// A damaged package can hold fewer bytes than the mip's size needs. FStaticTexture::IsValidMip
+// only checks for a nonempty array and GetRawTextureData loads it, so ask after that call. The
+// count is used only if the engine's array really is where the returned pointer came from.
+bool DxtMipTruncated(FTexture* tex, INT mip, const void* raw, std::size_t required) {
+    const UTexture* owner = tex->GetUTexture();
+    if (!owner) return false; // a standalone FTexture exposes only the raw pointer
+    const auto mips = ReadOffset<FArray>(owner, kUTextureMipsOffset);
+    if (!mips.Data || mip >= mips.ArrayNum) return false;
+    const auto bytes = ReadOffset<FArray>(mips.Data, mip * kMipmapStride + kMipmapDataOffset);
+    return bytes.Data == raw && bytes.ArrayNum >= 0 &&
+           static_cast<std::size_t>(bytes.ArrayNum) < required;
+}
+
+bool DecodeDxtMip(ETextureFormat fmt, int w, int h, const void* raw, std::size_t size,
+                  std::vector<BYTE>& pixels) {
+    if (w > urgl::kMaxSidecarDimension || h > urgl::kMaxSidecarDimension) return false;
+    // Wrap the engine's blocks in a single-level DDS for the shared BGRA decoder.
+    std::vector<BYTE> dds(128 + size);
+    std::memcpy(dds.data(), "DDS ", 4);
+    dds[4] = 124;
+    WriteOffset<DWORD>(dds.data(), 12, h);
+    WriteOffset<DWORD>(dds.data(), 16, w);
+    dds[76] = 32;
+    dds[80] = 4; // DDPF_FOURCC
+    const char* code = fmt == TEXF_DXT1 ? "DXT1" : fmt == TEXF_DXT3 ? "DXT3" : "DXT5";
+    std::memcpy(dds.data() + 84, code, 4);
+    std::memcpy(dds.data() + 128, raw, size);
+    urgl::Image image;
+    if (!urgl::DecodeDDS(dds.data(), dds.size(), image)) return false;
+    pixels = std::move(image.bgra);
+    return true;
+}
+
 struct RawUnloadItem {
     FTexture* tex = nullptr;
     INT mip = 0;
@@ -129,7 +166,8 @@ void UnloadRawMips(std::vector<RawUnloadItem>& items) {
     items.clear();
 }
 
-int CollectFaceMips(FTexture* tex, std::size_t faceIdx, bool useRaw, ETextureFormat expectedRawFmt,
+int CollectFaceMips(FTexture* tex, std::size_t faceIdx, bool useRaw, bool decodeDxt,
+                    ETextureFormat expectedRawFmt,
                     urgl::TextureUploadDesc& desc, std::deque<std::vector<std::uint8_t>>& tempBufs,
                     std::vector<RawUnloadItem>& toUnload, int* outBaseW, int* outBaseH,
                     bool* outRawFailedOnFirst) {
@@ -179,7 +217,14 @@ int CollectFaceMips(FTexture* tex, std::size_t faceIdx, bool useRaw, ETextureFor
                 break;
             }
             toUnload.push_back({tex, m});
-            desc.mips[faceIdx][outMip] = {raw, sz, mw, mh};
+            if (IsDxt(fmt) && DxtMipTruncated(tex, m, raw, sz)) break;
+            if (decodeDxt) {
+                auto& buf = tempBufs.emplace_back();
+                if (!DecodeDxtMip(fmt, mw, mh, raw, sz, buf)) break;
+                desc.mips[faceIdx][outMip] = {buf.data(), buf.size(), mw, mh};
+            } else {
+                desc.mips[faceIdx][outMip] = {raw, sz, mw, mh};
+            }
         } else {
             // The engine may decode whole DXT blocks even for partial edge blocks.
             if (mw > INT_MAX / 4 || mh > INT_MAX - 3) break;
@@ -213,6 +258,12 @@ bool IsMat(const UMaterial* mat, DWORD typeMask, const UClass* cls) {
     const DWORD mt = MaterialTypeOf(mat);
     if (mt != 0) return (mt & typeMask) != 0;
     return ClassIsA(reinterpret_cast<const UObject*>(mat), cls);
+}
+
+bool IsTexture(const UMaterial* mat) {
+    // Some UTexture subclasses advertise only MT_BitmapMaterial.
+    return IsMat(mat, MT_Texture, &UTextureClass) ||
+           ClassIsA(reinterpret_cast<const UObject*>(mat), &UTextureClass);
 }
 
 bool VisitedContains(const std::array<UMaterial*, kMaxUnwrapDepth>& visited, int count,
@@ -552,9 +603,7 @@ void ResolveDetail(urgl::UrGLBackend& backend, UMaterial* shader, UMaterial* dif
         detailMat = ReadOffset<UMaterial*>(shader, kUShaderDetailOffset);
         scale = ReadOffset<FLOAT>(shader, kUShaderDetailScaleOffset);
     }
-    if (!detailMat &&
-        (IsMat(diffuseTex, MT_Texture, &UTextureClass) ||
-         ClassIsA(reinterpret_cast<const UObject*>(diffuseTex), &UTextureClass))) {
+    if (!detailMat && IsTexture(diffuseTex)) {
         detailMat = ReadOffset<UMaterial*>(diffuseTex, kUTextureDetailOffset);
         scale = ReadOffset<FLOAT>(diffuseTex, kUTextureDetailScaleOffset);
     }
@@ -1254,14 +1303,14 @@ bool IsBitmap(const UMaterial* mat) {
            ClassIsA(reinterpret_cast<const UObject*>(mat), &UCubemapClass);
 }
 
-// Fixed slots cannot represent per-input tint or vertex color.
+// Fixed slots cannot represent per-input tint, opacity overrides or vertex color.
 bool NeedsExpression(UMaterial* mat, float timeSeconds, bool includeConstants = false,
                      MaterialPath path = {}) {
     if (!mat || path.depth >= kMaxExprDepth) return false;
     ModifierAccum mod{};
     UMaterial* base = UnwrapModifiers(mat, timeSeconds, mod);
     if (!path.Enter(base)) return false;
-    if (mod.hasColorMod || IsMat(base, MT_VertexColor, &UVertexColorClass) ||
+    if (mod.hasColorMod || mod.opacityOverride || IsMat(base, MT_VertexColor, &UVertexColorClass) ||
         IsMat(base, MT_Combiner, &UCombinerClass) ||
         (includeConstants && IsMat(base, MT_ConstantMaterial, &UConstantMaterialClass))) return true;
     if (IsMat(base, MT_Shader, &UShaderClass)) {
@@ -1502,11 +1551,82 @@ bool ExprUsesVertexColor(const urgl::MaterialDesc& desc, int root) {
     return false;
 }
 
+struct CompositeChild {
+    INT x, y, width, height, revision;
+};
+
+struct CompositeState {
+    INT width, height, revision;
+    std::vector<CompositeChild> children;
+};
+
+std::unordered_map<std::uint64_t, CompositeState> gComposites;
+
+CachedTexRef CacheComposite(urgl::UrGLBackend& backend, FCompositeTexture* composite,
+                            urgl::TextureUploadDesc& desc) {
+    const INT count = composite->GetNumChildren();
+    std::size_t size = 0;
+    if (!RawMipSize(TEXF_RGBA8, desc.width, desc.height, &size) || size > INT_MAX ||
+        count <= 0 || static_cast<std::size_t>(count) > size / 4) return {};
+
+    // OpenGLDrv.so FOpenGLTexture::Cache builds the atlas once, then compares
+    // child revisions by index whenever the parent revision changes.
+    const auto it = gComposites.find(desc.cacheId);
+    const auto* prev = it == gComposites.end() ? nullptr : &it->second;
+    bool partial = prev && prev->width == desc.width && prev->height == desc.height &&
+                   prev->children.size() == static_cast<std::size_t>(count) &&
+                   backend.IsTextureCached(desc.cacheId, prev->revision);
+    CompositeState next{desc.width, desc.height, desc.revision, {}};
+    std::vector<FTexture*> textures;
+    for (INT i = 0; i < count; ++i) {
+        CompositeChild c{};
+        FTexture* child = composite->GetChild(i, &c.x, &c.y);
+        if (!child) return {};
+        c.width = child->GetWidth();
+        c.height = child->GetHeight();
+        if (c.x < 0 || c.y < 0 || c.width <= 0 || c.height <= 0 ||
+            c.width > desc.width - c.x || c.height > desc.height - c.y) return {};
+        c.revision = child->GetRevision();
+        if (partial) {
+            const auto& old = prev->children[i];
+            partial = c.x == old.x && c.y == old.y && c.width == old.width && c.height == old.height;
+        }
+        next.children.push_back(c);
+        textures.push_back(child);
+    }
+
+    std::vector<BYTE> pixels;
+    if (!partial) pixels.resize(size);
+    for (std::size_t i = 0; i < textures.size(); ++i) {
+        const auto& c = next.children[i];
+        if (partial) {
+            if (prev->children[i].revision == c.revision) continue;
+            pixels.resize(static_cast<std::size_t>(c.width) * c.height * 4);
+            textures[i]->GetTextureData(0, pixels.data(), c.width * 4, TEXF_RGBA8, 0);
+            if (!backend.UpdateTextureRect(desc.cacheId, c.x, c.y, c.width, c.height,
+                                           pixels.data())) return {};
+        } else {
+            BYTE* dest = pixels.data() + (c.y * desc.width + c.x) * 4;
+            textures[i]->GetTextureData(0, dest, desc.width * 4, TEXF_RGBA8, 0);
+        }
+    }
+    desc.numMips = 1;
+    desc.rectsUpdated = partial;
+    if (!partial) desc.mips[0][0] = {pixels.data(), size, desc.width, desc.height};
+    if (!backend.UploadTexture2D(desc)) return {};
+    gComposites[desc.cacheId] = std::move(next);
+    return {desc.cacheId, false, true};
+}
+
 } // namespace
 
-void ForgetTextureAnalysis(std::uint64_t cacheId) { gNormalMapGuesses.erase(cacheId); }
+void ForgetTextureAnalysis(std::uint64_t cacheId) {
+    gComposites.erase(cacheId);
+    gNormalMapGuesses.erase(cacheId);
+}
 
 void ClearTextureAnalysis() {
+    gComposites.clear();
     gNormalMapGuesses.clear();
     gWarnedAspectIds.clear();
     gWarnedOverflowMaterials.clear();
@@ -1542,12 +1662,20 @@ CachedTexRef CacheBaseTexture(urgl::UrGLBackend& backend, FBaseTexture* baseTex)
 
     urgl::TexFormat rawUploadFmt = urgl::TexFormat::RGBA8;
     const bool canTryRaw = TryMapRawFormat(baseFmt, &rawUploadFmt);
+    const bool decodeDxt = IsDxt(baseFmt) && !backend.SupportsS3tc();
+    if (decodeDxt) rawUploadFmt = urgl::TexFormat::RGBA8;
 
     urgl::TextureUploadDesc desc{};
     desc.cacheId = cacheId;
     desc.revision = revision;
     desc.uClamp = MapClamp(baseTex->GetUClamp());
     desc.vClamp = MapClamp(baseTex->GetVClamp());
+
+    if (FCompositeTexture* composite = baseTex->GetCompositeTextureInterface()) {
+        desc.width = baseW;
+        desc.height = baseH;
+        return CacheComposite(backend, composite, desc);
+    }
 
     std::deque<std::vector<std::uint8_t>> tempBufs;
     std::vector<RawUnloadItem> toUnload;
@@ -1569,8 +1697,8 @@ CachedTexRef CacheBaseTexture(urgl::UrGLBackend& backend, FBaseTexture* baseTex)
                 int faceH = 0;
                 bool rawFail = false;
                 const int mips =
-                    CollectFaceMips(faces[f], f, useRaw, baseFmt, desc, tempBufs, toUnload, &faceW,
-                                    &faceH, &rawFail);
+                    CollectFaceMips(faces[f], f, useRaw, decodeDxt, baseFmt, desc, tempBufs,
+                                    toUnload, &faceW, &faceH, &rawFail);
                 if (rawFail) {
                     *outRawFail = true;
                     *outMinMips = 0;
@@ -1621,15 +1749,15 @@ CachedTexRef CacheBaseTexture(urgl::UrGLBackend& backend, FBaseTexture* baseTex)
     int outW = 0;
     int outH = 0;
     bool rawFail = false;
-    int mips = CollectFaceMips(tex, 0, canTryRaw, baseFmt, desc, tempBufs, toUnload, &outW, &outH,
-                               &rawFail);
+    int mips = CollectFaceMips(tex, 0, canTryRaw, decodeDxt, baseFmt, desc, tempBufs, toUnload,
+                               &outW, &outH, &rawFail);
     bool usedRaw = canTryRaw;
     if (canTryRaw && rawFail) {
         UnloadRawMips(toUnload);
         std::memset(desc.mips, 0, sizeof(desc.mips));
         tempBufs.clear();
         usedRaw = false;
-        mips = CollectFaceMips(tex, 0, false, baseFmt, desc, tempBufs, toUnload, &outW, &outH,
+        mips = CollectFaceMips(tex, 0, false, false, baseFmt, desc, tempBufs, toUnload, &outW, &outH,
                                &rawFail);
     }
     if (mips <= 0) {
@@ -2018,7 +2146,7 @@ urgl::MaterialDesc TranslateMaterial(urgl::UrGLBackend& backend, urgl::SidecarSt
                      nullptr, nullptr, {}, &diffuse);
         ResolveDetail(backend, nullptr, diffuse.head, viewport, timeSeconds, desc);
         bool texMasked = false;
-        if (IsMat(base, MT_Texture, &UTextureClass)) {
+        if (IsTexture(base)) {
             // bit 0 = bMasked, bit 1 = bAlphaTexture, bit 2 = bTwoSided.
             // Verified against OpenGLDrv.so SetSimpleMaterial (0x2e383..0x2ec65):
             // bMasked takes precedence over bAlphaTexture, and both keep ZWrite=true.
