@@ -1,4 +1,4 @@
-// Platform-independent OpenGL 4.5 Core backend. State is tracked even without a
+// Platform-independent OpenGL 4.3 Core backend. State is tracked even without a
 // context, so the logic can be unit tested headless.
 #pragma once
 
@@ -226,6 +226,7 @@ private:
         TexClamp vClamp = TexClamp::Wrap;
         TexFormat format = TexFormat::RGBA8;
         int numMips = 0;
+        std::uint64_t retryFrame = 0; // no handle: the driver refused it, wait for this frame
     };
 
     struct RenderTargetEntry {
@@ -366,7 +367,10 @@ private:
 
     static constexpr std::size_t kDynVboInitialCapacity = 8u * 1024u * 1024u;
     static constexpr std::size_t kDynIboInitialCapacity = 2u * 1024u * 1024u;
-    static constexpr std::size_t kSamplerCount = 9; // 0..3 trilinear, 4 linearClamp, 5..8 nearest WW/WC/CW/CC
+    // 0..3 trilinear, 4 linearClamp, 5..8 nearest texel but mipmapped, 9 nearestClamp.
+    // 0..3 and 5..8 are ordered by wrap mode: WW/WC/CW/CC.
+    static constexpr std::size_t kSamplerCount = 10;
+    static constexpr std::uint64_t kUploadRetryFrames = 60;
 
     void Log(const char* fmt, ...) const;
     bool HasGLExtension(const char* name) const;
@@ -399,12 +403,17 @@ private:
     bool EnsurePbrShader();
     bool EnsurePbrSsrShader();
     bool EnsureSoftShader();
-    void CheckGLErrors(const char* stage);
+    bool CheckGLErrors(const char* stage); // logs pending errors, true when there were any
     bool WillUsePbr();
     bool HasWorldScene() const;
     bool DrawsHdrScene() const;
     bool StateDrawsFrom(GLuint buffer) const;
-    void RotateDynamicRing(std::vector<GLuint>& ring, std::size_t& index, std::size_t capacity);
+    bool RotateDynamicRing(std::vector<GLuint>& ring, std::size_t& index, std::size_t& capacity,
+                           std::size_t sizeBytes);
+    bool FillStaticBuffer(BufferEntry& entry, std::int32_t revision, const void* data,
+                          std::size_t sizeBytes);
+    bool UploadDeferred(const TextureEntry& entry) const;
+    bool RejectFailedTexture(std::uint64_t cacheId, GLuint tex, bool isCubemap);
     bool IsSoftParticleEligible(bool wantPbr) const;
     void PrepareSoftDepth();
     void DestroyRenderTarget(RenderTargetEntry& rt);

@@ -1,4 +1,4 @@
-// Self-contained OpenGL 4.5 Core loader. No system GL headers, no windowing API.
+// Self-contained OpenGL 4.3 Core loader. No system GL headers, no windowing API.
 #pragma once
 
 #include <cstddef>

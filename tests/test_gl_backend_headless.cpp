@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <algorithm>
 #include <cstring>
 #include <limits>
 #include <string>
@@ -5624,6 +5625,218 @@ void TestToneMappedMenusKeepStockBlending(UrGLBackend& b) {
     ResetPostEffects(b);
 }
 
+std::vector<std::string> g_allLines;
+void CaptureAll(const char* line) { g_allLines.emplace_back(line); }
+std::size_t CountLines(const char* text) {
+    return static_cast<std::size_t>(
+        std::count_if(g_allLines.begin(), g_allLines.end(), [text](const std::string& line) {
+            return line.find(text) != std::string::npos;
+        }));
+}
+
+// The FPS summary must survive adapters that flush diagnostics every frame, and forgetting the
+// handles of a lost context must not read like a driver fault.
+void TestDiagnosticsLog(UrGLBackend&) {
+    setenv("URGL_FPS_LOG", "1", 1);
+    for (const bool contextLost : {false, true}) {
+        g_allLines.clear();
+        {
+            UrGLBackend c(&CaptureAll);
+            CHECK(c.Init(&GetGLProc));
+            for (int i = 0; i < 90; ++i) {
+                c.BeginFrame(64, 64);
+                c.EndFrame();
+                c.FlushDiagnostics();
+            }
+            CHECK(CountLines("FPS summary") == 0);
+            c.Shutdown();
+            if (contextLost) {
+                CHECK(c.Init(&GetGLProc));
+                for (int i = 0; i < 90; ++i) {
+                    c.BeginFrame(64, 64);
+                    c.EndFrame();
+                }
+                g_allLines.clear();
+                c.Shutdown();
+                g_allLines.clear();
+                CHECK(!c.Init(nullptr));
+                CHECK(g_allLines.empty());
+            } else {
+                CHECK(CountLines("FPS summary") == 1);
+            }
+        }
+        CHECK(CountLines("missing") == 0);
+    }
+    unsetenv("URGL_FPS_LOG");
+    gl.GetError();
+}
+
+// Standalone callers that never call ApplyConfig() still get URGL_ANISOTROPY.
+void TestAnisotropyFromEnvironment(UrGLBackend&) {
+    const auto getSamplerParameterfv = reinterpret_cast<void (*)(GLuint, GLenum, GLfloat*)>(
+        GetGLProc("glGetSamplerParameterfv"));
+    CHECK(getSamplerParameterfv != nullptr);
+    if (!getSamplerParameterfv) return;
+    setenv("URGL_ANISOTROPY", "2", 1);
+    {
+        UrGLBackend c(&CaptureLog);
+        CHECK(c.Init(&GetGLProc));
+        Begin(c, 0, 0, 0);
+        CHECK(UploadSolid(c, 19731, 10, 20, 30) != 0);
+        c.SetMaterial(Textured(19731));
+        DrawQuad(c);
+        gl.ActiveTexture(GL_TEXTURE0);
+        GLint sampler = 0;
+        gl.GetIntegerv(0x8919 /* GL_SAMPLER_BINDING */, &sampler);
+        GLfloat level = 0.0f;
+        getSamplerParameterfv(static_cast<GLuint>(sampler), GL_TEXTURE_MAX_ANISOTROPY, &level);
+        CHECK(sampler != 0 && level == 2.0f);
+        c.EndFrame();
+        c.Shutdown();
+    }
+    unsetenv("URGL_ANISOTROPY");
+}
+
+// Stock UT99 PF_NoSmooth: nearest texels, but still mipmapped in the distance.
+void TestNoSmoothKeepsMipmaps(UrGLBackend& b) {
+    ResetPostEffects(b);
+    std::vector<std::vector<std::uint8_t>> levels;
+    for (int size = 64; size > 0; size /= 2) {
+        std::vector<std::uint8_t> level;
+        for (int i = 0; i < size * size; ++i) {
+            const bool top = size == 64;
+            level.insert(level.end(), {0, static_cast<std::uint8_t>(top ? 0 : 255),
+                                       static_cast<std::uint8_t>(top ? 255 : 0), 255});
+        }
+        levels.push_back(std::move(level));
+    }
+    std::uint64_t id = 19741;
+    for (const TexClamp u : {TexClamp::Wrap, TexClamp::Clamp}) {
+        for (const TexClamp v : {TexClamp::Wrap, TexClamp::Clamp}) {
+            TextureUploadDesc desc;
+            desc.cacheId = id;
+            desc.width = desc.height = 64;
+            desc.numMips = static_cast<std::int32_t>(levels.size());
+            desc.format = TexFormat::RGBA8;
+            desc.uClamp = u;
+            desc.vClamp = v;
+            for (std::size_t m = 0; m < levels.size(); ++m) {
+                desc.mips[0][m].data = levels[m].data();
+                desc.mips[0][m].size = levels[m].size();
+            }
+            CHECK(b.UploadTexture2D(desc) != 0);
+            Begin(b, 0, 0, 0);
+            b.SetTransform(TransformType::WorldToCamera, Mat4::Identity());
+            b.SetTransform(TransformType::CameraToScreen, Mat4::Identity());
+            MaterialDesc m = Textured(id++);
+            m.noSmooth = true;
+            b.SetMaterial(m);
+            DrawQuad(b, QuadDesc{-1.0f, -1.0f, 0.0f, 1.0f, 0.5f, kWhite, 0.0f, 0.0f, 0.25f, 0.5f});
+            DrawQuad(b, QuadDesc{0.5f, 0.5f, 0.75f, 0.75f, 0.5f, kWhite, 0.0f, 0.0f, 1.0f, 1.0f});
+            b.EndFrame();
+            const Image img = Read(b);
+            EXPECT_PIXEL(img, 16, 32, 255, 0, 0, __LINE__);
+            EXPECT_PIXEL(img, 52, 12, 0, 255, 0, __LINE__);
+        }
+    }
+}
+
+bool g_failUploads = false;
+GLenum g_injectedError = 0;
+void (*g_realTexImage2D)(GLenum, GLint, GLint, GLsizei, GLsizei, GLint, GLenum, GLenum,
+                         const void*) = nullptr;
+void (*g_realBufferData)(GLenum, GLsizeiptr, const void*, GLenum) = nullptr;
+GLenum (*g_realGetError)() = nullptr;
+void FailingTexImage2D(GLenum target, GLint level, GLint internalFormat, GLsizei w, GLsizei h,
+                       GLint border, GLenum format, GLenum type, const void* data) {
+    if (g_failUploads) g_injectedError = 0x0505; // GL_OUT_OF_MEMORY
+    else g_realTexImage2D(target, level, internalFormat, w, h, border, format, type, data);
+}
+void FailingBufferData(GLenum target, GLsizeiptr size, const void* data, GLenum usage) {
+    if (g_failUploads) g_injectedError = 0x0505;
+    else g_realBufferData(target, size, data, usage);
+}
+GLenum InjectedGetError() {
+    const GLenum injected = g_injectedError;
+    g_injectedError = 0;
+    return injected ? injected : g_realGetError();
+}
+void* FaultyProc(const char* name) {
+    void* const real = GetGLProc(name);
+    if (std::strcmp(name, "glTexImage2D") == 0) {
+        g_realTexImage2D = reinterpret_cast<decltype(g_realTexImage2D)>(real);
+        return reinterpret_cast<void*>(&FailingTexImage2D);
+    }
+    if (std::strcmp(name, "glBufferData") == 0) {
+        g_realBufferData = reinterpret_cast<decltype(g_realBufferData)>(real);
+        return reinterpret_cast<void*>(&FailingBufferData);
+    }
+    if (std::strcmp(name, "glGetError") == 0) {
+        g_realGetError = reinterpret_cast<decltype(g_realGetError)>(real);
+        return reinterpret_cast<void*>(&InjectedGetError);
+    }
+    return real;
+}
+
+// A texture the driver had no memory for must not be cached as if it were there.
+void TestFailedUploadIsRetried(UrGLBackend&) {
+    g_allLines.clear();
+    {
+        UrGLBackend c(&CaptureAll);
+        CHECK(c.Init(&FaultyProc));
+        Begin(c, 0, 0, 0);
+        g_failUploads = true;
+        CHECK(UploadSolid(c, 19751, 10, 200, 30) == 0);
+        CHECK(c.LookupTexture(19751) == 0);
+        CHECK(!c.UpdateTextureRect(19751, 0, 0, 1, 1, "\0\0\0"));
+        CHECK(CountLines("0x0505") == 1);
+        // Not hammered: the next draws neither decode, upload nor log it again.
+        CHECK(c.IsTextureCached(19751, 1));
+        CHECK(UploadSolid(c, 19751, 10, 200, 30) == 0);
+        CHECK(CountLines("0x0505") == 1);
+        g_failUploads = false;
+        c.EndFrame();
+        GLuint tex = 0;
+        for (int frame = 0; frame < 120 && !tex; ++frame) {
+            Begin(c, 0, 0, 0);
+            tex = UploadSolid(c, 19751, 10, 200, 30);
+            if (tex) {
+                c.SetMaterial(Textured(19751));
+                DrawQuad(c);
+            }
+            c.EndFrame();
+        }
+        CHECK(tex != 0);
+        EXPECT_PIXEL(Read(c), 32, 32, 10, 200, 30, __LINE__);
+
+        // Buffers: nothing may be drawn from storage that was never allocated.
+        const std::vector<std::uint8_t> bytes(64, 0);
+        const std::vector<std::uint8_t> big(9u * 1024u * 1024u, 0);
+        std::int32_t offset = -1;
+        const GLuint ringBefore = c.UploadDynamicVertexBuffer(bytes.data(), bytes.size(), &offset);
+        CHECK(ringBefore != 0);
+        g_failUploads = true;
+        CHECK(c.UploadVertexBuffer(501, 1, bytes.data(), bytes.size()) == 0);
+        CHECK(!c.IsBufferCached(501, 1, false, bytes.size()));
+        CHECK(c.UploadIndexBuffer(502, 1, bytes.data(), bytes.size(), 2) == 0);
+        CHECK(!c.IsBufferCached(502, 1, true, bytes.size()));
+        CHECK(c.UploadDynamicVertexBuffer(big.data(), big.size(), &offset) == 0);
+        CHECK(c.UploadDynamicIndexBuffer(big.data(), big.size(), 2, &offset) == 0);
+        // Small uploads still fit in the slot the ring stayed on.
+        CHECK(c.UploadDynamicVertexBuffer(bytes.data(), bytes.size(), &offset) == ringBefore);
+        g_failUploads = false;
+        CHECK(c.UploadVertexBuffer(501, 1, bytes.data(), bytes.size()) != 0);
+        CHECK(c.IsBufferCached(501, 1, false, bytes.size()));
+        CHECK(c.UploadIndexBuffer(502, 1, bytes.data(), bytes.size(), 2) != 0);
+        CHECK(c.IsBufferCached(502, 1, true, bytes.size()));
+        CHECK(c.UploadDynamicVertexBuffer(big.data(), big.size(), &offset) != 0 && offset == 0);
+        CHECK(c.UploadDynamicIndexBuffer(big.data(), big.size(), 2, &offset) != 0 && offset == 0);
+        CHECK(gl.GetError() == 0);
+        c.Shutdown();
+    }
+    g_allLines.clear();
+}
+
 } // namespace
 
 int main() {
@@ -5707,6 +5920,10 @@ int main() {
                           {"AlphaModulate PBR highlight", TestAlphaModulatePbrHighlight},
                           {"dynamic ring keeps pushed state", TestDynamicRingKeepsPushedState},
                           {"tone mapped menus blend like stock", TestToneMappedMenusKeepStockBlending},
+                          {"no-smooth keeps mipmaps", TestNoSmoothKeepsMipmaps},
+                          {"diagnostics log", TestDiagnosticsLog},
+                          {"anisotropy from environment", TestAnisotropyFromEnvironment},
+                          {"failed upload is retried", TestFailedUploadIsRetried},
                           {"combiner tree", TestCombinerTree},
                           {"render target", TestRenderTarget},
                           {"post process", TestPostProcess},

@@ -1,4 +1,4 @@
-// Platform-independent draw/material/light types for the UrGLDrv OpenGL 4.5 backend.
+// Platform-independent draw/material/light types for the UrGLDrv OpenGL 4.3 backend.
 #pragma once
 
 #include <cstddef>
@@ -197,7 +197,7 @@ struct LightDesc {
 
 constexpr std::size_t kMaxTexStages = 6;
 
-// Fragment texture units; all fit in the 16 that GL 4.5 guarantees.
+// Fragment texture units; all fit in the 16 that GL 4.3 guarantees.
 // 2D stages use 0..5 and cubemap stages use kCubeTexUnitBase..13.
 constexpr std::uint32_t kDetailTexUnit = 6;
 constexpr std::uint32_t kLightmapTexUnit = 7;

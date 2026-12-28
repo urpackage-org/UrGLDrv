@@ -250,7 +250,6 @@ void UrGLBackend::LogFpsSummary() {
 
 void UrGLBackend::FlushDiagnostics() {
     DrainDebugMessages();
-    LogFpsSummary();
 }
 
 void UrGLBackend::TraceNote(const char* note) const {
@@ -422,18 +421,22 @@ bool UrGLBackend::EnsureSoftShader() {
     return ok;
 }
 
-void UrGLBackend::CheckGLErrors(const char* stage) {
-    if (!gl_.GetError) return;
-    int logged = 0;
+bool UrGLBackend::CheckGLErrors(const char* stage) {
+    if (!gl_.GetError) return false;
+    bool found = false;
     for (int i = 0; i < 16; ++i) {
         const GLenum err = gl_.GetError();
         if (err == 0u) break; // GL_NO_ERROR
-        if (logged < 8) {
+        found = true;
+        if (i < 8 && debugLogged_ < kMaxDebugLogged) {
             Log("UrGLDrv: OpenGL error 0x%04x during %s", static_cast<unsigned>(err),
                 stage ? stage : "unknown");
-            ++logged;
+            if (++debugLogged_ == kMaxDebugLogged) {
+                Log("UrGLDrv: further GL errors are not logged");
+            }
         }
     }
+    return found;
 }
 
 bool UrGLBackend::InitPipelineObjects() {
@@ -576,10 +579,11 @@ bool UrGLBackend::InitPipelineObjects() {
         gl_.SamplerParameterf(s, GL_TEXTURE_LOD_BIAS, -0.5f);
         if (useAniso) gl_.SamplerParameterf(s, GL_TEXTURE_MAX_ANISOTROPY, targetAniso);
     }
-    {
-        const GLuint s = samplers_[4];
-        gl_.SamplerParameteri(s, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-        gl_.SamplerParameteri(s, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    for (const std::size_t i : {std::size_t{4}, std::size_t{9}}) {
+        const GLuint s = samplers_[i];
+        const auto filter = static_cast<GLint>(i == 4 ? GL_LINEAR : GL_NEAREST);
+        gl_.SamplerParameteri(s, GL_TEXTURE_MIN_FILTER, filter);
+        gl_.SamplerParameteri(s, GL_TEXTURE_MAG_FILTER, filter);
         gl_.SamplerParameteri(s, GL_TEXTURE_WRAP_S, static_cast<GLint>(GL_CLAMP_TO_EDGE));
         gl_.SamplerParameteri(s, GL_TEXTURE_WRAP_T, static_cast<GLint>(GL_CLAMP_TO_EDGE));
         gl_.SamplerParameteri(s, GL_TEXTURE_WRAP_R, static_cast<GLint>(GL_CLAMP_TO_EDGE));
@@ -588,7 +592,8 @@ bool UrGLBackend::InitPipelineObjects() {
     }
     for (std::size_t i = 0; i < 4; ++i) {
         const GLuint s = samplers_[5 + i];
-        gl_.SamplerParameteri(s, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        // Stock UT99 PF_NoSmooth: blocky up close, still mipmapped in the distance.
+        gl_.SamplerParameteri(s, GL_TEXTURE_MIN_FILTER, GL_NEAREST_MIPMAP_LINEAR);
         gl_.SamplerParameteri(s, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
         gl_.SamplerParameteri(s, GL_TEXTURE_WRAP_S, static_cast<GLint>(kWrapModes[i][0]));
         gl_.SamplerParameteri(s, GL_TEXTURE_WRAP_T, static_cast<GLint>(kWrapModes[i][1]));
@@ -750,6 +755,8 @@ bool UrGLBackend::Init(GetProcFn getProc) {
     lastObjectLight_ = ObjectLightUBO{};
     lastMaterial_ = MaterialUBO{};
     glState_ = CachedGLState{};
+    LogFpsSummary();
+    if (!getProc) return false; // the caller only wanted the handles of a lost context forgotten
 
     if (const char* missing = LoadGL(gl_, getProc)) {
         Log("UrGLDrv: missing OpenGL function %s", missing);
@@ -785,16 +792,6 @@ bool UrGLBackend::Init(GetProcFn getProc) {
         gl_.Enable(GL_DEBUG_OUTPUT);
         gl_.DebugMessageCallback(&UrGLBackend::DebugCallback, this);
     }
-    if (!InitPipelineObjects()) {
-        DestroyPipelineObjects();
-        if (debugEnabled_) {
-            gl_.DebugMessageCallback(nullptr, nullptr);
-            debugEnabled_ = false;
-        }
-        DrainDebugMessages(); // no EndFrame() will follow
-        return false;
-    }
-    gl_.GetIntegerv(GL_MAX_SAMPLES, &maxSamples_);
     if (!configApplied_) {
         // Standalone callers may invoke Init() without ApplyConfig(); reuse urgl_config parsing
         // so invalid env values cannot clobber previously set values.
@@ -835,6 +832,7 @@ bool UrGLBackend::Init(GetProcFn getProc) {
         SetSsr(envCfg.ssr, envCfg.ssrStrength);
         SetFxaa(envCfg.fxaa);
         SetSharpen(envCfg.sharpen);
+        SetAnisotropy(envCfg.anisotropy); // read by InitPipelineObjects()
         SetSidecarPbr(envCfg.sidecarPbr);
         SetSidecarDiffuse(envCfg.sidecarDiffuse);
         SetMenuPreviewPbr(envCfg.menuPreviewPbr);
@@ -846,6 +844,16 @@ bool UrGLBackend::Init(GetProcFn getProc) {
         SetOneXBlending(envCfg.oneXBlending);
         SetDetailMax(envCfg.detailMax);
     }
+    if (!InitPipelineObjects()) {
+        DestroyPipelineObjects();
+        if (debugEnabled_) {
+            gl_.DebugMessageCallback(nullptr, nullptr);
+            debugEnabled_ = false;
+        }
+        DrainDebugMessages(); // no EndFrame() will follow
+        return false;
+    }
+    gl_.GetIntegerv(GL_MAX_SAMPLES, &maxSamples_);
     ready_ = true;
     CheckGLErrors("Init");
     return true;
@@ -1479,7 +1487,7 @@ void UrGLBackend::RunSegmentPostPasses(GLuint applyFbo, GLuint traceColorTex,
         gl_.Viewport(0, 0, gtao_.width, gtao_.height);
         gl_.ActiveTexture(GL_TEXTURE0);
         gl_.BindTexture(GL_TEXTURE_2D, depthResolve_.tex);
-        gl_.BindSampler(0, samplers_[8]); // nearest clamp
+        gl_.BindSampler(0, samplers_[9]); // nearest clamp
         gl_.UseProgram(post_.gtao);
         gl_.UniformMatrix4fv(0, 1, GL_FALSE, proj.m);
         const GLfloat gtaoParams[4] = {
@@ -1491,7 +1499,7 @@ void UrGLBackend::RunSegmentPostPasses(GLuint applyFbo, GLuint traceColorTex,
         // Horizontal bilateral blur: gtao_.tex[0] -> gtao_.fbo[1] (nearest / texelFetch)
         gl_.BindFramebuffer(GL_FRAMEBUFFER, gtao_.fbo[1]);
         gl_.BindTexture(GL_TEXTURE_2D, gtao_.tex[0]);
-        gl_.BindSampler(0, samplers_[8]); // nearest clamp
+        gl_.BindSampler(0, samplers_[9]); // nearest clamp
         gl_.UseProgram(post_.gtaoBlur);
         const GLfloat stepX[4] = {1.0f / static_cast<GLfloat>(gtao_.width), 0.0f, 0.0f, 0.0f};
         gl_.Uniform4fv(0, 1, stepX);
@@ -1512,10 +1520,10 @@ void UrGLBackend::RunSegmentPostPasses(GLuint applyFbo, GLuint traceColorTex,
         gl_.BlendFuncSeparate(GL_DST_COLOR, GL_ZERO, GL_ZERO, GL_ONE);
         gl_.ActiveTexture(GL_TEXTURE0);
         gl_.BindTexture(GL_TEXTURE_2D, gtao_.tex[0]);
-        gl_.BindSampler(0, samplers_[8]);
+        gl_.BindSampler(0, samplers_[9]);
         gl_.ActiveTexture(GL_TEXTURE0 + 1);
         gl_.BindTexture(GL_TEXTURE_2D, depthResolve_.tex);
-        gl_.BindSampler(1, samplers_[8]);
+        gl_.BindSampler(1, samplers_[9]);
         gl_.UseProgram(post_.gtaoApply);
         gl_.UniformMatrix4fv(0, 1, GL_FALSE, proj.m);
         const GLfloat applyParams[4] = {gtaoStrength_, 0.0f, 0.0f, 0.0f};
@@ -1555,10 +1563,10 @@ void UrGLBackend::RunSegmentPostPasses(GLuint applyFbo, GLuint traceColorTex,
         gl_.BindSampler(0, samplers_[4]);
         gl_.ActiveTexture(GL_TEXTURE0 + 1);
         gl_.BindTexture(GL_TEXTURE_2D, depthResolve_.tex);
-        gl_.BindSampler(1, samplers_[8]);
+        gl_.BindSampler(1, samplers_[9]);
         gl_.ActiveTexture(GL_TEXTURE0 + 2);
         gl_.BindTexture(GL_TEXTURE_2D, scene_.gbufTex);
-        gl_.BindSampler(2, samplers_[8]);
+        gl_.BindSampler(2, samplers_[9]);
         gl_.UseProgram(post_.ssrTrace);
         gl_.UniformMatrix4fv(0, 1, GL_FALSE, proj.m);
         const GLfloat ssrParams[4] = {1200.0f, 0.35f, ssrStrength_, 0.0f};
@@ -1576,10 +1584,10 @@ void UrGLBackend::RunSegmentPostPasses(GLuint applyFbo, GLuint traceColorTex,
         gl_.BindSampler(0, samplers_[4]);
         gl_.ActiveTexture(GL_TEXTURE0 + 1);
         gl_.BindTexture(GL_TEXTURE_2D, scene_.gbufTex);
-        gl_.BindSampler(1, samplers_[8]);
+        gl_.BindSampler(1, samplers_[9]);
         gl_.ActiveTexture(GL_TEXTURE0 + 2);
         gl_.BindTexture(GL_TEXTURE_2D, depthResolve_.tex);
-        gl_.BindSampler(2, samplers_[8]);
+        gl_.BindSampler(2, samplers_[9]);
         gl_.UseProgram(post_.ssrApply);
         gl_.DrawArrays(GL_TRIANGLES, 0, 3);
         gl_.Disable(GL_BLEND);
@@ -2223,13 +2231,13 @@ void UrGLBackend::BeginFrame(int w, int h) {
     if (ready_) {
         // Rotate and orphan dynamic ring buffers at frame start only if >75% consumed.
         if (!dynVbo_.empty() && dynVboCapacity_ > 0 &&
-            dynVboOffset_ > (dynVboCapacity_ * 3u) / 4u) {
-            RotateDynamicRing(dynVbo_, dynVboIndex_, dynVboCapacity_);
+            dynVboOffset_ > (dynVboCapacity_ * 3u) / 4u &&
+            RotateDynamicRing(dynVbo_, dynVboIndex_, dynVboCapacity_, 0)) {
             dynVboOffset_ = 0;
         }
         if (!dynIbo_.empty() && dynIboCapacity_ > 0 &&
-            dynIboOffset_ > (dynIboCapacity_ * 3u) / 4u) {
-            RotateDynamicRing(dynIbo_, dynIboIndex_, dynIboCapacity_);
+            dynIboOffset_ > (dynIboCapacity_ * 3u) / 4u &&
+            RotateDynamicRing(dynIbo_, dynIboIndex_, dynIboCapacity_, 0)) {
             dynIboOffset_ = 0;
         }
 
@@ -2773,12 +2781,26 @@ GLuint UrGLBackend::UploadVertexBuffer(std::uint64_t cacheId, std::int32_t revis
     if (!ready_ || !cacheId || !data || !sizeBytes) return 0;
     auto& entry = vboCache_[cacheId];
     if (entry.handle && entry.revision == revision && sizeBytes <= entry.size) return entry.handle;
+    return FillStaticBuffer(entry, revision, data, sizeBytes) ? entry.handle : 0;
+}
+
+bool UrGLBackend::FillStaticBuffer(BufferEntry& entry, std::int32_t revision, const void* data,
+                                   std::size_t sizeBytes) {
+    // Reading errors can stall a threaded driver, so skip it for same-size updates: animated
+    // meshes do those every frame.
+    const bool newStorage = !entry.handle || sizeBytes != entry.size;
+    if (newStorage) CheckGLErrors("an earlier call");
     if (!entry.handle) gl_.GenBuffers(1, &entry.handle);
     gl_.BindBuffer(GL_ARRAY_BUFFER, entry.handle);
     gl_.BufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(sizeBytes), data, GL_STATIC_DRAW);
+    if (newStorage && CheckGLErrors("a buffer upload")) {
+        entry.revision = -1;
+        entry.size = 0; // never matches, so the next draw uploads again
+        return false;
+    }
     entry.revision = revision;
     entry.size = sizeBytes;
-    return entry.handle;
+    return true;
 }
 
 bool UrGLBackend::StateDrawsFrom(GLuint buffer) const {
@@ -2792,8 +2814,8 @@ bool UrGLBackend::StateDrawsFrom(GLuint buffer) const {
     return uses(state_) || std::any_of(stack_.begin(), stack_.end(), uses);
 }
 
-void UrGLBackend::RotateDynamicRing(std::vector<GLuint>& ring, std::size_t& index,
-                                    std::size_t capacity) {
+bool UrGLBackend::RotateDynamicRing(std::vector<GLuint>& ring, std::size_t& index,
+                                    std::size_t& capacity, std::size_t sizeBytes) {
     // Orphaning drops a buffer's contents, so step over every slot the live or a pushed state
     // still draws from. The current slot is never reused either: an upload the caller has not
     // bound yet may be in it.
@@ -2805,14 +2827,28 @@ void UrGLBackend::RotateDynamicRing(std::vector<GLuint>& ring, std::size_t& inde
             break;
         }
     }
-    if (next == index) {
+    const std::size_t wanted = std::max(capacity, AlignUp16(sizeBytes));
+    const bool added = next == index;
+    const bool newStorage = added || wanted != capacity;
+    if (newStorage) CheckGLErrors("an earlier call");
+    if (added) {
         next = ring.size();
         ring.push_back(0);
         gl_.GenBuffers(1, &ring[next]);
     }
+    gl_.BindBuffer(GL_ARRAY_BUFFER, ring[next]);
+    gl_.BufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(wanted), nullptr, GL_DYNAMIC_DRAW);
+    if (newStorage && CheckGLErrors("a dynamic buffer upload")) {
+        // Stay on the current slot. Whatever slot is picked next gets its storage again.
+        if (added) {
+            gl_.DeleteBuffers(1, &ring[next]);
+            ring.pop_back();
+        }
+        return false;
+    }
     index = next;
-    gl_.BindBuffer(GL_ARRAY_BUFFER, ring[index]);
-    gl_.BufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(capacity), nullptr, GL_DYNAMIC_DRAW);
+    capacity = wanted;
+    return true;
 }
 
 GLuint UrGLBackend::UploadDynamicVertexBuffer(const void* data, std::size_t sizeBytes,
@@ -2823,8 +2859,7 @@ GLuint UrGLBackend::UploadDynamicVertexBuffer(const void* data, std::size_t size
 
     std::size_t offset = AlignUp16(dynVboOffset_);
     if (offset + sizeBytes > dynVboCapacity_) {
-        dynVboCapacity_ = std::max(dynVboCapacity_, AlignUp16(sizeBytes));
-        RotateDynamicRing(dynVbo_, dynVboIndex_, dynVboCapacity_);
+        if (!RotateDynamicRing(dynVbo_, dynVboIndex_, dynVboCapacity_, sizeBytes)) return 0;
         offset = 0;
     } else {
         gl_.BindBuffer(GL_ARRAY_BUFFER, dynVbo_[dynVboIndex_]);
@@ -2855,11 +2890,7 @@ GLuint UrGLBackend::UploadIndexBuffer(std::uint64_t cacheId, std::int32_t revisi
         entry.indexSize == idxBytes) {
         return entry.handle;
     }
-    if (!entry.handle) gl_.GenBuffers(1, &entry.handle);
-    gl_.BindBuffer(GL_ARRAY_BUFFER, entry.handle);
-    gl_.BufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(sizeBytes), data, GL_STATIC_DRAW);
-    entry.revision = revision;
-    entry.size = sizeBytes;
+    if (!FillStaticBuffer(entry, revision, data, sizeBytes)) return 0;
     entry.indexSize = idxBytes;
     return entry.handle;
 }
@@ -2873,8 +2904,7 @@ GLuint UrGLBackend::UploadDynamicIndexBuffer(const void* data, std::size_t sizeB
 
     std::size_t offset = AlignUp16(dynIboOffset_);
     if (offset + sizeBytes > dynIboCapacity_) {
-        dynIboCapacity_ = std::max(dynIboCapacity_, AlignUp16(sizeBytes));
-        RotateDynamicRing(dynIbo_, dynIboIndex_, dynIboCapacity_);
+        if (!RotateDynamicRing(dynIbo_, dynIboIndex_, dynIboCapacity_, sizeBytes)) return 0;
         offset = 0;
     } else {
         gl_.BindBuffer(GL_ARRAY_BUFFER, dynIbo_[dynIboIndex_]);
@@ -2895,10 +2925,30 @@ GLuint UrGLBackend::UploadDynamicIndexBuffer(const void* data, std::size_t sizeB
     return dynIbo_[dynIboIndex_];
 }
 
+bool UrGLBackend::UploadDeferred(const TextureEntry& entry) const {
+    return !entry.handle && frameCounter_ < entry.retryFrame;
+}
+
+// Called after an upload into new storage. A texture the driver had no room for is not kept: its
+// uses fall back as if it were missing, and it is tried again a little later.
+bool UrGLBackend::RejectFailedTexture(std::uint64_t cacheId, GLuint tex, bool isCubemap) {
+    if (!CheckGLErrors("a texture upload")) return false;
+    ForgetTextureHandle(tex);
+    gl_.DeleteTextures(1, &tex);
+    TextureEntry failed{};
+    failed.isCubemap = isCubemap;
+    failed.retryFrame = frameCounter_ + kUploadRetryFrames;
+    texCache_[cacheId] = failed;
+    objectLightDirty_ = true;
+    materialDirty_ = true;
+    return true;
+}
+
 GLuint UrGLBackend::UploadTexture2D(const TextureUploadDesc& desc) {
     if (!ready_ || !desc.cacheId || desc.width <= 0 || desc.height <= 0 || desc.numMips <= 0)
         return 0;
     auto it = texCache_.find(desc.cacheId);
+    if (it != texCache_.end() && UploadDeferred(it->second)) return 0;
     if (it != texCache_.end() && it->second.handle && it->second.revision == desc.revision &&
         !it->second.isCubemap) {
         return it->second.handle;
@@ -2925,6 +2975,10 @@ GLuint UrGLBackend::UploadTexture2D(const TextureUploadDesc& desc) {
         }
     }
     const bool created = (tex == 0);
+    // Not for same-size updates: animated textures do those every frame.
+    const bool newStorage = created || it->second.width != desc.width ||
+                            it->second.height != desc.height || it->second.format != desc.format;
+    if (newStorage) CheckGLErrors("an earlier call");
     if (created) gl_.GenTextures(1, &tex);
 
     gl_.PixelStorei(GL_UNPACK_ALIGNMENT, 1);
@@ -2991,6 +3045,8 @@ GLuint UrGLBackend::UploadTexture2D(const TextureUploadDesc& desc) {
     if (glState_.activeTexUnit < glState_.boundTex2D.size())
         glState_.boundTex2D[glState_.activeTexUnit] = 0;
 
+    if (newStorage && RejectFailedTexture(desc.cacheId, tex, false)) return 0;
+
     texCache_[desc.cacheId] = TextureEntry{
         tex, desc.revision, desc.width, desc.height, false, desc.uClamp, desc.vClamp,
         desc.format, uploadedMips};
@@ -3048,6 +3104,7 @@ GLuint UrGLBackend::UploadCubemap(const TextureUploadDesc& desc) {
     if (!ready_ || !desc.cacheId || desc.width <= 0 || desc.height <= 0 || desc.numMips <= 0)
         return 0;
     auto it = texCache_.find(desc.cacheId);
+    if (it != texCache_.end() && UploadDeferred(it->second)) return 0;
     if (it != texCache_.end() && it->second.handle && it->second.revision == desc.revision &&
         it->second.isCubemap) {
         return it->second.handle;
@@ -3083,6 +3140,10 @@ GLuint UrGLBackend::UploadCubemap(const TextureUploadDesc& desc) {
         }
     }
     const bool created = (tex == 0);
+    // Not for same-size updates: animated textures do those every frame.
+    const bool newStorage = created || it->second.width != desc.width ||
+                            it->second.height != desc.height || it->second.format != desc.format;
+    if (newStorage) CheckGLErrors("an earlier call");
     if (created) gl_.GenTextures(1, &tex);
 
     gl_.PixelStorei(GL_UNPACK_ALIGNMENT, 1);
@@ -3155,6 +3216,8 @@ GLuint UrGLBackend::UploadCubemap(const TextureUploadDesc& desc) {
         glState_.activeTexUnit < kCubeTexUnitBase + kMaxTexStages)
         glState_.boundTexCube[glState_.activeTexUnit - kCubeTexUnitBase] = 0;
 
+    if (newStorage && RejectFailedTexture(desc.cacheId, tex, true)) return 0;
+
     texCache_[desc.cacheId] = TextureEntry{
         tex, desc.revision, desc.width, desc.height, true, TexClamp::Clamp, TexClamp::Clamp,
         desc.format, minMipsAcrossFaces};
@@ -3204,7 +3267,9 @@ bool UrGLBackend::IsTextureCached(std::uint64_t cacheId, std::int32_t revision,
     if (outIsCubemap) *outIsCubemap = false;
     if (!cacheId) return false;
     auto it = texCache_.find(cacheId);
-    if (it == texCache_.end() || !it->second.handle || it->second.revision != revision) {
+    if (it == texCache_.end()) return false;
+    // A refused texture counts as cached until its retry, so callers do not decode it every draw.
+    if (!UploadDeferred(it->second) && (!it->second.handle || it->second.revision != revision)) {
         return false;
     }
     if (outIsCubemap) *outIsCubemap = it->second.isCubemap;
@@ -3819,7 +3884,7 @@ bool UrGLBackend::BindTexturesAndUniforms(bool hasColor, bool hasUV1, bool hasUV
         const int clampedIdx = std::clamp(samplerIdx, 0, 4);
         const bool nearest = mat.noSmooth && (i == 0);
         const std::size_t finalSamplerIdx =
-            nearest ? static_cast<std::size_t>(clampedIdx < 4 ? 5 + clampedIdx : 8)
+            nearest ? static_cast<std::size_t>(clampedIdx < 4 ? 5 + clampedIdx : 9)
                     : static_cast<std::size_t>(clampedIdx);
         const GLuint sampler = samplers_[finalSamplerIdx];
         if (isCube) {
