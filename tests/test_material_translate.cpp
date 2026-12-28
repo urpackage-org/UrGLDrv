@@ -73,6 +73,7 @@ void FakeGetProgramiv(GLuint, GLenum pname, GLint* out) {
     *out = (pname == GL_LINK_STATUS) ? 1 : 0;
 }
 GLint FakeGetUniformLocation(GLuint, const GLchar*) { return 1; }
+GLenum FakeGetError() { return 0; }
 
 void* FakeProc(const char* name) {
     const auto is = [name](const char* n) { return std::strcmp(name, n) == 0; };
@@ -90,6 +91,7 @@ void* FakeProc(const char* name) {
     if (is("glGetShaderiv")) return reinterpret_cast<void*>(&FakeGetShaderiv);
     if (is("glGetProgramiv")) return reinterpret_cast<void*>(&FakeGetProgramiv);
     if (is("glGetUniformLocation")) return reinterpret_cast<void*>(&FakeGetUniformLocation);
+    if (is("glGetError")) return reinterpret_cast<void*>(&FakeGetError);
     return reinterpret_cast<void*>(&Noop);
 }
 

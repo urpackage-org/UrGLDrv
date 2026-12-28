@@ -5507,6 +5507,29 @@ void TestBloomKeepsStockBlending(UrGLBackend& b) {
     ResetPostEffects(b);
 }
 
+// Bloom works on its own and stays off the HUD, with and without MSAA.
+void TestBloomAloneGlows(UrGLBackend& b) {
+    for (const int samples : {0, 4}) {
+        ResetPostEffects(b);
+        b.SetMsaaSamples(samples);
+        b.SetBloom(true, 0.5f, 1.0f);
+        Begin(b, 0, 0, 0);
+        b.SetTransform(TransformType::WorldToCamera, Mat4::Identity());
+        b.SetTransform(TransformType::CameraToScreen, MakePerspectiveZ(true, 1.0f, 100.0f));
+        b.SetMaterial(Flat());
+        DrawQuad(b, {-2.0f, -2.0f, -1.0f, 2.0f, 2.0f, kWhite}); // columns 0 to 15
+        b.SetTransform(TransformType::CameraToScreen, Mat4::Identity());
+        DrawQuad(b, {0.5f, -1.0f, 1.0f, 1.0f, 0.0f, kWhite}); // HUD, columns 48 to 63
+        b.EndFrame();
+        const Image img = Read(b);
+        EXPECT_PIXEL(img, 8, 32, 255, 255, 255, __LINE__);
+        CHECK(img.At(17, 32).r > 40);
+        EXPECT_PIXEL(img, 46, 32, 0, 0, 0, __LINE__);
+        EXPECT_PIXEL(img, 56, 32, 255, 255, 255, __LINE__);
+    }
+    ResetPostEffects(b);
+}
+
 // AlphaModulate is premultiplied, so a fully transparent texel adds no PBR highlight.
 void TestAlphaModulatePbrHighlight(UrGLBackend& b) {
     ResetPostEffects(b);
@@ -6089,6 +6112,7 @@ int main() {
                           {"depth function after MSAA resolve", TestDepthFuncAfterMsaaResolve},
                           {"fog across the camera plane", TestFogAcrossCameraPlane},
                           {"bloom keeps stock blending", TestBloomKeepsStockBlending},
+                          {"bloom alone glows, but not on the HUD", TestBloomAloneGlows},
                           {"AlphaModulate PBR highlight", TestAlphaModulatePbrHighlight},
                           {"dynamic ring keeps pushed state", TestDynamicRingKeepsPushedState},
                           {"tone mapped menus blend like stock", TestToneMappedMenusKeepStockBlending},

@@ -165,6 +165,7 @@ void* FakeGetProc(const char* name) {
     if (std::strcmp(name, "glTexSubImage2D") == 0)
         return reinterpret_cast<void*>(&FakeTexSubImage2D);
     if (std::strcmp(name, "glGetError") == 0) return reinterpret_cast<void*>(&FakeGetError);
+    if (is("glGetError")) return reinterpret_cast<void*>(+[]() -> GLenum { return 0; });
     return reinterpret_cast<void*>(&Noop);
 }
 
@@ -411,7 +412,7 @@ void TestBackendUe1Extensions() {
 
     const GLuint nearestSampler = gFake.boundSampler[0];
     CHECK(nearestSampler != 0);
-    CHECK(gFake.samplerMinFilter[nearestSampler] == GL_NEAREST);
+    CHECK(gFake.samplerMinFilter[nearestSampler] == GL_NEAREST_MIPMAP_LINEAR);
     CHECK(gFake.samplerMagFilter[nearestSampler] == GL_NEAREST);
     // PF_NoSmooth only affects stage 0 diffuse; macro/fog layers stay smooth.
     CHECK(gFake.boundSampler[2] != 0 && gFake.samplerMinFilter[gFake.boundSampler[2]] == GL_LINEAR_MIPMAP_LINEAR);

@@ -1148,8 +1148,9 @@ void UrGLBackend::PrepareSceneTargets() {
                                  std::fabs(contrast_ - 0.5f) < 1e-4f &&
                                  std::fabs(gamma_ - 1.0f) < 1e-4f;
     const bool needGrade = !gradeIsIdentity;
-    const bool anyRequested = samples > 0 || hdr || softParticles_ || requestGtao ||
-                              requestSsr || fxaaEnabled_ || (sharpen_ > 0.0f) || needGrade;
+    const bool anyRequested = samples > 0 || hdr || requestBloom || softParticles_ ||
+                              requestGtao || requestSsr || fxaaEnabled_ || (sharpen_ > 0.0f) ||
+                              needGrade;
     if (width_ <= 0 || height_ <= 0 || !anyRequested) {
         DestroySceneTargets();
         return;
@@ -1188,39 +1189,41 @@ void UrGLBackend::PrepareSceneTargets() {
     const bool wantFxaa = fxaaEnabled_ && (post_.fxaa != 0);
     const bool wantCas = (sharpen_ > 0.0f) && (post_.cas != 0);
     const bool needLdr = wantFxaa || wantCas;
-    const bool needUi = hdr || needLdr || wantGtao || wantSsr;
     const bool needDepthTex = wantSoft || wantGtao || wantSsr;
+    // Every full-screen effect needs the HUD on a layer of its own.
+    const auto needsUi = [](const SceneTargetConfig& c) {
+        return c.hdr || c.bloom || c.needLdr || c.gtao || c.ssr;
+    };
+    const auto hasAny = [](const SceneTargetConfig& c) {
+        return c.samples > 0 || c.hdr || c.bloom || c.needDepthTex || c.needLdr || c.needGrade;
+    };
 
-    if (!samples && !hdr && !needDepthTex && !needLdr && !needGrade) {
+    SceneTargetConfig desired{width_, height_, samples, hdr, wantBloom, needDepthTex,
+                              false, wantGtao, wantSsr, needLdr, needGrade};
+    desired.needUi = needsUi(desired);
+    if (!hasAny(desired)) {
         DestroySceneTargets();
         return;
     }
-
-    const SceneTargetConfig desired{width_, height_, samples, hdr, wantBloom, needDepthTex,
-                                    needUi, wantGtao, wantSsr, needLdr, needGrade};
     if (scene_.fbo && scene_.requested == desired) return;
     DestroySceneTargets();
     if (sceneFailed_ && failedConfig_ == desired) return;
 
     if (!postVao_) gl_.GenVertexArrays(1, &postVao_);
-    const auto hasAny = [](const SceneTargetConfig& c) {
-        return c.samples > 0 || c.hdr || c.needDepthTex || c.needLdr || c.needGrade;
-    };
-
     // Fallback order: full -> drop SSR -> drop GTAO -> drop soft particles ->
-    // drop FXAA/CAS -> drop MSAA -> drop HDR -> direct FBO 0.
+    // drop FXAA/CAS -> drop MSAA -> drop HDR and bloom -> direct FBO 0.
     SceneTargetConfig attempt = desired;
     bool ok = CreateSceneTargets(attempt);
     if (!ok && attempt.ssr) {
         attempt.ssr = false;
         attempt.needDepthTex = wantSoft || attempt.gtao;
-        attempt.needUi = attempt.hdr || attempt.needLdr || attempt.gtao;
+        attempt.needUi = needsUi(attempt);
         if (hasAny(attempt)) ok = CreateSceneTargets(attempt);
     }
     if (!ok && attempt.gtao) {
         attempt.gtao = false;
         attempt.needDepthTex = wantSoft;
-        attempt.needUi = attempt.hdr || attempt.needLdr;
+        attempt.needUi = needsUi(attempt);
         if (hasAny(attempt)) ok = CreateSceneTargets(attempt);
     }
     if (!ok && attempt.needDepthTex) {
@@ -1229,17 +1232,17 @@ void UrGLBackend::PrepareSceneTargets() {
     }
     if (!ok && attempt.needLdr) {
         attempt.needLdr = false;
-        attempt.needUi = attempt.hdr || attempt.gtao || attempt.ssr;
+        attempt.needUi = needsUi(attempt);
         if (hasAny(attempt)) ok = CreateSceneTargets(attempt);
     }
     if (!ok && attempt.samples > 0) {
         attempt.samples = 0;
         if (hasAny(attempt)) ok = CreateSceneTargets(attempt);
     }
-    if (!ok && attempt.hdr) {
+    if (!ok && (attempt.hdr || attempt.bloom)) {
         attempt.hdr = false;
         attempt.bloom = false;
-        attempt.needUi = attempt.needLdr || attempt.gtao || attempt.ssr;
+        attempt.needUi = needsUi(attempt);
         if (hasAny(attempt)) ok = CreateSceneTargets(attempt);
     }
 
