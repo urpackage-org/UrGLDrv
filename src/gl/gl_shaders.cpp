@@ -1083,7 +1083,7 @@ void main() {
         else if (mode == 1) albedo = shaderDiffuse().rgb;
         else if (mode == 2 && uCombinerExprRef >= 0) albedo = EvalOperand(uCombinerExprRef).rgb;
         else albedo = SAMPLE_STAGE(0, 1.0).rgb;
-        if (mode == 0 && (uCombineInfo.w & 1) != 0) {
+        if ((mode == 0 || mode == 1) && (uCombineInfo.w & 1) != 0) {
             albedo = clamp(albedo * SAMPLE_STAGE(2, 1.0).rgb, 0.0, 1.0);
         }
         lighting = computePbrLighting(n, nGeo, albedo, roughness, metallic, skinMask, pbrSpec) * ao;
@@ -1181,6 +1181,10 @@ void main() {
         outColor = vec4(diffLit, alpha * vertAlpha);
     } else if (mode == 1) {
         vec4 diff = (useConstantColor != 0) ? uConstantColor : shaderDiffuse();
+        // UE1 uses Shader mode for emissive sidecars. Stage 2 is still the macro texture.
+        if ((uCombineInfo.w & 1) != 0) {
+            diff.rgb *= SAMPLE_STAGE(2, 1.0).rgb;
+        }
         float opac = hasSlot(1) ? SAMPLE_STAGE(1, 1.0).a : diff.a;
         vec3 spec = vec3(0.0);
         if (uSpecularExprRef >= 0) spec = EvalOperand(uSpecularExprRef).rgb;

@@ -4098,6 +4098,40 @@ void TestMetallicIblSsrOverlayProjectorParity(UrGLBackend& b) {
     b.SetTransform(TransformType::CameraToScreen, Mat4::Identity());
 }
 
+void TestUe1MacroEmissive(UrGLBackend& b) {
+    constexpr std::uint64_t diffuse = 19621, macro = 19622, emissive = 19623;
+    CHECK(UploadSolid(b, diffuse, 200, 120, 80));
+    CHECK(UploadSolid(b, macro, 128, 128, 128));
+    const std::uint8_t glow[] = {0, 100, 0, 0, 0, 100, 0, 255};
+    CHECK(Upload(b, emissive, 2, 1, TexFormat::RGBA8, glow, sizeof(glow)));
+    for (float scale : {0.0f, 1.0f, 2.0f}) {
+        Begin(b, 0, 0, 0);
+        b.SetTransform(TransformType::WorldToCamera, Mat4::Identity());
+        b.SetTransform(TransformType::CameraToScreen, Mat4::Identity());
+        b.SetLighting(false, false, false, 0, false);
+        MaterialDesc m = Textured(diffuse);
+        m.mode = MaterialMode::Shader;
+        m.useVertexColor = false;
+        m.hasMacro = true;
+        m.stages[2].isValid = m.stages[4].isValid = true;
+        m.stages[2].texCacheId = macro;
+        m.stages[4].texCacheId = emissive;
+        m.legacySlotMask &= ~(1u << 2);
+        m.selfIllumMaskExpr = kExprStageBase + 4;
+        m.emissiveScale = scale;
+        b.SetMaterial(m);
+        DrawQuad(b);
+        b.EndFrame();
+        const auto image = Read(b);
+        EXPECT_PIXEL(image, 8, 32, 100, 60, 40, __LINE__, 3);
+        if (scale == 0) {
+            EXPECT_PIXEL(image, 56, 32, 100, 60, 40, __LINE__, 3);
+        } else {
+            EXPECT_PIXEL(image, 56, 32, 0, static_cast<int>(100 * scale), 0, __LINE__, 3);
+        }
+    }
+}
+
 void TestUe1ParityAndRg8(UrGLBackend& b) {
     // 1. MacroTexture 1X parity: 0.5 gray macro darkens white diffuse to ~0.5x (not 1.0x).
     constexpr std::uint64_t kWhiteTex = 19601;
@@ -6415,6 +6449,7 @@ int main() {
                           {"metallic IBL, SSR, overlay, and projector parity",
                            TestMetallicIblSsrOverlayProjectorParity},
                           {"UE1 parity and RG8", TestUe1ParityAndRg8},
+                          {"UE1 macro and emissive", TestUe1MacroEmissive},
                           {"detail texture distance", TestDetailTextureDistance},
                           {"detail own coordinates", TestDetailOwnCoordinates},
                           {"specular modulate 2X", TestSpecularModulate2X},

@@ -5,6 +5,7 @@
 #pragma GCC diagnostic ignored "-Wsubobject-linkage"
 #endif
 #include "../src/abi/ut99_469_linux/UrGLRenderDevice.cpp"
+#include "test_temp_dir.h"
 #if defined(__GNUC__) && !defined(__clang__)
 #pragma GCC diagnostic pop
 #endif
@@ -20,7 +21,7 @@ UClass UObject::PrivateStaticClass(EC_NativeConstructor, 0, 0, nullptr, nullptr,
 void UObjectBaseConstructor(void*) {}
 void URenderDevice469D2(void*) {}
 void UObjectOperatorDelete(void*, std::size_t) {}
-const TCHAR* UObject::GetFullName(TCHAR*) const { return L"Test"; }
+const TCHAR* UObject::GetFullName(TCHAR*) const { return L"Texture Pkg.Test"; }
 void FTextureInfo::Load() {}
 void FTextureInfo::Unload() {}
 FOutputDevice* GLog = nullptr;
@@ -29,6 +30,9 @@ void FOutputDevice::Logf(const TCHAR*, ...) {}
 namespace {
 using namespace urgl;
 
+const MaterialDesc* activeMaterial = nullptr;
+MaterialDesc lastMaterial;
+int uploads = 0;
 int draws = 0;
 int clears = 0;
 bool depthMask = false;
@@ -36,6 +40,8 @@ bool lastDrawWroteDepth = false;
 GLuint drawTarget = 0;
 std::vector<GLuint> tileTargets;
 GLuint nextId = 1;
+int contextAttempts = 0;
+bool failCreate = false, failBind = false;
 
 GLApi FakeGL() {
     GLApi gl{};
@@ -55,12 +61,21 @@ GLApi FakeGL() {
         };
     gl.CheckFramebufferStatus = [](GLenum) { return GL_FRAMEBUFFER_COMPLETE; };
     gl.DepthMask = [](GLboolean enabled) { depthMask = enabled; };
+    gl.TexImage2D = [](GLenum, GLint, GLint, GLsizei, GLsizei, GLint, GLenum, GLenum,
+                       const void* data) {
+        if (data) ++uploads;
+    };
+    gl.CompressedTexImage2D = [](GLenum, GLint, GLenum, GLsizei, GLsizei, GLint, GLsizei,
+                                 const void* data) {
+        if (data) ++uploads;
+    };
     gl.Clear = [](GLbitfield) { ++clears; };
     gl.BindFramebuffer = [](GLenum target, GLuint id) {
         if (target != GL_READ_FRAMEBUFFER) drawTarget = id;
     };
     gl.DrawArrays = [](GLenum mode, GLint, GLsizei count) {
         ++draws;
+        if (activeMaterial) lastMaterial = *activeMaterial;
         lastDrawWroteDepth = depthMask;
         if (mode == GL_TRIANGLES && count == 6) tileTargets.push_back(drawTarget);
     };
@@ -79,11 +94,13 @@ void SDL_GL_UnloadLibrary() {}
 void SDL_GL_ResetAttributes() {}
 bool SDL_GL_SetAttribute(int, int) { return true; }
 SDL_GLContextState* SDL_GL_CreateContext(SDL_Window*) {
+    ++contextAttempts;
+    if (failCreate) return nullptr;
     static SDL_GLContextState context;
     return &context;
 }
 bool SDL_GL_DestroyContext(SDL_GLContextState*) { return true; }
-bool SDL_GL_MakeCurrent(SDL_Window*, SDL_GLContextState*) { return true; }
+bool SDL_GL_MakeCurrent(SDL_Window*, SDL_GLContextState*) { return !failBind; }
 bool SDL_GL_SetSwapInterval(int) { return true; }
 bool SDL_GL_SwapWindow(SDL_Window*) { return true; }
 const char* SDL_GetError() { return "Unexpected SDL error"; }
@@ -95,6 +112,10 @@ void (*SDL_GL_GetProcAddress(const char* proc))() {
 #undef LOOKUP
     return nullptr;
 }
+
+struct UTexture : UObject {
+    BYTE data[kTextureRealtimeChangeCountOffset + sizeof(INT)]{};
+};
 
 struct UViewport {
     void** vtable;
@@ -152,11 +173,15 @@ struct Fixture {
         lock();
         CHECK(s.frameActive && s.backend.Ready());
         DeviceSetSceneNode(&device, &frame);
+        activeMaterial = &s.backend.State().material;
         draws = 0;
         tileTargets.clear();
     }
 
-    ~Fixture() { CleanupDevice(&s); }
+    ~Fixture() {
+        activeMaterial = nullptr;
+        CleanupDevice(&s);
+    }
 
     void lock() {
         DeviceLock(&device, {0.5f, 0.5f, 0.5f, 0}, {}, {}, 0, nullptr, nullptr);
@@ -167,6 +192,230 @@ struct Fixture {
                        {1, 1, 1, alpha}, {}, flags);
     }
 };
+
+struct SidecarFixture : Fixture {
+    UTexture texture{};
+    const fs::path root = MakeTestDir("ut99-draw-");
+
+    explicit SidecarFixture(std::initializer_list<const char*> maps) {
+        CHECK(!root.empty());
+        for (const char* map : maps) {
+            const auto path = root / map;
+            auto* file = std::fopen(path.c_str(), "wb");
+            CHECK(file);
+            // Uncompressed 1x1 red TGA.
+            const BYTE tga[] = {0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 24, 0, 0, 0, 255};
+            CHECK(std::fwrite(tga, 1, sizeof(tga), file) == sizeof(tga));
+            CHECK(std::fclose(file) == 0);
+        }
+        s.sidecars.Configure(root, {});
+        s.sidecars.SetDiffuseEnabled(true);
+        s.sidecars.SetPbrEnabled(true);
+        s.backend.SetSidecarDiffuse(true);
+        s.backend.SetSidecarPbr(true);
+        info.Texture = &texture;
+    }
+
+    ~SidecarFixture() { fs::remove_all(root); }
+
+    const MaterialDesc& gouraud(DWORD flags) {
+        FTransTexture pts[3]{};
+        FTransTexture* tri[] = {&pts[0], &pts[1], &pts[2]};
+        DeviceDrawGouraudPolygon(&device, &frame, info, tri, 3, flags, nullptr);
+        CHECK(s.batch.kind == DeviceState::BatchKind::Gouraud);
+        return s.batch.mat;
+    }
+};
+
+void TestEndFlash() {
+    Fixture f;
+    const FPlane neutral{0.5f, 0.5f, 0.5f, 0};
+    const auto flash = [&](FPlane scale, FPlane fog, int passes, float expectedRed) {
+        f.s.flashScale = scale;
+        f.s.flashFog = fog;
+        draws = 0;
+        DeviceEndFlash(&f.device);
+        CHECK(draws == passes && !f.s.flashPending);
+        if (passes) {
+            CHECK(lastMaterial.blendMode == BlendMode::Premultiplied);
+            const auto& c = lastMaterial.constantColor;
+            CHECK(lastMaterial.useConstantColor && c.r == fog.X && c.g == fog.Y && c.b == fog.Z);
+            CHECK(std::fabs(c.r + 0.5f * (1 - c.a) - expectedRed) < 1e-6f);
+        }
+        DeviceUnlock(&f.device, 0);
+        CHECK(draws == passes);
+        f.lock();
+    };
+    flash(neutral, {0.2f, 0, 0, 0}, 1, 0.7f);
+    flash({0.35f, 0.2f, 0.1f, 0}, {0.1f, 0.1f, 0.3f, 0}, 1, 0.45f);
+    flash({0.75f, 0.5f, 0.5f, 0}, {}, 1, 0.5f);
+    flash(neutral, {}, 0, 0.5f);
+    flash(neutral, {0, 0, 0, 1}, 1, 0.5f);
+    flash({0.5f, 0.5f, 0.5f, 1}, {}, 1, 0.5f);
+    flash(neutral, {0.0001f, 0, 0, 0}, 1, 0.5001f);
+}
+
+void TestDeviceSettings() {
+    Fixture f;
+    DeviceUnlock(&f.device, 0);
+    f.slots[kViewportResizeSlot] = reinterpret_cast<void*>(
+        +[](UViewport*, DWORD, INT, INT, INT) -> UBOOL { return 1; });
+    auto& d = f.device;
+    for (int i = 0; i < 2; ++i) {
+        CHECK(DeviceInit(&d, &f.viewport, 640, 480, 4, 0));
+        CHECK(!d.VolumetricLighting && !d.ShinySurfaces && !d.Coronas);
+        CHECK(!d.HighDetailActors && !d.DetailTextures);
+        CHECK(d.SupportsFogMaps && d.SupportsTC);
+    }
+    UUrGLRenderDevice defaults{};
+    defaults.StaticConstructor();
+    CHECK(defaults.VolumetricLighting && defaults.ShinySurfaces && defaults.Coronas);
+    CHECK(defaults.HighDetailActors && defaults.DetailTextures);
+}
+
+void TestTextureVariants() {
+    Fixture f;
+    FColor palette[256]{};
+    f.info.Palette = palette;
+    for (auto format : {TEXF_BGRA8, TEXF_P8}) {
+        f.info.Format = format;
+        f.info.CacheID += 16;
+        uploads = 0;
+        for (int i = 0; i < 50; ++i) {
+            f.tile(100);
+            f.tile(100, PF_Masked);
+            CHECK(f.s.batch.mat.alphaTest);
+            f.tile(100, PF_Highlighted);
+            CHECK(f.s.batch.mat.blendMode == BlendMode::Premultiplied);
+            f.tile(100, PF_AlphaBlend);
+        }
+        const int variants = format == TEXF_P8 ? 3 : 1;
+        CHECK(uploads == variants);
+        f.tile(100, PF_Masked, 1, 128, 128);
+        CHECK(!f.s.batch.clampUV && uploads == variants + 1);
+    }
+}
+
+void TestHighlightedDiffuse() {
+    SidecarFixture f({"Test_D.tga"});
+    f.pixels[7] = 255;
+    const auto& mat = f.gouraud(PF_Highlighted);
+    CHECK(mat.stages[0].texCacheId != f.info.CacheID && mat.stages[1].texCacheId == f.info.CacheID);
+    CHECK(mat.blendMode == BlendMode::Premultiplied);
+    CHECK(mat.mode == MaterialMode::Shader && mat.diffuseExprRef == kExprNodeBase);
+    CHECK(!(mat.legacySlotMask & (1u << 1)));
+    const auto& node = mat.combineNodes[0];
+    CHECK(mat.numCombineNodes == 1 && node.op == CombineOp::AlphaBlendWithMask);
+    CHECK(node.arg1 == kExprConstBase && node.arg2 == kExprStageBase);
+    CHECK(node.mask == kExprStageBase + 1 && node.alphaOp == AlphaOp::UseMask);
+    const auto& black = mat.extraConstColors[0];
+    CHECK(black.r == 0 && black.g == 0 && black.b == 0);
+    for (DWORD flags : {PF_Masked, PF_AlphaBlend}) {
+        const auto& plain = f.gouraud(flags);
+        CHECK(plain.numCombineNodes == 0 && plain.stages[1].texCacheId == f.info.CacheID);
+    }
+    f.s.backend.SetSidecarDiffuse(false);
+    CHECK(f.gouraud(PF_Highlighted).stages[0].texCacheId == f.info.CacheID);
+}
+
+void TestMacroEmissive() {
+    SidecarFixture f({"Test_E.tga", "Test_D.tga"});
+    const auto key = EnsureTexture(f.s, f.info, 0, false, false);
+    MaterialDesc mat{};
+    mat.stages[0].isValid = mat.stages[2].isValid = true;
+    mat.stages[0].texCacheId = key;
+    mat.stages[2].texCacheId = 42;
+    mat.hasMacro = true;
+    ApplySidecar(f.s, f.info, key, 0, mat, false);
+    CHECK(mat.mode == MaterialMode::Shader && mat.stages[4].isValid);
+    CHECK(mat.hasMacro && mat.stages[2].texCacheId == 42);
+    CHECK(!(mat.legacySlotMask & (1u << 2)) && mat.selfIllumMaskExpr == kExprStageBase + 4);
+    const auto& highlighted = f.gouraud(PF_Highlighted);
+    CHECK(highlighted.numCombineNodes == 2 && highlighted.selfIllumExprRef == kExprNodeBase + 1);
+    CHECK(highlighted.combineNodes[1].mask == kExprStageBase + 1);
+}
+
+void TestPrecacheSidecars() {
+    SidecarFixture f({"Test_D.tga", "Test_N.tga", "Test_ORM.tga", "Test_E.tga"});
+    DeviceUnlock(&f.device, 0);
+    uploads = 0;
+    DevicePrecacheTexture(&f.device, f.info, PF_Masked);
+    const auto* side = f.s.sidecars.Find(f.info.CacheID);
+    CHECK(side && side->diffuseId && side->normalId && side->ormId && side->emissiveId);
+    const auto expected = *side;
+    const int precached = uploads;
+    CHECK(precached == 5);
+    DevicePrecacheTexture(&f.device, f.info, PF_Masked);
+    f.lock();
+    const auto& mat = f.gouraud(PF_Masked);
+    CHECK(mat.stages[0].texCacheId == expected.diffuseId);
+    CHECK(mat.stages[1].texCacheId == f.info.CacheID);
+    CHECK(mat.stages[4].texCacheId == expected.emissiveId && mat.alphaTest);
+    CHECK(mat.normalMapCacheId == expected.normalId && mat.pbrOrmCacheId == expected.ormId);
+    CHECK(uploads == precached);
+}
+
+void TestLostContext() {
+    SidecarFixture f({"Test_D.tga"});
+    const auto id = f.gouraud(0).stages[0].texCacheId;
+    CHECK(f.s.backend.ResourceCached(id));
+    failBind = failCreate = true;
+    contextAttempts = 0;
+    f.lock();
+    CHECK(!f.s.frameActive && !f.s.context && !f.s.backend.Ready());
+    CHECK(f.s.batch.verts.empty() && f.s.texMeta.empty() && f.s.plainTextureClass.empty());
+    CHECK(!f.s.sidecars.Find(f.info.CacheID) && !f.s.backend.ResourceCached(id));
+    CHECK(f.s.width == 0 && f.s.height == 0);
+    failBind = failCreate = false;
+    f.viewport.width = 800;
+    f.lock();
+    CHECK(contextAttempts == 2 && f.s.frameActive && f.s.backend.Width() == 800);
+    uploads = 0;
+    f.gouraud(0);
+    CHECK(uploads == 2);
+
+    failBind = failCreate = true;
+    contextAttempts = 0;
+    for (int i = 0; i < 20; ++i) f.lock();
+    CHECK(!f.s.frameActive && contextAttempts == 2);
+    failBind = failCreate = false;
+    // An explicit mode change should bypass and clear the retry timer.
+    f.slots[kViewportResizeSlot] = reinterpret_cast<void*>(
+        +[](UViewport*, DWORD, INT, INT, INT) -> UBOOL { return 1; });
+    CHECK(DeviceSetRes(&f.device, 800, 480, 4, 0));
+    f.lock();
+    CHECK(f.s.frameActive && contextAttempts == 3);
+}
+
+void TestRectFallback() {
+    Fixture f;
+    const auto base = EnsureTexture(f.s, f.info, 0, false, false);
+    f.info.bRealtimeChanged = 1;
+    DeviceUpdateTextureRect(&f.device, f.info, 0, 0, 4, 4);
+    CHECK(!f.info.bRealtimeChanged && !f.s.texMeta.at(base).stale);
+    FMipmapBase mip1 = f.mip;
+    mip1.USize = mip1.VSize = 32;
+    f.info.Mips[1] = &mip1;
+    for (auto format : {TEXF_BGRA8, TEXF_BC5}) {
+        f.info.Format = format;
+        f.info.NumMips = format == TEXF_BGRA8 ? 2 : 1;
+        f.info.CacheID += 16;
+        const auto wrap = EnsureTexture(f.s, f.info, 0, false, false);
+        const auto clamp = EnsureTexture(f.s, f.info, 0, false, false, true);
+        CHECK(wrap && clamp && wrap != clamp);
+        DeviceUpdateTextureRect(&f.device, f.info, 63, 63, 4, 4);
+        CHECK(!f.s.texMeta.at(wrap).stale && !f.s.texMeta.at(clamp).stale);
+        uploads = 0;
+        DeviceUpdateTextureRect(&f.device, f.info, 0, 0, 4, 4);
+        CHECK(f.s.texMeta.at(wrap).stale && f.s.texMeta.at(clamp).stale);
+        CHECK(f.s.realtimeChangedKeys.count(wrap) && f.s.realtimeChangedKeys.count(clamp));
+        CHECK(uploads == 0);
+        f.tile(100);
+        CHECK(uploads == f.info.NumMips && !f.s.texMeta.at(clamp).stale);
+        f.tile(100);
+        CHECK(uploads == f.info.NumMips && f.s.texMeta.at(wrap).stale);
+    }
+}
 
 void TestTileBatch() {
     Fixture f;
@@ -297,6 +546,7 @@ void TestSkippedLock() {
     CHECK(f.s.batch.verts.size() == 6);
     f.viewport.hasWindow = false;
     f.lock();
+    CHECK(!f.s.window);
     CHECK(!f.s.frameActive && !f.s.flashPending && f.s.batch.verts.empty());
     f.tile(1);
     CHECK(f.s.batch.verts.empty() && draws == 0);
@@ -327,6 +577,14 @@ int main() {
     unsetenv("URGL_DUMP_PATH");
     unsetenv("URGL_SIDECAR_DIR");
     unsetenv("URGL_TRACE_DRAWS");
+    TestEndFlash();
+    TestDeviceSettings();
+    TestTextureVariants();
+    TestHighlightedDiffuse();
+    TestMacroEmissive();
+    TestPrecacheSidecars();
+    TestLostContext();
+    TestRectFallback();
     TestTileBatch();
     TestTileScale();
     TestTileDepth();
