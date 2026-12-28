@@ -14,9 +14,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import re
 import shutil
-import signal
 import subprocess
 import sys
 import tempfile
@@ -164,6 +162,8 @@ def run_gamescope_script(
 
         dump_dir = out_dir / f"{renderer}_frames"
         dump_dir.mkdir(parents=True, exist_ok=True)
+        ppm = dump_dir / f"frame_{dump_frame:04d}.ppm"
+        ppm.unlink(missing_ok=True)
         log_path.unlink(missing_ok=True)
         for old_shot in out_dir.glob(f"{renderer}_shot*"):
             old_shot.unlink(missing_ok=True)
@@ -172,7 +172,7 @@ def run_gamescope_script(
         actions_json.write_text(json.dumps(actions))
         drv = out_dir / f"{renderer}_drv.py"
         drv.write_text(f"""
-import json, os, signal, subprocess, time
+import json, os, signal, subprocess, sys, time
 from pathlib import Path
 
 sys_dir = Path({str(sys_dir)!r})
@@ -198,6 +198,11 @@ while time.monotonic() < deadline and p.poll() is None:
         if any(m in t for m in markers):
             break
     time.sleep(0.1)
+else:
+    if p.poll() is None:
+        p.terminate()
+    print("Game did not reach startup marker", file=sys.stderr)
+    sys.exit(1)
 time.sleep(0.8)
 
 def focus():
@@ -209,17 +214,25 @@ def focus():
     except Exception:
         pass
 
+def send_key(key):
+    if subprocess.run(["xdotool", "key", key], check=False).returncode:
+        if p.poll() is None:
+            p.terminate()
+        print(f"Could not send scene key: {{key}}", file=sys.stderr)
+        sys.exit(1)
+
 focus()
 for act in actions:
     if p.poll() is not None:
-        break
+        print("Game exited before completing scene actions", file=sys.stderr)
+        sys.exit(1)
     if "exec" in act:
         (sys_dir / "step_cmd.txt").write_text(act["exec"], encoding="latin-1")
         focus()
-        subprocess.run(["xdotool", "key", "F8"], check=False)
+        send_key("F8")
     if "key" in act:
         focus()
-        subprocess.run(["xdotool", "key", act["key"]], check=False)
+        send_key(act["key"])
     if "wait_log" in act:
         wmark = act["wait_log"]
         d2 = time.monotonic() + float(act.get("timeout", 8.0))
@@ -227,16 +240,27 @@ for act in actions:
             if log_path.is_file() and wmark in log_path.read_text(encoding="latin-1", errors="replace"):
                 break
             time.sleep(0.1)
+        else:
+            if p.poll() is None:
+                p.terminate()
+            print(f"Scene marker was not reached: {{wmark}}", file=sys.stderr)
+            sys.exit(1)
     if "wait" in act:
         time.sleep(float(act["wait"]))
 
-if p.poll() is None:
-    p.send_signal(signal.SIGINT)
-    try:
-        p.wait(timeout=6.0)
-    except subprocess.TimeoutExpired:
-        p.kill()
-        p.wait()
+if p.poll() is not None:
+    print("Game exited before harness shutdown", file=sys.stderr)
+    sys.exit(1)
+p.send_signal(signal.SIGINT)
+try:
+    rc = p.wait(timeout=6.0)
+except subprocess.TimeoutExpired:
+    p.kill()
+    p.wait()
+    sys.exit(137)
+if rc in (0, -signal.SIGINT, 130):
+    sys.exit(0)
+sys.exit(rc if rc > 0 else 128 - rc)
 """)
         env = os.environ.copy()
         env.pop("WAYLAND_DISPLAY", None)
@@ -254,19 +278,10 @@ if p.poll() is None:
             "bwrap", "--dev-bind", "/", "/",
             "--ro-bind", str(src_dir), str(src_dir),
             "--die-with-parent", "--",
-            "python3", str(drv),
-        ]
+        ] + ab.record_game_exit(["python3", str(drv)])
         with open(runlog, "wb") as rl:
             proc = subprocess.Popen(full_cmd, cwd=str(sys_dir), env=env, stdout=rl, stderr=subprocess.STDOUT)
-            try:
-                rc = proc.wait(timeout=timeout_s)
-            except subprocess.TimeoutExpired:
-                proc.send_signal(signal.SIGTERM)
-                try:
-                    rc = proc.wait(timeout=4)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    rc = proc.wait()
+            rc = ab.wait_for_game(proc, timeout_s)
 
         if demo_out is not None:
             demo_out.parent.mkdir(parents=True, exist_ok=True)
@@ -286,27 +301,20 @@ if p.poll() is None:
             dst = out_dir / f"{renderer}_shot{shots[-1].suffix}"
             shutil.copy2(shots[-1], dst)
             shot_img = dst
-        elif dump_frame > 0 and (dump_dir / f"frame_{dump_frame:04d}.ppm").is_file():
-            shot_img = dump_dir / f"frame_{dump_frame:04d}.ppm"
+        elif dump_frame > 0 and ppm.is_file():
+            shot_img = ppm
 
         log_txt = log_path.read_text(encoding="latin-1", errors="replace") if log_path.is_file() else ""
         run_txt = runlog.read_text(encoding="latin-1", errors="replace") if runlog.is_file() else ""
-        gl_errors: list[str] = []
-        if renderer == "urgl":
-            err_re = re.compile(
-                r"UrGLDrv:.*(GL debug|GL error|failed|shader compile|shader link|error|incomplete|unavailable|unsupported|cannot|missing|required)",
-                re.I,
-            )
-            gl_errors = [l.strip() for l in log_txt.splitlines() if err_re.search(l)]
-        crash_re = re.compile(r"(Segmentation fault|Assertion failed|Signal: SIGSEGV|Critical:|Developer Backtrace:)", re.I)
-        crashes = [l.strip() for l in (log_txt + "\n" + run_txt).splitlines() if crash_re.search(l)]
+        gl_errors, crashes = ab.collect_run_errors(log_txt, run_txt, renderer)
         return {
             "renderer": renderer,
-            "rc": rc,
+            "rc": ab.game_exit_status(rc, run_txt),
             "img": str(shot_img) if shot_img else None,
             "gl_errors": gl_errors,
             "crashes": crashes,
             "log": str(log_path),
+            "run_log": str(runlog),
         }
     finally:
         shutil.rmtree(sb, ignore_errors=True)
@@ -336,10 +344,13 @@ def run_demo_pair(
             {"exec": rec_cmds, "wait": 2.5},
             {"exec": "stopdemo\n", "wait": 0.4},
         ]
-        run_gamescope_script(game, "stock", "parity", build_dir, shim_so, rec_url,
-                             rec_acts, sdir / "rec", f"rec_{name}", demo_out=demo_path, timeout_s=30)
+        recording = run_gamescope_script(game, "stock", "parity", build_dir, shim_so, rec_url,
+                                         rec_acts, sdir / "rec", f"rec_{name}", demo_out=demo_path, timeout_s=30)
+        if failures := ab.run_failures(recording):
+            demo_path.unlink(missing_ok=True)
+            return {"scene": name, "error": "demo recording failed: " + "; ".join(failures)}
 
-    if not demo_path.is_file():
+    if not demo_path.is_file() or demo_path.stat().st_size == 0:
         return {"scene": name, "error": "demo recording failed"}
 
     play_cmd = f"demoplay {demo_name}?loop\n" if game == "ut2004" else f"demoplay {demo_name}\n"
@@ -360,9 +371,7 @@ def run_demo_pair(
     res_u = run_gamescope_script(game, "urgl", preset, build_dir, shim_so, entry_url,
                                  play_acts, sdir, name, demo_in=demo_path, timeout_s=35)
 
-    cmp_res = None
-    if res_s["img"] and res_u["img"]:
-        cmp_res = ab.compare_images(Path(res_s["img"]), Path(res_u["img"]), sdir, name)
+    cmp_res = ab.compare_captures(res_s["img"], res_u["img"], sdir, name)
     return {"scene": name, "game": game, "stock": res_s, "urgl": res_u, "diff": cmp_res}
 
 
@@ -380,9 +389,7 @@ def run_scripted_pair(
     sdir.mkdir(parents=True, exist_ok=True)
     res_s = run_gamescope_script(game, "stock", preset, build_dir, shim_so, url, actions, sdir, name, timeout_s=35)
     res_u = run_gamescope_script(game, "urgl", preset, build_dir, shim_so, url, actions, sdir, name, timeout_s=35)
-    cmp_res = None
-    if res_s["img"] and res_u["img"]:
-        cmp_res = ab.compare_images(Path(res_s["img"]), Path(res_u["img"]), sdir, name)
+    cmp_res = ab.compare_captures(res_s["img"], res_u["img"], sdir, name)
     return {"scene": name, "game": game, "stock": res_s, "urgl": res_u, "diff": cmp_res}
 
 
@@ -393,12 +400,6 @@ def main() -> int:
     ap.add_argument("--game", choices=["all", "ut2004", "ut99"], default="all")
     ap.add_argument("--filter", type=str, default="")
     args = ap.parse_args()
-
-    args.out_dir.mkdir(parents=True, exist_ok=True)
-    demos_dir = args.out_dir / "demos"
-    demos_dir.mkdir(exist_ok=True)
-    shim_so = args.out_dir / "ab_capture_shim.so"
-    ab.compile_shim(shim_so)
 
     ut2004_demos = [
         ("ut2004_DM-Rankin", "DM-Rankin?spectatoronly=1?numbots=0", "", ""),
@@ -441,67 +442,42 @@ def main() -> int:
         ]),
     ]
 
-    results: list[dict[str, Any]] = []
-    if args.game in ("all", "ut2004"):
-        for name, url, rec_c, play_c in ut2004_demos:
-            if args.filter and args.filter.lower() not in name.lower():
-                continue
-            r = run_demo_pair(name, "ut2004", url, rec_c, play_c, args.build_dir, shim_so, args.out_dir, demos_dir)
-            d = r.get("diff")
-            u = r.get("urgl", {})
-            if d:
-                print(f"[{name:24s}] SSIM={d['ssim']:.4f}  PSNR={d['psnr_db']:5.2f}dB  mean={d['mean_delta']:5.2f}  "
-                      f"max={d['max_delta']:5.1f}  >24={d['pct_gt24']:5.2f}%  luma={d['mean_luma_stock']:.1f}/{d['mean_luma_urgl']:.1f}  "
-                      f"glErr={len(u.get('gl_errors',[]))} crash={len(u.get('crashes',[]))}", flush=True)
-            else:
-                print(f"[{name:24s}] ERROR/MISSING: {r.get('error')} stock={bool(r.get('stock',{}).get('img'))} urgl={bool(u.get('img'))}", flush=True)
-            results.append(r)
-        for name, url, acts in ut2004_scripted:
-            if args.filter and args.filter.lower() not in name.lower():
-                continue
-            r = run_scripted_pair(name, "ut2004", url, acts, args.build_dir, shim_so, args.out_dir)
-            d = r.get("diff")
-            u = r.get("urgl", {})
-            if d:
-                print(f"[{name:24s}] SSIM={d['ssim']:.4f}  PSNR={d['psnr_db']:5.2f}dB  mean={d['mean_delta']:5.2f}  "
-                      f"max={d['max_delta']:5.1f}  >24={d['pct_gt24']:5.2f}%  luma={d['mean_luma_stock']:.1f}/{d['mean_luma_urgl']:.1f}  "
-                      f"glErr={len(u.get('gl_errors',[]))} crash={len(u.get('crashes',[]))}", flush=True)
-            else:
-                print(f"[{name:24s}] ERROR/MISSING stock={bool(r.get('stock',{}).get('img'))} urgl={bool(u.get('img'))}", flush=True)
-            results.append(r)
+    scenes = [
+        (game, name, run, (url, *extra))
+        for game, demos, scripted in [("ut2004", ut2004_demos, ut2004_scripted),
+                                      ("ut99", ut99_demos, ut99_scripted)]
+        if args.game in ("all", game)
+        for entries, run in [(demos, run_demo_pair), (scripted, run_scripted_pair)]
+        for name, url, *extra in entries
+        if args.filter.lower() in name.lower()
+    ]
+    if not scenes:
+        return ab.report_scene_failures([], "img")
 
-    if args.game in ("all", "ut99"):
-        for name, url, rec_c, play_c in ut99_demos:
-            if args.filter and args.filter.lower() not in name.lower():
-                continue
-            r = run_demo_pair(name, "ut99", url, rec_c, play_c, args.build_dir, shim_so, args.out_dir, demos_dir)
-            d = r.get("diff")
-            u = r.get("urgl", {})
-            if d:
-                print(f"[{name:24s}] SSIM={d['ssim']:.4f}  PSNR={d['psnr_db']:5.2f}dB  mean={d['mean_delta']:5.2f}  "
-                      f"max={d['max_delta']:5.1f}  >24={d['pct_gt24']:5.2f}%  luma={d['mean_luma_stock']:.1f}/{d['mean_luma_urgl']:.1f}  "
-                      f"glErr={len(u.get('gl_errors',[]))} crash={len(u.get('crashes',[]))}", flush=True)
-            else:
-                print(f"[{name:24s}] ERROR/MISSING: {r.get('error')} stock={bool(r.get('stock',{}).get('img'))} urgl={bool(u.get('img'))}", flush=True)
-            results.append(r)
-        for name, url, acts in ut99_scripted:
-            if args.filter and args.filter.lower() not in name.lower():
-                continue
-            r = run_scripted_pair(name, "ut99", url, acts, args.build_dir, shim_so, args.out_dir)
-            d = r.get("diff")
-            u = r.get("urgl", {})
-            if d:
-                print(f"[{name:24s}] SSIM={d['ssim']:.4f}  PSNR={d['psnr_db']:5.2f}dB  mean={d['mean_delta']:5.2f}  "
-                      f"max={d['max_delta']:5.1f}  >24={d['pct_gt24']:5.2f}%  luma={d['mean_luma_stock']:.1f}/{d['mean_luma_urgl']:.1f}  "
-                      f"glErr={len(u.get('gl_errors',[]))} crash={len(u.get('crashes',[]))}", flush=True)
-            else:
-                print(f"[{name:24s}] ERROR/MISSING stock={bool(r.get('stock',{}).get('img'))} urgl={bool(u.get('img'))}", flush=True)
-            results.append(r)
+    args.out_dir.mkdir(parents=True, exist_ok=True)
+    demos_dir = args.out_dir / "demos"
+    demos_dir.mkdir(exist_ok=True)
+    shim_so = args.out_dir / "ab_capture_shim.so"
+    ab.compile_shim(shim_so)
+
+    results: list[dict[str, Any]] = []
+    for game, name, run, scene_args in scenes:
+        paths = (args.build_dir, shim_so, args.out_dir)
+        if run is run_demo_pair:
+            paths += (demos_dir,)
+        r = run(name, game, *scene_args, *paths)
+        d = r.get("diff")
+        u = r.get("urgl", {})
+        if d:
+            print(f"[{name:24s}] SSIM={d['ssim']:.4f}  PSNR={d['psnr_db']:5.2f}dB  mean={d['mean_delta']:5.2f}  "
+                  f"max={d['max_delta']:5.1f}  >24={d['pct_gt24']:5.2f}%  luma={d['mean_luma_stock']:.1f}/{d['mean_luma_urgl']:.1f}  "
+                  f"glErr={len(u.get('gl_errors', []))} crash={len(u.get('crashes', []))}", flush=True)
+        results.append(r)
 
     summary_path = args.out_dir / "ab_deterministic_summary.json"
     summary_path.write_text(json.dumps(results, indent=2))
     print(f"\nSaved deterministic A/B summary to {summary_path}")
-    return 0
+    return ab.report_scene_failures(results, "img")
 
 
 if __name__ == "__main__":

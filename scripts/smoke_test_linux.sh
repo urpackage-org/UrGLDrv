@@ -3,60 +3,6 @@
 # Uses isolated /tmp sandboxes with bwrap read-only bind mounts over the source
 # game directories, isolated HOME/XDG dirs, and gamescope --backend headless so
 # live game installs and the active desktop are never touched.
-set -euo pipefail
-
-REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-UT2004_DIR="${UT2004_SYSTEM_DIR:-$HOME/Games/ut2004-3374}"
-UT99_DIR="${UT99_SYSTEM_DIR:-$HOME/Games/ut99-469}"
-[[ -e "$UT2004_DIR" ]] && UT2004_DIR="$(realpath "$UT2004_DIR")"
-[[ -e "$UT99_DIR" ]] && UT99_DIR="$(realpath "$UT99_DIR")"
-[[ "$(basename "$UT2004_DIR")" == "System" ]] && UT2004_DIR="$(dirname "$UT2004_DIR")"
-[[ "$(basename "$UT99_DIR")" == "System" ]] && UT99_DIR="$(dirname "$UT99_DIR")"
-
-BUILD_DIR="$(realpath -m "${URGL_BUILD_DIR:-$REPO_ROOT/build}")"
-RUN_UT2004=1
-RUN_UT99=1
-EXPLICIT_ALL=0
-
-for arg in "$@"; do
-    case "$arg" in
-        --ut2004) RUN_UT2004=1; RUN_UT99=0 ;;
-        --ut99)   RUN_UT2004=0; RUN_UT99=1 ;;
-        --all)    RUN_UT2004=1; RUN_UT99=1; EXPLICIT_ALL=1 ;;
-        -h|--help)
-            echo "Usage: $0 [--all|--ut2004|--ut99]"
-            exit 0
-            ;;
-        *)
-            echo "Unknown option: $arg" >&2
-            exit 2
-            ;;
-    esac
-done
-
-if ! command -v gamescope >/dev/null 2>&1; then
-    echo "FAIL: gamescope is required for offscreen headless live tests" >&2
-    exit 1
-fi
-if ! command -v bwrap >/dev/null 2>&1; then
-    echo "FAIL: bubblewrap (bwrap) is required to lock live game installs read-only" >&2
-    exit 1
-fi
-
-SANDBOX_BASE="$(mktemp -d /tmp/urgl-smoke.XXXXXX)"
-FAILED=0
-cleanup() {
-    pkill -KILL -f -- "$SANDBOX_BASE" 2>/dev/null || true
-    sleep 0.2
-    if [[ "$FAILED" -eq 0 ]]; then
-        rm -rf "$SANDBOX_BASE"
-    else
-        echo "Preserving failed sandbox logs at: $SANDBOX_BASE" >&2
-    fi
-}
-trap cleanup EXIT
-trap 'FAILED=1; exit 130' INT TERM
-
 check_ppm_nonblank() {
     local ppm="$1"
     python3 - "$ppm" <<'PY'
@@ -96,14 +42,14 @@ check_log_clean() {
         echo "FAIL [$label]: UrGLDrv did not log initialization in $log" >&2
         return 1
     fi
-    if grep -E -i "$err_pat" "$log" >/dev/null; then
-        echo "FAIL [$label]: UrGLDrv logged GL or runtime errors:" >&2
-        grep -E -i "$err_pat" "$log" >&2
+    local logs=("$log")
+    [[ ! -f "$runlog" ]] || logs+=("$runlog")
+    if grep -E -i "$err_pat|(^|[[:space:]])(OpenGL|GL) error[[:space:]:]" "${logs[@]}" >&2; then
+        echo "FAIL [$label]: GL or runtime errors in the logs" >&2
         return 1
     fi
-    if grep -E -i "(Segmentation fault|Assertion failed|Signal: SIGSEGV|Critical:)" "$log" "$runlog" 2>/dev/null >/dev/null; then
-        echo "FAIL [$label]: fatal engine crash detected in logs:" >&2
-        grep -E -i "(Segmentation fault|Assertion failed|Signal: SIGSEGV|Critical:)" "$log" "$runlog" 2>/dev/null >&2
+    if grep -E -i "(Segmentation fault|Assertion failed|Signal: SIGSEGV|Critical:|Developer Backtrace:)" "${logs[@]}" >&2; then
+        echo "FAIL [$label]: fatal engine crash detected in logs" >&2
         return 1
     fi
     return 0
@@ -143,6 +89,19 @@ prepare_game_sandbox() {
     done
 }
 
+check_smoke_exit() {
+    local wrapper_rc="$1"
+    local game_rc="$2"
+    if [[ "$wrapper_rc" != 0 && "$wrapper_rc" != 130 ]]; then
+        echo "FAIL: sandbox wrapper exited with code $wrapper_rc" >&2
+        return 1
+    fi
+    if [[ "$game_rc" != 0 && "$game_rc" != 130 ]]; then
+        echo "FAIL: sandboxed game exited unexpectedly with code ${game_rc:-unknown}" >&2
+        return 1
+    fi
+}
+
 run_sandboxed_game() {
     local src_dir="$1"
     local sb="$2"
@@ -176,55 +135,62 @@ run_sandboxed_game() {
             python3 -c '
 import os, signal, subprocess, sys, time
 
-ppm, log_path, max_wait = sys.argv[1], sys.argv[2], float(sys.argv[3])
-cmd = sys.argv[4:]
+ppm, max_wait = sys.argv[1], float(sys.argv[2])
+cmd = sys.argv[3:]
 
 def reset_signals():
     signal.signal(signal.SIGINT, signal.SIG_DFL)
     signal.signal(signal.SIGTERM, signal.SIG_DFL)
 
+def finish(rc):
+    print(f"\nharness smoke exit: {rc}", flush=True)
+    sys.exit(rc)
+
+def frame_written():
+    # Look at the picture. UT2004 keeps its log in memory until it exits.
+    try:
+        with open(ppm, "rb") as f:
+            f.readline()
+            width, height = map(int, f.readline().split())
+            f.readline()
+            return os.path.getsize(ppm) == f.tell() + width * height * 3
+    except (OSError, ValueError):
+        return False
+
 proc = subprocess.Popen(cmd, preexec_fn=reset_signals)
 deadline = time.monotonic() + max_wait
-dumped = False
 
-while proc.poll() is None:
-    if os.path.isfile(ppm) and os.path.getsize(ppm) > 0 and os.path.isfile(log_path):
-        try:
-            with open(log_path, "rb") as f:
-                if b"UrGLDrv: dumped frame screenshot" in f.read():
-                    dumped = True
-                    break
-        except OSError:
-            pass
-    if time.monotonic() >= deadline:
+while not (dumped := frame_written()):
+    if proc.poll() is not None or time.monotonic() >= deadline:
         break
     time.sleep(0.1)
 
-if proc.poll() is None:
+interrupted = proc.poll() is None
+if interrupted:
     proc.send_signal(signal.SIGINT)
     try:
         proc.wait(timeout=5.0)
     except subprocess.TimeoutExpired:
         proc.kill()
         proc.wait()
-        sys.exit(137)
+        finish(137)
 
 rc = proc.returncode
 if rc < 0:
     rc = 128 + (-rc)
 if not dumped and rc in (0, 130):
-    sys.exit(124)
-sys.exit(rc)
-' "$ppm" "$log" "$max_wait" "$@" \
+    finish(124)
+if rc == 130 and not interrupted:
+    finish(1)
+finish(rc)
+' "$ppm" "$max_wait" "$@" \
             >"$runlog" 2>&1
     ) || rc=$?
     # 0 = clean exit after frame dump, 130 = clean SIGINT exit after frame dump.
     # 124 = timed out waiting for frame dump (or outer hang), 137 = hung on shutdown (SIGKILL).
-    if [[ "$rc" -ne 0 && "$rc" -ne 130 ]]; then
-        echo "FAIL: sandboxed game exited unexpectedly with code $rc" >&2
-        return 1
-    fi
-    return 0
+    local game_rc
+    game_rc="$(sed -n 's/^harness smoke exit: \([0-9][0-9]*\)$/\1/p' "$runlog" | tail -n 1)" || game_rc=
+    check_smoke_exit "$rc" "$game_rc"
 }
 
 run_ut2004_map() {
@@ -401,6 +367,65 @@ PY
     fi
     echo "PASS [UT99 default fullscreen]"
 }
+
+if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then
+    return 0
+fi
+
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+UT2004_DIR="${UT2004_SYSTEM_DIR:-$HOME/Games/ut2004-3374}"
+UT99_DIR="${UT99_SYSTEM_DIR:-$HOME/Games/ut99-469}"
+[[ -e "$UT2004_DIR" ]] && UT2004_DIR="$(realpath "$UT2004_DIR")"
+[[ -e "$UT99_DIR" ]] && UT99_DIR="$(realpath "$UT99_DIR")"
+[[ "$(basename "$UT2004_DIR")" == "System" ]] && UT2004_DIR="$(dirname "$UT2004_DIR")"
+[[ "$(basename "$UT99_DIR")" == "System" ]] && UT99_DIR="$(dirname "$UT99_DIR")"
+
+BUILD_DIR="$(realpath -m "${URGL_BUILD_DIR:-$REPO_ROOT/build}")"
+RUN_UT2004=1
+RUN_UT99=1
+EXPLICIT_ALL=0
+
+for arg in "$@"; do
+    case "$arg" in
+        --ut2004) RUN_UT2004=1; RUN_UT99=0 ;;
+        --ut99)   RUN_UT2004=0; RUN_UT99=1 ;;
+        --all)    RUN_UT2004=1; RUN_UT99=1; EXPLICIT_ALL=1 ;;
+        -h|--help)
+            echo "Usage: $0 [--all|--ut2004|--ut99]"
+            exit 0
+            ;;
+        *)
+            echo "Unknown option: $arg" >&2
+            exit 2
+            ;;
+    esac
+done
+
+if ! command -v gamescope >/dev/null 2>&1; then
+    echo "FAIL: gamescope is required for offscreen headless live tests" >&2
+    exit 1
+fi
+if ! command -v bwrap >/dev/null 2>&1; then
+    echo "FAIL: bubblewrap (bwrap) is required to lock live game installs read-only" >&2
+    exit 1
+fi
+
+SANDBOX_BASE="$(mktemp -d /tmp/urgl-smoke.XXXXXX)"
+FAILED=0
+cleanup() {
+    local status=$?
+    pkill -KILL -f -- "$SANDBOX_BASE" 2>/dev/null || true
+    sleep 0.2
+    if [[ "$FAILED" -eq 0 && "$status" -eq 0 ]]; then
+        rm -rf "$SANDBOX_BASE"
+    else
+        echo "Preserving failed sandbox logs at: $SANDBOX_BASE" >&2
+    fi
+}
+trap cleanup EXIT
+trap 'FAILED=1; exit 130' INT TERM
 
 RAN=0
 SKIPPED=0

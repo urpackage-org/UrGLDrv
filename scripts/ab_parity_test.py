@@ -73,6 +73,107 @@ UT99_SCENES: list[SceneSpec] = [
 ]
 
 
+def record_game_exit(command: list[str]) -> list[str]:
+    # gamescope can exit successfully even when the application it launched failed.
+    return ["sh", "-c", '"$@"; rc=$?; printf "\\nharness game exit: %s\\n" "$rc"; exit "$rc"',
+            "harness", *command]
+
+
+def game_exit_status(wrapper_rc: int, run_log: str) -> int:
+    exits = re.findall(r"^harness game exit: (\d+)$", run_log, re.M)
+    if wrapper_rc not in (0, 130, -signal.SIGINT):
+        return wrapper_rc
+    return int(exits[-1]) if exits else 1
+
+
+def wait_for_game(proc: subprocess.Popen, timeout_s: float, shutdown_timeout_s: float = 4) -> int:
+    try:
+        return proc.wait(timeout=timeout_s)
+    except subprocess.TimeoutExpired:
+        proc.send_signal(signal.SIGTERM)
+        try:
+            proc.wait(timeout=shutdown_timeout_s)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+        return 124
+
+
+def collect_run_errors(log: str, run_log: str, renderer: str) -> tuple[list[str], list[str]]:
+    lines = (log + "\n" + run_log).splitlines()
+    gl_re = re.compile(r"\b(?:OpenGL|GL) error\b", re.I)
+    urgl_re = re.compile(
+        r"UrGLDrv:.*(GL debug|failed|shader compile|shader link|error|incomplete|unavailable|unsupported|cannot|missing|required)",
+        re.I,
+    )
+    crash_re = re.compile(r"Segmentation fault|Assertion failed|Signal: SIGSEGV|Critical:|Developer Backtrace:", re.I)
+    gl_errors = [line.strip() for line in lines
+                 if gl_re.search(line) or (renderer == "urgl" and urgl_re.search(line))]
+    crashes = [line.strip() for line in lines if crash_re.search(line)]
+    return gl_errors, crashes
+
+
+def capture_failure(filename: str | None) -> str | None:
+    if not filename or not Path(filename).is_file():
+        return f"missing screenshot: {filename}" if filename else "missing screenshot"
+    try:
+        with Image.open(filename) as image:
+            if not image.convert("RGB").getbbox():
+                return f"black screenshot: {filename}"
+    except (OSError, ValueError, Image.DecompressionBombError) as exc:
+        return f"unreadable screenshot {filename}: {exc}"
+    return None
+
+
+def run_failures(run: dict[str, Any], captures: tuple[str | None, ...] = ()) -> list[str]:
+    failures = []
+    if run["rc"] not in (0, 130, -signal.SIGINT):
+        failure = f"exit code {run['rc']}"
+        if run.get("run_log"):
+            failure += f" (see {run['run_log']})"
+        failures.append(failure)
+    for key, label in (("crashes", "crash"), ("gl_errors", "GL error")):
+        if run[key]:
+            detail = run[key][0] if isinstance(run[key], list) else f"{run[key]} logged"
+            failures.append(f"{label}: {detail}")
+    for filename in captures:
+        if failure := capture_failure(filename):
+            failures.append(failure)
+    return failures
+
+
+def compare_captures(stock: str | None, urgl: str | None, out_dir: Path, scene: str) -> dict[str, Any] | None:
+    if stock and urgl:
+        try:
+            return compare_images(Path(stock), Path(urgl), out_dir, scene)
+        except (OSError, ValueError, Image.DecompressionBombError) as exc:
+            print(f"FAIL [{scene}]: comparison failed: {exc}", file=sys.stderr)
+    return None
+
+
+def report_scene_failures(results: list[dict[str, Any]], image_key: str, *, urgl_only: bool = False) -> int:
+    if not results:
+        print("No scenes matched filter.", file=sys.stderr)
+        return 2
+    failed = False
+    for scene in results:
+        name = scene["scene"]
+        if scene.get("error"):
+            print(f"FAIL [{name}]: {scene['error']}", file=sys.stderr)
+            failed = True
+            continue
+        renderers = ("urgl",) if urgl_only else ("stock", "urgl")
+        for renderer in renderers:
+            run = scene[renderer]
+            for failure in run_failures(run, (run[image_key],)):
+                print(f"FAIL [{name}/{renderer}]: {failure}", file=sys.stderr)
+                failed = True
+        if not urgl_only and scene["diff"] is None:
+            print(f"FAIL [{name}]: comparison missing", file=sys.stderr)
+            failed = True
+    return int(failed)
+
+
 def compile_shim(out_so: Path) -> None:
     src = REPO_ROOT / "scripts/ab_capture_shim.c"
     ver = REPO_ROOT / "scripts/ab_capture_shim.map"
@@ -318,6 +419,9 @@ def run_single(
         mem_csv = out_dir / f"{renderer}_mem.csv"
         dump_dir = out_dir / f"{renderer}_frames"
         dump_dir.mkdir(parents=True, exist_ok=True)
+        ppm_path = dump_dir / f"frame_{scene.dump_frame:04d}.ppm"
+        for old_output in (ppm_path, log_path, timing_csv, mem_csv):
+            old_output.unlink(missing_ok=True)
         runlog = out_dir / f"{renderer}_run.log"
 
         env = os.environ.copy()
@@ -350,45 +454,23 @@ def run_single(
             "bwrap", "--dev-bind", "/", "/",
             "--ro-bind", str(src_dir), str(src_dir),
             "--die-with-parent", "--",
-        ] + shim_env + game_cmd
+        ] + record_game_exit(shim_env + game_cmd)
 
         t0 = time.monotonic()
         with open(runlog, "wb") as rl:
             proc = subprocess.Popen(full_cmd, cwd=str(sys_dir), env=env, stdout=rl, stderr=subprocess.STDOUT)
-            try:
-                rc = proc.wait(timeout=timeout_s)
-            except subprocess.TimeoutExpired:
-                proc.send_signal(signal.SIGTERM)
-                try:
-                    rc = proc.wait(timeout=4)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    rc = proc.wait()
+            rc = wait_for_game(proc, timeout_s)
         elapsed = time.monotonic() - t0
 
-        gl_errors: list[str] = []
-        crashes: list[str] = []
         log_txt = log_path.read_text(encoding="latin-1", errors="replace") if log_path.is_file() else ""
         run_txt = runlog.read_text(encoding="latin-1", errors="replace") if runlog.is_file() else ""
-        if renderer == "urgl":
-            err_re = re.compile(
-                r"UrGLDrv:.*(GL debug|GL error|failed|shader compile|shader link|error|incomplete|unavailable|unsupported|cannot|missing|required)",
-                re.I,
-            )
-            for line in log_txt.splitlines():
-                if err_re.search(line):
-                    gl_errors.append(line.strip())
-        crash_re = re.compile(r"(Segmentation fault|Assertion failed|Signal: SIGSEGV|Critical:|Developer Backtrace:)", re.I)
-        for line in (log_txt + "\n" + run_txt).splitlines():
-            if crash_re.search(line):
-                crashes.append(line.strip())
+        gl_errors, crashes = collect_run_errors(log_txt, run_txt, renderer)
 
-        ppm_path = dump_dir / f"frame_{scene.dump_frame:04d}.ppm"
         timing_stats = summarize_timing(timing_csv)
         mem_stats = summarize_mem(mem_csv)
         return {
             "renderer": renderer,
-            "rc": rc,
+            "rc": game_exit_status(rc, run_txt),
             "elapsed_s": round(elapsed, 2),
             "ppm": str(ppm_path) if ppm_path.is_file() else None,
             "gl_errors": gl_errors,
@@ -396,6 +478,7 @@ def run_single(
             "timing": timing_stats,
             "mem": mem_stats,
             "log": str(log_path),
+            "run_log": str(runlog),
         }
     finally:
         shutil.rmtree(sb, ignore_errors=True)
@@ -584,10 +667,6 @@ def main() -> int:
     ap.add_argument("--urgl-only", action="store_true")
     args = ap.parse_args()
 
-    args.out_dir.mkdir(parents=True, exist_ok=True)
-    shim_so = args.out_dir / "ab_capture_shim.so"
-    compile_shim(shim_so)
-
     scenes: list[SceneSpec] = []
     if args.game in ("all", "ut2004"):
         scenes.extend(UT2004_SCENES)
@@ -598,6 +677,10 @@ def main() -> int:
     if not scenes:
         print("No scenes matched filter.", file=sys.stderr)
         return 2
+
+    args.out_dir.mkdir(parents=True, exist_ok=True)
+    shim_so = args.out_dir / "ab_capture_shim.so"
+    compile_shim(shim_so)
 
     results: list[dict[str, Any]] = []
     for base in scenes:
@@ -633,8 +716,9 @@ def main() -> int:
               f"gl_errs={len(urgl_res['gl_errors'])} crashes={len(urgl_res['crashes'])}", flush=True)
 
         cmp_res = None
-        if stock_res and stock_res["ppm"] and urgl_res["ppm"]:
-            cmp_res = compare_images(Path(stock_res["ppm"]), Path(urgl_res["ppm"]), sdir, scene.name)
+        if stock_res:
+            cmp_res = compare_captures(stock_res["ppm"], urgl_res["ppm"], sdir, scene.name)
+        if cmp_res:
             print(f"  DIFF:  SSIM={cmp_res['ssim']:.4f}  PSNR={cmp_res['psnr_db']:.2f}dB  "
                   f"mean={cmp_res['mean_delta']:.2f}  p99={cmp_res['p99_delta']:.1f}  "
                   f">8={cmp_res['pct_gt8']:.2f}%  >24={cmp_res['pct_gt24']:.2f}%  "
@@ -651,7 +735,7 @@ def main() -> int:
     summary_path = args.out_dir / "summary.json"
     summary_path.write_text(json.dumps(results, indent=2))
     print(f"\nWrote summary to {summary_path}")
-    return 0
+    return report_scene_failures(results, "ppm", urgl_only=args.urgl_only)
 
 
 if __name__ == "__main__":
