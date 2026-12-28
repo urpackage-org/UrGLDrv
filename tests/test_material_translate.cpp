@@ -1873,6 +1873,240 @@ void TestDetailOfCombinedDiffuse(UrGLBackend& backend, SidecarStore& sidecars) {
     CHECK(!d.hasDetail && d.hasNormalMap && d.normalMapCacheId == normalTex.cacheId);
 }
 
+// Stock SetSimpleMaterial (0x2e121) reads a texture's own flags and detail only when no FinalBlend
+// is around it. SetShaderMaterial takes the detail either way, but the FinalBlend's TwoSided
+// replaces the shader's (0x2dbb8).
+void TestFinalBlendReplacesTextureRules(UrGLBackend& backend, SidecarStore& sidecars) {
+    FakeTexture leafTex{}, detailTex{}, normalTex{};
+    leafTex.cacheId = 0x8041;
+    detailTex.cacheId = 0x8042;
+    normalTex.cacheId = 0x8043;
+    normalTex.bgra[0] = 255; // B
+    StubMat leaf = MakeTexture(leafTex), detail = MakeTexture(detailTex);
+    StubMat normal = MakeTexture(normalTex);
+    WriteOffset<UMaterial*>(leaf.mem, kUTextureDetailOffset, detail.Ptr());
+    WriteOffset<FLOAT>(leaf.mem, kUTextureDetailScaleOffset, 5.0f);
+    const auto translate = [&](StubMat& m) {
+        return TranslateMaterial(backend, sidecars, m.Ptr(), nullptr, 0.0f, false);
+    };
+
+    StubMat tinted = MakeColorMod(leaf.Ptr(), FColor{255, 255, 255, 255});
+    CHECK(translate(leaf).hasDetail && translate(tinted).hasDetail);
+    StubMat blended = MakeFinalBlend(leaf.Ptr(), 0);
+    StubMat tintedBlend = MakeColorMod(blended.Ptr(), FColor{255, 255, 255, 255});
+    CHECK(!translate(blended).hasDetail && !translate(tintedBlend).hasDetail);
+    StubMat sh = MakeShader(leaf.Ptr());
+    StubMat blendedShader = MakeFinalBlend(sh.Ptr(), 0);
+    CHECK(translate(sh).hasDetail && translate(blendedShader).hasDetail);
+
+    // A normal map kept in the detail slot is ours, not stock's: it stays.
+    WriteOffset<UMaterial*>(leaf.mem, kUTextureDetailOffset, normal.Ptr());
+    WriteOffset<FLOAT>(leaf.mem, kUTextureDetailScaleOffset, 1.0f);
+    const MaterialDesc d = translate(blended);
+    CHECK(!d.hasDetail && d.hasNormalMap && d.normalMapCacheId == normalTex.cacheId);
+
+    const DWORD kDepth = 0x03u, kTwoSided = 0x08u;
+    StubMat open = MakeShader(leaf.Ptr(), nullptr, nullptr, nullptr, nullptr, 0x01u);
+    StubMat closed = MakeShader(leaf.Ptr());
+    StubMat frontOnly = MakeFinalBlend(open.Ptr(), 0, kDepth);
+    StubMat bothSides = MakeFinalBlend(closed.Ptr(), 0, kDepth | kTwoSided);
+    CHECK(translate(open).twoSided && !translate(frontOnly).twoSided);
+    CHECK(!translate(closed).twoSided && translate(bothSides).twoSided);
+    StubMat openTint = MakeColorMod(closed.Ptr(), FColor{255, 255, 255, 255}, 0x01u);
+    StubMat frontOnlyTint = MakeFinalBlend(openTint.Ptr(), 0, kDepth);
+    CHECK(translate(frontOnlyTint).twoSided); // ColorModifier.RenderTwoSided adds to it
+    WriteOffset<DWORD>(leaf.mem, kUTextureFlagsOffset, 0x05u); // bMasked, bTwoSided
+    CHECK(translate(leaf).twoSided && !translate(blended).twoSided);
+}
+
+// Rules of OpenGLDrv HandleCombinedMaterial (0x32e60): which picture comes first (and gets the
+// light), what an empty mask means, and when InvertMask counts.
+void TestCombinerStockRules(UrGLBackend& backend, SidecarStore& sidecars) {
+    FakeTexture tex1{}, tex2{}, tex3{};
+    tex1.cacheId = 0x8051;
+    tex2.cacheId = 0x8052;
+    tex3.cacheId = 0x8053;
+    StubMat t1 = MakeTexture(tex1), t2 = MakeTexture(tex2), t3 = MakeTexture(tex3);
+    StubMat grey = MakeConstant(FColor{10, 20, 30, 40});
+    StubMat vcol = MakeVertexColor();
+    const auto translate = [&](StubMat& m) {
+        return TranslateMaterial(backend, sidecars, m.Ptr(), nullptr, 0.0f, false);
+    };
+    const DWORD kInvert = 1u, k2X = 2u;
+    const int kLit1 = kCombineLitArg1, kLit2 = kCombineLitArg2, kLitMask = kCombineLitMask;
+    const int kInv1 = kCombineInvertAlpha1, kInv2 = kCombineInvertAlpha2;
+
+    const struct {
+        const char* name;
+        BYTE op, alphaOp;
+        UMaterial *m1, *m2, *mask;
+        DWORD flags;
+        CombineOp wantOp;
+        AlphaOp wantAlpha;
+        std::uint64_t second, third; // cache ids in stages 1 and 2, 0 = unused
+        bool invert;
+        int marks;
+        bool lightsFirst;
+    } cases[] = {
+        {"multiply, no mask", 2, 0, t1.Ptr(), t2.Ptr(), nullptr, k2X, CombineOp::Multiply,
+         AlphaOp::UseAlphaMat1, tex2.cacheId, 0, false, kLit1, true},
+        {"mask is material 1", 3, 0, t1.Ptr(), t2.Ptr(), t1.Ptr(), 0, CombineOp::Add,
+         AlphaOp::UseAlphaMat1, tex2.cacheId, 0, false, kLit1, true},
+        {"inverted mask is material 1", 3, 0, t1.Ptr(), t2.Ptr(), t1.Ptr(), kInvert, CombineOp::Add,
+         AlphaOp::UseAlphaMat1, tex2.cacheId, 0, false, kLit1 | kInv1, true},
+        {"inverted mask is material 2", 3, 0, t1.Ptr(), t2.Ptr(), t2.Ptr(), kInvert, CombineOp::Add,
+         AlphaOp::UseAlphaMat2, tex2.cacheId, 0, false, kLit2 | kInv2, true},
+        {"mask is material 2", 3, 0, t1.Ptr(), t2.Ptr(), t2.Ptr(), 0, CombineOp::Add,
+         AlphaOp::UseMask, tex2.cacheId, tex2.cacheId, false, kLit1, true},
+        {"own mask", 3, 0, t1.Ptr(), t2.Ptr(), t3.Ptr(), kInvert, CombineOp::Add, AlphaOp::UseMask,
+         tex2.cacheId, tex3.cacheId, true, kLit1, true},
+        {"blend, no mask", 5, 0, t1.Ptr(), t2.Ptr(), nullptr, kInvert, CombineOp::AlphaBlendWithMask,
+         AlphaOp::UseMask, tex2.cacheId, tex1.cacheId, false, kLit1 | kLitMask, true},
+        {"blend, inverted mask is material 1", 5, 1, t1.Ptr(), t2.Ptr(), t1.Ptr(), kInvert,
+         CombineOp::AlphaBlendWithMask, AlphaOp::Multiply, tex2.cacheId, tex1.cacheId, true,
+         kLit1 | kLitMask | kInv1, true},
+        {"blend, mask is material 2", 5, 0, t1.Ptr(), t2.Ptr(), t2.Ptr(), 0,
+         CombineOp::AlphaBlendWithMask, AlphaOp::UseMask, tex2.cacheId, tex2.cacheId, false, kLit1,
+         true},
+        {"blend, inverted mask is material 2", 5, 0, t1.Ptr(), t2.Ptr(), t2.Ptr(), kInvert,
+         CombineOp::AlphaBlendWithMask, AlphaOp::UseMask, tex2.cacheId, tex2.cacheId, true,
+         kLit2 | kLitMask | kInv2, true},
+        {"blend, own mask", 5, 3, t1.Ptr(), t2.Ptr(), t3.Ptr(), 0, CombineOp::AlphaBlendWithMask,
+         AlphaOp::UseAlphaMat1, tex2.cacheId, tex3.cacheId, false, kLit1, true},
+        {"no material 2", 2, 1, t1.Ptr(), nullptr, nullptr, k2X, CombineOp::UseMat1,
+         AlphaOp::UseAlphaMat1, 0, 0, false, kLit1, true},
+        {"add with mask", 6, 0, t1.Ptr(), t2.Ptr(), t3.Ptr(), 0, CombineOp::AddWithMaskMod,
+         AlphaOp::UseMask, tex2.cacheId, tex3.cacheId, false, 0, false},
+        {"add with mask, no mask", 6, 0, t1.Ptr(), t2.Ptr(), nullptr, 0, CombineOp::AddWithMaskMod,
+         AlphaOp::UseAlphaMat1, tex2.cacheId, 0, false, 0, false},
+        {"add with mask, inverted material 2", 6, 3, t1.Ptr(), t2.Ptr(), t2.Ptr(), kInvert,
+         CombineOp::AddWithMaskMod, AlphaOp::UseAlphaMat1, tex2.cacheId, 0, false, kInv2, false},
+    };
+    for (const auto& c : cases) {
+        StubMat m = MakeCombiner(c.op, c.alphaOp, c.m1, c.m2, c.mask, c.flags);
+        const MaterialDesc d = translate(m);
+        const auto stageIs = [&](int i, std::uint64_t id) {
+            return id ? d.stages[i].isValid && d.stages[i].texCacheId == id : !d.stages[i].isValid;
+        };
+        const bool ok = d.mode == MaterialMode::Combiner && d.combinerExprRef < 0 &&
+                        d.combineOp == c.wantOp && d.alphaOp == c.wantAlpha &&
+                        d.invertMask == c.invert && d.combineMarks == c.marks &&
+                        d.combinerLightsFirst == c.lightsFirst &&
+                        d.ignoreVertexAlpha == !c.lightsFirst && stageIs(0, tex1.cacheId) &&
+                        stageIs(1, c.second) && stageIs(2, c.third);
+        if (!ok) {
+            std::printf("combiner case '%s': op %d alpha %d invert %d marks %d first %d\n", c.name,
+                        static_cast<int>(d.combineOp), static_cast<int>(d.alphaOp), d.invertMask,
+                        d.combineMarks, d.combinerLightsFirst);
+        }
+        CHECK(ok);
+    }
+
+    const auto root = [](const MaterialDesc& d) {
+        const int i = d.combinerExprRef - kExprNodeBase;
+        return i >= 0 && i < d.numCombineNodes ? d.combineNodes[i] : CombineNode{};
+    };
+    const auto isConst = [](int ref) {
+        return ref >= kExprConstBase && ref < kExprConstBase + static_cast<int>(kMaxExtraConstColors);
+    };
+
+    // Material1 is not read at all: no light, and Material2 owns stage 0.
+    StubMat secondOnly = MakeCombiner(1, 4, t1.Ptr(), t2.Ptr());
+    MaterialDesc d = translate(secondOnly);
+    CHECK(d.combinerLightsFirst && d.stages[0].texCacheId == tex2.cacheId && !d.stages[1].isValid);
+    CHECK(root(d).op == CombineOp::UseMat2 && root(d).arg2 == kExprStageBase && root(d).marks == 0);
+
+    // A constant or vertex color mask is never inverted.
+    for (StubMat* mask : {&grey, &vcol}) {
+        StubMat m = MakeCombiner(5, 0, t1.Ptr(), t2.Ptr(), mask->Ptr(), kInvert);
+        d = translate(m);
+        CHECK(d.combinerLightsFirst && root(d).op == CombineOp::AlphaBlendWithMask);
+        CHECK(!root(d).invertMask && root(d).marks == kLit1);
+        CHECK(root(d).mask == kExprVertexColor || isConst(root(d).mask));
+    }
+
+    // Anything but a bitmap as Material2 goes first, so it gets the light and is the empty mask.
+    StubMat constSecond = MakeCombiner(5, 0, t1.Ptr(), grey.Ptr());
+    d = translate(constSecond);
+    CHECK(d.combinerLightsFirst && isConst(root(d).arg2) && root(d).mask == root(d).arg2);
+    CHECK(root(d).marks == (kLit2 | kLitMask));
+    StubMat innerMul = MakeCombiner(2, 0, t2.Ptr(), t3.Ptr());
+    StubMat nestedSecond = MakeCombiner(3, 0, t1.Ptr(), innerMul.Ptr());
+    d = translate(nestedSecond);
+    CHECK(d.combinerLightsFirst && d.numCombineNodes == 2 && d.combineNodes[0].marks == kLit1);
+    CHECK(root(d).marks == 0 && root(d).alphaOp == AlphaOp::UseAlphaMat2);
+
+    // The light goes to the first picture of the first picture, tints included.
+    StubMat nestedFirst = MakeCombiner(4, 0, innerMul.Ptr(), t1.Ptr());
+    d = translate(nestedFirst);
+    CHECK(d.combinerLightsFirst && d.numCombineNodes == 2 && d.combineNodes[0].marks == kLit1);
+    CHECK(root(d).marks == 0 && root(d).alphaOp == AlphaOp::UseAlphaMat1);
+    StubMat tinted = MakeColorMod(t1.Ptr(), FColor{50, 100, 200, 255});
+    StubMat tintedFirst = MakeCombiner(3, 0, tinted.Ptr(), t2.Ptr());
+    d = translate(tintedFirst);
+    CHECK(d.combinerLightsFirst && d.numCombineNodes == 2 && d.combineNodes[0].marks == kLit1);
+    CHECK(root(d).marks == 0);
+    // The same mix, lit in one place and not in the other, must not share a step.
+    StubMat innerCopy = MakeCombiner(2, 0, t2.Ptr(), t3.Ptr());
+    StubMat twice = MakeCombiner(5, 3, innerMul.Ptr(), t1.Ptr(), innerCopy.Ptr());
+    d = translate(twice);
+    CHECK(d.numCombineNodes == 3 && d.combineNodes[0].marks == kLit1 &&
+          d.combineNodes[1].marks == 0);
+
+    // CO_Add_With_Mask_Modulation anywhere in that chain: stock lights the whole mix instead.
+    StubMat innerAddMask = MakeCombiner(6, 0, t2.Ptr(), t3.Ptr(), t3.Ptr());
+    StubMat addMaskFirst = MakeCombiner(3, 0, innerAddMask.Ptr(), t1.Ptr());
+    d = translate(addMaskFirst);
+    CHECK(!d.combinerLightsFirst && d.ignoreVertexAlpha && d.numCombineNodes == 2);
+    CHECK(d.combineNodes[0].marks == 0 && root(d).marks == 0);
+
+    // Inside a Shader the light comes after the mix and leaves its alpha alone.
+    StubMat mixed = MakeCombiner(3, 0, t1.Ptr(), t2.Ptr());
+    StubMat mixedShader = MakeShader(mixed.Ptr());
+    d = translate(mixedShader);
+    CHECK(!d.combinerLightsFirst && d.ignoreVertexAlpha);
+    CHECK(d.numCombineNodes == 1 && d.combineNodes[0].marks == 0);
+    StubMat single = MakeCombiner(2, 0, t1.Ptr(), nullptr);
+    StubMat singleShader = MakeShader(single.Ptr());
+    CHECK(!translate(singleShader).ignoreVertexAlpha);
+}
+
+// Stored vertex colors are baked light in UT2004, and stock drops their alpha in some materials.
+void TestStoredVertexAlpha(UrGLBackend& backend, SidecarStore& sidecars) {
+    FakeTexture tex1{}, tex2{};
+    tex1.cacheId = 0x8061;
+    tex2.cacheId = 0x8062;
+    StubMat t1 = MakeTexture(tex1), t2 = MakeTexture(tex2);
+    StubMat vcol = MakeVertexColor();
+    const auto translate = [&](StubMat& m) {
+        return TranslateMaterial(backend, sidecars, m.Ptr(), nullptr, 0.0f, false);
+    };
+
+    MaterialDesc d = translate(t1);
+    CHECK(d.vertexColorIsLight && !d.ignoreVertexAlpha && !d.combinerLightsFirst);
+    CHECK(!translate(vcol).vertexColorIsLight); // here the vertex color is the picture
+
+    StubMat plain = MakeShader(t1.Ptr());
+    StubMat sameOpacity = MakeShader(t1.Ptr(), t1.Ptr());
+    StubMat ownOpacity = MakeShader(t1.Ptr(), t2.Ptr());
+    CHECK(translate(plain).vertexColorIsLight && !translate(plain).ignoreVertexAlpha);
+    CHECK(!translate(sameOpacity).ignoreVertexAlpha);
+    CHECK(translate(ownOpacity).ignoreVertexAlpha);
+
+    // Self-illumination without a mask takes the place of the diffuse, alpha included.
+    StubMat glow = MakeShader(t1.Ptr(), nullptr, nullptr, nullptr, t2.Ptr());
+    WriteOffset<BYTE>(glow.mem, kUShaderOutputBlendingOffset, 1); // OB_Masked
+    d = translate(glow);
+    CHECK(d.ignoreVertexAlpha && d.alphaTest);
+    CHECK(d.stages[1].isValid && d.stages[1].texCacheId == tex2.cacheId);
+    WriteOffset<UMaterial*>(glow.mem, kUShaderSelfIlluminationMaskOffset, t1.Ptr());
+    d = translate(glow);
+    CHECK(!d.ignoreVertexAlpha && !d.stages[1].isValid);
+    WriteOffset<UMaterial*>(glow.mem, kUShaderSelfIlluminationMaskOffset, nullptr);
+    WriteOffset<BYTE>(glow.mem, kUShaderOutputBlendingOffset, 0); // OB_Normal reads no alpha
+    CHECK(translate(glow).ignoreVertexAlpha && !translate(glow).stages[1].isValid);
+}
+
 void TestProjectorMaterialAndTexCoordCount(UrGLBackend& backend, SidecarStore& sidecars) {
     FakeTexture projTex{};
     projTex.cacheId = 0x8101;
@@ -2230,6 +2464,9 @@ int main() {
     TestDetailCoordinates(backend, sidecars);
     TestDetailTexturesOff(backend, sidecars);
     TestDetailOfCombinedDiffuse(backend, sidecars);
+    TestFinalBlendReplacesTextureRules(backend, sidecars);
+    TestCombinerStockRules(backend, sidecars);
+    TestStoredVertexAlpha(backend, sidecars);
     TestProjectorMaterialAndTexCoordCount(backend, sidecars);
     TestProjectorSurfaceMaterial(backend, sidecars);
     TestShaderMaskExpressions(backend, sidecars);

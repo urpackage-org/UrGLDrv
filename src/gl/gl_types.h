@@ -280,12 +280,24 @@ enum ProjectorBaseBlend : std::uint8_t {
     kProjectorBaseAlphaBlend = 2, // surface to projected, by the projected alpha
 };
 
+// How a combine step reads its inputs, on top of the mask flags. "Lit" inputs show the picture
+// stock draws first; they get the light when MaterialDesc::combinerLightsFirst is on. "Invert"
+// turns an input's alpha around before anything reads it.
+enum CombineMark : std::uint8_t {
+    kCombineLitArg1 = 1,
+    kCombineLitArg2 = 2,
+    kCombineLitMask = 4,
+    kCombineInvertAlpha1 = 8,
+    kCombineInvertAlpha2 = 16,
+};
+
 struct CombineNode {
     CombineOp op = CombineOp::UseMat1;
     AlphaOp alphaOp = AlphaOp::UseAlphaMat1;
     bool invertMask = false;
     bool modulate2X = false;
     bool modulate4X = false;
+    std::uint8_t marks = 0; // CombineMark bits
     std::int32_t arg1 = kExprUnused;
     std::int32_t arg2 = kExprUnused;
     std::int32_t mask = kExprUnused;
@@ -321,6 +333,10 @@ struct MaterialDesc {
     bool projectorFacingFade = false;
     bool modulateLighting2X = true;
     bool useVertexColor = true;
+    // UT2004: vertex colors are baked light. Without static lighting they do not count at all, and
+    // under dynamic lights their alpha does not (GL lighting puts out alpha 1).
+    bool vertexColorIsLight = false;
+    bool ignoreVertexAlpha = false; // the opacity comes from the pictures alone
     bool exprUsesVertexColorRgb = false;
     bool exprUsesVertexColorAlpha = false;
     bool useConstantColor = false;
@@ -332,6 +348,10 @@ struct MaterialDesc {
     bool invertMask = false;
     bool modulate2X = false;
     bool modulate4X = false;
+    std::uint8_t combineMarks = 0; // CombineMark bits
+    // UT2004: a Combiner without a Shader around it lights only the picture it draws first. Walls
+    // with a lightmap still light the mix.
+    bool combinerLightsFirst = false;
     bool performLightingOnSpecular = false;
     bool modulateSpecular2X = false;
     // Stock Modulate2X detail texture, tiled detailScale times over stage 0 UVs at every distance.

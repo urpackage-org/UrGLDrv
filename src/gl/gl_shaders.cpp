@@ -131,6 +131,16 @@ vec2 getUV(int idx) {
     return aTexCoord0.xy;
 }
 
+// Generated coordinates g for one stage. Cubemaps, projected pictures and terrain layers (which may
+// be mapped from the side) use the whole vector. Any other flat picture takes the raw x and y
+// (OpenGLDrv SetMaterialBlending); UE2 keeps 2D shifts in matrix row 2, which stock counts once,
+// and 3D coordinates add z on top.
+vec4 generatedCoord(int idx, bool isCube, vec3 g) {
+    if (isCube || uMatFlags0.x == 4 || (uTexProjected.x & (1 << idx)) != 0) return vec4(g, 1.0);
+    bool has3 = ((uTexProjected.y >> (4 * idx)) & 15) != 0;
+    return vec4(g.xy, has3 ? g.z + 1.0 : 1.0, 0.0);
+}
+
 void main() {
     vec4 worldPos = uModel * vec4(aPos, 1.0);
     vec4 camPos = uView * worldPos;
@@ -154,7 +164,7 @@ void main() {
 
     for (int i = 0; i < 6; ++i) {
         int src = getPackedInt(uTexCoordSource[0], uTexCoordSource[1], i);
-        int isCube = getPackedInt(uTexIsCube[0], uTexIsCube[1], i);
+        bool isCube = getPackedInt(uTexIsCube[0], uTexIsCube[1], i) != 0;
         vec4 coord;
         if (src == 0 && uObjectFlags.z != 0 && uMatFlags0.x == 5) {
             // 3D TexCoord0 stream on MaterialMode::Projector (static projector U,V,Q): preserve .z divisor.
@@ -163,21 +173,13 @@ void main() {
             // UE2 2D TexModifiers put translations in row 2 (M[2][0..1]), so place homogeneous 1 in z.
             coord = vec4(getUV(src), 1.0, 0.0);
         } else if (src == 8) {
-            // TCS_WorldCoords
-            coord = vec4(worldPos.xyz, 1.0);
+            coord = generatedCoord(i, isCube, worldPos.xyz); // TCS_WorldCoords
         } else if (src == 9) {
-            // TCS_CameraCoords
-            coord = vec4(camPos.xyz, 1.0);
+            coord = generatedCoord(i, isCube, camPos.xyz); // TCS_CameraCoords
         } else if (src == 10) {
-            // TCS_WorldEnvMapCoords
-            coord = (isCube != 0)
-                ? vec4(worldRefl, 1.0)
-                : vec4(worldRefl.x * 0.5 + 0.5, worldRefl.y * 0.5 + 0.5, 1.0, 0.0);
+            coord = generatedCoord(i, isCube, worldRefl); // TCS_WorldEnvMapCoords
         } else if (src == 11) {
-            // TCS_CameraEnvMapCoords
-            coord = (isCube != 0)
-                ? vec4(camRefl, 1.0)
-                : vec4(camRefl.x * 0.5 + 0.5, camRefl.y * 0.5 + 0.5, 1.0, 0.0);
+            coord = generatedCoord(i, isCube, camRefl); // TCS_CameraEnvMapCoords
         } else if (src == 12) {
             // TCS_ProjectorCoords (transformed by projector matrix in uTexMatrix[i])
             coord = vec4(worldPos.xyz, 1.0);
@@ -355,8 +357,12 @@ vec4 stageCoord(int idx, vec4 interpolated) {
                 vec3 camNormal = safeNormalize(mat3(uView) * gNormal, vec3(0.0, 0.0, 1.0));
                 dir = reflect(safeNormalize(camPos, vec3(0.0, 0.0, 1.0)), camNormal);
             }
-            vec4 coord = (STAGE_IS_CUBE(idx) != 0) ? vec4(dir, 1.0)
-                                                   : vec4(dir.xy * 0.5 + 0.5, 1.0, 0.0);
+            // Same rule as generatedCoord() in the vertex shader.
+            vec4 coord = vec4(dir, 1.0);
+            if (STAGE_IS_CUBE(idx) == 0 && STAGE_PROJECTED(idx) == 0) {
+                bool has3 = ((uTexProjected.y >> (4 * idx)) & 15) != 0;
+                coord = vec4(dir.xy, has3 ? dir.z + 1.0 : 1.0, 0.0);
+            }
             return uTexMatrix[idx] * coord;
         }
     }
@@ -386,9 +392,20 @@ vec4 stageCoord(int idx, vec4 interpolated) {
                        uTexConstColor[idx], STAGE_IS_CUBE(idx), (idx), \
                        stageCoord((idx), vStageUV[idx]), (scale))
 
-// UT2004 UCombiner math, shared by Combiner mode and the node list.
+// Light and vertex alpha of the picture a bare Combiner draws first, and the brightest value a
+// combine step may put out (fixed-function stages saturate).
+vec4 gFirstLight = vec4(1.0);
+vec4 gCombineMax = vec4(1.0);
+
+// UT2004 UCombiner math (OpenGLDrv HandleCombinedMaterial), shared by Combiner mode and the node
+// list. flags: 1 invert mask, 2 Modulate2X, 4 Modulate4X, then the CombineMark bits from 8 up.
 vec4 combineMaterials(int op, int aop, int flags, vec4 m1, vec4 m2, vec4 msk) {
-    float maskVal = ((flags & 1) != 0) ? (1.0 - msk.a) : msk.a;
+    if ((flags & 1) != 0) msk.a = 1.0 - msk.a;
+    if ((flags & 64) != 0) m1.a = 1.0 - m1.a;
+    if ((flags & 128) != 0) m2.a = 1.0 - m2.a;
+    if ((flags & 8) != 0) m1 = clamp(m1 * gFirstLight, vec4(0.0), gCombineMax);
+    if ((flags & 16) != 0) m2 = clamp(m2 * gFirstLight, vec4(0.0), gCombineMax);
+    if ((flags & 32) != 0) msk = clamp(msk * gFirstLight, vec4(0.0), gCombineMax);
 
     vec3 rgb;
     if (op == 0) rgb = m1.rgb;
@@ -396,8 +413,8 @@ vec4 combineMaterials(int op, int aop, int flags, vec4 m1, vec4 m2, vec4 msk) {
     else if (op == 2) rgb = m1.rgb * m2.rgb;
     else if (op == 3) rgb = m1.rgb + m2.rgb;
     else if (op == 4) rgb = m2.rgb - m1.rgb;
-    else if (op == 5) rgb = mix(m1.rgb, m2.rgb, maskVal);
-    else if (op == 6) rgb = m1.rgb * maskVal + m2.rgb;
+    else if (op == 5) rgb = mix(m1.rgb, m2.rgb, msk.a);
+    else if (op == 6) rgb = m1.rgb * m2.a + m2.rgb; // stock never reads the mask here
     else rgb = msk.rgb;
 
     if (op == 2) {
@@ -406,7 +423,7 @@ vec4 combineMaterials(int op, int aop, int flags, vec4 m1, vec4 m2, vec4 msk) {
     }
 
     float a;
-    if (aop == 0) a = maskVal;
+    if (aop == 0) a = msk.a;
     else if (aop == 1) a = m1.a * m2.a;
     else if (aop == 2) a = m1.a + m2.a;
     else if (aop == 3) a = m1.a;
@@ -439,7 +456,7 @@ void runCombineNodes() {
         ivec4 args = uCombineArgs[i];
         vec4 result = combineMaterials(op.x, op.y, op.z, EvalOperand(args.x),
                                        EvalOperand(args.y), EvalOperand(args.z));
-        gReg[i] = clamp(result, 0.0, 1.0); // fixed-function stages saturate
+        gReg[i] = clamp(result, vec4(0.0), gCombineMax);
     }
 }
 
@@ -574,12 +591,17 @@ vec3 computeLighting() {
         if (useStaticLighting != 0 && useVertexColor != 0) {
             lighting *= vColor.rgb;
         }
-    } else {
+    } else if (useDynamicLighting != 0) {
         lighting = uAmbientColor.rgb;
         if (useStaticLighting != 0 && useVertexColor != 0) {
             // UE2 static meshes store baked static lighting in vertex color (GL_EMISSION).
             lighting += vColor.rgb;
         }
+    } else {
+        // Stock switches GL lighting off here, and ambient light with it. What is left is the
+        // vertex color, or plain white for a mesh without any.
+        lighting = (useVertexColor == 0) ? vec3(1.0)
+                                         : ((useStaticLighting != 0) ? vColor.rgb : vec3(0.0));
     }
 
     if (useDynamicLighting != 0) {
@@ -737,12 +759,17 @@ vec3 computePbrLighting(vec3 n, vec3 nGeo, vec3 albedo, float roughness, float m
         if (useStaticLighting != 0 && useVertexColor != 0) {
             lighting *= vColor.rgb;
         }
-    } else {
+    } else if (useDynamicLighting != 0) {
         lighting = uAmbientColor.rgb;
         if (useStaticLighting != 0 && useVertexColor != 0) {
             // UE2 static meshes store baked static lighting in vertex color (GL_EMISSION).
             lighting += vColor.rgb;
         }
+    } else {
+        // Stock switches GL lighting off here, and ambient light with it. What is left is the
+        // vertex color, or plain white for a mesh without any.
+        lighting = (useVertexColor == 0) ? vec3(1.0)
+                                         : ((useStaticLighting != 0) ? vColor.rgb : vec3(0.0));
     }
 
     // UE1 CPU-lit surfaces/meshes with TexturesPBR/ sidecars: derive normal relief and
@@ -964,7 +991,7 @@ void main() {
     int useConstantColor = uMatFlags1.x;
     int combineOp = uMatFlags1.y;
     int alphaOp = uMatFlags1.z;
-    int invertMask = uMatFlags1.w;
+    int combineFlags = uMatFlags1.w; // invert mask and CombineMark bits
     int modulate2X = uMatFlags2.x;
     int modulate4X = uMatFlags2.y;
     int performLightingOnSpecular = uMatFlags2.z;
@@ -974,6 +1001,8 @@ void main() {
     float fogStart = uFogParams.x;
     float fogEnd = uFogParams.y;
 
+    // Stock multiplies only the first picture of a bare Combiner by the light.
+    bool lightsFirst = (uCombineInfo.z & 256) != 0;
     vec3 lighting;
     float reflDamp = 1.0;
 #ifdef URGL_SSR
@@ -984,7 +1013,7 @@ void main() {
     vec3 pbrSpecExtra = vec3(0.0);
     bool pbr = (uMatFlags3.y != 0 || uMatFlags3.z != 0) && (mode <= 2 || mode == 4);
     if (!pbr) {
-        runCombineNodes();
+        if (!lightsFirst) runCombineNodes();
         lighting = (mode >= 5) ? vec3(1.0) : computeLighting();
     } else {
         vec3 nVert = safeNormalize(vWorldNormal, vec3(0.0, 0.0, 1.0));
@@ -1158,11 +1187,18 @@ void main() {
         }
     }
 #else
-    runCombineNodes();
+    if (!lightsFirst) runCombineNodes();
     lighting = (mode >= 5) ? vec3(1.0) : computeLighting();
 #endif
 )GLSL" R"GLSL(
     float vertAlpha = (useVertexColor != 0 && (uCombineInfo.z & 2) == 0) ? vColor.a : 1.0;
+    if (lightsFirst) {
+        gFirstLight = vec4(lighting, vertAlpha);
+        if (uViewFlags.w == 1 && (blendMode == 0 || blendMode == 2)) gCombineMax.rgb = vec3(16.0);
+        runCombineNodes();
+        lighting = vec3(1.0);
+        vertAlpha = 1.0;
+    }
     vec4 outColor = vec4(1.0);
     float cutAlpha = 1.0; // texture/opacity alpha only, so fading or tinting never cuts hair away
     // Stock keeps one constant color per material: the ColorModifier's, or the global color when
@@ -1222,11 +1258,10 @@ void main() {
         if (uCombinerExprRef >= 0) {
             c = EvalOperand(uCombinerExprRef);
         } else {
-            int flags = (invertMask != 0 ? 1 : 0) | (modulate2X != 0 ? 2 : 0)
-                      | (modulate4X != 0 ? 4 : 0);
+            int flags = combineFlags | (modulate2X != 0 ? 2 : 0) | (modulate4X != 0 ? 4 : 0);
             c = clamp(combineMaterials(combineOp, alphaOp, flags, SAMPLE_STAGE(0, 1.0),
                                        SAMPLE_STAGE(1, 1.0), SAMPLE_STAGE(2, 1.0)),
-                      0.0, 1.0);
+                      vec4(0.0), gCombineMax);
         }
 
         cutAlpha = c.a;

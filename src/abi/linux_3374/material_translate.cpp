@@ -420,31 +420,98 @@ void ApplyModifierTexState(const ModifierAccum& mod, urgl::TexStageDesc& stage) 
     stage.texMatrix = mod.texMatrix;
 }
 
-// Which operands a UCombiner actually reads.
+bool IsBitmap(const UMaterial* mat) {
+    return IsMat(mat, MT_BitmapMaterial | MT_Texture, &UBitmapMaterialClass) ||
+           ClassIsA(reinterpret_cast<const UObject*>(mat), &UTextureClass) ||
+           ClassIsA(reinterpret_cast<const UObject*>(mat), &UCubemapClass);
+}
+
+// What a UCombiner reads once the rules of OpenGLDrv HandleCombinedMaterial (0x32e60) are applied.
+// Inputs it does not read are null.
 struct CombinerInputs {
     std::uint8_t op = 0;
     std::uint8_t alphaOp = 0;
-    DWORD flags = 0;
+    bool invertMask = false;
+    bool modulate2X = false;
+    bool modulate4X = false;
+    std::uint8_t marks = 0; // CombineMark bits that invert the first picture's alpha
     UMaterial* m1 = nullptr;
     UMaterial* m2 = nullptr;
     UMaterial* mask = nullptr;
+    UMaterial* first = nullptr; // drawn first: without a Shader around, only this one gets the light
+    bool m2First = false;
+    bool maskIsFirst = false;
 };
 
-CombinerInputs ReadCombiner(const UMaterial* base) {
+CombinerInputs ReadCombiner(const UMaterial* base, float timeSeconds) {
     CombinerInputs in{};
     in.op = std::min<std::uint8_t>(ReadOffset<BYTE>(base, kUCombinerCombineOperationOffset), 7);
     in.alphaOp = std::min<std::uint8_t>(ReadOffset<BYTE>(base, kUCombinerAlphaOperationOffset), 4);
-    in.flags = ReadOffset<DWORD>(base, kUCombinerFlagsOffset) & 0x07u;
-    if ((in.op != 1 && in.op != 7) || (in.alphaOp >= 1 && in.alphaOp <= 3)) {
-        in.m1 = ReadOffset<UMaterial*>(base, kUCombinerMaterial1Offset);
+    const DWORD flags = ReadOffset<DWORD>(base, kUCombinerFlagsOffset);
+    in.invertMask = (flags & 0x01u) != 0;
+    in.modulate2X = (flags & 0x02u) != 0;
+    in.modulate4X = (flags & 0x04u) != 0;
+    UMaterial* const m1 = ReadOffset<UMaterial*>(base, kUCombinerMaterial1Offset);
+    UMaterial* const m2 = ReadOffset<UMaterial*>(base, kUCombinerMaterial2Offset);
+    UMaterial* mask = ReadOffset<UMaterial*>(base, kUCombinerMaskOffset);
+    const auto unwrap = [timeSeconds](UMaterial* mat) {
+        ModifierAccum ignored{};
+        return mat ? UnwrapModifiers(mat, timeSeconds, ignored) : nullptr;
+    };
+    if (m1 && !m2 && in.op != 7) { // nothing to mix with
+        in.op = 0;
+        if (in.alphaOp != 0) in.alphaOp = 3;
     }
+
+    // The second picture has to be a bitmap, so anything else goes first.
+    in.m2First = m2 && (!m1 || (IsBitmap(unwrap(m1)) &&
+                                (!IsBitmap(unwrap(m2)) || (in.invertMask && mask == m2))));
+    in.first = in.m2First ? m2 : m1;
+    if (const UMaterial* maskBase = unwrap(mask)) {
+        if (IsMat(maskBase, MT_ConstantMaterial, &UConstantMaterialClass) ||
+            IsMat(maskBase, MT_VertexColor, &UVertexColorClass)) {
+            in.invertMask = false;
+        }
+    } else {
+        mask = in.first; // an empty mask means the alpha of the first picture
+        in.invertMask = false;
+    }
+    if (mask && mask == in.first) {
+        if (in.invertMask) {
+            in.marks = in.m2First ? urgl::kCombineInvertAlpha2 : urgl::kCombineInvertAlpha1;
+        }
+        if (in.alphaOp == 0 && in.op != 5 && in.op != 7) in.alphaOp = in.m2First ? 4 : 3;
+    }
+
+    if ((in.op != 1 && in.op != 7) || (in.alphaOp >= 1 && in.alphaOp <= 3)) in.m1 = m1;
     if ((in.op >= 1 && in.op <= 6) || in.alphaOp == 1 || in.alphaOp == 2 || in.alphaOp == 4) {
-        in.m2 = ReadOffset<UMaterial*>(base, kUCombinerMaterial2Offset);
+        in.m2 = m2;
     }
-    if (in.op >= 5 || in.alphaOp == 0) {
-        in.mask = ReadOffset<UMaterial*>(base, kUCombinerMaskOffset);
-    }
+    if (in.op == 5 || in.op == 7 || in.alphaOp == 0) in.mask = mask;
+    in.invertMask = in.invertMask && in.mask;
+    in.maskIsFirst = in.mask && in.mask == in.first;
     return in;
+}
+
+// Stock marks the picture a bare Combiner draws first; CO_Add_With_Mask_Modulation in that chain
+// makes it light the finished mix instead and keep its alpha (0x33e31).
+bool LightsWholeMix(UMaterial* mat, float timeSeconds, MaterialPath path = {}) {
+    if (!mat || path.depth >= kMaxExprDepth) return false;
+    ModifierAccum ignored{};
+    UMaterial* base = UnwrapModifiers(mat, timeSeconds, ignored);
+    if (!path.Enter(base) || !IsMat(base, MT_Combiner, &UCombinerClass)) return false;
+    const CombinerInputs in = ReadCombiner(base, timeSeconds);
+    return in.op >= 6 || LightsWholeMix(in.first, timeSeconds, path);
+}
+
+// A Combiner that takes more than one texture stage. A Shader around it lights only its color.
+bool IsMixOfTwo(UMaterial* mat, float timeSeconds, MaterialPath path = {}) {
+    if (!mat || path.depth >= kMaxExprDepth) return false;
+    ModifierAccum ignored{};
+    UMaterial* base = UnwrapModifiers(mat, timeSeconds, ignored);
+    if (!path.Enter(base) || !IsMat(base, MT_Combiner, &UCombinerClass)) return false;
+    return ReadOffset<UMaterial*>(base, kUCombinerMaterial2Offset) != nullptr ||
+           IsMixOfTwo(ReadOffset<UMaterial*>(base, kUCombinerMaterial1Offset), timeSeconds, path);
 }
 
 // The bitmap a stage ended up on. For animations `head` owns the Detail properties, while
@@ -521,7 +588,7 @@ void ResolveStage(urgl::UrGLBackend& backend, UMaterial* mat, UViewport* viewpor
         return;
     }
     if (IsMat(base, MT_Combiner, &UCombinerClass)) {
-        const CombinerInputs in = ReadCombiner(base);
+        const CombinerInputs in = ReadCombiner(base, timeSeconds);
         UMaterial* inner = nullptr;
         if (in.op == 1) inner = in.m2 ? in.m2 : (in.m1 ? in.m1 : in.mask);
         else if (in.op == 7) inner = in.mask ? in.mask : (in.m1 ? in.m1 : in.m2);
@@ -952,8 +1019,12 @@ bool AlphaOpReadsArg2(urgl::AlphaOp aop) {
 }
 
 bool CombineReadsMaskAlpha(urgl::CombineOp op, urgl::AlphaOp aop) {
-    return op == urgl::CombineOp::AlphaBlendWithMask || op == urgl::CombineOp::AddWithMaskMod ||
-           aop == urgl::AlphaOp::UseMask;
+    return op == urgl::CombineOp::AlphaBlendWithMask || aop == urgl::AlphaOp::UseMask;
+}
+
+// AddWithMaskMod scales the first picture by the second one's alpha.
+bool CombineReadsArg2Alpha(urgl::CombineOp op, urgl::AlphaOp aop) {
+    return op == urgl::CombineOp::AddWithMaskMod || AlphaOpReadsArg2(aop);
 }
 
 // Inserts a node combining rgbStage.rgb with alphaStage.a at index 0, shifting later nodes.
@@ -1163,7 +1234,10 @@ void ApplySidecarDiffuse(const SidecarState& state, urgl::MaterialDesc& desc,
         }
         if (desc.mode == urgl::MaterialMode::Combiner && desc.numCombineNodes == 0) {
             if (s == 2 && CombineReadsMaskAlpha(desc.combineOp, desc.alphaOp)) return true;
-            if (needsAlpha && s == 1 && AlphaOpReadsArg2(desc.alphaOp)) return true;
+            if (s == 1 && (desc.combineOp == urgl::CombineOp::AddWithMaskMod ||
+                           (needsAlpha && AlphaOpReadsArg2(desc.alphaOp)))) {
+                return true;
+            }
             if (needsAlpha && s == 0 && AlphaOpReadsArg1(desc.alphaOp)) return true;
         }
         return false;
@@ -1194,7 +1268,7 @@ void ApplySidecarDiffuse(const SidecarState& state, urgl::MaterialDesc& desc,
                     if (CombineOpReadsArg1Rgb(n.op)) readsBoth = true;
                     else readsAlphaOnly = true;
                 }
-                if (n.arg2 == stageRef && AlphaOpReadsArg2(n.alphaOp)) {
+                if (n.arg2 == stageRef && CombineReadsArg2Alpha(n.op, n.alphaOp)) {
                     if (CombineOpReadsArg2Rgb(n.op)) readsBoth = true;
                     else readsAlphaOnly = true;
                 }
@@ -1254,7 +1328,7 @@ void ApplySidecarDiffuse(const SidecarState& state, urgl::MaterialDesc& desc,
                 if (n.arg1 == stageRef && AlphaOpReadsArg1(n.alphaOp)) {
                     n.arg1 = CombineOpReadsArg1Rgb(n.op) ? mergeRef : alphaRef;
                 }
-                if (n.arg2 == stageRef && AlphaOpReadsArg2(n.alphaOp)) {
+                if (n.arg2 == stageRef && CombineReadsArg2Alpha(n.op, n.alphaOp)) {
                     n.arg2 = CombineOpReadsArg2Rgb(n.op) ? mergeRef : alphaRef;
                 }
                 if (n.mask == stageRef && CombineReadsMaskAlpha(n.op, n.alphaOp)) {
@@ -1354,12 +1428,6 @@ ModifierAccum InheritTexMod(const ModifierAccum* outer) {
     return mod;
 }
 
-bool IsBitmap(const UMaterial* mat) {
-    return IsMat(mat, MT_BitmapMaterial | MT_Texture, &UBitmapMaterialClass) ||
-           ClassIsA(reinterpret_cast<const UObject*>(mat), &UTextureClass) ||
-           ClassIsA(reinterpret_cast<const UObject*>(mat), &UCubemapClass);
-}
-
 // Fixed slots cannot represent per-input tint, opacity overrides or vertex color.
 bool NeedsExpression(UMaterial* mat, float timeSeconds, bool includeConstants = false,
                      MaterialPath path = {}) {
@@ -1436,7 +1504,7 @@ void FindPrimaryTexture(ExprCompiler& c, UMaterial* mat, const ModifierAccum* ou
         FindPrimaryTexture(c, ReadOffset<UMaterial*>(base, kUShaderDiffuseOffset), &mod, inMask,
                            best, path);
     } else if (IsMat(base, MT_Combiner, &UCombinerClass)) {
-        const CombinerInputs in = ReadCombiner(base);
+        const CombinerInputs in = ReadCombiner(base, c.timeSeconds);
         FindPrimaryTexture(c, in.m1, &mod, inMask, best, path);
         FindPrimaryTexture(c, in.m2, &mod, inMask, best, path);
         FindPrimaryTexture(c, in.mask, &mod, true, best, path);
@@ -1485,6 +1553,7 @@ int AddExprNode(ExprCompiler& c, const urgl::CombineNode& node) {
         const urgl::CombineNode& n = c.desc.combineNodes[i];
         if (n.op == node.op && n.alphaOp == node.alphaOp && n.invertMask == node.invertMask &&
             n.modulate2X == node.modulate2X && n.modulate4X == node.modulate4X &&
+            n.marks == node.marks &&
             n.arg1 == node.arg1 && n.arg2 == node.arg2 && n.mask == node.mask) {
             return urgl::kExprNodeBase + i;
         }
@@ -1498,12 +1567,17 @@ int AddExprNode(ExprCompiler& c, const urgl::CombineNode& node) {
 }
 
 int WithOpacity(ExprCompiler& expr, int color, UMaterial* opacity, const ModifierAccum* outer,
-                MaterialPath path = {});
+                MaterialPath path = {}, bool lit = false);
+
+// The mark for an operand that gets the light. Results of earlier steps have it already.
+std::uint8_t LitMark(int ref, urgl::CombineMark mark) {
+    return ref >= 0 && ref < urgl::kExprNodeBase ? mark : 0;
+}
 
 // Input tints and opacity modifiers belong to this subtree. Only the outer material uses
-// colorModTint.
+// colorModTint. `lit` marks the picture that stock draws first and multiplies by the light.
 int CompileMaterialExpr(ExprCompiler& c, UMaterial* mat, const ModifierAccum* outer,
-                        MaterialPath path = {}) {
+                        MaterialPath path = {}, bool lit = false) {
     if (!mat || path.depth >= kMaxExprDepth) return urgl::kExprUnused;
     ModifierAccum mod = InheritTexMod(outer);
     UMaterial* base = UnwrapModifiers(mat, c.timeSeconds, mod);
@@ -1524,18 +1598,24 @@ int CompileMaterialExpr(ExprCompiler& c, UMaterial* mat, const ModifierAccum* ou
         ref = urgl::kExprVertexColor;
     } else if (IsMat(base, MT_Shader, &UShaderClass)) {
         ref = CompileMaterialExpr(c, ReadOffset<UMaterial*>(base, kUShaderDiffuseOffset), &mod,
-                                  path);
+                                  path, lit);
     } else if (IsMat(base, MT_Combiner, &UCombinerClass)) {
-        const CombinerInputs in = ReadCombiner(base);
+        const CombinerInputs in = ReadCombiner(base, c.timeSeconds);
         urgl::CombineNode node{};
         node.op = static_cast<urgl::CombineOp>(in.op);
         node.alphaOp = static_cast<urgl::AlphaOp>(in.alphaOp);
-        node.invertMask = (in.flags & 0x01u) != 0;
-        node.modulate2X = (in.flags & 0x02u) != 0;
-        node.modulate4X = (in.flags & 0x04u) != 0;
-        node.arg1 = CompileMaterialExpr(c, in.m1, &mod, path);
-        node.arg2 = CompileMaterialExpr(c, in.m2, &mod, path);
-        node.mask = CompileMaterialExpr(c, in.mask, &mod, path);
+        node.invertMask = in.invertMask;
+        node.modulate2X = in.modulate2X;
+        node.modulate4X = in.modulate4X;
+        node.marks = in.marks;
+        node.arg1 = CompileMaterialExpr(c, in.m1, &mod, path, lit && !in.m2First);
+        node.arg2 = CompileMaterialExpr(c, in.m2, &mod, path, lit && in.m2First);
+        node.mask = CompileMaterialExpr(c, in.mask, &mod, path, lit && in.maskIsFirst);
+        if (lit) {
+            node.marks |= in.m2First ? LitMark(node.arg2, urgl::kCombineLitArg2)
+                                     : LitMark(node.arg1, urgl::kCombineLitArg1);
+            if (in.maskIsFirst) node.marks |= LitMark(node.mask, urgl::kCombineLitMask);
+        }
 
         const bool lost1 = in.m1 && node.arg1 < 0;
         const bool lost2 = in.m2 && node.arg2 < 0;
@@ -1557,6 +1637,7 @@ int CompileMaterialExpr(ExprCompiler& c, UMaterial* mat, const ModifierAccum* ou
         node.op = urgl::CombineOp::Multiply;
         node.alphaOp = urgl::AlphaOp::Multiply;
         node.arg1 = ref;
+        if (lit) node.marks = LitMark(ref, urgl::kCombineLitArg1);
         node.arg2 = AddExprConst(c, mod.colorModTint);
         if (node.arg2 >= 0) {
             const int tintedRef = AddExprNode(c, node);
@@ -1569,7 +1650,7 @@ int CompileMaterialExpr(ExprCompiler& c, UMaterial* mat, const ModifierAccum* ou
         if (opacityPath.Enter(mod.opacityModifier)) {
             const ModifierAccum* opacityOuter = mod.opacityOverrideTexMod ? nullptr : &mod;
             const int combined =
-                WithOpacity(c, ref, mod.opacityOverride, opacityOuter, opacityPath);
+                WithOpacity(c, ref, mod.opacityOverride, opacityOuter, opacityPath, lit);
             if (combined >= 0) ref = combined;
         }
     }
@@ -1605,9 +1686,10 @@ ProjectorSurface ReadProjectorSurface(UMaterial* mat, float timeSeconds) {
 
 // Keep the color expression intact and replace just its alpha.
 int WithOpacity(ExprCompiler& expr, int color, UMaterial* opacity, const ModifierAccum* outer,
-                MaterialPath path) {
+                MaterialPath path, bool lit) {
     urgl::CombineNode node{};
     node.arg1 = color;
+    if (lit) node.marks = LitMark(color, urgl::kCombineLitArg1);
     node.arg2 = CompileMaterialExpr(expr, opacity, outer, path);
     node.alphaOp = urgl::AlphaOp::UseAlphaMat2;
     return node.arg2 < 0 ? urgl::kExprUnused : AddExprNode(expr, node);
@@ -1867,6 +1949,7 @@ urgl::MaterialDesc TranslateMaterial(urgl::UrGLBackend& backend, urgl::SidecarSt
                                      UMaterial* material, UViewport* viewport, float timeSeconds,
                                      bool lightingOnly, bool detailTextures) {
     urgl::MaterialDesc desc{};
+    desc.vertexColorIsLight = true;
     if (lightingOnly) {
         desc.mode = urgl::MaterialMode::LightingOnly;
         return desc;
@@ -2008,6 +2091,16 @@ urgl::MaterialDesc TranslateMaterial(urgl::UrGLBackend& backend, urgl::SidecarSt
             desc.blendMode = urgl::BlendMode::AlphaBlend;
             desc.zWrite = false;
         }
+        // Self-illumination without a mask takes the place of the diffuse, alpha included. Stock
+        // also leaves the stored alpha out once an opacity map or a second stage sets it.
+        const bool glowOnly = selfIllumMat && !selfIllumMaskMat;
+        if (glowOnly && !opacityMat && selfIllumMat != diffuseMat && desc.stages[4].isValid &&
+            EffectiveNeedsAlpha(desc, rootMod, false)) {
+            desc.stages[1] = desc.stages[4];
+        }
+        UMaterial* ownOpacity = ReadOffset<UMaterial*>(base, kUShaderOpacityOffset);
+        desc.ignoreVertexAlpha = glowOnly || (ownOpacity && ownOpacity != diffuseMat) ||
+                                 IsMixOfTwo(diffuseMat, timeSeconds);
         // Checked before ApplySidecarPbr, so hasNormalMap means the shader's own detail normal map.
         const bool hairCutout =
             ReadOffset<UMaterial*>(base, kUShaderDetailOffset) != nullptr && desc.hasNormalMap &&
@@ -2147,22 +2240,20 @@ urgl::MaterialDesc TranslateMaterial(urgl::UrGLBackend& backend, urgl::SidecarSt
         }
         ApplySidecarDiffuse(sideState, desc, rootMod, iniAlphaCutout, opacityExpr);
     } else if (IsMat(base, MT_Combiner, &UCombinerClass)) {
-        UMaterial* m1 = ReadOffset<UMaterial*>(base, kUCombinerMaterial1Offset);
-        UMaterial* m2 = ReadOffset<UMaterial*>(base, kUCombinerMaterial2Offset);
-        UMaterial* mask = ReadOffset<UMaterial*>(base, kUCombinerMaskOffset);
-        const BYTE co = ReadOffset<BYTE>(base, kUCombinerCombineOperationOffset);
-        const BYTE ao = ReadOffset<BYTE>(base, kUCombinerAlphaOperationOffset);
-        const DWORD flags = ReadOffset<DWORD>(base, kUCombinerFlagsOffset);
+        const CombinerInputs in = ReadCombiner(base, timeSeconds);
+        const bool wholeMixLit = LightsWholeMix(base, timeSeconds);
 
         bool m1Const = false;
         bool m1Vert = false;
         urgl::Color4f m1Color{};
         ResolvedBitmap diffuse{};
-        const bool simple = co == 0 && ao == 3 && (flags & 0x06u) == 0;
-        if (rootMod.opacityOverride || NeedsExpression(m1, timeSeconds, !simple) ||
-            NeedsExpression(m2, timeSeconds, !simple) || NeedsExpression(mask, timeSeconds, !simple) ||
-            HasOpacityModifier(m1, timeSeconds) || HasOpacityModifier(m2, timeSeconds) ||
-            HasOpacityModifier(mask, timeSeconds)) {
+        const bool simple = in.op == 0 && in.alphaOp == 3 && in.marks == 0;
+        // Stage 0 owns the UVs and sidecar maps, so a mix without Material1 needs the general path.
+        if (rootMod.opacityOverride || !in.m1 || NeedsExpression(in.m1, timeSeconds, !simple) ||
+            NeedsExpression(in.m2, timeSeconds, !simple) ||
+            NeedsExpression(in.mask, timeSeconds, !simple) ||
+            HasOpacityModifier(in.m1, timeSeconds) || HasOpacityModifier(in.m2, timeSeconds) ||
+            HasOpacityModifier(in.mask, timeSeconds)) {
             const urgl::MaterialDesc saved = desc;
             ExprCompiler expr{backend, viewport, timeSeconds, desc, material};
             PrimaryLeaf primary{};
@@ -2171,7 +2262,7 @@ urgl::MaterialDesc TranslateMaterial(urgl::UrGLBackend& backend, urgl::SidecarSt
                 desc.stages[0] = primary.stage;
                 diffuse = primary.bitmap;
             }
-            desc.combinerExprRef = CompileMaterialExpr(expr, base, &rootMod);
+            desc.combinerExprRef = CompileMaterialExpr(expr, base, &rootMod, {}, !wholeMixLit);
             if (rootMod.opacityOverride && desc.combinerExprRef >= 0) {
                 // Stage 1 may already hold Material2. Replace only the result's alpha.
                 const auto* outer = rootMod.opacityOverrideTexMod ? nullptr : &rootMod;
@@ -2188,11 +2279,11 @@ urgl::MaterialDesc TranslateMaterial(urgl::UrGLBackend& backend, urgl::SidecarSt
             }
         }
         if (desc.combinerExprRef < 0) {
-            ResolveStage(backend, m1, viewport, timeSeconds, &rootMod, desc.stages[0], &m1Color,
+            ResolveStage(backend, in.m1, viewport, timeSeconds, &rootMod, desc.stages[0], &m1Color,
                          &m1Const, &m1Vert, {}, &diffuse);
-            ResolveStage(backend, m2, viewport, timeSeconds, &rootMod, desc.stages[1], nullptr,
+            ResolveStage(backend, in.m2, viewport, timeSeconds, &rootMod, desc.stages[1], nullptr,
                          nullptr, nullptr);
-            ResolveStage(backend, mask, viewport, timeSeconds, &rootMod, desc.stages[2], nullptr,
+            ResolveStage(backend, in.mask, viewport, timeSeconds, &rootMod, desc.stages[2], nullptr,
                          nullptr, nullptr);
         }
 
@@ -2210,14 +2301,27 @@ urgl::MaterialDesc TranslateMaterial(urgl::UrGLBackend& backend, urgl::SidecarSt
         } else if (m1Vert && simple) {
             desc.mode = urgl::MaterialMode::Simple;
             desc.useVertexColor = true;
+            desc.vertexColorIsLight = false;
             desc.stages[1] = urgl::TexStageDesc{};
         } else {
             desc.mode = urgl::MaterialMode::Combiner;
-            desc.combineOp = static_cast<urgl::CombineOp>(std::min<std::uint8_t>(co, 7));
-            desc.alphaOp = static_cast<urgl::AlphaOp>(std::min<std::uint8_t>(ao, 4));
-            desc.invertMask = (flags & 0x01u) != 0;
-            desc.modulate2X = (flags & 0x02u) != 0;
-            desc.modulate4X = (flags & 0x04u) != 0;
+            desc.combineOp = static_cast<urgl::CombineOp>(in.op);
+            desc.alphaOp = static_cast<urgl::AlphaOp>(in.alphaOp);
+            desc.invertMask = in.invertMask;
+            desc.modulate2X = in.modulate2X;
+            desc.modulate4X = in.modulate4X;
+            desc.combineMarks = in.marks;
+            if (!wholeMixLit) {
+                if (in.m1 && !in.m2First) desc.combineMarks |= urgl::kCombineLitArg1;
+                if (in.m2 && in.m2First) desc.combineMarks |= urgl::kCombineLitArg2;
+                if (in.maskIsFirst) desc.combineMarks |= urgl::kCombineLitMask;
+            }
+        }
+        if (desc.mode == urgl::MaterialMode::Combiner) {
+            // An expression that shrank to a single picture has no step to light it.
+            desc.combinerLightsFirst = !wholeMixLit && (desc.combinerExprRef < 0 ||
+                                                        desc.combinerExprRef >= urgl::kExprNodeBase);
+            desc.ignoreVertexAlpha = wholeMixLit;
         }
         if (rootMod.colorModAlphaBlend) {
             desc.blendMode = urgl::BlendMode::AlphaBlend;
@@ -2236,8 +2340,10 @@ urgl::MaterialDesc TranslateMaterial(urgl::UrGLBackend& backend, urgl::SidecarSt
         ResolvedBitmap diffuse{};
         ResolveStage(backend, base, viewport, timeSeconds, &rootMod, desc.stages[0], nullptr,
                      nullptr, nullptr, {}, &diffuse);
-        ResolveDetail(backend, {nullptr, base, diffuse.head, &rootMod, detailTextures}, viewport,
-                      timeSeconds, desc, detailCoords);
+        // Stock reads a texture's detail and flags only when no FinalBlend is around it (0x2e121).
+        const bool ownRules = !rootMod.hasFinalBlend;
+        ResolveDetail(backend, {nullptr, base, diffuse.head, &rootMod, detailTextures && ownRules},
+                      viewport, timeSeconds, desc, detailCoords);
         bool texMasked = false;
         if (IsTexture(base)) {
             // bit 0 = bMasked, bit 1 = bAlphaTexture, bit 2 = bTwoSided.
@@ -2278,6 +2384,7 @@ urgl::MaterialDesc TranslateMaterial(urgl::UrGLBackend& backend, urgl::SidecarSt
     } else if (IsMat(base, MT_VertexColor, &UVertexColorClass)) {
         desc.mode = urgl::MaterialMode::Simple;
         desc.useVertexColor = true;
+        desc.vertexColorIsLight = false; // here it is the picture
         applySimpleOpacity(true);
         if (rootMod.colorModAlphaBlend) {
             desc.blendMode = urgl::BlendMode::AlphaBlend;
@@ -2488,12 +2595,19 @@ urgl::MaterialDesc TranslateMaterial(urgl::UrGLBackend& backend, urgl::SidecarSt
         desc.zTest = rootMod.fbZTest;
         desc.alphaTest = rootMod.fbAlphaTest;
         desc.alphaRef = rootMod.fbAlphaRef;
-        desc.twoSided = desc.twoSided || rootMod.fbTwoSided;
+        // Replaces the TwoSided flag of a texture or shader (ApplyFinalBlend, 0x36c10).
+        desc.twoSided = rootMod.fbTwoSided || rootMod.colorModTwoSided;
         // FinalBlend states its own alpha rules; only an explicit INI cutout survives it.
         if (!iniAlphaCutout) desc.alphaCutout = 0.0f;
     }
 
     PlaceDetailCoords(detailCoords, desc);
+    if (backend.TracingDraws()) {
+        std::string package, name;
+        if (ReadObjectPackageAndName(material, package, name)) {
+            backend.TraceNote(("material " + package + "." + name).c_str());
+        }
+    }
     return desc;
 }
 

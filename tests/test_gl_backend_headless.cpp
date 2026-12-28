@@ -1028,7 +1028,7 @@ void TestCombinerTree(UrGLBackend& b) {
     DrawQuad(b);
     EXPECT_PIXEL(Read(b), 32, 32, 0, 153, 51, __LINE__);
 
-    // CO_Add_With_Mask_Modulation with non-zero mask alpha (node expression path) + InvertMask.
+    // CO_Add_With_Mask_Modulation with InvertMask and Material2 as the mask (node expression path).
     Begin(b, 0, 0, 0);
     MaterialDesc addMaskExpr = Flat();
     addMaskExpr.mode = MaterialMode::Combiner;
@@ -1036,7 +1036,8 @@ void TestCombinerTree(UrGLBackend& b) {
     addMaskExpr.extraConstColors[1] = Color4f{0.1f, 0.2f, 0.0f, 0.25f};
     addMaskExpr.numCombineNodes = 1;
     addMaskExpr.combineNodes[0].op = CombineOp::AddWithMaskMod;
-    addMaskExpr.combineNodes[0].invertMask = true; // maskVal = 1 - 0.25 = 0.75
+    addMaskExpr.combineNodes[0].invertMask = true;
+    addMaskExpr.combineNodes[0].marks = kCombineInvertAlpha2; // 1 - 0.25 = 0.75
     addMaskExpr.combineNodes[0].arg1 = kExprConstBase;
     addMaskExpr.combineNodes[0].arg2 = kExprConstBase + 1;
     addMaskExpr.combineNodes[0].mask = kExprConstBase + 1;
@@ -1576,7 +1577,7 @@ void TestPhase33HdrAndHud(UrGLBackend& b) {
         b.SetMaterial(m);
 
         b.SetAmbientLight({0.5f, 0.5f, 0.5f, 1.0f});
-        b.SetLighting(false, true, true, 0, false);
+        b.SetLighting(true, false, true, 0, false); // ambient counts only with dynamic lighting
         QuadDesc left{-100.0f, -100.0f, 0.0f, 100.0f, 50.0f, kWhite};
         DrawQuad(b, left);
 
@@ -1750,7 +1751,7 @@ void TestPhase33HdrAndHud(UrGLBackend& b) {
         MaterialDesc m = Flat(BlendMode::Overwrite);
         m.useVertexColor = false;
         b.SetMaterial(m);
-        b.SetLighting(false, true, false, 0, false);
+        b.SetLighting(true, false, false, 0, false);
 
         // Left strip: 0.02 (previously crushed to 0 by AgX's -0.00232 offset / minEv floor).
         b.SetAmbientLight({0.02f, 0.02f, 0.02f, 1.0f});
@@ -3158,7 +3159,7 @@ void TestV032PbrUpgrades(UrGLBackend& b) {
         Begin(b, 0, 0, 0);
         b.SetTransform(TransformType::WorldToCamera, Mat4::Identity());
         b.SetTransform(TransformType::CameraToScreen, Mat4::Identity());
-        b.SetLighting(false, lit, false, 0, false);
+        b.SetLighting(lit, lit, false, 0, false);
         b.SetAmbientLight({ambient, ambient, ambient, 1.0f});
         MaterialDesc m = Textured(kDiff);
         m.useVertexColor = useVertCol;
@@ -3250,7 +3251,7 @@ void TestNeutralHdrAndPerfPasses(UrGLBackend& b) {
         MaterialDesc m = Flat(BlendMode::Overwrite);
         m.useVertexColor = false;
         b.SetMaterial(m);
-        b.SetLighting(false, true, false, 0, false);
+        b.SetLighting(true, false, false, 0, false);
 
         b.SetAmbientLight({0.25f, 0.25f, 0.25f, 1.0f});
         DrawQuad(b, QuadDesc{-100.0f, -100.0f, -30.0f, 100.0f, 50.0f, kWhite});
@@ -5517,6 +5518,375 @@ void TestDetailOwnCoordinates(UrGLBackend& b) {
     }
 }
 
+// The engine leaves the last mesh's ambient light set when it goes on to sprites and dynamic
+// lights on BSP. Stock switches GL lighting off for those and shows the vertex colour alone.
+void TestAmbientNeedsDynamicLighting(UrGLBackend& b) {
+    ResetPostEffects(b);
+    constexpr std::uint64_t kWhite = 19707, kNormal = 19708;
+    const std::uint8_t flat[4] = {255, 128, 128, 255};
+    CHECK(UploadSolid(b, kWhite, 255, 255, 255) != 0);
+    CHECK(Upload(b, kNormal, 1, 1, TexFormat::RGBA8, flat, sizeof(flat)) != 0);
+    const auto render = [&b](const MaterialDesc& mat, bool dynamic, bool isStatic, bool twice) {
+        Begin(b, 0, 0, 0);
+        b.SetTransform(TransformType::WorldToCamera, Mat4::Identity());
+        b.SetTransform(TransformType::CameraToScreen, Mat4::Identity());
+        b.SetAmbientLight({0.5f, 0.5f, 0.5f, 1.0f});
+        b.SetLighting(dynamic, isStatic, twice, 0, false);
+        b.SetMaterial(mat);
+        DrawQuad(b, {-1.0f, -1.0f, 1.0f, 1.0f, 0.5f, 0xFF404040u});
+        b.EndFrame();
+        b.SetAmbientLight({0.0f, 0.0f, 0.0f, 1.0f});
+        b.SetLighting(false, false, false, 0, false);
+        return Read(b);
+    };
+    MaterialDesc plain = Textured(kWhite);
+    MaterialDesc bumpy = plain;
+    bumpy.hasNormalMap = true;
+    bumpy.normalMapCacheId = kNormal;
+    for (const MaterialDesc& m : {plain, bumpy}) {
+        EXPECT_PIXEL(render(m, false, true, false), 32, 32, 64, 64, 64, __LINE__);
+        EXPECT_PIXEL(render(m, false, true, true), 32, 32, 128, 128, 128, __LINE__);
+        EXPECT_PIXEL(render(m, true, true, false), 32, 32, 191, 191, 191, __LINE__, 3);
+        EXPECT_PIXEL(render(m, true, false, false), 32, 32, 128, 128, 128, __LINE__, 3);
+        // No stored colors: stock draws with plain white.
+        MaterialDesc bare = m;
+        bare.useVertexColor = false;
+        EXPECT_PIXEL(render(bare, false, true, false), 32, 32, 255, 255, 255, __LINE__);
+        EXPECT_PIXEL(render(bare, true, true, false), 32, 32, 128, 128, 128, __LINE__, 3);
+    }
+}
+
+// UT2004 stores baked light in the vertex colors. Drawn without static lighting they must not
+// darken the picture (water surfaces are black there). UT99 bakes its final colors instead.
+void TestStoredColorIsLight(UrGLBackend& b) {
+    ResetPostEffects(b);
+    constexpr std::uint64_t kPicture = 19716, kNormal = 19717;
+    const std::uint8_t flat[4] = {255, 128, 128, 255};
+    CHECK(UploadSolid(b, kPicture, 200, 100, 40) != 0);
+    CHECK(Upload(b, kNormal, 1, 1, TexFormat::RGBA8, flat, sizeof(flat)) != 0);
+    const auto render = [&b](MaterialDesc mat, bool stored, bool dynamic, bool isStatic,
+                             std::uint32_t color) {
+        Begin(b, 0, 0, 200);
+        b.SetTransform(TransformType::WorldToCamera, Mat4::Identity());
+        b.SetTransform(TransformType::CameraToScreen, Mat4::Identity());
+        b.SetAmbientLight({0.5f, 0.5f, 0.5f, 1.0f});
+        b.SetLighting(dynamic, isStatic, false, 0, false);
+        mat.blendMode = BlendMode::AlphaBlend;
+        mat.vertexColorIsLight = stored;
+        b.SetMaterial(mat);
+        DrawQuad(b, {-1.0f, -1.0f, 1.0f, 1.0f, 0.5f, color});
+        b.EndFrame();
+        b.SetAmbientLight({0.0f, 0.0f, 0.0f, 1.0f});
+        b.SetLighting(false, false, false, 0, false);
+        return Read(b);
+    };
+    MaterialDesc simple = Textured(kPicture);
+    MaterialDesc shader = simple;
+    shader.mode = MaterialMode::Shader;
+    MaterialDesc combiner = simple;
+    combiner.mode = MaterialMode::Combiner;
+    combiner.combineOp = CombineOp::UseMat1;
+    combiner.alphaOp = AlphaOp::UseAlphaMat1;
+    MaterialDesc bumpy = shader;
+    bumpy.hasNormalMap = true;
+    bumpy.normalMapCacheId = kNormal;
+    constexpr std::uint32_t kBlackHalf = 0x80000000u, kBlackClear = 0u, kGrayHalf = 0x80808080u;
+    for (const MaterialDesc& m : {simple, shader, combiner, bumpy}) {
+        EXPECT_PIXEL(render(m, true, false, false, kBlackHalf), 32, 32, 200, 100, 40, __LINE__);
+        EXPECT_PIXEL(render(m, true, false, false, kBlackClear), 32, 32, 200, 100, 40, __LINE__);
+        EXPECT_PIXEL(render(m, false, false, false, kBlackHalf), 32, 32, 0, 0, 100, __LINE__);
+        for (const bool stored : {true, false}) {
+            EXPECT_PIXEL(render(m, stored, false, true, kBlackHalf), 32, 32, 0, 0, 100, __LINE__);
+            EXPECT_PIXEL(render(m, stored, false, true, kGrayHalf), 32, 32, 50, 25, 110, __LINE__);
+        }
+        // Dynamic light: ambient (and the stored light, if on), always solid.
+        EXPECT_PIXEL(render(m, true, true, false, kBlackHalf), 32, 32, 100, 50, 20, __LINE__, 3);
+        EXPECT_PIXEL(render(m, true, true, true, kBlackHalf), 32, 32, 100, 50, 20, __LINE__, 3);
+        EXPECT_PIXEL(render(m, false, true, true, kBlackHalf), 32, 32, 50, 25, 110, __LINE__, 3);
+        // Two draws that differ only in the light flags.
+        Begin(b, 0, 0, 200);
+        b.SetTransform(TransformType::WorldToCamera, Mat4::Identity());
+        b.SetTransform(TransformType::CameraToScreen, Mat4::Identity());
+        MaterialDesc two = m;
+        two.vertexColorIsLight = true;
+        two.blendMode = BlendMode::AlphaBlend;
+        b.SetMaterial(two);
+        b.SetLighting(false, true, false, 0, false);
+        DrawQuad(b, {-1.0f, -1.0f, 0.0f, 1.0f, 0.5f, kBlackHalf});
+        b.SetLighting(false, false, false, 0, false);
+        DrawQuad(b, {0.0f, -1.0f, 1.0f, 1.0f, 0.5f, kBlackHalf});
+        b.EndFrame();
+        EXPECT_PIXEL(Read(b), 16, 32, 0, 0, 100, __LINE__);
+        EXPECT_PIXEL(Read(b), 48, 32, 200, 100, 40, __LINE__);
+        // Opacity from the pictures alone: the stored light still counts, its alpha does not.
+        MaterialDesc solid = m;
+        solid.ignoreVertexAlpha = true;
+        EXPECT_PIXEL(render(solid, true, false, true, kGrayHalf), 32, 32, 100, 50, 20, __LINE__);
+    }
+    // Terrain layers follow the same rule. Projectors and particles use the color as a fade.
+    MaterialDesc terrain = simple;
+    terrain.mode = MaterialMode::Terrain;
+    EXPECT_PIXEL(render(terrain, true, false, false, kBlackHalf), 32, 32, 200, 100, 40, __LINE__);
+    EXPECT_PIXEL(render(terrain, true, false, true, kGrayHalf), 32, 32, 100, 50, 20, __LINE__);
+    MaterialDesc particle = simple;
+    particle.mode = MaterialMode::Particle;
+    EXPECT_PIXEL(render(particle, true, false, false, kGrayHalf), 32, 32, 50, 25, 110, __LINE__);
+}
+
+// A Combiner without a Shader around it: OpenGLDrv SetSimpleMaterial multiplies only texture stage
+// 0 by the light and the vertex alpha, so just the picture it draws first gets them. The others go
+// in as they are, which is what makes stock waterfalls and lava glow.
+void TestCombinerLightsFirstPicture(UrGLBackend& b) {
+    ResetPostEffects(b);
+    constexpr std::uint64_t kFirst = 19760, kSecond = 19761, kMask = 19762, kNormal = 19763,
+                            kLightmap = 19764;
+    const std::uint8_t first[4] = {40, 100, 200, 255}, second[4] = {120, 80, 40, 64},
+                       mask[4] = {0, 0, 0, 191}, flat[4] = {255, 128, 128, 255};
+    CHECK(Upload(b, kFirst, 1, 1, TexFormat::RGBA8, first, sizeof(first)) != 0);
+    CHECK(Upload(b, kSecond, 1, 1, TexFormat::RGBA8, second, sizeof(second)) != 0);
+    CHECK(Upload(b, kMask, 1, 1, TexFormat::RGBA8, mask, sizeof(mask)) != 0);
+    CHECK(Upload(b, kNormal, 1, 1, TexFormat::RGBA8, flat, sizeof(flat)) != 0);
+    CHECK(UploadSolid(b, kLightmap, 128, 128, 128) != 0);
+
+    enum Route { kFixed, kNodes, kFixedBumpy, kNodesBumpy };
+    constexpr Route kRoutes[] = {kFixed, kNodes, kFixedBumpy, kNodesBumpy};
+    const auto material = [](Route route, CombineOp op, AlphaOp alphaOp, std::uint64_t maskId,
+                             bool invertMask, std::uint8_t marks) {
+        MaterialDesc m = Textured(kFirst);
+        m.mode = MaterialMode::Combiner;
+        m.vertexColorIsLight = true;
+        m.combinerLightsFirst = true;
+        m.stages[1].isValid = m.stages[2].isValid = true;
+        m.stages[1].texCacheId = kSecond;
+        m.stages[2].texCacheId = maskId;
+        m.hasNormalMap = route == kFixedBumpy || route == kNodesBumpy;
+        m.normalMapCacheId = m.hasNormalMap ? kNormal : 0;
+        if (route == kFixed || route == kFixedBumpy) {
+            m.combineOp = op;
+            m.alphaOp = alphaOp;
+            m.invertMask = invertMask;
+            m.combineMarks = marks;
+        } else {
+            CombineNode& n = m.combineNodes[0];
+            n.op = op;
+            n.alphaOp = alphaOp;
+            n.invertMask = invertMask;
+            n.marks = marks;
+            n.arg1 = kExprStageBase;
+            n.arg2 = kExprStageBase + 1;
+            n.mask = kExprStageBase + 2;
+            m.numCombineNodes = 1;
+            m.combinerExprRef = kExprNodeBase;
+        }
+        return m;
+    };
+    struct Light {
+        bool dynamic = false;
+        bool isStatic = true;
+        bool twice = false;
+        std::uint64_t lightmap = 0;
+        std::uint32_t color = 0x80808080u;
+    };
+    const auto render = [&b](const MaterialDesc& mat, const Light& light) {
+        Begin(b, 0, 0, 200);
+        b.SetTransform(TransformType::WorldToCamera, Mat4::Identity());
+        b.SetTransform(TransformType::CameraToScreen, Mat4::Identity());
+        b.SetAmbientLight({0.5f, 0.5f, 0.5f, 1.0f});
+        b.SetLighting(light.dynamic, light.isStatic, light.twice, light.lightmap, false);
+        b.SetMaterial(mat);
+        DrawQuad(b, {-1.0f, -1.0f, 1.0f, 1.0f, 0.5f, light.color});
+        b.EndFrame();
+        b.SetAmbientLight({0.0f, 0.0f, 0.0f, 1.0f});
+        b.SetLighting(false, false, false, 0, false);
+        return Read(b);
+    };
+
+    constexpr std::uint8_t kLit1 = kCombineLitArg1, kLit2 = kCombineLitArg2,
+                           kLitBoth = kCombineLitArg1 | kCombineLitMask,
+                           kInvert1 = kCombineInvertAlpha1, kInvert2 = kCombineInvertAlpha2;
+    using Op = CombineOp;
+    using Alpha = AlphaOp;
+    struct Case {
+        Op op;
+        Alpha alphaOp;
+        std::uint64_t maskId;
+        bool invertMask;
+        std::uint8_t marks;
+        bool blended;
+        Rgb want;
+    };
+    // Light 0.5. First picture (200,100,40) solid, second (40,80,120) alpha 1/4, own mask 3/4.
+    const Case cases[] = {
+        {Op::UseMat1, Alpha::UseAlphaMat1, kMask, false, kLit1, false, {100, 50, 20}},
+        {Op::UseMat2, Alpha::UseAlphaMat1, kMask, false, kLit1, false, {40, 80, 120}},
+        {Op::Multiply, Alpha::UseAlphaMat1, kMask, false, kLit1, false, {16, 16, 9}},
+        {Op::Add, Alpha::UseAlphaMat1, kMask, false, kLit1, false, {140, 130, 140}},
+        {Op::Subtract, Alpha::UseAlphaMat1, kMask, false, kLit1, false, {0, 30, 100}},
+        {Op::AlphaBlendWithMask, Alpha::UseMask, kMask, false, kLit1, false, {55, 73, 95}},
+        {Op::AlphaBlendWithMask, Alpha::UseMask, kMask, true, kLit1, false, {85, 58, 45}},
+        {Op::AlphaBlendWithMask, Alpha::UseMask, kSecond, false, kLit1, false, {85, 58, 45}},
+        // The first picture as its own mask: its alpha comes with the vertex alpha.
+        {Op::AlphaBlendWithMask, Alpha::UseMask, kFirst, false, kLitBoth, false, {70, 65, 70}},
+        {Op::AlphaBlendWithMask, Alpha::UseMask, kFirst, true, kLitBoth, false, {100, 50, 20}},
+        // Material2 drawn first.
+        {Op::Add, Alpha::UseAlphaMat1, kMask, false, kLit2, false, {220, 140, 100}},
+        // Alpha, over a blue (200) background.
+        {Op::UseMat2, Alpha::UseAlphaMat1, kMask, false, kLit1, true, {20, 40, 160}},
+        {Op::UseMat1, Alpha::UseAlphaMat2, kMask, false, kLit1, true, {25, 13, 155}},
+        {Op::UseMat1, Alpha::Multiply, kMask, false, kLit1, true, {13, 6, 177}},
+        {Op::UseMat1, Alpha::Add, kMask, false, kLit1, true, {76, 38, 65}},
+        {Op::UseMat1, Alpha::UseMask, kMask, false, kLit1, true, {75, 38, 65}},
+        // An inverted mask that is one of the two pictures turns that picture's alpha around.
+        {Op::UseMat1, Alpha::UseAlphaMat1, kFirst, true, kLit1 | kInvert1, true, {0, 0, 200}},
+        {Op::UseMat1, Alpha::UseAlphaMat2, kSecond, true, kLit1 | kInvert2, true, {75, 38, 65}},
+    };
+    for (const Route route : kRoutes) {
+        for (const Case& c : cases) {
+            MaterialDesc m = material(route, c.op, c.alphaOp, c.maskId, c.invertMask, c.marks);
+            if (c.blended) m.blendMode = BlendMode::AlphaBlend;
+            const int before = g_failures;
+            EXPECT_PIXEL(render(m, {}), 32, 32, c.want.r, c.want.g, c.want.b, __LINE__, 3);
+            if (g_failures != before) {
+                std::printf("  route %d, case %d\n", static_cast<int>(route),
+                            static_cast<int>(&c - cases));
+            }
+        }
+
+        const MaterialDesc add =
+            material(route, Op::Add, Alpha::UseAlphaMat1, kMask, false, kLit1);
+        EXPECT_PIXEL(render(add, {true, false}), 32, 32, 140, 130, 140, __LINE__, 3);
+        EXPECT_PIXEL(render(add, {false, false}), 32, 32, 240, 180, 160, __LINE__, 3);
+        // Walls: the lightmap comes last and lights the mix.
+        EXPECT_PIXEL(render(add, {false, false, false, kLightmap}), 32, 32, 120, 90, 80, __LINE__, 3);
+        // The lit picture saturates before it is mixed.
+        const Light bright{false, true, true, 0, 0xFFFFFFFFu};
+        EXPECT_PIXEL(render(add, bright), 32, 32, 255, 255, 200, __LINE__, 3);
+        const MaterialDesc sub =
+            material(route, Op::Subtract, Alpha::UseAlphaMat1, kMask, false, kLit1);
+        EXPECT_PIXEL(render(sub, bright), 32, 32, 0, 0, 40, __LINE__, 3);
+
+        // Add_With_Mask_Modulation reads Material2's alpha, never the mask, and keeps the light
+        // for the whole mix (HandleCombinedMaterial 0x33e1f).
+        MaterialDesc glow =
+            material(route, Op::AddWithMaskMod, Alpha::UseMask, kMask, false, 0);
+        glow.combinerLightsFirst = false;
+        glow.ignoreVertexAlpha = true;
+        EXPECT_PIXEL(render(glow, {}), 32, 32, 45, 53, 65, __LINE__, 3);
+        glow.blendMode = BlendMode::AlphaBlend;
+        EXPECT_PIXEL(render(glow, {}), 32, 32, 34, 40, 99, __LINE__, 3);
+        glow = material(route, Op::AddWithMaskMod, Alpha::UseAlphaMat1, kSecond, true, kInvert2);
+        glow.combinerLightsFirst = false;
+        EXPECT_PIXEL(render(glow, {}), 32, 32, 95, 78, 75, __LINE__, 3);
+    }
+
+    // Two levels: (second - first * light) + a constant.
+    for (const Route route : {kNodes, kNodesBumpy}) {
+        MaterialDesc nested =
+            material(route, Op::Subtract, Alpha::UseAlphaMat1, kMask, false, kLit1);
+        nested.extraConstColors[0] = {10.0f / 255.0f, 20.0f / 255.0f, 30.0f / 255.0f, 1.0f};
+        nested.combineNodes[1].op = Op::Add;
+        nested.combineNodes[1].arg1 = kExprNodeBase;
+        nested.combineNodes[1].arg2 = kExprConstBase;
+        nested.numCombineNodes = 2;
+        nested.combinerExprRef = kExprNodeBase + 1;
+        EXPECT_PIXEL(render(nested, {}), 32, 32, 10, 50, 130, __LINE__, 3);
+    }
+}
+
+// Generated coordinates on a flat picture, as OpenGLDrv SetMaterialBlending sets them up: the raw
+// reflection or position without scaling to 0..1. A shift sits in matrix row 2 and counts once;
+// 3D coordinates add their z on top of it. Projected ones divide by z.
+void TestGeneratedCoordinates(UrGLBackend& b) {
+    ResetPostEffects(b);
+    constexpr std::uint64_t kColumns = 19718, kNormal = 19719;
+    // Four columns: red, green, blue, white (BGRA).
+    const std::uint8_t columns[16] = {0,   0, 255, 255, 0,   255, 0,   255,
+                                      255, 0, 0,   255, 255, 255, 255, 255};
+    const std::uint8_t flat[4] = {255, 128, 128, 255};
+    TextureUploadDesc up{};
+    up.cacheId = kColumns;
+    up.width = 4;
+    up.height = 1;
+    up.numMips = 1;
+    up.mips[0][0] = {columns, sizeof(columns), 4, 1};
+    CHECK(b.UploadTexture2D(up) != 0);
+    CHECK(Upload(b, kNormal, 1, 1, TexFormat::RGBA8, flat, sizeof(flat)) != 0);
+
+    struct Case {
+        int source;
+        int count;
+        bool projected;
+        float shift;
+        Rgb perVertex; // reflection worked out per vertex, then interpolated
+        Rgb perPixel;  // same with a normal map, worked out per pixel
+    };
+    const Rgb red{255, 0, 0}, green{0, 255, 0}, blue{0, 0, 255}, white{255, 255, 255};
+    // Pixel 45 is x = 0.422 on a quad at z = 0.5 facing the camera at 0. The reflection there is
+    // (0.281, y, -0.333) interpolated and (0.645, y, -0.764) exact.
+    const Case cases[] = {
+        {10, 3, false, 0.0f, green, blue},   {11, 3, false, 0.0f, green, blue},
+        {10, 2, false, 0.0f, green, blue},   {11, 2, false, 0.0f, green, blue},
+        {10, 2, false, 0.55f, white, red},   {11, 2, false, 0.55f, white, red},
+        {10, 3, false, 0.55f, blue, white},  {11, 3, false, 0.55f, blue, white},
+        {10, 3, true, 0.0f, red, red},       {11, 3, true, 0.0f, red, red},
+        {8, 2, false, 0.0f, green, green},   {9, 2, false, 0.0f, green, green},
+        {8, 2, false, 0.5f, white, white},   {9, 2, false, 0.5f, white, white},
+        {8, 3, false, 0.5f, red, red},       {9, 3, false, 0.5f, red, red},
+        {8, 3, true, 0.0f, white, white},    {9, 3, true, 0.0f, white, white},
+    };
+    for (const Case& c : cases) {
+        for (const bool bumpy : {false, true}) {
+            MaterialDesc m = Textured(kColumns);
+            m.useVertexColor = false;
+            m.noSmooth = true;
+            m.hasNormalMap = bumpy;
+            m.normalMapCacheId = bumpy ? kNormal : 0;
+            TexStageDesc& stage = m.stages[0];
+            stage.coordSource = c.source;
+            stage.texCoordCount = static_cast<std::uint8_t>(c.count);
+            stage.projected = c.projected;
+            stage.texMatrix.m[8] = c.shift;
+            Begin(b, 0, 0, 0);
+            b.SetTransform(TransformType::WorldToCamera, Mat4::Identity());
+            b.SetTransform(TransformType::CameraToScreen, Mat4::Identity());
+            b.SetLighting(false, false, false, 0, false);
+            b.SetMaterial(m);
+            DrawQuad(b, {-1.0f, -1.0f, 1.0f, 1.0f, 0.5f, 0xFFFFFFFFu});
+            b.EndFrame();
+            const Rgb want = bumpy ? c.perPixel : c.perVertex;
+            const int before = g_failures;
+            EXPECT_PIXEL(Read(b), 45, 32, want.r, want.g, want.b, __LINE__);
+            if (g_failures != before) {
+                std::printf("  source %d, count %d, projected %d, shift %.2f, normal map %d\n",
+                            c.source, c.count, c.projected ? 1 : 0, c.shift, bumpy ? 1 : 0);
+            }
+        }
+    }
+
+    // A terrain layer has a full 3D matrix: cliffs are mapped from the side, along the height.
+    for (const bool bumpy : {false, true}) {
+        MaterialDesc layer = Textured(kColumns);
+        layer.mode = MaterialMode::Terrain;
+        layer.useVertexColor = false;
+        layer.noSmooth = true;
+        layer.hasNormalMap = bumpy;
+        layer.normalMapCacheId = bumpy ? kNormal : 0;
+        TexStageDesc& stage = layer.stages[0];
+        stage.coordSource = 8;
+        stage.texMatrix.m[0] = 0.0f;
+        stage.texMatrix.m[8] = 1.0f;
+        stage.texMatrix.m[12] = 0.1f;
+        Begin(b, 0, 0, 0);
+        b.SetTransform(TransformType::WorldToCamera, Mat4::Identity());
+        b.SetTransform(TransformType::CameraToScreen, Mat4::Identity());
+        b.SetLighting(false, false, false, 0, false);
+        b.SetMaterial(layer);
+        DrawQuad(b, {-1.0f, -1.0f, 1.0f, 1.0f, 0.5f, 0xFFFFFFFFu});
+        b.EndFrame();
+        EXPECT_PIXEL(Read(b), 45, 32, 0, 0, 255, __LINE__); // 0.5 + 0.1: third column
+    }
+}
+
 // Stock UShader.ModulateSpecular2X multiplies the lit surface by the specular input at 2X and
 // ignores the specular mask. Without the flag the masked specular is added.
 void TestSpecularModulate2X(UrGLBackend& b) {
@@ -6450,6 +6820,10 @@ int main() {
                            TestMetallicIblSsrOverlayProjectorParity},
                           {"UE1 parity and RG8", TestUe1ParityAndRg8},
                           {"UE1 macro and emissive", TestUe1MacroEmissive},
+                          {"ambient needs dynamic lighting", TestAmbientNeedsDynamicLighting},
+                          {"stored colors are light", TestStoredColorIsLight},
+                          {"combiner lights first picture", TestCombinerLightsFirstPicture},
+                          {"generated coordinates", TestGeneratedCoordinates},
                           {"detail texture distance", TestDetailTextureDistance},
                           {"detail own coordinates", TestDetailOwnCoordinates},
                           {"specular modulate 2X", TestSpecularModulate2X},

@@ -279,13 +279,18 @@ void UrGLBackend::TraceDraw(const char* kind, int count) {
     const Vec3 eye = ComputeCamWorldPos(state_.view);
     const MaterialDesc& m = state_.material;
     Log("UrGLDrv: trace: #%u %s n=%d off=%d sd=%zu aff=%d persp=%d blend=%d zT=%d zW=%d mode=%d "
-        "vp=%d,%d,%dx%d proj=[%.3f,%.3f,%.3f,%.3f|%.3f,%.3f] eye=(%.0f,%.0f,%.0f) detail=%d/%d",
+        "vp=%d,%d,%dx%d proj=[%.3f,%.3f,%.3f,%.3f|%.3f,%.3f] eye=(%.0f,%.0f,%.0f) detail=%d/%d "
+        "color=%d/%d dyn=%d stat=%d 2x=%d lm=%d only=%d ambient=%.2f,%.2f,%.2f",
         traceDrawIndex_++, kind, count, state_.offscreenTarget ? 1 : 0, StateDepth(),
         affineMvp ? 1 : 0, perspProj ? 1 : 0, static_cast<int>(m.blendMode), m.zTest ? 1 : 0,
         m.zWrite ? 1 : 0, static_cast<int>(m.mode), state_.viewport.x, state_.viewport.y,
         state_.viewport.w, state_.viewport.h, state_.proj.m[0], state_.proj.m[5], state_.proj.m[10],
         state_.proj.m[11], state_.proj.m[14], state_.proj.m[15], eye.x, eye.y, eye.z,
-        m.hasDetail ? 1 : 0, m.detailCoordStage);
+        m.hasDetail ? 1 : 0, m.detailCoordStage, glState_.hasColor ? 1 : 0,
+        m.useVertexColor ? 1 : 0, state_.useDynamicLighting ? 1 : 0,
+        state_.useStaticLighting ? 1 : 0, state_.modulateLighting2X ? 1 : 0,
+        state_.lightmapCacheId != 0 ? 1 : 0, state_.lightingOnly ? 1 : 0, state_.ambientLight.r,
+        state_.ambientLight.g, state_.ambientLight.b);
 }
 
 void UrGLBackend::SetAnisotropy(int level) {
@@ -4238,10 +4243,27 @@ bool UrGLBackend::BindTexturesAndUniforms(bool hasColor, bool hasUV1, bool hasUV
             break;
         }
     }
-    const std::int32_t useVertCol = (mat.useVertexColor && hasColor) ? 1 : 0;
+    const bool storedLight =
+        mat.vertexColorIsLight &&
+        (effMode <= static_cast<std::int32_t>(MaterialMode::Combiner) ||
+         effMode == static_cast<std::int32_t>(MaterialMode::Terrain));
+    const std::int32_t useVertCol =
+        (mat.useVertexColor && hasColor && (!storedLight || state_.useStaticLighting)) ? 1 : 0;
+    const std::int32_t effCombineZ =
+        (mat.exprUsesVertexColorRgb ? 1 : 0) |
+        ((mat.exprUsesVertexColorAlpha || mat.ignoreVertexAlpha ||
+          (storedLight && state_.useDynamicLighting)) ? 2 : 0) |
+        (mat.hasColorMod ? 4 : 0) | (mat.particleBlendFrames ? 8 : 0) |
+        (mat.particleTintFromGlobal ? 16 : 0) | (mat.projectorFacingFade ? 32 : 0) |
+        (mat.projectorBaseBlend == kProjectorBaseModulate2X ? 64 : 0) |
+        (mat.projectorBaseBlend == kProjectorBaseAlphaBlend ? 128 : 0) |
+        ((mat.combinerLightsFirst && lmTex == 0 &&
+          effMode == static_cast<std::int32_t>(MaterialMode::Combiner) &&
+          (state_.useStaticLighting || state_.useDynamicLighting)) ? 256 : 0);
     const float effSoftDepth = useSoft ? softParticleDepth_ : 0.0f;
     if (materialDirty_ || !materialUploaded_ || stageMetaChanged ||
         lastMaterial_.matFlags0[0] != effMode || lastMaterial_.matFlags0[3] != useVertCol ||
+        lastMaterial_.combineInfo[2] != effCombineZ ||
         lastMaterial_.fxParams2[0] != effSoftDepth) {
         MaterialUBO ubo{};
         const auto clampFinite = [](float v, float lo, float hi, float def) {
@@ -4279,7 +4301,7 @@ bool UrGLBackend::BindTexturesAndUniforms(bool hasColor, bool hasUV1, bool hasUV
         ubo.matFlags1[0] = mat.useConstantColor ? 1 : 0;
         ubo.matFlags1[1] = static_cast<std::int32_t>(mat.combineOp);
         ubo.matFlags1[2] = static_cast<std::int32_t>(mat.alphaOp);
-        ubo.matFlags1[3] = mat.invertMask ? 1 : 0;
+        ubo.matFlags1[3] = (mat.invertMask ? 1 : 0) | (mat.combineMarks << 3);
         ubo.matFlags2[0] = mat.modulate2X ? 1 : 0;
         ubo.matFlags2[1] = mat.modulate4X ? 1 : 0;
         ubo.matFlags2[2] = mat.performLightingOnSpecular ? 1 : 0;
@@ -4301,7 +4323,7 @@ bool UrGLBackend::BindTexturesAndUniforms(bool hasColor, bool hasUV1, bool hasUV
             ubo.combineOps[i][0] = static_cast<std::int32_t>(node.op);
             ubo.combineOps[i][1] = static_cast<std::int32_t>(node.alphaOp);
             ubo.combineOps[i][2] = (node.invertMask ? 1 : 0) | (node.modulate2X ? 2 : 0) |
-                                   (node.modulate4X ? 4 : 0);
+                                   (node.modulate4X ? 4 : 0) | (node.marks << 3);
             ubo.combineArgs[i][0] = node.arg1;
             ubo.combineArgs[i][1] = node.arg2;
             ubo.combineArgs[i][2] = node.mask;
@@ -4320,14 +4342,7 @@ bool UrGLBackend::BindTexturesAndUniforms(bool hasColor, bool hasUV1, bool hasUV
         ubo.exprRefs2[1] = mat.selfIllumMaskExpr;
         ubo.combineInfo[0] = numNodes;
         ubo.combineInfo[1] = static_cast<std::int32_t>(mat.legacySlotMask);
-        ubo.combineInfo[2] = (mat.exprUsesVertexColorRgb ? 1 : 0) |
-                             (mat.exprUsesVertexColorAlpha ? 2 : 0) |
-                             (mat.hasColorMod ? 4 : 0) |
-                             (mat.particleBlendFrames ? 8 : 0) |
-                             (mat.particleTintFromGlobal ? 16 : 0) |
-                             (mat.projectorFacingFade ? 32 : 0) |
-                             (mat.projectorBaseBlend == kProjectorBaseModulate2X ? 64 : 0) |
-                             (mat.projectorBaseBlend == kProjectorBaseAlphaBlend ? 128 : 0);
+        ubo.combineInfo[2] = effCombineZ;
         ubo.combineInfo[3] = effCombineW;
         const float effPomScale = (pomEnabled_ && (pbrBits & 16) != 0)
             ? (mat.pomScale >= 0.0f ? std::clamp(mat.pomScale, 0.0f, 0.1f) : pomScale_)
@@ -4374,12 +4389,12 @@ void UrGLBackend::DrawPrimitive(PrimitiveType type, std::int32_t firstIndex,
     ApplyEffectsBeforeForeground(/*sprites=*/false);
     PrepareSoftDepth();
     ApplyActiveFramebuffer();
-    TraceDraw("Prim", numPrimitives);
 
     bool hasColor = false;
     bool hasUV1 = false;
     bool hasUV0Z = false;
     if (!BindVertexLayout(state_.streams, &hasColor, &hasUV1, &hasUV0Z)) return;
+    TraceDraw("Prim", numPrimitives);
     const bool writeGbuf = BindTexturesAndUniforms(hasColor, hasUV1, hasUV0Z);
     ApplyRenderState(writeGbuf);
 
@@ -4450,12 +4465,12 @@ void UrGLBackend::DrawDynQuads(std::int32_t numQuads, std::int32_t vertexStride,
     ApplyEffectsBeforeForeground(/*sprites=*/true);
     PrepareSoftDepth();
     ApplyActiveFramebuffer();
-    TraceDraw("DynQ", clampedQuads);
 
     bool hasColor = false;
     bool hasUV1 = false;
     bool hasUV0Z = false;
     if (!BindVertexLayout(layout, &hasColor, &hasUV1, &hasUV0Z)) return;
+    TraceDraw("DynQ", clampedQuads);
     const bool writeGbuf = BindTexturesAndUniforms(hasColor, hasUV1, hasUV0Z);
     ApplyRenderState(writeGbuf);
 
@@ -4476,12 +4491,12 @@ void UrGLBackend::DrawQuads(std::int32_t firstVertex, std::int32_t numQuads) {
     ApplyEffectsBeforeForeground(/*sprites=*/true);
     PrepareSoftDepth();
     ApplyActiveFramebuffer();
-    TraceDraw("Quads", clampedQuads);
 
     bool hasColor = false;
     bool hasUV1 = false;
     bool hasUV0Z = false;
     if (!BindVertexLayout(state_.streams, &hasColor, &hasUV1, &hasUV0Z)) return;
+    TraceDraw("Quads", clampedQuads);
     const bool writeGbuf = BindTexturesAndUniforms(hasColor, hasUV1, hasUV0Z);
     ApplyRenderState(writeGbuf);
 
