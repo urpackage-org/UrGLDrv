@@ -250,7 +250,10 @@ Sharpen=0.25
 | `OneXBlending` | `URGL_ONE_X_BLENDING` | `False` | `True`/`False` (UT99 1X lightmap/Gouraud blending without 2X overbright). |
 | `DetailMax` | `URGL_DETAIL_MAX` | `2` | `1` to `3` (UT99 multi-octave `DetailTexture` cascade depth). |
 
-Unreal Engine 2 reads its own renderer options, such as `HighDetailActors`, `SuperHighDetailActors` and `DetailTextures`, under `[UrGLDrv.UrGLRenderDevice]` in `UT2004.ini` (not `UrGLDrv.ini`). These three are on unless you set them to `False`.
+The games also read a few renderer options themselves. Those go under `[UrGLDrv.UrGLRenderDevice]` in the game's own INI (not `UrGLDrv.ini`) and are on unless you set them to `False`:
+
+- UT2004 (`UT2004.ini`): `HighDetailActors`, `SuperHighDetailActors`, `DetailTextures`
+- UT99 (`UnrealTournament.ini`): `VolumetricLighting`, `ShinySurfaces`, `Coronas`, `HighDetailActors`, `DetailTextures`
 
 ### Diagnostic and path environment variables
 

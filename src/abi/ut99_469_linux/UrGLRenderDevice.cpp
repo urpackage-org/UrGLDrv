@@ -1834,6 +1834,17 @@ UBOOL DeviceSetRes(UUrGLRenderDevice* self, INT newX, INT newY, INT newColorByte
     }
 }
 
+// Options the engine itself reads from this device; they come from the game's own INI.
+void LogEngineOptions(const UUrGLRenderDevice* self) {
+    char line[160];
+    std::snprintf(line, sizeof(line),
+                  "UrGLDrv: VolumetricLighting=%d ShinySurfaces=%d Coronas=%d "
+                  "HighDetailActors=%d DetailTextures=%d",
+                  self->VolumetricLighting != 0, self->ShinySurfaces != 0, self->Coronas != 0,
+                  self->HighDetailActors != 0, self->DetailTextures != 0);
+    Log(line);
+}
+
 UBOOL DeviceInit(UUrGLRenderDevice* self, UViewport* inViewport, INT newX, INT newY,
                  INT newColorBytes, UBOOL fullscreen) {
     try {
@@ -1842,6 +1853,7 @@ UBOOL DeviceInit(UUrGLRenderDevice* self, UViewport* inViewport, INT newX, INT n
         ApplyDeviceCaps(self);
         StateOf(self);
         Log("UrGLDrv: Init (UT99 v469f, OpenGL 4.3+ Core)");
+        LogEngineOptions(self);
         return DeviceSetRes(self, newX, newY, newColorBytes, fullscreen);
     } catch (...) {
         return 0;
@@ -3249,7 +3261,8 @@ BYTE GLoadedUrGLDrv = 0;
 UClass UUrGLRenderDevice::PrivateStaticClass(
     EC_NativeConstructor, CheckedInstanceSize(), 0x4u /* CLASS_Config */,
     &URenderDeviceOldUnreal469::PrivateStaticClass, &UObject::PrivateStaticClass,
-    FGuid{0, 0, 0, 0}, L"UrGLRenderDevice", GPackageUrGLDrv, L"UrGLDrv",
+    FGuid{0, 0, 0, 0}, L"UrGLRenderDevice", GPackageUrGLDrv,
+    L"System" /* the game's own INI, like stock */,
     0x04084004u /* Public | Standalone | Transient | Native | Marked */,
     &UUrGLRenderDevice::InternalConstructor,
     static_cast<void (UObject::*)()>(&UUrGLRenderDevice::StaticConstructor));

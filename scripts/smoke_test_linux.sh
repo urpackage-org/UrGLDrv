@@ -234,13 +234,13 @@ PY
             ./ut2004-sandbox "${map}?spectatoronly=1?numbots=4" -nohomedir -nosound -forcelogflush \
             -ini=UT2004.ini -userini=User.ini -log="$log"; then
         FAILED=1
-        tail -n 30 "$log" "$runlog" 2>/dev/null >&2 || true
+        tail -n 30 "$log" "$runlog" >&2 2>/dev/null || true
         return 1
     fi
     if [[ ! -f "$ppm" ]]; then
         FAILED=1
         echo "FAIL [UT2004 $map]: screenshot was not dumped (game did not reach frame 30)" >&2
-        tail -n 30 "$log" "$runlog" 2>/dev/null >&2 || true
+        tail -n 30 "$log" "$runlog" >&2 2>/dev/null || true
         return 1
     fi
     if ! check_ppm_nonblank "$ppm" || ! check_log_clean "$log" "$runlog" "UT2004 $map"; then
@@ -258,8 +258,10 @@ PY
     echo "PASS [UT2004 $map]"
 }
 
+# run_ut99_map MAP [OPTION]: OPTION is an engine option written to UnrealTournament.ini.
 run_ut99_map() {
     local map="$1"
+    local option="${2:-}"
     local sb="$SANDBOX_BASE/ut99-${map//[^a-zA-Z0-9_-]/_}"
     prepare_game_sandbox "$UT99_DIR" "$sb"
 
@@ -277,7 +279,7 @@ run_ut99_map() {
     else
         cp "$UT99_DIR/System/UnrealTournament.ini" "$sb/game/System/UnrealTournament.ini"
     fi
-    python3 - "$sb/game/System/UnrealTournament.ini" <<'PY'
+    python3 - "$sb/game/System/UnrealTournament.ini" "$option" <<'PY'
 import re, sys
 p = sys.argv[1]
 txt = open(p, encoding="latin-1").read()
@@ -290,6 +292,8 @@ txt = re.sub(r"(?m)^AudioDevice=.*$", "AudioDevice=ALAudio.ALAudioSubsystem", tx
 txt = re.sub(r"(?m)^StartupFullscreen=.*$", "StartupFullscreen=False", txt)
 txt = re.sub(r"(?m)^WindowedViewportX=.*$", "WindowedViewportX=1280", txt)
 txt = re.sub(r"(?m)^WindowedViewportY=.*$", "WindowedViewportY=720", txt)
+if sys.argv[2]:
+    txt += "\n[UrGLDrv.UrGLRenderDevice]\n" + sys.argv[2] + "\n"
 open(p, "w", encoding="latin-1").write(txt)
 PY
 
@@ -301,17 +305,25 @@ PY
             ./ut-bin-sandbox "${map}?spectatoronly=1?numbots=4" -nohomedir -nosound -forcelogflush \
             -ini=UnrealTournament.ini -userini=User.ini -log="$log"; then
         FAILED=1
-        tail -n 30 "$log" "$runlog" 2>/dev/null >&2 || true
+        tail -n 30 "$log" "$runlog" >&2 2>/dev/null || true
         return 1
     fi
     if [[ ! -f "$ppm" ]]; then
         FAILED=1
         echo "FAIL [UT99 $map]: screenshot was not dumped (game did not reach frame 30)" >&2
-        tail -n 30 "$log" "$runlog" 2>/dev/null >&2 || true
+        tail -n 30 "$log" "$runlog" >&2 2>/dev/null || true
         return 1
     fi
     if ! check_ppm_nonblank "$ppm" || ! check_log_clean "$log" "$runlog" "UT99 $map"; then
         FAILED=1
+        return 1
+    fi
+    local coronas=1
+    [[ "$option" != "Coronas=False" ]] || coronas=0
+    if ! grep -q "UrGLDrv: VolumetricLighting=1 ShinySurfaces=1 Coronas=$coronas HighDetailActors=1 DetailTextures=1" "$log"; then
+        FAILED=1
+        echo "FAIL [UT99 $map]: engine options do not match UnrealTournament.ini" >&2
+        grep "ShinySurfaces=" "$log" >&2 || true
         return 1
     fi
     echo "PASS [UT99 $map]"
@@ -360,13 +372,13 @@ PY
             ./ut-bin-sandbox -nohomedir -nosound -forcelogflush \
             -ini=UnrealTournament.ini -userini=User.ini -log="$log"; then
         FAILED=1
-        tail -n 30 "$log" "$runlog" 2>/dev/null >&2 || true
+        tail -n 30 "$log" "$runlog" >&2 2>/dev/null || true
         return 1
     fi
     if [[ ! -f "$ppm" ]]; then
         FAILED=1
         echo "FAIL [UT99 default fullscreen]: screenshot was not dumped" >&2
-        tail -n 30 "$log" "$runlog" 2>/dev/null >&2 || true
+        tail -n 30 "$log" "$runlog" >&2 2>/dev/null || true
         return 1
     fi
     if ! check_ppm_nonblank "$ppm" || ! check_log_clean "$log" "$runlog" "UT99 default fullscreen"; then
@@ -457,7 +469,7 @@ if [[ "$RUN_UT99" -eq 1 ]]; then
     if [[ -f "$BUILD_DIR/ut99/UrGLDrv.so" && -x "$UT99_DIR/System/ut-bin-amd64" ]]; then
         run_ut99_default_fullscreen
         run_ut99_map "DM-Deck16]["
-        run_ut99_map "CTF-Coret"
+        run_ut99_map "CTF-Coret" Coronas=False
         run_ut99_map "DM-Fractal"
         RAN=$((RAN + 1))
     else

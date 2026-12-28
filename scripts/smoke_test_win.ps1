@@ -470,6 +470,10 @@ MenuPreviewPBR=True
         if ($Fullscreen -eq 'True' -and $logText -notmatch 'UrGLDrv: SetRes [0-9]+x[0-9]+ fullscreen') {
             $caseFails.Add("missing_fullscreen_setres")
         }
+        # Engine options come from UnrealTournament.ini and are on unless it says otherwise.
+        if ($logText -notmatch 'UrGLDrv: VolumetricLighting=1 ShinySurfaces=1 Coronas=1 HighDetailActors=1 DetailTextures=1') {
+            $caseFails.Add("engine_options_mismatch")
+        }
         if ($ToggleAltEnter) {
             # Verify the full windowed -> fullscreen -> windowed round-trip sequence.
             $modes = @()
