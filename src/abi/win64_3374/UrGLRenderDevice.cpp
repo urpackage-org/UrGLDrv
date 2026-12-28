@@ -391,9 +391,7 @@ struct DeviceState {
     // Invalidations that arrived while the context could not be bound.
     bool pendingFlushAll = false;
     std::vector<std::uint64_t> pendingFlushIds;
-    // One terrain layer per pass (matches MaterialMode::Terrain). No pixel shaders, so
-    // UHardwareShader uses its FallbackMaterial instead of drawing vertex color.
-    FRenderCaps caps{1, 0, 1, 1};
+    FRenderCaps caps = kRenderCaps;
 };
 
 constexpr std::size_t kMaxPendingFlushIds = 256;

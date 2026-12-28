@@ -1087,6 +1087,9 @@ int main() {
     CHECK(sizeof(UObject) == 0x50);
     CHECK(sizeof(URenderDevice) == 0xe8);
     CHECK(sizeof(FRenderCaps) == 16);
+    // Terrain layers are drawn one by one with their alpha maps, never as summed weights.
+    CHECK(offsetof(FRenderCaps, TerrainWeightMaps) == 0xc);
+    CHECK(kRenderCaps.TerrainWeightMaps == 0);
     CHECK(sizeof(FVertexComponent) == 8);
     CHECK(offsetof(FVertexComponent, Type) == 0);
     CHECK(offsetof(FVertexComponent, Function) == 4);

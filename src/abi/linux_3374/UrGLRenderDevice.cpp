@@ -475,9 +475,7 @@ struct DeviceState {
     // Invalidations that arrived while the context could not be bound.
     bool pendingFlushAll = false;
     std::vector<std::uint64_t> pendingFlushIds;
-    // One terrain layer per pass (matches MaterialMode::Terrain and OpenGLDrv.so). No pixel
-    // shaders, so UHardwareShader uses its FallbackMaterial instead of drawing vertex color.
-    FRenderCaps caps{1, 0, 1, 1};
+    FRenderCaps caps = kRenderCaps;
 };
 
 constexpr std::size_t kMaxPendingFlushIds = 256;
@@ -938,7 +936,7 @@ void DeviceReadPixels(UUrGLRenderDevice* self, UViewport* viewport, FColor* pixe
 void DeviceSetEmulationMode(UUrGLRenderDevice*, EHardwareEmulationMode) {}
 FRenderCaps* DeviceGetRenderCaps(UUrGLRenderDevice* self) {
     if (DeviceState* s = StateOf(self)) return &s->caps;
-    static FRenderCaps destroyedCaps{1, 0, 1, 1}; // the engine dereferences the result
+    static FRenderCaps destroyedCaps = kRenderCaps; // the engine dereferences the result
     return &destroyedCaps;
 }
 

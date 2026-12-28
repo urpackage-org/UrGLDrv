@@ -55,6 +55,8 @@ static_assert(kViewportHitTestingOffset == (win64 ? 0x114 : 0xc0) &&
 #endif
 #else
 static_assert(sizeof(FMatrix) == 64 && sizeof(FRenderCaps) == 16);
+// Terrain layers are drawn one by one with their alpha maps, never as summed weights.
+static_assert(offsetof(FRenderCaps, TerrainWeightMaps) == 0xc && kRenderCaps.TerrainWeightMaps == 0);
 static_assert(sizeof(FArray) == (win64 ? 16 : 12));
 static_assert(sizeof(UObject) == (win64 ? 0x50 : 0x2c));
 static_assert(offsetof(URenderDevice, ExecVTable) == sizeof(UObject));

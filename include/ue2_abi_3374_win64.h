@@ -36,8 +36,15 @@ struct FRenderCaps {
     INT MaxSimultaneousTerrainLayers;
     INT PixelShaderVersion;
     INT Reserved0;
-    INT Reserved1;
+    INT TerrainWeightMaps;
 };
+
+// What we tell the engine we can do. With TerrainWeightMaps the terrain layers come as
+// weights that add up to one and must be summed. Without it (stock OpenGLDrv) each layer
+// comes with its own alpha map and is blended over the ones below, which is how
+// MaterialMode::Terrain draws. No pixel shaders, so UHardwareShader uses its
+// FallbackMaterial instead of drawing vertex color.
+inline constexpr FRenderCaps kRenderCaps{1, 0, 1, 0};
 
 struct FOutputDevice;
 struct UClass;
