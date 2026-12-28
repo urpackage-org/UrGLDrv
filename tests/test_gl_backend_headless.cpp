@@ -5837,6 +5837,178 @@ void TestFailedUploadIsRetried(UrGLBackend&) {
     g_allLines.clear();
 }
 
+// GTAO and SSR belong to the solid surfaces. Smoke, glass and coronas in front of them keep their
+// own colour, and no surface gets the effects twice.
+void TestEffectsStayBehindForeground(UrGLBackend& b) {
+    const float kSpan = 96.0f;
+    const auto solid = [] {
+        MaterialDesc m = Flat(BlendMode::Overwrite);
+        m.zTest = m.zWrite = true;
+        return m;
+    };
+    const auto seeThrough = [](BlendMode mode) {
+        MaterialDesc m = Flat(mode);
+        m.zTest = true;
+        return m;
+    };
+    const auto begin = [&](int msaa, bool gtao, bool ssr) {
+        ResetPostEffects(b);
+        b.SetMsaaSamples(msaa);
+        b.SetGtao(gtao, 1.25f, 24.0f);
+        b.SetSsr(ssr, 1.0f);
+        Begin(b, 0, 0, 255);
+        b.SetLighting(false, false, false, 0, false);
+        b.SetTransform(TransformType::CameraToScreen, MakePerspectiveZ(true, 1.0f, 10000.0f));
+    };
+    // A wall with a step on the right: the wall is dark along x = 0, around pixel column 29.
+    const auto corner = [&](std::uint32_t color) {
+        b.SetMaterial(solid());
+        DrawQuad(b, QuadDesc{-kSpan, -kSpan, kSpan, kSpan, 80.0f, color});
+        DrawQuad(b, QuadDesc{0.0f, -kSpan, kSpan, kSpan, 66.0f, color});
+    };
+    const auto coverLowerHalf = [&](BlendMode mode, std::uint32_t color) {
+        b.SetMaterial(seeThrough(mode));
+        DrawQuad(b, QuadDesc{-kSpan, -kSpan, kSpan, 0.0f, 40.0f, color});
+    };
+    constexpr std::uint32_t kGray = 0xff808080u;
+    constexpr int kTop = 20;    // not covered
+    constexpr int kBottom = 44; // covered
+
+    for (int msaa : {0, 4}) {
+        begin(msaa, true, false);
+        corner(kGray);
+        b.EndFrame();
+        const Image bare = Read(b);
+        const int dark = bare.At(29, kBottom).r;
+        CHECK(dark < 110);
+        CHECK(Near(bare.At(29, kTop).r, dark, 1));
+
+        const struct {
+            BlendMode mode;
+            std::uint32_t color;
+            int expected;
+        } covers[] = {
+            {BlendMode::AlphaBlend, 0xffffffffu, 255},
+            {BlendMode::AlphaBlend, 0x80ffffffu, 128 + dark * 127 / 255},
+            {BlendMode::Premultiplied, 0xffc0c0c0u, 192},
+            {BlendMode::AlphaModulate, 0xffc0c0c0u, 192},
+            {BlendMode::Additive, 0xff404040u, dark + 64},
+            {BlendMode::Brighten, 0xff404040u, dark + 64},
+        };
+        for (const auto& cover : covers) {
+            begin(msaa, true, false);
+            corner(kGray);
+            coverLowerHalf(cover.mode, cover.color);
+            b.EndFrame();
+            const Image img = Read(b);
+            EXPECT_PIXEL(img, 29, kBottom, cover.expected, cover.expected, cover.expected,
+                         __LINE__, 2);
+            CHECK(Near(img.At(29, kTop).r, dark, 1)); // the bare part keeps its contact shadow
+        }
+
+        // Screen-space sprites (coronas) come without a perspective transform.
+        begin(msaa, true, false);
+        corner(kGray);
+        b.PushState();
+        b.SetTransform(TransformType::CameraToScreen, Mat4::Identity());
+        b.SetMaterial(Flat(BlendMode::Additive));
+        DrawQuad(b, QuadDesc{-1.0f, -1.0f, 1.0f, 0.0f, 0.0f, 0xff404040u});
+        b.PopState();
+        b.EndFrame();
+        const Image corona = Read(b);
+        EXPECT_PIXEL(corona, 29, kBottom, dark + 64, dark + 64, dark + 64, __LINE__, 2);
+        CHECK(Near(corona.At(29, kTop).r, dark, 1));
+
+        // Solid geometry after the see-through draw still gets its own contact shadows, and the
+        // surfaces that already have theirs do not get darker. A read in mid-frame agrees.
+        const auto lateBox = [&] {
+            b.SetMaterial(solid());
+            DrawQuad(b, QuadDesc{-40.0f, 5.0f, -20.0f, 40.0f, 50.0f, kGray});
+            DrawQuad(b, QuadDesc{-24.0f, 4.0f, -16.0f, 32.0f, 40.0f, kGray});
+        };
+        begin(msaa, true, false);
+        corner(kGray);
+        lateBox();
+        b.EndFrame();
+        const Image solidOnly = Read(b);
+        begin(msaa, true, false);
+        corner(kGray);
+        coverLowerHalf(BlendMode::AlphaBlend, 0xffffffffu);
+        lateBox();
+        const Image midFrame = Read(b);
+        b.EndFrame();
+        const Image lateSolid = Read(b);
+        int darkest = 255;
+        for (int y = 2; y < 28; ++y) {
+            for (int x = 2; x < 62; ++x) {
+                darkest = std::min<int>(darkest, solidOnly.At(x, y).r);
+                // The wall does not get the shadow of a box that came later, hence the tolerance.
+                CHECK(Near(lateSolid.At(x, y).r, solidOnly.At(x, y).r, 4));
+                CHECK(Near(midFrame.At(x, y).r, lateSolid.At(x, y).r, 1));
+            }
+        }
+        CHECK(darkest < 110);
+        CHECK(solidOnly.At(11, 14).r < 120); // the late box has a corner of its own
+        EXPECT_PIXEL(lateSolid, 29, kBottom, 255, 255, 255, __LINE__, 1);
+        EXPECT_PIXEL(midFrame, 29, kBottom, 255, 255, 255, __LINE__, 1);
+    }
+
+    // A see-through draw before any solid one, and one that belongs to the sky zone's camera,
+    // must not use up the effects.
+    for (const bool skyCamera : {false, true}) {
+        begin(0, true, false);
+        b.SetMaterial(solid());
+        if (skyCamera) DrawQuad(b, QuadDesc{-kSpan, -kSpan, kSpan, kSpan, 80.0f, kGray});
+        b.PushState();
+        if (skyCamera) {
+            Mat4 view = Mat4::Identity();
+            view.m[12] = 5000.0f;
+            b.SetTransform(TransformType::WorldToCamera, view);
+            Mat4 model = Mat4::Identity();
+            model.m[12] = -5000.0f;
+            b.SetTransform(TransformType::LocalToWorld, model);
+        }
+        coverLowerHalf(BlendMode::Additive, 0xff000000u);
+        b.PopState();
+        corner(kGray);
+        b.EndFrame();
+        CHECK(Read(b).At(29, kTop).r < 110);
+    }
+
+    // SSR: a white cover over a mirror floor stays white; the floor around it, and a mirror drawn
+    // later, still reflect the red wall.
+    CHECK(UploadSolid(b, 401, 32, 32, 32) != 0);
+    const auto mirror = [&](float x0, float x1, float y) {
+        MaterialDesc m = Textured(401);
+        m.zTest = m.zWrite = m.twoSided = true;
+        m.hasPbrOrm = m.hasPbrRm = true;
+        m.ormChannels = 0;
+        m.roughness = 0.05f;
+        m.metallic = 1.0f;
+        b.SetMaterial(m);
+        const auto v = [&](float x, float z) {
+            return Vertex{{x, y, z}, {0.0f, 1.0f, 0.0f}, kWhite, {0.5f, 0.5f}};
+        };
+        DrawTriangles(b, {v(x0, 20.0f), v(x1, 20.0f), v(x1, 80.0f),
+                          v(x0, 20.0f), v(x1, 80.0f), v(x0, 80.0f)});
+    };
+    for (int msaa : {0, 4}) {
+        begin(msaa, false, true);
+        b.SetMaterial(solid());
+        DrawQuad(b, QuadDesc{-100.0f, -10.0f, 100.0f, 100.0f, 80.0f, kRed});
+        mirror(-100.0f, 0.0f, -10.0f);
+        b.SetMaterial(seeThrough(BlendMode::AlphaBlend));
+        DrawQuad(b, QuadDesc{-20.0f, -20.0f, -5.0f, 20.0f, 15.0f, 0xffffffffu});
+        mirror(0.0f, 100.0f, -10.0f);
+        b.EndFrame();
+        const Image img = Read(b);
+        EXPECT_PIXEL(img, 12, 44, 255, 255, 255, __LINE__, 1); // cover
+        CHECK(img.At(26, 44).r > img.At(26, 44).g + 40);        // first mirror
+        CHECK(img.At(48, 44).r > img.At(48, 44).g + 40);        // later mirror
+    }
+    ResetPostEffects(b);
+}
+
 } // namespace
 
 int main() {
@@ -5920,6 +6092,7 @@ int main() {
                           {"AlphaModulate PBR highlight", TestAlphaModulatePbrHighlight},
                           {"dynamic ring keeps pushed state", TestDynamicRingKeepsPushedState},
                           {"tone mapped menus blend like stock", TestToneMappedMenusKeepStockBlending},
+                          {"effects stay behind see-through draws", TestEffectsStayBehindForeground},
                           {"no-smooth keeps mipmaps", TestNoSmoothKeepsMipmaps},
                           {"diagnostics log", TestDiagnosticsLog},
                           {"anisotropy from environment", TestAnisotropyFromEnvironment},

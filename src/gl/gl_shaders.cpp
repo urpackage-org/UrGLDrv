@@ -1758,14 +1758,16 @@ layout(location = 0) in vec2 vUV;
 layout(location = 0) out vec4 fragColor;
 layout(binding = 0) uniform sampler2D uAo;
 layout(binding = 1) uniform sampler2D uDepth;
+layout(binding = 2) uniform sampler2D uAppliedDepth; // scene depth at the previous pass
 layout(location = 0) uniform mat4 uP;
-layout(location = 4) uniform vec4 uParams; // x = strength
+layout(location = 4) uniform vec4 uParams; // x = strength, y = 1: only where the depth changed
 
 void main() {
     ivec2 fullSize = max(textureSize(uDepth, 0), ivec2(1));
     ivec2 fullPix = clamp(ivec2(gl_FragCoord.xy), ivec2(0), fullSize - ivec2(1));
     float d = texelFetch(uDepth, fullPix, 0).r;
-    if (d >= 0.999999) {
+    bool applied = uParams.y > 0.5 && texelFetch(uAppliedDepth, fullPix, 0).r == d;
+    if (d >= 0.999999 || applied) {
         fragColor = vec4(1.0);
         return;
     }

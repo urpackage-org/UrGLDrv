@@ -155,6 +155,21 @@ Vec3 ComputeCamWorldPos(const Mat4& view) {
     };
 }
 
+// A camera that moved further than this since the last frame belongs to the sky zone.
+constexpr float kMaxWorldEyeStep = 2000.0f;
+
+bool EyesWithin(const Vec3& a, const Vec3& b, float distance) {
+    const float dx = a.x - b.x;
+    const float dy = a.y - b.y;
+    const float dz = a.z - b.z;
+    return dx * dx + dy * dy + dz * dz <= distance * distance;
+}
+
+bool IsIdentityView(const Mat4& view) {
+    const Mat4 identity = Mat4::Identity();
+    return std::equal(std::begin(view.m), std::end(view.m), std::begin(identity.m));
+}
+
 bool IsAffineColumn(const Mat4& m, float eps = 1e-5f) {
     return std::fabs(m.m[3]) < eps && std::fabs(m.m[7]) < eps && std::fabs(m.m[11]) < eps;
 }
@@ -685,6 +700,8 @@ bool UrGLBackend::Init(GetProcFn getProc) {
     ldr_ = LdrTarget{};
     ui_ = UiTarget{};
     depthResolve_ = DepthResolveTarget{};
+    appliedDepth_ = DepthResolveTarget{};
+    keepResolvedDepth_ = false;
     readback_ = ReadbackTargets{};
     post_ = PostPrograms{};
     postVao_ = 0;
@@ -698,16 +715,12 @@ bool UrGLBackend::Init(GetProcFn getProc) {
     minPerspectiveDepth_ = kMaxStateDepth + 1;
     softDepthValid_ = false;
     aoEligible_ = true;
-    segmentHasPerspective_ = false;
-    segmentHadAoEligible_ = false;
-    segmentFullViewport_ = true;
-    segmentHasIneligible_ = false;
-    segmentProjMismatch_ = false;
-    segmentHasSsrCandidate_ = false;
+    ResetSegment();
     gbufDirty_ = false;
     sceneColorResolved_ = false;
     segmentProj_ = Mat4::Identity();
     segmentEye_ = Vec3{};
+    segmentDrawEye_ = Vec3{};
     hasFrameEye_ = false;
     frameEye_ = Vec3{};
     hasLastWorldEye_ = false;
@@ -1086,13 +1099,15 @@ bool UrGLBackend::CreateSceneTargets(const SceneTargetConfig& cfg) {
         }
     }
 
-    if (ok && cfg.needDepthTex) {
-        depthResolve_.tex = CreateDepthTexture(width_, height_);
-        gl_.GenFramebuffers(1, &depthResolve_.fbo);
-        gl_.BindFramebuffer(GL_FRAMEBUFFER, depthResolve_.fbo);
+    for (DepthResolveTarget* target : {&depthResolve_, &appliedDepth_}) {
+        const bool wanted = cfg.needDepthTex && (target == &depthResolve_ || cfg.gtao);
+        if (!ok || !wanted) continue;
+        target->tex = CreateDepthTexture(width_, height_);
+        gl_.GenFramebuffers(1, &target->fbo);
+        gl_.BindFramebuffer(GL_FRAMEBUFFER, target->fbo);
         glState_.fboValid = false;
         gl_.FramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_TEXTURE_2D,
-                                 depthResolve_.tex, 0);
+                                 target->tex, 0);
         if (gl_.DrawBuffers) {
             const GLenum none = GL_NONE;
             gl_.DrawBuffers(1, &none);
@@ -1282,6 +1297,8 @@ void UrGLBackend::DestroySceneTargets() {
     delTex(ui_.colorTex);
     delFbo(depthResolve_.fbo);
     delTex(depthResolve_.tex);
+    delFbo(appliedDepth_.fbo);
+    delTex(appliedDepth_.tex);
     delFbo(readback_.hdrFbo);
     delTex(readback_.hdrTex);
     delFbo(readback_.ldrFbo);
@@ -1294,6 +1311,8 @@ void UrGLBackend::DestroySceneTargets() {
     ldr_ = LdrTarget{};
     ui_ = UiTarget{};
     depthResolve_ = DepthResolveTarget{};
+    appliedDepth_ = DepthResolveTarget{};
+    keepResolvedDepth_ = false;
     readback_ = ReadbackTargets{};
     softDepthValid_ = false;
     gbufDirty_ = false;
@@ -1346,6 +1365,8 @@ void UrGLBackend::ClearSceneGbuf() {
 
 void UrGLBackend::ResolveSceneDepth() {
     if (!scene_.fbo || !depthResolve_.fbo || !depthResolve_.tex) return;
+    if (keepResolvedDepth_ && appliedDepth_.tex) std::swap(depthResolve_, appliedDepth_);
+    keepResolvedDepth_ = false;
     if (glState_.boundTex2D[kSoftDepthTexUnit] == depthResolve_.tex) {
         if (glState_.activeTexUnit != kSoftDepthTexUnit) {
             gl_.ActiveTexture(GL_TEXTURE0 + kSoftDepthTexUnit);
@@ -1461,7 +1482,7 @@ bool UrGLBackend::EnsureReadbackLdrTarget() {
 }
 
 void UrGLBackend::RunSegmentPostPasses(GLuint applyFbo, GLuint traceColorTex,
-                                       bool resolveColorBeforeSsr, bool runGtao, bool runSsr,
+                                       bool resolveColorBeforeSsr, const SegmentPasses& passes,
                                        const Mat4& proj, bool depthAlreadyResolved) {
     gl_.Disable(GL_SCISSOR_TEST);
     gl_.Disable(GL_DEPTH_TEST);
@@ -1482,7 +1503,7 @@ void UrGLBackend::RunSegmentPostPasses(GLuint applyFbo, GLuint traceColorTex,
     gl_.BindVertexArray(postVao_);
 
     // 2. GTAO trace -> 2-pass separable bilateral blur -> full-res bilateral upsample apply.
-    if (runGtao) {
+    if (passes.gtao) {
         gl_.BindFramebuffer(GL_FRAMEBUFFER, gtao_.fbo[0]);
         gl_.Viewport(0, 0, gtao_.width, gtao_.height);
         gl_.ActiveTexture(GL_TEXTURE0);
@@ -1524,16 +1545,19 @@ void UrGLBackend::RunSegmentPostPasses(GLuint applyFbo, GLuint traceColorTex,
         gl_.ActiveTexture(GL_TEXTURE0 + 1);
         gl_.BindTexture(GL_TEXTURE_2D, depthResolve_.tex);
         gl_.BindSampler(1, samplers_[9]);
+        gl_.ActiveTexture(GL_TEXTURE0 + 2);
+        gl_.BindTexture(GL_TEXTURE_2D, passes.lateOnly ? appliedDepth_.tex : whiteTex2D_);
+        gl_.BindSampler(2, samplers_[9]);
         gl_.UseProgram(post_.gtaoApply);
         gl_.UniformMatrix4fv(0, 1, GL_FALSE, proj.m);
-        const GLfloat applyParams[4] = {gtaoStrength_, 0.0f, 0.0f, 0.0f};
+        const GLfloat applyParams[4] = {gtaoStrength_, passes.lateOnly ? 1.0f : 0.0f, 0.0f, 0.0f};
         gl_.Uniform4fv(4, 1, applyParams);
         gl_.DrawArrays(GL_TRIANGLES, 0, 3);
         gl_.Disable(GL_BLEND);
     }
 
     // 3 & 4. Resolve color + exact sample-0 gbuf (MSAA), then half-res SSR trace -> full-res apply.
-    if (runSsr) {
+    if (passes.ssr) {
         if (resolveColorBeforeSsr && scene_.multisampled && scene_.resolveFbo) {
             gl_.BindFramebuffer(GL_READ_FRAMEBUFFER, scene_.fbo);
             gl_.BindFramebuffer(GL_DRAW_FRAMEBUFFER, scene_.resolveFbo);
@@ -1594,37 +1618,100 @@ void UrGLBackend::RunSegmentPostPasses(GLuint applyFbo, GLuint traceColorTex,
     }
 }
 
-void UrGLBackend::FlushSegmentEffects(bool endingInDepthClear) {
-    const bool hadPersp = segmentHasPerspective_;
-    const bool eligible = segmentHadAoEligible_;
-    const bool fullVp = segmentFullViewport_;
-    const bool hasIneligible = segmentHasIneligible_;
-    const bool projMismatch = segmentProjMismatch_;
-    const bool hadSsrCand = segmentHasSsrCandidate_;
-    const bool wasSoftDepthValid = softDepthValid_;
-    const Mat4 proj = segmentProj_;
-    const Vec3 eye = segmentEye_;
+void UrGLBackend::ResetSegment() {
     segmentHasPerspective_ = false;
     segmentHadAoEligible_ = false;
     segmentFullViewport_ = true;
     segmentHasIneligible_ = false;
     segmentProjMismatch_ = false;
     segmentHasSsrCandidate_ = false;
+    segmentPendingSolid_ = false;
+    segmentEarlyPasses_ = 0;
+}
+
+bool UrGLBackend::SegmentEligible() const {
+    return segmentHasPerspective_ && segmentHadAoEligible_ && segmentFullViewport_ &&
+           !segmentHasIneligible_ && !segmentProjMismatch_;
+}
+
+UrGLBackend::SegmentPasses UrGLBackend::PendingSegmentPasses() const {
+    SegmentPasses passes;
+    if (!SegmentEligible() || !depthResolve_.tex) return passes;
+    passes.lateOnly = segmentEarlyPasses_ > 0;
+    passes.gtao = scene_.active.gtao && gtao_.fbo[0] && gtao_.fbo[1] && gtaoStrength_ > 0.0f &&
+                  (!passes.lateOnly || segmentPendingSolid_);
+    passes.ssr = scene_.active.ssr && ssr_.fbo && scene_.gbufTex && ssrStrength_ > 0.0f &&
+                 segmentHasSsrCandidate_;
+    return passes;
+}
+
+void UrGLBackend::ApplyEffectsBeforeForeground(bool sprites) {
+    // GTAO and SSR belong to the solid surfaces. Run them before a see-through draw, so smoke,
+    // glass and coronas are neither darkened nor covered by reflections. Solid geometry that
+    // follows gets a pass of its own, limited to the pixels it changed.
+    constexpr int kMaxEarlyPasses = 3;
+    if (!scene_.fbo || !(scene_.active.gtao || scene_.active.ssr)) return;
+    if (state_.offscreenTarget || uiPhase_ || !finiteMvp_) return;
+    const MaterialDesc& mat = state_.material;
+    if (!affineMvp_ && (mat.zWrite || !IsIdentityView(state_.view))) {
+        segmentDrawEye_ = ComputeCamWorldPos(state_.view); // camera-space sprites keep the last one
+    }
+    if (mat.zWrite) {
+        if (!affineMvp_ && mat.blendMode != BlendMode::Invisible) segmentPendingSolid_ = true;
+        return;
+    }
+    if (!segmentPendingSolid_ || state_.lightingOnly) return;
+    if (mat.mode == MaterialMode::Terrain || mat.mode == MaterialMode::Projector) return;
+    switch (mat.blendMode) {
+    case BlendMode::AlphaBlend:
+    case BlendMode::AlphaModulate:
+    case BlendMode::Translucent:
+    case BlendMode::Brighten:
+    case BlendMode::Premultiplied:
+    case BlendMode::Additive:
+        break;
+    default: // Modulate and Darken scale what is behind them, just like GTAO
+        return;
+    }
+    // Meshes with a see-through section are often mixed with solid ones: these only start the
+    // first pass, so that the others are left for particles and sprites.
+    const bool particle = sprites || affineMvp_ || mat.softParticle;
+    if (segmentEarlyPasses_ >= (particle ? kMaxEarlyPasses : 1)) return;
+    // Leave the sky zone alone: its camera is far from the one of the world.
+    if (!EyesWithin(segmentDrawEye_, segmentEye_, 1.0f)) return;
+    if (hasLastWorldEye_ && !EyesWithin(segmentEye_, lastWorldEye_, kMaxWorldEyeStep)) return;
+    const SegmentPasses passes = PendingSegmentPasses();
+    if (!passes) return;
+
+    if (TracingDraws()) TraceNote("ApplyEffectsBeforeForeground");
+    RunSegmentPostPasses(scene_.colorOnlyFbo ? scene_.colorOnlyFbo : scene_.fbo, scene_.colorTex,
+                         /*resolveColorBeforeSsr=*/scene_.multisampled, passes, segmentProj_,
+                         softDepthValid_);
+    ++segmentEarlyPasses_;
+    segmentPendingSolid_ = false;
+    segmentHasSsrCandidate_ = false;
+    keepResolvedDepth_ = true;
+    softDepthValid_ = true;
+    ClearSceneGbuf(); // the surfaces drawn so far have their reflections
+    RestoreDrawState();
+}
+
+void UrGLBackend::FlushSegmentEffects(bool endingInDepthClear) {
+    const bool hadPersp = segmentHasPerspective_;
+    const bool segEligible = SegmentEligible();
+    const SegmentPasses passes = PendingSegmentPasses();
+    const bool wasSoftDepthValid = softDepthValid_;
+    const Mat4 proj = segmentProj_;
+    const Vec3 eye = segmentEye_;
+    ResetSegment();
     softDepthValid_ = false;
 
     if (!ready_ || !scene_.fbo || !hadPersp) return;
     if (!(scene_.active.gtao || scene_.active.ssr)) return;
 
-    const bool segEligible = eligible && fullVp && !hasIneligible && !projMismatch;
-    bool skipEffects = !segEligible;
-    if (!skipEffects && endingInDepthClear && hasLastWorldEye_) {
-        const float dx = eye.x - lastWorldEye_.x;
-        const float dy = eye.y - lastWorldEye_.y;
-        const float dz = eye.z - lastWorldEye_.z;
-        if (dx * dx + dy * dy + dz * dz > 2000.0f * 2000.0f) {
-            skipEffects = true;
-        }
-    }
+    const bool skipEffects =
+        !segEligible || (endingInDepthClear && hasLastWorldEye_ &&
+                         !EyesWithin(eye, lastWorldEye_, kMaxWorldEyeStep));
     if (segEligible) {
         frameEye_ = eye;
         hasFrameEye_ = true;
@@ -1639,11 +1726,7 @@ void UrGLBackend::FlushSegmentEffects(bool endingInDepthClear) {
         return;
     }
 
-    const bool runGtao = scene_.active.gtao && gtao_.fbo[0] && gtao_.fbo[1] && depthResolve_.tex &&
-                         gtaoStrength_ > 0.0f;
-    const bool runSsr = scene_.active.ssr && ssr_.fbo && depthResolve_.tex && scene_.gbufTex &&
-                        hadSsrCand && ssrStrength_ > 0.0f;
-    if (runGtao || runSsr) {
+    if (passes) {
         if (!endingInDepthClear && scene_.multisampled && scene_.resolveFbo) {
             // Final 3D segment: resolve MSAA color once and apply GTAO/SSR directly to the
             // single-sample resolve target so CompositeFromScene can skip a second MSAA resolve.
@@ -1655,14 +1738,14 @@ void UrGLBackend::FlushSegmentEffects(bool endingInDepthClear) {
                                 GL_NEAREST);
             glState_.fboValid = false;
             RunSegmentPostPasses(scene_.resolveFbo, scene_.colorTex,
-                                 /*resolveColorBeforeSsr=*/false, runGtao, runSsr, proj,
+                                 /*resolveColorBeforeSsr=*/false, passes, proj,
                                  wasSoftDepthValid);
             sceneColorResolved_ = true;
         } else {
             const GLuint applyFbo = scene_.colorOnlyFbo ? scene_.colorOnlyFbo : scene_.fbo;
             RunSegmentPostPasses(applyFbo, scene_.colorTex,
-                                 /*resolveColorBeforeSsr=*/scene_.multisampled, runGtao, runSsr,
-                                 proj, wasSoftDepthValid);
+                                 /*resolveColorBeforeSsr=*/scene_.multisampled, passes, proj,
+                                 wasSoftDepthValid);
         }
         // 5. Clear gbuf at segment end so stale reflection masks never bleed into the next segment.
         if (scene_.active.ssr && gbufDirty_) {
@@ -2208,15 +2291,11 @@ void UrGLBackend::BeginFrame(int w, int h) {
     minPerspectiveDepth_ = kMaxStateDepth + 1;
     softDepthValid_ = false;
     aoEligible_ = true;
-    segmentHasPerspective_ = false;
-    segmentHadAoEligible_ = false;
-    segmentFullViewport_ = true;
-    segmentHasIneligible_ = false;
-    segmentProjMismatch_ = false;
-    segmentHasSsrCandidate_ = false;
+    ResetSegment();
     sceneColorResolved_ = false;
     segmentProj_ = Mat4::Identity();
     segmentEye_ = Vec3{};
+    segmentDrawEye_ = Vec3{};
     stack_.clear();
     overflow_ = 0;
     state_ = RenderState{};
@@ -2486,16 +2565,10 @@ void UrGLBackend::ReadPixels(int w, int h, std::uint8_t* out_bgra, bool flipped)
         if (ui_.fbo && uiPhase_) {
             GradeTexture(copyFbo_, ui_.colorTex);
         } else {
-            const bool segEligible = segmentHasPerspective_ && segmentHadAoEligible_ &&
-                                     segmentFullViewport_ && !segmentHasIneligible_ &&
-                                     !segmentProjMismatch_;
-            bool runGtao = segEligible && scene_.active.gtao && gtao_.fbo[0] && gtao_.fbo[1] &&
-                           depthResolve_.tex && gtaoStrength_ > 0.0f;
-            bool runSsr = segEligible && scene_.active.ssr && ssr_.fbo && depthResolve_.tex &&
-                          scene_.gbufTex && segmentHasSsrCandidate_ && ssrStrength_ > 0.0f;
+            const SegmentPasses passes = PendingSegmentPasses();
             GLuint srcColorTex = 0;
             bool resolveMsaa = true;
-            if (runGtao || runSsr) {
+            if (passes) {
                 GLuint segTargetFbo = 0;
                 GLuint segColorTex = 0;
                 if (scene_.multisampled && scene_.resolveFbo) {
@@ -2515,13 +2588,10 @@ void UrGLBackend::ReadPixels(int w, int h, std::uint8_t* out_bgra, bool flipped)
                                         GL_COLOR_BUFFER_BIT, GL_NEAREST);
                     glState_.fboValid = false;
                     RunSegmentPostPasses(segTargetFbo, segColorTex, /*resolveColorBeforeSsr=*/false,
-                                         runGtao, runSsr, segmentProj_,
+                                         passes, segmentProj_,
                                          /*depthAlreadyResolved=*/softDepthValid_);
                     srcColorTex = segColorTex;
                     resolveMsaa = false;
-                } else {
-                    runGtao = false;
-                    runSsr = false;
                 }
             }
             const bool hasScene =
@@ -4276,6 +4346,7 @@ void UrGLBackend::DrawPrimitive(PrimitiveType type, std::int32_t firstIndex,
     if (!HasValidVertexLayout(state_.streams)) return;
 
     CheckUiPhaseTransition();
+    ApplyEffectsBeforeForeground(/*sprites=*/false);
     PrepareSoftDepth();
     ApplyActiveFramebuffer();
     TraceDraw("Prim", numPrimitives);
@@ -4351,6 +4422,7 @@ void UrGLBackend::DrawDynQuads(std::int32_t numQuads, std::int32_t vertexStride,
     if (!HasValidVertexLayout(layout)) return;
 
     CheckUiPhaseTransition();
+    ApplyEffectsBeforeForeground(/*sprites=*/true);
     PrepareSoftDepth();
     ApplyActiveFramebuffer();
     TraceDraw("DynQ", clampedQuads);
@@ -4376,6 +4448,7 @@ void UrGLBackend::DrawQuads(std::int32_t firstVertex, std::int32_t numQuads) {
     if (!HasValidVertexLayout(state_.streams)) return;
 
     CheckUiPhaseTransition();
+    ApplyEffectsBeforeForeground(/*sprites=*/true);
     PrepareSoftDepth();
     ApplyActiveFramebuffer();
     TraceDraw("Quads", clampedQuads);

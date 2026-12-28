@@ -356,6 +356,14 @@ private:
         GLuint tex = 0;
     };
 
+    // GTAO/SSR work left for the current depth segment.
+    struct SegmentPasses {
+        bool gtao = false;
+        bool ssr = false;
+        bool lateOnly = false; // skip pixels that got GTAO in an earlier pass
+        explicit operator bool() const { return gtao || ssr; }
+    };
+
     // Lazily allocated scratch targets for non-destructive mid-frame ReadPixels().
     struct ReadbackTargets {
         GLuint hdrFbo = 0;
@@ -387,11 +395,15 @@ private:
     void ClearSceneGbuf();
     void ResolveSceneDepth();
     void RunSegmentPostPasses(GLuint applyFbo, GLuint traceColorTex, bool resolveColorBeforeSsr,
-                              bool runGtao, bool runSsr, const Mat4& proj,
+                              const SegmentPasses& passes, const Mat4& proj,
                               bool depthAlreadyResolved = false);
     bool EnsureReadbackHdrTarget(GLenum format);
     bool EnsureReadbackLdrTarget();
     void FlushSegmentEffects(bool endingInDepthClear);
+    void ResetSegment();
+    bool SegmentEligible() const;
+    SegmentPasses PendingSegmentPasses() const;
+    void ApplyEffectsBeforeForeground(bool sprites);
     void RunFxaa(GLuint dstFbo, GLuint srcTex);
     void RunCas(GLuint dstFbo, GLuint srcTex);
     void CompositeFromScene(GLuint dstFbo, bool applyGrade, GLuint srcColorTex = 0,
@@ -510,6 +522,8 @@ private:
     LdrTarget ldr_{};
     UiTarget ui_{};
     DepthResolveTarget depthResolve_{};
+    DepthResolveTarget appliedDepth_{}; // scene depth at the latest early GTAO pass
+    bool keepResolvedDepth_ = false;    // depthResolve_ becomes appliedDepth_ at the next resolve
     ReadbackTargets readback_{};
     PostPrograms post_{};
     GLuint postVao_ = 0;
@@ -532,6 +546,9 @@ private:
     bool segmentHasIneligible_ = false;
     bool segmentProjMismatch_ = false;
     bool segmentHasSsrCandidate_ = false;
+    bool segmentPendingSolid_ = false; // solid draws since the latest early pass
+    int segmentEarlyPasses_ = 0;       // passes run before see-through draws
+    Vec3 segmentDrawEye_{};            // camera of the latest perspective draw
     bool gbufDirty_ = false;
     bool sceneColorResolved_ = false;
     Mat4 segmentProj_ = Mat4::Identity();
