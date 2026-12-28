@@ -532,6 +532,7 @@ vec3 applyDetail(vec3 rgb) {
     return rgb * texture(uDetailTex, detailUv, 0.5).rgb * 2.0;
 }
 
+)GLSL" R"GLSL(
 // 4-tap cubic B-spline lightmap filtering (smooth C1, zero ringing/overshoot).
 vec3 sampleLightmap(vec2 uv) {
     if (uObjectFlags.y == 0) {
