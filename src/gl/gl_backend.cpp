@@ -279,12 +279,13 @@ void UrGLBackend::TraceDraw(const char* kind, int count) {
     const Vec3 eye = ComputeCamWorldPos(state_.view);
     const MaterialDesc& m = state_.material;
     Log("UrGLDrv: trace: #%u %s n=%d off=%d sd=%zu aff=%d persp=%d blend=%d zT=%d zW=%d mode=%d "
-        "vp=%d,%d,%dx%d proj=[%.3f,%.3f,%.3f,%.3f|%.3f,%.3f] eye=(%.0f,%.0f,%.0f)",
+        "vp=%d,%d,%dx%d proj=[%.3f,%.3f,%.3f,%.3f|%.3f,%.3f] eye=(%.0f,%.0f,%.0f) detail=%d/%d",
         traceDrawIndex_++, kind, count, state_.offscreenTarget ? 1 : 0, StateDepth(),
         affineMvp ? 1 : 0, perspProj ? 1 : 0, static_cast<int>(m.blendMode), m.zTest ? 1 : 0,
         m.zWrite ? 1 : 0, static_cast<int>(m.mode), state_.viewport.x, state_.viewport.y,
         state_.viewport.w, state_.viewport.h, state_.proj.m[0], state_.proj.m[5], state_.proj.m[10],
-        state_.proj.m[11], state_.proj.m[14], state_.proj.m[15], eye.x, eye.y, eye.z);
+        state_.proj.m[11], state_.proj.m[14], state_.proj.m[15], eye.x, eye.y, eye.z,
+        m.hasDetail ? 1 : 0, m.detailCoordStage);
 }
 
 void UrGLBackend::SetAnisotropy(int level) {
@@ -4217,7 +4218,8 @@ bool UrGLBackend::BindTexturesAndUniforms(bool hasColor, bool hasUV1, bool hasUV
         (specularAA_ ? 32 : 0) |
         (hasRm ? 64 : 0) |
         (mat.preserveSpecularOverlay ? 128 : 0) |
-        (menuPreviewPbr ? 256 : 0);
+        (menuPreviewPbr ? 256 : 0) |
+        (std::clamp(mat.detailCoordStage + 1, 0, static_cast<std::int32_t>(kMaxTexStages)) << 9);
     const float effIbl = (ambientIbl_ && hasRm && (isLit || menuPreviewPbr)) ? 1.0f : 0.0f;
     const std::int32_t skinFlag =
         mat.bareSkinMatte

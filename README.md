@@ -215,7 +215,7 @@ FXAA=False
 Sharpen=0.25
 ```
 
-`ToneMap=3` (Neutral HDR) is the recommended HDR default for stock-matched midtones with smooth highlight rolloff; use `ToneMap=1` (ACES) or `ToneMap=2` (AgX) for filmic curves, or set `MSAA=0` and `FXAA=True` on lighter GPUs. Engine-level keys such as `HighDetailActors=True`, `SuperHighDetailActors=True`, and `DetailTextures=True` belong under `[UrGLDrv.UrGLRenderDevice]` in `UT2004.ini` (UE2 reads them there and `UrGLDrv.ini` ignores them).
+`ToneMap=3` (Neutral HDR) is the recommended HDR default for stock-matched midtones with smooth highlight rolloff; use `ToneMap=1` (ACES) or `ToneMap=2` (AgX) for filmic curves, or set `MSAA=0` and `FXAA=True` on lighter GPUs.
 
 ### All configuration keys (`src/gl/urgl_config.h`)
 
@@ -250,7 +250,7 @@ Sharpen=0.25
 | `OneXBlending` | `URGL_ONE_X_BLENDING` | `False` | `True`/`False` (UT99 1X lightmap/Gouraud blending without 2X overbright). |
 | `DetailMax` | `URGL_DETAIL_MAX` | `2` | `1` to `3` (UT99 multi-octave `DetailTexture` cascade depth). |
 
-Engine-level keys such as `HighDetailActors=True`, `SuperHighDetailActors=True`, and `DetailTextures=True` are read by Unreal Engine itself under `[UrGLDrv.UrGLRenderDevice]` in `UT2004.ini` (not `UrGLDrv.ini`).
+Unreal Engine 2 reads its own renderer options, such as `HighDetailActors`, `SuperHighDetailActors` and `DetailTextures`, under `[UrGLDrv.UrGLRenderDevice]` in `UT2004.ini` (not `UrGLDrv.ini`). These three are on unless you set them to `False`.
 
 ### Diagnostic and path environment variables
 

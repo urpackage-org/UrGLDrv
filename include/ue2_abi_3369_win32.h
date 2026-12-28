@@ -189,6 +189,9 @@ constexpr std::size_t kUClassStorage = 0x600; // a little slack; Core owns the l
 // URenderDevice capability flags verified against Win32 OpenGLDrv.dll Init/SetRes and
 // Engine.dll UShadowBitmapMaterial::Get (+0x54 enables dynamic shadow render targets).
 // Retail v3369 has no SupportsNPOT field (+0x5c is UseCompressedLightmaps).
+constexpr std::size_t kRenderDeviceHighDetailActorsOffset = 0x3c;       // UBOOL, config
+constexpr std::size_t kRenderDeviceSuperHighDetailActorsOffset = 0x40;  // UBOOL, config
+constexpr std::size_t kRenderDeviceDetailTexturesOffset = 0x44;         // UBOOL, config
 constexpr std::size_t kRenderDeviceSupportsCubemapsOffset = 0x4c;       // UBOOL
 constexpr std::size_t kRenderDeviceSupportsZTrickOffset = 0x50;         // UBOOL
 constexpr std::size_t kRenderDeviceSupportsRenderTargetsOffset = 0x54;  // UBOOL

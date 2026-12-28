@@ -188,6 +188,7 @@ public:
         : B(backend), Sidecars(sidecars) {}
 
     void SetCurrentViewport(UViewport* viewport) { currentViewport = viewport; }
+    void SetDetailTextures(bool on) { detailTextures = on; }
 
     void PushState() override { B.PushState(); }
     void PopState() override { B.PopState(); }
@@ -281,7 +282,8 @@ public:
     void SetMaterial(UMaterial* Material, FString*, UMaterial**, INT* NumPasses) override {
         const float timeSeconds = ViewportTimeSeconds(currentViewport);
         const urgl::MaterialDesc desc = urgl_linux::TranslateMaterial(
-            B, Sidecars, Material, currentViewport, timeSeconds, B.State().lightingOnly);
+            B, Sidecars, Material, currentViewport, timeSeconds, B.State().lightingOnly,
+            detailTextures);
         B.SetMaterial(desc);
         if (NumPasses) *NumPasses = 1;
     }
@@ -444,6 +446,7 @@ private:
     urgl::UrGLBackend& B;
     urgl::SidecarStore& Sidecars;
     UViewport* currentViewport = nullptr;
+    bool detailTextures = true;
     INT dynStride = 0;
     DWORD dynFlags = 0;
     std::vector<std::uint8_t> streamScratch_;
@@ -606,10 +609,22 @@ void DeviceDtorDeleting(UUrGLRenderDevice* self) {
 }
 
 // --- URenderDevice slots ----------------------------------------------------
+// Options the engine itself reads from this device; they come from the game's own INI.
+void LogEngineOptions(UUrGLRenderDevice* self) {
+    char line[128];
+    std::snprintf(line, sizeof(line),
+                  "UrGLDrv: HighDetailActors=%d SuperHighDetailActors=%d DetailTextures=%d",
+                  ReadOffset<UBOOL>(self, kRenderDeviceHighDetailActorsOffset) != 0,
+                  ReadOffset<UBOOL>(self, kRenderDeviceSuperHighDetailActorsOffset) != 0,
+                  ReadOffset<UBOOL>(self, kRenderDeviceDetailTexturesOffset) != 0);
+    Log(line);
+}
+
 UBOOL DeviceInit(UUrGLRenderDevice* self) {
     if (!StateOf(self)) return 0;
     SetRenderDeviceCaps(self, false);
     Log("UrGLDrv: Init (UT2004 v3374 Linux: OpenGL 4.3+ Core draw pipeline)");
+    LogEngineOptions(self);
     return 1;
 }
 
@@ -853,6 +868,9 @@ FRenderInterface* DeviceLock(UUrGLRenderDevice* self, UViewport* viewport, BYTE*
     s.backend.BeginFrame(ViewportInt(viewport, kViewportSizeXOffset),
                          ViewportInt(viewport, kViewportSizeYOffset));
     s.renderInterface.SetCurrentViewport(viewport);
+    // Read every frame: the options menu changes it while the game runs.
+    s.renderInterface.SetDetailTextures(
+        ReadOffset<UBOOL>(self, kRenderDeviceDetailTexturesOffset) != 0);
     return &s.renderInterface;
 }
 
@@ -1013,7 +1031,13 @@ void UUrGLRenderDevice::InternalConstructor(void* X) {
     self->Destroyed = 0;
 }
 
-void UUrGLRenderDevice::StaticConstructor() {}
+void UUrGLRenderDevice::StaticConstructor() {
+    // The engine's own defaults are off. These are the values of the stock renderer's section in
+    // the game's INI, so they hold until the INI says otherwise.
+    WriteOffset<UBOOL>(this, kRenderDeviceHighDetailActorsOffset, 1);
+    WriteOffset<UBOOL>(this, kRenderDeviceSuperHighDetailActorsOffset, 1);
+    WriteOffset<UBOOL>(this, kRenderDeviceDetailTexturesOffset, 1);
+}
 
 extern "C" {
 const TCHAR* GPackageUrGLDrv = L"UrGLDrv";
@@ -1023,7 +1047,7 @@ BYTE GLoadedUrGLDrv = 0;
 UClass UUrGLRenderDevice::PrivateStaticClass(
     EC_NativeConstructor, CheckedInstanceSize(), 0x4u /* CLASS_Config */,
     &URenderDevice::PrivateStaticClass, &UObject::PrivateStaticClass, FGuid{0, 0, 0, 0},
-    L"UrGLRenderDevice", GPackageUrGLDrv, L"UrGLDrv",
+    L"UrGLRenderDevice", GPackageUrGLDrv, L"System" /* the game's own INI, like stock */,
     0x04084004u /* Public | Standalone | Transient | Native | Marked */,
     &UUrGLRenderDevice::InternalConstructor,
     static_cast<void (UObject::*)()>(&UUrGLRenderDevice::StaticConstructor));

@@ -193,8 +193,11 @@ finish(rc)
     check_smoke_exit "$rc" "$game_rc"
 }
 
+# The optional second argument is an engine option to put into UT2004.ini. Without it the
+# renderer's own defaults count.
 run_ut2004_map() {
     local map="$1"
+    local option="${2:-}"
     local sb="$SANDBOX_BASE/ut2004-${map//[^a-zA-Z0-9_-]/_}"
     prepare_game_sandbox "$UT2004_DIR" "$sb"
 
@@ -210,10 +213,12 @@ run_ut2004_map() {
     else
         cp "$UT2004_DIR/System/Default.ini" "$sb/game/System/UT2004.ini"
     fi
-    python3 - "$sb/game/System/UT2004.ini" <<'PY'
+    python3 - "$sb/game/System/UT2004.ini" "$option" <<'PY'
 import re, sys
 p = sys.argv[1]
 txt = open(p, encoding="latin-1").read()
+if sys.argv[2]:
+    txt += f"\n[UrGLDrv.UrGLRenderDevice]\n{sys.argv[2]}\n"
 txt = re.sub(r"(?m)^RenderDevice=.*$", "RenderDevice=UrGLDrv.UrGLRenderDevice", txt)
 txt = re.sub(r"(?m)^StartupFullscreen=.*$", "StartupFullscreen=False", txt)
 txt = re.sub(r"(?m)^WindowedViewportX=.*$", "WindowedViewportX=1280", txt)
@@ -240,6 +245,14 @@ PY
     fi
     if ! check_ppm_nonblank "$ppm" || ! check_log_clean "$log" "$runlog" "UT2004 $map"; then
         FAILED=1
+        return 1
+    fi
+    local detail=1
+    [[ "$option" != "DetailTextures=False" ]] || detail=0
+    if ! grep -q "UrGLDrv: HighDetailActors=1 SuperHighDetailActors=1 DetailTextures=$detail" "$log"; then
+        FAILED=1
+        echo "FAIL [UT2004 $map]: engine options do not match UT2004.ini" >&2
+        grep "HighDetailActors=" "$log" >&2 || true
         return 1
     fi
     echo "PASS [UT2004 $map]"
@@ -432,7 +445,7 @@ SKIPPED=0
 if [[ "$RUN_UT2004" -eq 1 ]]; then
     if [[ -f "$BUILD_DIR/UrGLDrv.so" && ( -x "$UT2004_DIR/System/ut2004-bin-amd64" || -x "$UT2004_DIR/System/UT2004" ) ]]; then
         run_ut2004_map "DM-Rankin"
-        run_ut2004_map "ONS-Torlan"
+        run_ut2004_map "ONS-Torlan" DetailTextures=False
         RAN=$((RAN + 1))
     else
         echo "SKIP [UT2004]: $BUILD_DIR/UrGLDrv.so or $UT2004_DIR not found"

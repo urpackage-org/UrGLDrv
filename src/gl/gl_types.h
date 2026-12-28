@@ -335,11 +335,14 @@ struct MaterialDesc {
     bool performLightingOnSpecular = false;
     bool modulateSpecular2X = false;
     // Stock Modulate2X detail texture, tiled detailScale times over stage 0 UVs at every distance.
+    // detailCoordStage >= 0 names the stage that holds the detail's own texture coordinates
+    // instead (detailScale included); that stage carries no picture.
     // When detailUsesTexCoord is true (UT99), it fades out by 380 units of view depth and
     // detailScale/detailScaleV hold the detail/diffuse UV ratio for POM.
     float detailScale = 8.0f;
     float detailScaleV = 0.0f;
     bool hasDetail = false;
+    std::int32_t detailCoordStage = -1;
     int detailOctaves = 1; // 1..3 (UE1 multi-octave detail cascade; 1 keeps stock UT2004 behavior)
     std::uint64_t detailCacheId = 0;
     // Tangent-space normal map: a sidecar _N, or the detail slot when DetailScale == 1.0.

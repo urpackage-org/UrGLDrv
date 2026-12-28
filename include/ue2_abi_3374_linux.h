@@ -266,6 +266,9 @@ constexpr std::size_t kRenderDeviceSize = 0xe8;
 
 // URenderDevice capability flags verified against OpenGLDrv.so Init/SetRes and
 // Engine.so UShadowBitmapMaterial::Get (+0x80 enables dynamic shadow render targets).
+constexpr std::size_t kRenderDeviceHighDetailActorsOffset = 0x64;       // UBOOL, config
+constexpr std::size_t kRenderDeviceSuperHighDetailActorsOffset = 0x68;  // UBOOL, config
+constexpr std::size_t kRenderDeviceDetailTexturesOffset = 0x70;         // UBOOL, config
 constexpr std::size_t kRenderDeviceSupportsCubemapsOffset = 0x78;       // UBOOL
 constexpr std::size_t kRenderDeviceSupportsZTrickOffset = 0x7c;         // UBOOL
 constexpr std::size_t kRenderDeviceSupportsRenderTargetsOffset = 0x80;  // UBOOL

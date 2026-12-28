@@ -1643,6 +1643,139 @@ void TestDetailNormalMapNeedsSidecarPbr(UrGLBackend& backend, SidecarStore& side
     CHECK(Near(desc.alphaCutout, 0.5f));
 }
 
+// Stock places the detail texture by the modifiers around the whole material, then DetailScale,
+// then the detail's own modifiers. The modifiers of the diffuse texture do not count.
+void TestDetailCoordinates(UrGLBackend& backend, SidecarStore& sidecars) {
+    FakeTexture diffTex{}, detailTex{}, otherTex[4]{};
+    diffTex.cacheId = 0x8011;
+    detailTex.cacheId = 0x8012;
+    StubMat diff = MakeTexture(diffTex), detail = MakeTexture(detailTex);
+
+    FMatrix twice{}, slide{};
+    twice.Planes[0].X = twice.Planes[1].Y = 2.0f;
+    slide.Planes[0].X = slide.Planes[1].Y = 1.0f;
+    twice.Planes[2].Z = twice.Planes[3].W = slide.Planes[2].Z = slide.Planes[3].W = 1.0f;
+    slide.Planes[2].X = 0.25f;
+    const auto mover = [](UMaterial* inner, FMatrix& matrix, BYTE source) {
+        StubMat m(gTexModVtbl, MT_TexModifier, gStubUTexModifierClass);
+        WriteOffset<UMaterial*>(m.mem, kUModifierMaterialOffset, inner);
+        WriteOffset<BYTE>(m.mem, kUTexModifierTexCoordSourceOffset, source);
+        WriteOffset<FMatrix*>(m.mem, kStubExtraPtrOffset, &matrix);
+        return m;
+    };
+    const auto shader = [&](UMaterial* diffuse, UMaterial* detailMat) {
+        StubMat sh = MakeShader(diffuse);
+        WriteOffset<UMaterial*>(sh.mem, kUShaderDetailOffset, detailMat);
+        WriteOffset<FLOAT>(sh.mem, kUShaderDetailScaleOffset, 4.0f);
+        return sh;
+    };
+    const auto translate = [&](StubMat& m) {
+        const MaterialDesc d =
+            TranslateMaterial(backend, sidecars, m.Ptr(), nullptr, 0.0f, false);
+        CHECK(d.hasDetail && d.detailCacheId == detailTex.cacheId && Near(d.detailScale, 4.0f));
+        return d;
+    };
+    const auto ownStage = [](const MaterialDesc& d) {
+        const bool ok = d.detailCoordStage > 0 &&
+                        d.detailCoordStage < static_cast<std::int32_t>(kMaxTexStages);
+        CHECK(ok);
+        const TexStageDesc stage = ok ? d.stages[d.detailCoordStage] : TexStageDesc{};
+        CHECK(!stage.isValid && !stage.hasConstColor);
+        return stage;
+    };
+
+    // Nothing moves on its own: the detail simply repeats over stage 0.
+    StubMat plain = shader(diff.Ptr(), detail.Ptr());
+    CHECK(translate(plain).detailCoordStage == -1);
+    StubMat wrapped = mover(plain.Ptr(), twice, kTexCoordSourceNoChange);
+    MaterialDesc d = translate(wrapped);
+    CHECK(d.detailCoordStage == -1 && Near(d.stages[0].texMatrix.m[0], 2.0f));
+    WriteOffset<UMaterial*>(diff.mem, kUTextureDetailOffset, detail.Ptr());
+    WriteOffset<FLOAT>(diff.mem, kUTextureDetailScaleOffset, 4.0f);
+    StubMat wrappedTexture = mover(diff.Ptr(), twice, 1);
+    d = translate(wrappedTexture);
+    CHECK(d.detailCoordStage == -1 && d.stages[0].coordSource == 1);
+
+    // A scaled diffuse keeps the detail at DetailScale, also for the texture's own detail.
+    StubMat scaledDiff = mover(diff.Ptr(), twice, kTexCoordSourceNoChange);
+    for (UMaterial* detailMat : {detail.Ptr(), static_cast<UMaterial*>(nullptr)}) {
+        StubMat scaled = shader(scaledDiff.Ptr(), detailMat);
+        d = translate(scaled);
+        const TexStageDesc own = ownStage(d);
+        CHECK(Near(d.stages[0].texMatrix.m[0], 2.0f));
+        CHECK(Near(own.texMatrix.m[0], 4.0f) && Near(own.texMatrix.m[5], 4.0f));
+        CHECK(Near(own.texMatrix.m[10], 1.0f) && own.coordSource == 0);
+    }
+
+    // The detail's own mover works on the repeated coordinates and may pick another UV set.
+    StubMat movingDetail = mover(detail.Ptr(), slide, 1);
+    StubMat moving = shader(diff.Ptr(), movingDetail.Ptr());
+    TexStageDesc own = ownStage(translate(moving));
+    CHECK(Near(own.texMatrix.m[0], 4.0f) && Near(own.texMatrix.m[8], 0.25f));
+    CHECK(own.coordSource == 1);
+
+    // Without a free stage it falls back to the old way.
+    StubMat others[4] = {MakeTexture(otherTex[0]), MakeTexture(otherTex[1]),
+                         MakeTexture(otherTex[2]), MakeTexture(otherTex[3])};
+    for (int i = 0; i < 4; ++i) otherTex[i].cacheId = 0x8013 + static_cast<unsigned>(i);
+    StubMat full = shader(scaledDiff.Ptr(), detail.Ptr());
+    const std::size_t slots[4] = {kUShaderOpacityOffset, kUShaderSpecularOffset,
+                                  kUShaderSpecularityMaskOffset, kUShaderSelfIlluminationOffset};
+    for (int i = 0; i < 4; ++i) WriteOffset<UMaterial*>(full.mem, slots[i], others[i].Ptr());
+    CHECK(ownStage(translate(full)).isValid == false);
+    WriteOffset<UMaterial*>(full.mem, kUShaderSelfIlluminationMaskOffset, others[0].Ptr());
+    CHECK(translate(full).detailCoordStage == -1);
+}
+
+// URenderDevice.DetailTextures=False drops the detail texture, but not a normal map kept there.
+void TestDetailTexturesOff(UrGLBackend& backend, SidecarStore& sidecars) {
+    FakeTexture diffTex{}, detailTex{}, normalTex{};
+    diffTex.cacheId = 0x8021;
+    detailTex.cacheId = 0x8022;
+    normalTex.cacheId = 0x8023;
+    normalTex.bgra[0] = 255; // B
+    StubMat diff = MakeTexture(diffTex), detail = MakeTexture(detailTex);
+    StubMat normal = MakeTexture(normalTex);
+    StubMat sh = MakeShader(diff.Ptr());
+    const auto translate = [&](UMaterial* detailMat, float scale, bool on) {
+        WriteOffset<UMaterial*>(sh.mem, kUShaderDetailOffset, detailMat);
+        WriteOffset<FLOAT>(sh.mem, kUShaderDetailScaleOffset, scale);
+        return TranslateMaterial(backend, sidecars, sh.Ptr(), nullptr, 0.0f, false, on);
+    };
+    CHECK(translate(detail.Ptr(), 8.0f, true).hasDetail);
+    CHECK(!translate(detail.Ptr(), 8.0f, false).hasDetail);
+    CHECK(!translate(detail.Ptr(), 1.0f, false).hasDetail);
+    const MaterialDesc d = translate(normal.Ptr(), 1.0f, false);
+    CHECK(!d.hasDetail && d.hasNormalMap && d.normalMapCacheId == normalTex.cacheId);
+}
+
+// A combiner does not hand on the detail of its pictures, but a normal map there still counts.
+void TestDetailOfCombinedDiffuse(UrGLBackend& backend, SidecarStore& sidecars) {
+    FakeTexture leafTex{}, otherTex{}, detailTex{}, normalTex{};
+    leafTex.cacheId = 0x8031;
+    otherTex.cacheId = 0x8032;
+    detailTex.cacheId = 0x8033;
+    normalTex.cacheId = 0x8034;
+    normalTex.bgra[0] = 255; // B
+    StubMat leaf = MakeTexture(leafTex), other = MakeTexture(otherTex);
+    StubMat detail = MakeTexture(detailTex), normal = MakeTexture(normalTex);
+    StubMat comb = MakeCombiner(2 /* Multiply */, 3 /* UseAlphaMat1 */, leaf.Ptr(), other.Ptr());
+    const auto translate = [&](UMaterial* diffuse, UMaterial* leafDetail, float scale,
+                               UMaterial* shaderDetail) {
+        WriteOffset<UMaterial*>(leaf.mem, kUTextureDetailOffset, leafDetail);
+        WriteOffset<FLOAT>(leaf.mem, kUTextureDetailScaleOffset, scale);
+        StubMat sh = MakeShader(diffuse);
+        WriteOffset<UMaterial*>(sh.mem, kUShaderDetailOffset, shaderDetail);
+        WriteOffset<FLOAT>(sh.mem, kUShaderDetailScaleOffset, 8.0f);
+        return TranslateMaterial(backend, sidecars, sh.Ptr(), nullptr, 0.0f, false);
+    };
+    CHECK(translate(leaf.Ptr(), detail.Ptr(), 8.0f, nullptr).hasDetail);
+    CHECK(!translate(comb.Ptr(), detail.Ptr(), 8.0f, nullptr).hasDetail);
+    CHECK(translate(comb.Ptr(), detail.Ptr(), 8.0f, detail.Ptr()).hasDetail);
+    const MaterialDesc d = translate(comb.Ptr(), normal.Ptr(), 1.0f, nullptr);
+    CHECK(!d.hasDetail && d.hasNormalMap && d.normalMapCacheId == normalTex.cacheId);
+}
+
 void TestProjectorMaterialAndTexCoordCount(UrGLBackend& backend, SidecarStore& sidecars) {
     FakeTexture projTex{};
     projTex.cacheId = 0x8101;
@@ -1997,6 +2130,9 @@ int main() {
     TestV032MaterialFeatures(backend);
     TestProjectorAndOverlayMaterials(backend);
     TestDetailNormalMapNeedsSidecarPbr(backend, sidecars);
+    TestDetailCoordinates(backend, sidecars);
+    TestDetailTexturesOff(backend, sidecars);
+    TestDetailOfCombinedDiffuse(backend, sidecars);
     TestProjectorMaterialAndTexCoordCount(backend, sidecars);
     TestProjectorSurfaceMaterial(backend, sidecars);
     TestShaderMaskExpressions(backend, sidecars);

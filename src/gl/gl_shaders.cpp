@@ -455,8 +455,19 @@ vec4 shaderDiffuse() {
     return SAMPLE_STAGE(0, 1.0);
 }
 
+// Constant indices: old drivers mishandle a varying array indexed by a uniform.
+vec4 stageUV(int idx) {
+    if (idx == 1) return vStageUV[1];
+    if (idx == 2) return vStageUV[2];
+    if (idx == 3) return vStageUV[3];
+    if (idx == 4) return vStageUV[4];
+    if (idx == 5) return vStageUV[5];
+    return vStageUV[0];
+}
+
 // Stock Modulate2X detail texture. UT2004 draws it at every distance (OpenGLDrv HandleDetail has
-// no depth term). UE1 (detailUsesTexCoord) fades it out by 380 units of view depth and supports
+// no depth term). It repeats uMatParams.y times over stage 0, or uses the coordinates kept in
+// stage (uCombineInfo.w >> 9) - 1, where the scale is already part of the matrix. UE1 (detailUsesTexCoord) fades it out by 380 units of view depth and supports
 // up to 3 cascading octaves (scale *= 4.223, maxDist /= 4.223).
 vec3 applyDetail(vec3 rgb) {
     if (uMatFlags3.x == 0) return rgb;
@@ -484,11 +495,20 @@ vec3 applyDetail(vec3 rgb) {
         vec3 detail = texture(uDetailTex, detailUv).rgb;
         return rgb * mix(vec3(1.0), detail * 2.0, clamp(1.0 - viewDepth / 380.0, 0.0, 1.0));
     } else {
-        vec4 coord = vStageUV[0];
-        vec2 uv = coord.xy / projectiveDivisor(0, coord);
-        detailUv = uv * uMatParams.y;
+        int own = (uCombineInfo.w >> 9) & 7;
+        int idx = max(own - 1, 0);
+        vec4 coord = stageUV(idx);
+        detailUv = coord.xy / projectiveDivisor(idx, coord);
+        if (own == 0) detailUv *= uMatParams.y;
 #ifdef URGL_PBR
-        detailUv += gPomDelta * uMatParams.y;
+        if (own == 0) {
+            detailUv += gPomDelta * uMatParams.y;
+        } else if (getPackedInt(uTexCoordSource[0], uTexCoordSource[1], idx) == uTexCoordSource[0].x) {
+            // Undo stage 0's matrix to get the parallax shift in the shared UV set.
+            mat2 base = mat2(uTexMatrix[0]);
+            if (abs(determinant(base)) > 1e-8)
+                detailUv += mat2(uTexMatrix[idx]) * (inverse(base) * gPomDelta);
+        }
 #endif
     }
     // The +0.5 cancels the samplers' -0.5 LOD bias: stock's DetailTexMipBias default is 0.

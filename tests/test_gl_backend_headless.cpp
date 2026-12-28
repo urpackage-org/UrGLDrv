@@ -5441,6 +5441,48 @@ void TestDetailTextureDistance(UrGLBackend& b) {
     CHECK(Near(render(true, 3, 1000.0f), 80, 2));
 }
 
+// A detail texture with its own coordinates ignores those of the surface.
+void TestDetailOwnCoordinates(UrGLBackend& b) {
+    ResetPostEffects(b);
+    constexpr std::uint64_t kBase = 19705, kDetail = 19706;
+    // Left half dark, right half bright; 100 * 2 * (64 or 128) / 255.
+    const std::uint8_t halves[8] = {64, 64, 64, 255, 128, 128, 128, 255};
+    CHECK(UploadSolid(b, kBase, 100, 100, 100) != 0);
+    CHECK(Upload(b, kDetail, 2, 1, TexFormat::RGBA8, halves, sizeof(halves)) != 0);
+    MaterialDesc m = Textured(kBase);
+    m.useVertexColor = false;
+    m.noSmooth = false;
+    m.hasDetail = true;
+    m.detailCacheId = kDetail;
+    m.detailScale = 1.0f;
+    const auto render = [&b](const MaterialDesc& mat) {
+        Begin(b, 0, 0, 0);
+        b.SetTransform(TransformType::WorldToCamera, Mat4::Identity());
+        b.SetTransform(TransformType::CameraToScreen, Mat4::Identity());
+        b.SetLighting(false, false, false, 0, false);
+        b.SetMaterial(mat);
+        DrawQuad(b);
+        b.EndFrame();
+        return Read(b);
+    };
+    EXPECT_PIXEL(render(m), 4, 32, 50, 50, 50, __LINE__);
+    EXPECT_PIXEL(render(m), 60, 32, 100, 100, 100, __LINE__);
+
+    // Flipped sideways: u' = 1 - u.
+    for (const int stage : {5, 2}) {
+        MaterialDesc own = m;
+        own.detailCoordStage = stage;
+        own.stages[stage].texMatrix.m[0] = -1.0f;
+        own.stages[stage].texMatrix.m[8] = 1.0f;
+        EXPECT_PIXEL(render(own), 4, 32, 100, 100, 100, __LINE__);
+        EXPECT_PIXEL(render(own), 60, 32, 50, 50, 50, __LINE__);
+        // The surface's own coordinates and DetailScale no longer matter.
+        own.stages[0].texMatrix.m[8] = 0.5f;
+        own.detailScale = 7.0f;
+        EXPECT_PIXEL(render(own), 4, 32, 100, 100, 100, __LINE__);
+    }
+}
+
 // Stock UShader.ModulateSpecular2X multiplies the lit surface by the specular input at 2X and
 // ignores the specular mask. Without the flag the masked specular is added.
 void TestSpecularModulate2X(UrGLBackend& b) {
@@ -6374,6 +6416,7 @@ int main() {
                            TestMetallicIblSsrOverlayProjectorParity},
                           {"UE1 parity and RG8", TestUe1ParityAndRg8},
                           {"detail texture distance", TestDetailTextureDistance},
+                          {"detail own coordinates", TestDetailOwnCoordinates},
                           {"specular modulate 2X", TestSpecularModulate2X},
                           {"depth function after MSAA resolve", TestDepthFuncAfterMsaaResolve},
                           {"fog across the camera plane", TestFogAcrossCameraPlane},

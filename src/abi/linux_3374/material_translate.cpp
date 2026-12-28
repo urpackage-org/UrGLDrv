@@ -8,6 +8,7 @@
 #include <cstring>
 #include <deque>
 #include <exception>
+#include <iterator>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -593,36 +594,90 @@ bool IsLikelyNormalMap(FBaseTexture* baseTex) {
     }
 }
 
+urgl::Mat4 DetailScaleMatrix(float scale) {
+    urgl::Mat4 m = urgl::Mat4::Identity();
+    m.m[0] = m.m[5] = scale;
+    return m;
+}
+
+struct DetailInputs {
+    UMaterial* shader = nullptr;      // UShader whose Detail comes first
+    UMaterial* diffuse = nullptr;     // the diffuse material without its modifiers
+    UMaterial* primaryTex = nullptr;  // the texture that supplies the surface UVs
+    const ModifierAccum* rootMod = nullptr;
+    bool enabled = true;              // URenderDevice.DetailTextures
+};
+
 // UShader::Detail wins over the diffuse UTexture::Detail. With SidecarPBR on, DetailScale == 1.0
 // marks a normal map, provided the pixels look like one. Baseline mode keeps it a stock detail map.
-void ResolveDetail(urgl::UrGLBackend& backend, UMaterial* shader, UMaterial* diffuseTex,
-                   UViewport* viewport, float timeSeconds, urgl::MaterialDesc& desc) {
+// Stock (HandleDetail) looks for a texture's own detail only when the diffuse is that texture, not
+// inside a combiner; a normal map is accepted there too. `coords` receives the coordinates stock
+// gives the detail: root modifiers, then DetailScale, then the detail's own modifiers.
+void ResolveDetail(urgl::UrGLBackend& backend, const DetailInputs& in, UViewport* viewport,
+                   float timeSeconds, urgl::MaterialDesc& desc, urgl::TexStageDesc& coords) {
     UMaterial* detailMat = nullptr;
     FLOAT scale = 0.0f;
-    if (shader) {
-        detailMat = ReadOffset<UMaterial*>(shader, kUShaderDetailOffset);
-        scale = ReadOffset<FLOAT>(shader, kUShaderDetailScaleOffset);
+    bool drawn = in.enabled;
+    if (in.shader) {
+        detailMat = ReadOffset<UMaterial*>(in.shader, kUShaderDetailOffset);
+        scale = ReadOffset<FLOAT>(in.shader, kUShaderDetailScaleOffset);
     }
-    if (!detailMat && IsTexture(diffuseTex)) {
-        detailMat = ReadOffset<UMaterial*>(diffuseTex, kUTextureDetailOffset);
-        scale = ReadOffset<FLOAT>(diffuseTex, kUTextureDetailScaleOffset);
+    if (!detailMat) {
+        const bool plain = IsTexture(in.diffuse);
+        UMaterial* tex = plain ? in.diffuse : in.primaryTex;
+        if (!IsTexture(tex)) return;
+        detailMat = ReadOffset<UMaterial*>(tex, kUTextureDetailOffset);
+        scale = ReadOffset<FLOAT>(tex, kUTextureDetailScaleOffset);
+        drawn = drawn && plain;
     }
     if (!detailMat || !std::isfinite(scale)) return;
     const bool unitScale = std::fabs(scale - 1.0f) < 0.001f;
     if (!unitScale && scale <= 0.0f) return;
 
+    const bool maybeNormal = unitScale && backend.SidecarPbrEnabled();
+    if (!drawn && !maybeNormal) return;
+
+    ModifierAccum outer{};
+    if (in.rootMod && in.rootMod->hasTexMod) outer = *in.rootMod;
+    outer.hasTexMod = true;
+    outer.texMatrix = urgl::Mat4::Multiply(outer.texMatrix, DetailScaleMatrix(scale));
     urgl::TexStageDesc stage{};
     ResolvedBitmap bitmap{};
-    ResolveStage(backend, detailMat, viewport, timeSeconds, nullptr, stage, nullptr, nullptr,
+    ResolveStage(backend, detailMat, viewport, timeSeconds, &outer, stage, nullptr, nullptr,
                  nullptr, {}, &bitmap);
     if (!stage.isValid || stage.isCubemap) return;
-    if (unitScale && backend.SidecarPbrEnabled() && IsLikelyNormalMap(bitmap.baseTex)) {
+    if (maybeNormal && IsLikelyNormalMap(bitmap.baseTex)) {
         desc.hasNormalMap = true;
         desc.normalMapCacheId = stage.texCacheId;
-    } else {
+    } else if (drawn) {
         desc.hasDetail = true;
         desc.detailCacheId = stage.texCacheId;
         desc.detailScale = scale;
+        coords.coordSource = stage.coordSource;
+        coords.projected = stage.projected;
+        coords.texCoordCount = stage.texCoordCount;
+        coords.texMatrix = stage.texMatrix;
+    }
+}
+
+// Repeating the detail over stage 0 needs no stage of its own. Call this after everything else
+// has taken its stages; with none left the detail stays on stage 0.
+void PlaceDetailCoords(const urgl::TexStageDesc& coords, urgl::MaterialDesc& desc) {
+    if (!desc.hasDetail) return;
+    const urgl::TexStageDesc& base = desc.stages[0];
+    const urgl::Mat4 overBase =
+        urgl::Mat4::Multiply(base.texMatrix, DetailScaleMatrix(desc.detailScale));
+    if (coords.coordSource == base.coordSource && coords.projected == base.projected &&
+        coords.texCoordCount == base.texCoordCount &&
+        std::equal(std::begin(overBase.m), std::end(overBase.m), std::begin(coords.texMatrix.m))) {
+        return;
+    }
+    for (std::size_t i = urgl::kMaxTexStages; --i > 0;) {
+        urgl::TexStageDesc& stage = desc.stages[i];
+        if (stage.isValid || stage.hasConstColor) continue;
+        stage = coords;
+        desc.detailCoordStage = static_cast<std::int32_t>(i);
+        return;
     }
 }
 
@@ -1804,7 +1859,7 @@ CachedTexRef CacheBaseTexture(urgl::UrGLBackend& backend, FBaseTexture* baseTex)
 
 urgl::MaterialDesc TranslateMaterial(urgl::UrGLBackend& backend, urgl::SidecarStore& sidecars,
                                      UMaterial* material, UViewport* viewport, float timeSeconds,
-                                     bool lightingOnly) {
+                                     bool lightingOnly, bool detailTextures) {
     urgl::MaterialDesc desc{};
     if (lightingOnly) {
         desc.mode = urgl::MaterialMode::LightingOnly;
@@ -1817,6 +1872,7 @@ urgl::MaterialDesc TranslateMaterial(urgl::UrGLBackend& backend, urgl::SidecarSt
 
     ModifierAccum rootMod{};
     bool iniAlphaCutout = false;
+    urgl::TexStageDesc detailCoords{};
     UMaterial* base = UnwrapModifiers(material, timeSeconds, rootMod);
     desc.hasColorMod = rootMod.hasColorMod;
     desc.colorModTint = rootMod.colorModTint;
@@ -1926,7 +1982,11 @@ urgl::MaterialDesc TranslateMaterial(urgl::UrGLBackend& backend, urgl::SidecarSt
             ResolveStage(backend, selfIllumMaskMat, viewport, timeSeconds, &rootMod,
                          desc.stages[5], nullptr, nullptr, nullptr);
         }
-        ResolveDetail(backend, base, diffuse.head, viewport, timeSeconds, desc);
+        ModifierAccum diffMod{};
+        UMaterial* diffBase =
+            diffuseMat ? UnwrapModifiers(diffuseMat, timeSeconds, diffMod) : nullptr;
+        ResolveDetail(backend, {base, diffBase, diffuse.head, &rootMod, detailTextures}, viewport,
+                      timeSeconds, desc, detailCoords);
 
         const DWORD flags = ReadOffset<DWORD>(base, kUShaderFlagsOffset);
         desc.twoSided = desc.twoSided || ((flags & 0x01u) != 0) || ((flags & 0x20u) != 0);
@@ -1961,9 +2021,6 @@ urgl::MaterialDesc TranslateMaterial(urgl::UrGLBackend& backend, urgl::SidecarSt
         const bool hasSidecarDiff = sideState.wantDiff && sideState.side &&
                                     sideState.side->diffuseId != 0 &&
                                     IsPlainStaticTexture(sideState.bitmap);
-        ModifierAccum diffMod{};
-        UMaterial* diffBase =
-            diffuseMat ? UnwrapModifiers(diffuseMat, timeSeconds, diffMod) : nullptr;
         const bool diffIsCombiner = IsMat(diffBase, MT_Combiner, &UCombinerClass);
         const bool hasActiveSelfIllum =
             selfExpr || desc.stages[4].isValid || desc.stages[4].hasConstColor;
@@ -2171,7 +2228,8 @@ urgl::MaterialDesc TranslateMaterial(urgl::UrGLBackend& backend, urgl::SidecarSt
         ResolvedBitmap diffuse{};
         ResolveStage(backend, base, viewport, timeSeconds, &rootMod, desc.stages[0], nullptr,
                      nullptr, nullptr, {}, &diffuse);
-        ResolveDetail(backend, nullptr, diffuse.head, viewport, timeSeconds, desc);
+        ResolveDetail(backend, {nullptr, base, diffuse.head, &rootMod, detailTextures}, viewport,
+                      timeSeconds, desc, detailCoords);
         bool texMasked = false;
         if (IsTexture(base)) {
             // bit 0 = bMasked, bit 1 = bAlphaTexture, bit 2 = bTwoSided.
@@ -2427,6 +2485,7 @@ urgl::MaterialDesc TranslateMaterial(urgl::UrGLBackend& backend, urgl::SidecarSt
         if (!iniAlphaCutout) desc.alphaCutout = 0.0f;
     }
 
+    PlaceDetailCoords(detailCoords, desc);
     return desc;
 }
 

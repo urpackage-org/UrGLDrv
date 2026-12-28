@@ -448,6 +448,9 @@ static_assert(kUTextureDetailOffset == 0x90);
 static_assert(kUTextureDetailScaleOffset == 0x98);
 
 // URenderDevice capability flags and material/actor offsets (v3374 Linux x86_64).
+static_assert(kRenderDeviceHighDetailActorsOffset == 0x64);
+static_assert(kRenderDeviceSuperHighDetailActorsOffset == 0x68);
+static_assert(kRenderDeviceDetailTexturesOffset == 0x70);
 static_assert(kRenderDeviceSupportsCubemapsOffset == 0x78);
 static_assert(kRenderDeviceSupportsZTrickOffset == 0x7c);
 static_assert(kRenderDeviceSupportsRenderTargetsOffset == 0x80);

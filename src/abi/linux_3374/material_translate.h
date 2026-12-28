@@ -28,8 +28,9 @@ CachedTexRef CacheBaseTexture(urgl::UrGLBackend& backend, FBaseTexture* baseTex)
 void ForgetTextureAnalysis(std::uint64_t cacheId);
 void ClearTextureAnalysis();
 
+// detailTextures is the engine's URenderDevice.DetailTextures setting.
 urgl::MaterialDesc TranslateMaterial(urgl::UrGLBackend& backend, urgl::SidecarStore& sidecars,
                                      UMaterial* material, UViewport* viewport, float timeSeconds,
-                                     bool lightingOnly);
+                                     bool lightingOnly, bool detailTextures = true);
 
 } // namespace urgl_linux
