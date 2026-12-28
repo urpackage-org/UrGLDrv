@@ -110,11 +110,11 @@ struct FakeTexture : FakeBaseTexture<FTexture> {
     int reads = 0;
     FTexture* GetTextureInterface() override { return this; }
     void* GetRawTextureData(INT) override { return nullptr; }
-    void GetTextureData(INT, void* dest, INT destStride, ETextureFormat, UBOOL) override {
+    void GetTextureData(INT mip, void* dest, INT destStride, ETextureFormat, UBOOL) override {
         ++reads;
         auto* out = static_cast<std::uint8_t*>(dest);
-        for (INT y = 0; y < height; ++y) {
-            for (INT x = 0; x < width; ++x) {
+        for (INT y = 0; y < std::max(1, height >> mip); ++y) {
+            for (INT x = 0; x < std::max(1, width >> mip); ++x) {
                 std::memcpy(out + y * destStride + x * 4, bgra, 4);
             }
         }
