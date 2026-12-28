@@ -193,6 +193,43 @@ finish(rc)
     check_smoke_exit "$rc" "$game_rc"
 }
 
+write_smoke_ini() {
+    python3 - "$1" "$2" "$3" <<'PY'
+from pathlib import Path
+import codecs, re, sys
+
+p = Path(sys.argv[1])
+option, fullscreen = sys.argv[2:]
+with p.open("rb") as f:
+    encoding = "utf-8-sig" if f.read(3) == codecs.BOM_UTF8 else "latin-1"
+txt = p.read_text(encoding=encoding)
+# Discard saved engine options even for cases that exercise the class defaults.
+txt = re.sub(r"(?ims)^[ \t]*\[[ \t]*UrGLDrv\.UrGLRenderDevice[ \t]*\].*?(?=^[ \t]*\[|\Z)", "", txt)
+if p.name == "UnrealTournament.ini":
+    txt = re.sub(r"(?m)^FirstRun=.*$", "FirstRun=469", txt)
+    txt = re.sub(r"(?m)^GameRenderDevice=.*$", "GameRenderDevice=UrGLDrv.UrGLRenderDevice", txt)
+    txt = re.sub(r"(?m)^WindowedRenderDevice=.*$", "WindowedRenderDevice=UrGLDrv.UrGLRenderDevice", txt)
+    txt = re.sub(r"(?m)^ViewportManager=.*$", "ViewportManager=SDLDrv.SDLClient", txt)
+    txt = re.sub(r"(?m)^AudioDevice=.*$", "AudioDevice=ALAudio.ALAudioSubsystem", txt)
+txt = re.sub(r"(?m)^RenderDevice=.*$", "RenderDevice=UrGLDrv.UrGLRenderDevice", txt)
+txt = re.sub(r"(?m)^StartupFullscreen=.*$", f"StartupFullscreen={fullscreen}", txt)
+mode = "Fullscreen" if fullscreen == "True" else "Windowed"
+txt = re.sub(rf"(?m)^{mode}ViewportX=.*$", f"{mode}ViewportX=1280", txt)
+txt = re.sub(rf"(?m)^{mode}ViewportY=.*$", f"{mode}ViewportY=720", txt)
+section = "[UrGLDrv.UrGLRenderDevice]\n"
+p.write_text(txt + "\n" + section + option + "\n", encoding=encoding)
+
+# The engine must ignore these conflicting values in the driver's own file.
+driver = p.with_name("UrGLDrv.ini")
+if p.name == "UT2004.ini":
+    detail = option == "DetailTextures=False"
+    driver.write_text(section + "HighDetailActors=False\nSuperHighDetailActors=False\n"
+                      + f"DetailTextures={detail}\n", encoding="ascii")
+elif option == "Coronas=False":
+    driver.write_text(section + "Coronas=True\n", encoding="ascii")
+PY
+}
+
 # The optional second argument is an engine option to put into UT2004.ini. Without it the
 # renderer's own defaults count.
 run_ut2004_map() {
@@ -213,18 +250,7 @@ run_ut2004_map() {
     else
         cp "$UT2004_DIR/System/Default.ini" "$sb/game/System/UT2004.ini"
     fi
-    python3 - "$sb/game/System/UT2004.ini" "$option" <<'PY'
-import re, sys
-p = sys.argv[1]
-txt = open(p, encoding="latin-1").read()
-if sys.argv[2]:
-    txt += f"\n[UrGLDrv.UrGLRenderDevice]\n{sys.argv[2]}\n"
-txt = re.sub(r"(?m)^RenderDevice=.*$", "RenderDevice=UrGLDrv.UrGLRenderDevice", txt)
-txt = re.sub(r"(?m)^StartupFullscreen=.*$", "StartupFullscreen=False", txt)
-txt = re.sub(r"(?m)^WindowedViewportX=.*$", "WindowedViewportX=1280", txt)
-txt = re.sub(r"(?m)^WindowedViewportY=.*$", "WindowedViewportY=720", txt)
-open(p, "w", encoding="latin-1").write(txt)
-PY
+    write_smoke_ini "$sb/game/System/UT2004.ini" "$option" False
 
     local ppm="$sb/out/frame.ppm"
     local log="$sb/out/UT2004.log"
@@ -279,23 +305,7 @@ run_ut99_map() {
     else
         cp "$UT99_DIR/System/UnrealTournament.ini" "$sb/game/System/UnrealTournament.ini"
     fi
-    python3 - "$sb/game/System/UnrealTournament.ini" "$option" <<'PY'
-import re, sys
-p = sys.argv[1]
-txt = open(p, encoding="latin-1").read()
-txt = re.sub(r"(?m)^FirstRun=.*$", "FirstRun=469", txt)
-txt = re.sub(r"(?m)^GameRenderDevice=.*$", "GameRenderDevice=UrGLDrv.UrGLRenderDevice", txt)
-txt = re.sub(r"(?m)^WindowedRenderDevice=.*$", "WindowedRenderDevice=UrGLDrv.UrGLRenderDevice", txt)
-txt = re.sub(r"(?m)^RenderDevice=.*$", "RenderDevice=UrGLDrv.UrGLRenderDevice", txt)
-txt = re.sub(r"(?m)^ViewportManager=.*$", "ViewportManager=SDLDrv.SDLClient", txt)
-txt = re.sub(r"(?m)^AudioDevice=.*$", "AudioDevice=ALAudio.ALAudioSubsystem", txt)
-txt = re.sub(r"(?m)^StartupFullscreen=.*$", "StartupFullscreen=False", txt)
-txt = re.sub(r"(?m)^WindowedViewportX=.*$", "WindowedViewportX=1280", txt)
-txt = re.sub(r"(?m)^WindowedViewportY=.*$", "WindowedViewportY=720", txt)
-if sys.argv[2]:
-    txt += "\n[UrGLDrv.UrGLRenderDevice]\n" + sys.argv[2] + "\n"
-open(p, "w", encoding="latin-1").write(txt)
-PY
+    write_smoke_ini "$sb/game/System/UnrealTournament.ini" "$option" False
 
     local ppm="$sb/out/frame.ppm"
     local log="$sb/out/UnrealTournament.log"
@@ -347,21 +357,7 @@ run_ut99_default_fullscreen() {
     else
         cp "$UT99_DIR/System/UnrealTournament.ini" "$sb/game/System/UnrealTournament.ini"
     fi
-    python3 - "$sb/game/System/UnrealTournament.ini" <<'PY'
-import re, sys
-p = sys.argv[1]
-txt = open(p, encoding="latin-1").read()
-txt = re.sub(r"(?m)^FirstRun=.*$", "FirstRun=469", txt)
-txt = re.sub(r"(?m)^GameRenderDevice=.*$", "GameRenderDevice=UrGLDrv.UrGLRenderDevice", txt)
-txt = re.sub(r"(?m)^WindowedRenderDevice=.*$", "WindowedRenderDevice=UrGLDrv.UrGLRenderDevice", txt)
-txt = re.sub(r"(?m)^RenderDevice=.*$", "RenderDevice=UrGLDrv.UrGLRenderDevice", txt)
-txt = re.sub(r"(?m)^ViewportManager=.*$", "ViewportManager=SDLDrv.SDLClient", txt)
-txt = re.sub(r"(?m)^AudioDevice=.*$", "AudioDevice=ALAudio.ALAudioSubsystem", txt)
-txt = re.sub(r"(?m)^StartupFullscreen=.*$", "StartupFullscreen=True", txt)
-txt = re.sub(r"(?m)^FullscreenViewportX=.*$", "FullscreenViewportX=1280", txt)
-txt = re.sub(r"(?m)^FullscreenViewportY=.*$", "FullscreenViewportY=720", txt)
-open(p, "w", encoding="latin-1").write(txt)
-PY
+    write_smoke_ini "$sb/game/System/UnrealTournament.ini" '' True
 
     local ppm="$sb/out/frame.ppm"
     local log="$sb/out/UnrealTournament.log"
