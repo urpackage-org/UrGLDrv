@@ -1204,6 +1204,8 @@ void main() {
     // Stock keeps one constant color per material: the ColorModifier's, or the global color when
     // that was set after it. Materials without a ColorModifier ignore the global color.
     vec4 colorMod = (uObjectFlags.w != 0) ? uGlobalColor : uColorModTint;
+    // What this draw leaves to the other passes of a Shader: 1 surface, 2 specular, 4 glow.
+    int leaveOut = (uCombineInfo.z >> 9) & 7;
 
     if (mode == 0) {
         vec4 base = (useConstantColor != 0) ? uConstantColor : SAMPLE_STAGE(0, 1.0);
@@ -1237,7 +1239,9 @@ void main() {
         vec3 diffLit = base * lighting;
         if (uViewFlags.w == 2) diffLit = clamp(diffLit, 0.0, 1.0);
         vec3 lit;
-        if (modulateSpecular2X != 0 && (uSpecularExprRef >= 0 || hasSlot(2))) {
+        if ((leaveOut & 2) != 0) {
+            lit = diffLit;
+        } else if (modulateSpecular2X != 0 && (uSpecularExprRef >= 0 || hasSlot(2))) {
             // Stock ModulateSpecular2X multiplies the lit surface by the specular input at 2X
             // (OpenGLDrv SetShaderMaterial: GL_MODULATE, RGB scale 2). SpecularityMask and
             // PerformLightingOnSpecularPass play no part in it.
@@ -1252,7 +1256,20 @@ void main() {
         if (emMask > 0.0) {
             selfIllum *= uFxParams2.y;
         }
-        outColor = vec4(mix(lit, selfIllum, emMask), opac * vertAlpha);
+        if (leaveOut == 0 || leaveOut == 2) {
+            outColor = vec4(mix(lit, selfIllum, emMask), opac * vertAlpha);
+        } else if ((leaveOut & 1) == 0) {
+            outColor = vec4(lit, opac * vertAlpha);
+        } else {
+            colorMod = vec4(1.0);
+            if ((leaveOut & 4) == 0) {
+                outColor = vec4(selfIllum, emMask * opac);
+            } else if (modulateSpecular2X != 0) {
+                outColor = vec4(mix(vec3(0.5), spec, reflDamp), 1.0); // the blend doubles it
+            } else {
+                outColor = vec4(spec * specMask * reflDamp, 1.0);
+            }
+        }
     } else if (mode == 2) {
         vec4 c;
         if (uCombinerExprRef >= 0) {
@@ -1345,7 +1362,8 @@ void main() {
     }
 
 #ifdef URGL_PBR
-    if (blendMode == 1 || blendMode == 4 || blendMode == 5 || blendMode == 7 || blendMode == 9) {
+    if ((leaveOut & 1) != 0 || blendMode == 1 || blendMode == 4 || blendMode == 5 ||
+        blendMode == 7 || blendMode == 9) {
         pbrSpec = vec3(0.0);
         pbrSpecExtra = vec3(0.0);
     } else if (blendMode == 8 || blendMode == 3) {
@@ -1361,7 +1379,7 @@ void main() {
     }
     outColor.rgb += pbrSpec + pbrSpecExtra;
 #endif
-    if ((uCombineInfo.z & 4) != 0 && uLightFlags.z != 0 && mode < 5) {
+    if ((uCombineInfo.z & 4) != 0 && uLightFlags.z != 0 && mode < 5 && (leaveOut & 1) == 0) {
         colorMod.rgb *= 2.0;
     }
     if (mode == 5 && blendMode == 1) {

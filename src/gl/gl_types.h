@@ -354,6 +354,13 @@ struct MaterialDesc {
     bool combinerLightsFirst = false;
     bool performLightingOnSpecular = false;
     bool modulateSpecular2X = false;
+    // UT2004 Shader with an Opacity: the masked self-illumination and the specular go over the
+    // finished surface in draws of their own (that order), so neither the opacity nor
+    // OutputBlending touches them. They are unlit, untinted, test depth without writing it, have
+    // no alpha test, and are two-sided only if the Shader itself is.
+    bool selfIllumPass = false;
+    bool specularPass = false;
+    bool overlayPassTwoSided = false;
     // Stock Modulate2X detail texture, tiled detailScale times over stage 0 UVs at every distance.
     // detailCoordStage >= 0 names the stage that holds the detail's own texture coordinates
     // instead (detailScale included); that stage carries no picture.

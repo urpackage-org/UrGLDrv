@@ -2231,14 +2231,25 @@ urgl::MaterialDesc TranslateMaterial(urgl::UrGLBackend& backend, urgl::SidecarSt
             if (ExprUsesVertexColor(desc, desc.diffuseExprRef)) {
                 desc.exprUsesVertexColorRgb = true;
                 if (!(desc.legacySlotMask & (1u << 1))) desc.exprUsesVertexColorAlpha = true;
-            } else if (desc.performLightingOnSpecular &&
+            } else if (desc.performLightingOnSpecular && !hasOpacity &&
                        ExprUsesVertexColor(desc, desc.specularExprRef)) {
-                // Specular is only multiplied by lighting when performLightingOnSpecular is set.
+                // Specular is only multiplied by lighting when performLightingOnSpecular is set
+                // and it is not drawn in a pass of its own (specularPass).
                 // SelfIllumination replaces lit color via mix() and never feeds vertex color alpha.
                 desc.exprUsesVertexColorRgb = true;
             }
         }
         ApplySidecarDiffuse(sideState, desc, rootMod, iniAlphaCutout, opacityExpr);
+
+        // See MaterialDesc::specularPass. A sidecar _E is ours, not stock's: it stays in the surface.
+        const auto hasInput = [&desc](std::int32_t expr, std::size_t slot) {
+            return expr >= 0 || ((desc.legacySlotMask & (1u << slot)) != 0 &&
+                                 (desc.stages[slot].isValid || desc.stages[slot].hasConstColor));
+        };
+        desc.specularPass = hasOpacity && hasInput(desc.specularExprRef, 2);
+        desc.selfIllumPass = hasOpacity && selfIllumMaskMat && !sidecarEmissive &&
+                             hasInput(desc.selfIllumExprRef, 4);
+        desc.overlayPassTwoSided = (flags & 0x01u) != 0;
     } else if (IsMat(base, MT_Combiner, &UCombinerClass)) {
         const CombinerInputs in = ReadCombiner(base, timeSeconds);
         const bool wholeMixLit = LightsWholeMix(base, timeSeconds);

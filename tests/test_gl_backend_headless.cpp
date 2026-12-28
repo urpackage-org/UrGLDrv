@@ -5937,6 +5937,206 @@ void TestSpecularModulate2X(UrGLBackend& b) {
     EXPECT_PIXEL(render(none), 32, 32, 100, 100, 100, __LINE__);
 }
 
+// Stock SetShaderMaterial draws a Shader with an Opacity in up to three passes: the surface, the
+// masked self-illumination (SRC_ALPHA, ONE_MINUS_SRC_ALPHA) and the specular (ONE, ONE, or times
+// 2 * specular with ModulateSpecular2X). Only the first one gets light, tint, OutputBlending, alpha
+// test and a fade by vertex alpha.
+void TestOverlayPasses(UrGLBackend& b) {
+    ResetPostEffects(b);
+    constexpr std::uint64_t kBase = 19771, kShine = 19772, kHalf = 19773, kQuarter = 19774,
+                            kHole = 19775, kGlow = 19776, kNear = 19777;
+    const std::uint8_t half[4] = {255, 255, 255, 128}, quarter[4] = {255, 255, 255, 64};
+    const std::uint8_t hole[8] = {255, 255, 255, 255, 255, 255, 255, 0}; // right half is cut out
+    CHECK(UploadSolid(b, kBase, 80, 40, 120) != 0);
+    CHECK(UploadSolid(b, kShine, 60, 90, 30) != 0);
+    CHECK(UploadSolid(b, kGlow, 200, 0, 40) != 0);
+    CHECK(UploadSolid(b, kNear, 10, 20, 30) != 0);
+    CHECK(Upload(b, kHalf, 1, 1, TexFormat::RGBA8, half, sizeof(half)) != 0);
+    CHECK(Upload(b, kQuarter, 1, 1, TexFormat::RGBA8, quarter, sizeof(quarter)) != 0);
+    CHECK(Upload(b, kHole, 2, 1, TexFormat::RGBA8, hole, sizeof(hole)) != 0);
+
+    const auto stage = [](MaterialDesc& m, int i, std::uint64_t id) {
+        m.stages[i].texCacheId = id;
+        m.stages[i].isValid = true;
+    };
+    const auto shader = [&](BlendMode blend, std::uint64_t opacity) {
+        MaterialDesc m = Textured(kBase);
+        m.mode = MaterialMode::Shader;
+        m.blendMode = blend;
+        m.useVertexColor = false;
+        stage(m, 1, opacity);
+        stage(m, 2, kShine);
+        m.specularPass = true;
+        m.overlayPassTwoSided = true;
+        return m;
+    };
+    const auto begin = [&b](float z = 1.0f) {
+        Begin(b, 100, 100, 100);
+        SetFlatViewAtDepth(b, z);
+        b.SetLighting(false, false, false, 0, false);
+        b.SetFog(FogDesc{});
+    };
+    const auto render = [&](const MaterialDesc& m, std::uint32_t color = kWhite) {
+        begin();
+        b.SetMaterial(m);
+        QuadDesc q;
+        q.color = color;
+        DrawQuad(b, q);
+        b.EndFrame();
+        return Read(b);
+    };
+
+    // Glass: 25% of the surface, all of the shine, or as much as its own mask lets through.
+    const MaterialDesc glass = shader(BlendMode::AlphaBlend, kQuarter);
+    EXPECT_PIXEL(render(glass), 32, 32, 155, 175, 135, __LINE__);
+    MaterialDesc maskedGlass = glass;
+    stage(maskedGlass, 3, kHalf);
+    EXPECT_PIXEL(render(maskedGlass), 32, 32, 125, 130, 120, __LINE__);
+
+    // The surface may darken or modulate what is behind it. The shine still only adds (the oil rig
+    // lamps of DM-Sulphur).
+    EXPECT_PIXEL(render(shader(BlendMode::Darken, kQuarter)), 32, 32, 129, 174, 83, __LINE__);
+    EXPECT_PIXEL(render(shader(BlendMode::Modulate, kQuarter)), 32, 32, 123, 121, 124, __LINE__);
+    EXPECT_PIXEL(render(shader(BlendMode::Additive, kQuarter)), 32, 32, 240, 230, 250, __LINE__);
+
+    // ModulateSpecular2X multiplies everything on screen, the background too. No mask.
+    MaterialDesc times = shader(BlendMode::Additive, kQuarter);
+    times.modulateSpecular2X = true;
+    stage(times, 3, kHalf);
+    EXPECT_PIXEL(render(times), 32, 32, 85, 99, 52, __LINE__);
+
+    // Tint, vertex alpha, light and detail stop at the surface.
+    MaterialDesc tinted = glass;
+    tinted.hasColorMod = true;
+    tinted.colorModTint = {0.0f, 0.0f, 0.0f, 0.0f};
+    EXPECT_PIXEL(render(tinted), 32, 32, 160, 190, 130, __LINE__);
+    MaterialDesc faded = glass;
+    faded.useVertexColor = true;
+    EXPECT_PIXEL(render(faded, 0x00ffffffu), 32, 32, 160, 190, 130, __LINE__);
+    MaterialDesc litSpec = glass;
+    litSpec.useVertexColor = true;
+    litSpec.vertexColorIsLight = true;
+    litSpec.performLightingOnSpecular = true;
+    begin();
+    b.SetLighting(false, true, false, 0, false);
+    b.SetMaterial(litSpec);
+    DrawQuad(b, QuadDesc{-1.0f, -1.0f, 1.0f, 1.0f, 0.0f, 0xff000000u});
+    EXPECT_PIXEL(Read(b), 32, 32, 135, 165, 105, __LINE__);
+    b.SetLighting(false, false, false, 0, false);
+
+    // Cut-out: the hole has no surface, but the shine goes by its own mask alone.
+    MaterialDesc cutout = shader(BlendMode::Overwrite, kHole);
+    cutout.noSmooth = true;
+    cutout.alphaTest = true;
+    cutout.alphaRef = 127;
+    cutout.zTest = cutout.zWrite = true;
+    const Image cut = render(cutout);
+    EXPECT_PIXEL(cut, 8, 32, 140, 130, 150, __LINE__);
+    EXPECT_PIXEL(cut, 56, 32, 160, 190, 130, __LINE__);
+    MaterialDesc sidecarCutout = cutout;
+    sidecarCutout.alphaTest = false;
+    sidecarCutout.alphaCutout = 0.5f;
+    EXPECT_PIXEL(render(sidecarCutout), 56, 32, 160, 190, 130, __LINE__);
+
+    // Glow with a mask: covers mask * opacity of what is there, then the shine goes on top.
+    MaterialDesc glow = shader(BlendMode::AlphaBlend, kHalf);
+    glow.specularPass = false;
+    glow.stages[2] = TexStageDesc{};
+    glow.selfIllumPass = true;
+    stage(glow, 4, kGlow);
+    stage(glow, 5, kHalf);
+    EXPECT_PIXEL(render(glow), 32, 32, 118, 52, 92, __LINE__);
+    glow.specularPass = true;
+    stage(glow, 2, kShine);
+    EXPECT_PIXEL(render(glow), 32, 32, 178, 142, 122, __LINE__);
+    glow.emissiveScale = 0.0f; // sidecar INI can switch the glow off
+    EXPECT_PIXEL(render(glow), 32, 32, 150, 160, 140, __LINE__);
+
+    // Fog: far away the surface takes the fog color and the shine is gone.
+    begin(500.0f);
+    b.SetFog(FogDesc{true, 10.0f, 100.0f, Color4f{0.0f, 1.0f, 0.0f, 1.0f}});
+    b.SetMaterial(glass);
+    DrawQuad(b);
+    EXPECT_PIXEL(Read(b), 32, 32, 75, 139, 75, __LINE__);
+    b.SetFog(FogDesc{});
+
+    // Depth: hidden behind something nearer, tested even when a FinalBlend turned the surface's
+    // own test off, and never written.
+    MaterialDesc solid = Textured(kNear);
+    solid.useVertexColor = false;
+    solid.zTest = solid.zWrite = true;
+    MaterialDesc onTop = glass;
+    onTop.zTest = false;
+    begin();
+    b.SetMaterial(solid);
+    DrawQuad(b, QuadDesc{-1.0f, -1.0f, 0.0f, 1.0f, -0.5f});
+    b.SetMaterial(onTop);
+    DrawQuad(b);
+    const Image hidden = Read(b);
+    EXPECT_PIXEL(hidden, 16, 32, 28, 25, 52, __LINE__);
+    EXPECT_PIXEL(hidden, 48, 32, 155, 175, 135, __LINE__);
+    begin();
+    b.SetMaterial(glass);
+    DrawQuad(b, QuadDesc{-1.0f, -1.0f, 1.0f, 1.0f, -0.5f});
+    b.SetMaterial(solid);
+    DrawQuad(b);
+    EXPECT_PIXEL(Read(b), 32, 32, 10, 20, 30, __LINE__);
+
+    // The surface may be two-sided through its FinalBlend while the Shader is not.
+    MaterialDesc oneSided = glass;
+    oneSided.overlayPassTwoSided = false;
+    for (const bool front : {true, false}) {
+        begin();
+        b.State().cullMode = static_cast<int>(front ? CullMode::CCW : CullMode::CW);
+        b.SetMaterial(oneSided);
+        DrawQuad(b);
+        const Image img = Read(b);
+        if (front) EXPECT_PIXEL(img, 32, 32, 155, 175, 135, __LINE__);
+        else EXPECT_PIXEL(img, 32, 32, 95, 85, 105, __LINE__);
+    }
+    b.State().cullMode = static_cast<int>(CullMode::CW);
+
+    // The material is itself again afterwards, for this and for other draws.
+    begin();
+    b.SetMaterial(glass);
+    DrawQuad(b, QuadDesc{-1.0f, -1.0f, 0.0f, 1.0f});
+    DrawQuad(b, QuadDesc{0.0f, -1.0f, 1.0f, 1.0f});
+    const Image twice = Read(b);
+    EXPECT_PIXEL(twice, 16, 32, 155, 175, 135, __LINE__);
+    EXPECT_PIXEL(twice, 48, 32, 155, 175, 135, __LINE__);
+    CHECK(b.State().material.blendMode == BlendMode::AlphaBlend && !b.State().material.zTest);
+
+    // Lighting-only draws have no pictures and so no shine.
+    begin();
+    b.SetMaterial(litSpec);
+    b.SetLighting(false, true, false, 0, true);
+    DrawQuad(b, QuadDesc{-1.0f, -1.0f, 1.0f, 1.0f, 0.0f, 0xff000000u});
+    EXPECT_PIXEL(Read(b), 32, 32, 0, 0, 0, __LINE__);
+    b.SetLighting(false, false, false, 0, false);
+
+    // Sprites and quads go through the same passes.
+    const Vertex verts[4] = {MakeVertex(-1.0f, 1.0f, 0.0f, kWhite, 0.0f, 0.0f),
+                             MakeVertex(1.0f, 1.0f, 0.0f, kWhite, 1.0f, 0.0f),
+                             MakeVertex(1.0f, -1.0f, 0.0f, kWhite, 1.0f, 1.0f),
+                             MakeVertex(-1.0f, -1.0f, 0.0f, kWhite, 0.0f, 1.0f)};
+    begin();
+    b.SetMaterial(glass);
+    std::int32_t offset = 0;
+    const GLuint vbo = b.UploadDynamicVertexBuffer(verts, sizeof(verts), &offset);
+    b.BindVertexStreams(VertexLayout(0, vbo, offset));
+    b.DrawQuads(0, 1);
+    EXPECT_PIXEL(Read(b), 32, 32, 155, 175, 135, __LINE__);
+    begin();
+    b.SetMaterial(glass);
+    std::uint8_t* scratch = nullptr;
+    CHECK(b.LockScratch(&scratch, 4, static_cast<int>(sizeof(Vertex))) == 4 && scratch);
+    if (scratch) std::memcpy(scratch, verts, sizeof(verts));
+    b.UnlockScratch();
+    b.DrawDynQuads(1, static_cast<std::int32_t>(sizeof(Vertex)), 0x01u | 0x02u | 0x04u | 0x10u);
+    EXPECT_PIXEL(Read(b), 32, 32, 155, 175, 135, __LINE__);
+    b.EndFrame();
+}
+
 // The MSAA depth resolve draws with GL_ALWAYS. A draw without depth testing right after it must
 // not make the backend believe the old depth function is still in place.
 void TestDepthFuncAfterMsaaResolve(UrGLBackend& b) {
@@ -6827,6 +7027,7 @@ int main() {
                           {"detail texture distance", TestDetailTextureDistance},
                           {"detail own coordinates", TestDetailOwnCoordinates},
                           {"specular modulate 2X", TestSpecularModulate2X},
+                          {"glow and shine passes", TestOverlayPasses},
                           {"depth function after MSAA resolve", TestDepthFuncAfterMsaaResolve},
                           {"fog across the camera plane", TestFogAcrossCameraPlane},
                           {"bloom keeps stock blending", TestBloomKeepsStockBlending},

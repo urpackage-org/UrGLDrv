@@ -4249,8 +4249,14 @@ bool UrGLBackend::BindTexturesAndUniforms(bool hasColor, bool hasUV1, bool hasUV
          effMode == static_cast<std::int32_t>(MaterialMode::Terrain));
     const std::int32_t useVertCol =
         (mat.useVertexColor && hasColor && (!storedLight || state_.useStaticLighting)) ? 1 : 0;
+    constexpr std::int32_t kNoSurface = 1 << 9, kNoSpecular = 2 << 9, kNoSelfIllum = 4 << 9;
+    const std::int32_t leaveOut =
+        shaderPass_ == ShaderPass::Specular    ? (kNoSurface | kNoSelfIllum)
+        : shaderPass_ == ShaderPass::SelfIllum ? (kNoSurface | kNoSpecular)
+                                               : ((mat.specularPass ? kNoSpecular : 0) |
+                                                  (mat.selfIllumPass ? kNoSelfIllum : 0));
     const std::int32_t effCombineZ =
-        (mat.exprUsesVertexColorRgb ? 1 : 0) |
+        leaveOut | (mat.exprUsesVertexColorRgb ? 1 : 0) |
         ((mat.exprUsesVertexColorAlpha || mat.ignoreVertexAlpha ||
           (storedLight && state_.useDynamicLighting)) ? 2 : 0) |
         (mat.hasColorMod ? 4 : 0) | (mat.particleBlendFrames ? 8 : 0) |
@@ -4373,6 +4379,47 @@ bool UrGLBackend::BindTexturesAndUniforms(bool hasColor, bool hasUV1, bool hasUV
     return writeGbuf;
 }
 
+// One draw for most materials. A Shader with an Opacity puts its masked self-illumination and then
+// its specular over the finished surface, as OpenGLDrv SetShaderMaterial does (0x2c5ba, 0x2c898).
+// One difference: stock fogs a ModulateSpecular2X pass to black, which would turn far glass dark.
+// Here it fades to neutral gray, like every other Modulate draw.
+template <typename Draw>
+void UrGLBackend::DrawPasses(const char* kind, int count, bool hasColor, bool hasUV1,
+                             bool hasUV0Z, const Draw& draw) {
+    const auto pass = [&] {
+        TraceDraw(kind, count);
+        ApplyRenderState(BindTexturesAndUniforms(hasColor, hasUV1, hasUV0Z));
+        draw();
+    };
+    pass();
+
+    MaterialDesc& mat = state_.material;
+    if (mat.mode != MaterialMode::Shader || state_.lightingOnly ||
+        (!mat.selfIllumPass && !mat.specularPass)) {
+        return;
+    }
+    const MaterialDesc surface = mat;
+    mat.zTest = true;
+    mat.zWrite = false;
+    mat.alphaTest = false;
+    mat.alphaCutout = 0.0f;
+    mat.twoSided = surface.overlayPassTwoSided;
+    const auto over = [&](ShaderPass part, BlendMode blend) {
+        shaderPass_ = part;
+        mat.blendMode = blend;
+        materialDirty_ = true;
+        pass();
+    };
+    if (surface.selfIllumPass) over(ShaderPass::SelfIllum, BlendMode::AlphaBlend);
+    if (surface.specularPass) {
+        over(ShaderPass::Specular,
+             surface.modulateSpecular2X ? BlendMode::Modulate : BlendMode::Additive);
+    }
+    shaderPass_ = ShaderPass::Surface;
+    mat = surface;
+    materialDirty_ = true;
+}
+
 void UrGLBackend::DrawPrimitive(PrimitiveType type, std::int32_t firstIndex,
                                 std::int32_t numPrimitives, std::int32_t /*minIndex*/,
                                 std::int32_t /*maxIndex*/) {
@@ -4394,23 +4441,21 @@ void UrGLBackend::DrawPrimitive(PrimitiveType type, std::int32_t firstIndex,
     bool hasUV1 = false;
     bool hasUV0Z = false;
     if (!BindVertexLayout(state_.streams, &hasColor, &hasUV1, &hasUV0Z)) return;
-    TraceDraw("Prim", numPrimitives);
-    const bool writeGbuf = BindTexturesAndUniforms(hasColor, hasUV1, hasUV0Z);
-    ApplyRenderState(writeGbuf);
-
-    if (state_.indexBufferHandle != 0) {
-        const GLenum idxType = (state_.indexSize == 4) ? GL_UNSIGNED_INT : GL_UNSIGNED_SHORT;
-        const auto byteOff =
-            static_cast<std::uintptr_t>(std::max(0, state_.indexBufferByteOffset)) +
-            static_cast<std::uintptr_t>(std::max(0, firstIndex)) *
-                static_cast<std::uintptr_t>(state_.indexSize == 4 ? 4 : 2);
-        BindElementArray(state_.indexBufferHandle);
-        gl_.DrawElementsBaseVertex(glMode, indexCount, idxType,
-                                   reinterpret_cast<const void*>(byteOff), state_.baseIndex);
-    } else {
-        BindElementArray(0);
-        gl_.DrawArrays(glMode, std::max(0, firstIndex), indexCount);
-    }
+    DrawPasses("Prim", numPrimitives, hasColor, hasUV1, hasUV0Z, [&] {
+        if (state_.indexBufferHandle != 0) {
+            const GLenum idxType = (state_.indexSize == 4) ? GL_UNSIGNED_INT : GL_UNSIGNED_SHORT;
+            const auto byteOff =
+                static_cast<std::uintptr_t>(std::max(0, state_.indexBufferByteOffset)) +
+                static_cast<std::uintptr_t>(std::max(0, firstIndex)) *
+                    static_cast<std::uintptr_t>(state_.indexSize == 4 ? 4 : 2);
+            BindElementArray(state_.indexBufferHandle);
+            gl_.DrawElementsBaseVertex(glMode, indexCount, idxType,
+                                       reinterpret_cast<const void*>(byteOff), state_.baseIndex);
+        } else {
+            BindElementArray(0);
+            gl_.DrawArrays(glMode, std::max(0, firstIndex), indexCount);
+        }
+    });
 }
 
 void UrGLBackend::DrawDynQuads(std::int32_t numQuads, std::int32_t vertexStride,
@@ -4470,13 +4515,11 @@ void UrGLBackend::DrawDynQuads(std::int32_t numQuads, std::int32_t vertexStride,
     bool hasUV1 = false;
     bool hasUV0Z = false;
     if (!BindVertexLayout(layout, &hasColor, &hasUV1, &hasUV0Z)) return;
-    TraceDraw("DynQ", clampedQuads);
-    const bool writeGbuf = BindTexturesAndUniforms(hasColor, hasUV1, hasUV0Z);
-    ApplyRenderState(writeGbuf);
-
-    BindElementArray(quadIbo_);
-    gl_.DrawElements(GL_TRIANGLES, static_cast<GLsizei>(clampedQuads * 6), GL_UNSIGNED_INT,
-                     nullptr);
+    DrawPasses("DynQ", clampedQuads, hasColor, hasUV1, hasUV0Z, [&] {
+        BindElementArray(quadIbo_);
+        gl_.DrawElements(GL_TRIANGLES, static_cast<GLsizei>(clampedQuads * 6), GL_UNSIGNED_INT,
+                         nullptr);
+    });
 }
 
 void UrGLBackend::DrawQuads(std::int32_t firstVertex, std::int32_t numQuads) {
@@ -4496,13 +4539,11 @@ void UrGLBackend::DrawQuads(std::int32_t firstVertex, std::int32_t numQuads) {
     bool hasUV1 = false;
     bool hasUV0Z = false;
     if (!BindVertexLayout(state_.streams, &hasColor, &hasUV1, &hasUV0Z)) return;
-    TraceDraw("Quads", clampedQuads);
-    const bool writeGbuf = BindTexturesAndUniforms(hasColor, hasUV1, hasUV0Z);
-    ApplyRenderState(writeGbuf);
-
-    BindElementArray(quadIbo_);
-    gl_.DrawElementsBaseVertex(GL_TRIANGLES, static_cast<GLsizei>(clampedQuads * 6),
-                               GL_UNSIGNED_INT, nullptr, firstVertex);
+    DrawPasses("Quads", clampedQuads, hasColor, hasUV1, hasUV0Z, [&] {
+        BindElementArray(quadIbo_);
+        gl_.DrawElementsBaseVertex(GL_TRIANGLES, static_cast<GLsizei>(clampedQuads * 6),
+                                   GL_UNSIGNED_INT, nullptr, firstVertex);
+    });
 }
 
 int UrGLBackend::LockScratch(std::uint8_t** outBuf, int numVerts, int componentSize) {

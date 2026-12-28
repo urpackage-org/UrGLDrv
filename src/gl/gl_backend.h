@@ -441,6 +441,9 @@ private:
     bool BindVertexLayout(const StreamLayout& layout, bool* outHasColor, bool* outHasUV1,
                           bool* outHasUV0Z = nullptr);
     bool BindTexturesAndUniforms(bool hasColor, bool hasUV1, bool hasUV0Z = false);
+    template <typename Draw>
+    void DrawPasses(const char* kind, int count, bool hasColor, bool hasUV1, bool hasUV0Z,
+                    const Draw& draw);
     void BindElementArray(GLuint ibo);
     static void URGL_APIENTRY DebugCallback(GLenum, GLenum, GLuint, GLenum, GLsizei,
                                             const GLchar*, const void*);
@@ -598,6 +601,9 @@ private:
     bool viewFogDirty_ = true;
     bool objectLightDirty_ = true;
     bool materialDirty_ = true;
+    // Which part of a Shader with an Opacity the current draw puts on screen (DrawPasses).
+    enum class ShaderPass : std::uint8_t { Surface, SelfIllum, Specular };
+    ShaderPass shaderPass_ = ShaderPass::Surface;
     bool viewFogUploaded_ = false;
     bool objectLightUploaded_ = false;
     bool materialUploaded_ = false;

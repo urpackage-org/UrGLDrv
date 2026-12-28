@@ -2107,6 +2107,87 @@ void TestStoredVertexAlpha(UrGLBackend& backend, SidecarStore& sidecars) {
     CHECK(translate(glow).ignoreVertexAlpha && !translate(glow).stages[1].isValid);
 }
 
+// Stock SetShaderMaterial (0x2c5ba, 0x2c898): only a Shader with an Opacity, its own or an
+// OpacityModifier's, draws the masked self-illumination and the specular in passes of their own.
+void TestOverlayPassFlags(UrGLBackend& backend, SidecarStore& sidecars) {
+    FakeTexture tex1{}, tex2{}, tex3{}, tex4{};
+    tex1.cacheId = 0x8071;
+    tex2.cacheId = 0x8072;
+    tex3.cacheId = 0x8073;
+    tex4.cacheId = 0x8074;
+    StubMat t1 = MakeTexture(tex1), t2 = MakeTexture(tex2), t3 = MakeTexture(tex3);
+    StubMat t4 = MakeTexture(tex4);
+    StubMat quarter = MakeConstant(FColor{0, 0, 0, 64});
+    const auto translate = [&](StubMat& m) {
+        return TranslateMaterial(backend, sidecars, m.Ptr(), nullptr, 0.0f, false);
+    };
+    const auto passes = [&](StubMat& m) {
+        const MaterialDesc d = translate(m);
+        return (d.selfIllumPass ? 1 : 0) | (d.specularPass ? 2 : 0);
+    };
+
+    // Specular.
+    StubMat solid = MakeShader(t1.Ptr(), nullptr, t3.Ptr());
+    StubMat glass = MakeShader(t1.Ptr(), t2.Ptr(), t3.Ptr(), t4.Ptr());
+    StubMat lamp = MakeShader(t1.Ptr(), t1.Ptr(), t1.Ptr());
+    StubMat water = MakeShader(t1.Ptr(), quarter.Ptr(), t3.Ptr());
+    StubMat noSpec = MakeShader(t1.Ptr(), t2.Ptr());
+    StubMat mix = MakeCombiner(2, 3, t3.Ptr(), t4.Ptr());
+    StubMat mixed = MakeShader(t1.Ptr(), t2.Ptr(), mix.Ptr());
+    StubMat mixedOpacity = MakeShader(t1.Ptr(), mix.Ptr(), t3.Ptr());
+    CHECK(passes(solid) == 0 && passes(noSpec) == 0);
+    CHECK(passes(glass) == 2 && passes(lamp) == 2 && passes(water) == 2);
+    CHECK(passes(mixed) == 2 && passes(mixedOpacity) == 2);
+    for (const int blending : {1, 2, 3, 5, 6}) { // every OutputBlending that shows something
+        WriteOffset<BYTE>(glass.mem, kUShaderOutputBlendingOffset, static_cast<BYTE>(blending));
+        CHECK(passes(glass) == 2);
+        WriteOffset<BYTE>(solid.mem, kUShaderOutputBlendingOffset, static_cast<BYTE>(blending));
+        CHECK(passes(solid) == 0);
+    }
+    WriteOffset<BYTE>(glass.mem, kUShaderOutputBlendingOffset, 0);
+    WriteOffset<BYTE>(solid.mem, kUShaderOutputBlendingOffset, 0);
+    StubMat faded = MakeOpacityMod(solid.Ptr(), quarter.Ptr());
+    StubMat blended = MakeFinalBlend(glass.Ptr(), 4);
+    StubMat tinted = MakeColorMod(glass.Ptr(), FColor{0, 0, 255, 128}, 0x02u);
+    CHECK(passes(faded) == 2 && passes(blended) == 2 && passes(tinted) == 2);
+
+    // A pass of its own is never lit, so its vertex colors do not stand in for the surface's.
+    StubMat vcol = MakeVertexColor();
+    StubMat litSolid = MakeShader(t1.Ptr(), nullptr, vcol.Ptr(), nullptr, nullptr, 0x08u);
+    StubMat litGlass = MakeShader(t1.Ptr(), t2.Ptr(), vcol.Ptr(), nullptr, nullptr, 0x08u);
+    CHECK(translate(litSolid).exprUsesVertexColorRgb && passes(litSolid) == 0);
+    CHECK(!translate(litGlass).exprUsesVertexColorRgb && passes(litGlass) == 2);
+
+    // Self-illumination: only with a mask. Without one it takes the place of the diffuse.
+    StubMat glow = MakeShader(t1.Ptr(), t2.Ptr(), nullptr, nullptr, t3.Ptr());
+    CHECK(passes(glow) == 0);
+    WriteOffset<UMaterial*>(glow.mem, kUShaderSelfIlluminationMaskOffset, t4.Ptr());
+    CHECK(passes(glow) == 1);
+    WriteOffset<UMaterial*>(glow.mem, kUShaderSpecularOffset, t1.Ptr());
+    CHECK(passes(glow) == 3);
+    WriteOffset<UMaterial*>(glow.mem, kUShaderSelfIlluminationMaskOffset, mix.Ptr());
+    CHECK(passes(glow) == 3);
+    WriteOffset<UMaterial*>(glow.mem, kUShaderSelfIlluminationMaskOffset, t4.Ptr());
+    WriteOffset<UMaterial*>(glow.mem, kUShaderSelfIlluminationOffset, mix.Ptr());
+    CHECK(passes(glow) == 3);
+    WriteOffset<UMaterial*>(glow.mem, kUShaderOpacityOffset, nullptr);
+    CHECK(passes(glow) == 0);
+    StubMat maskOnly = MakeShader(t1.Ptr(), t2.Ptr());
+    WriteOffset<UMaterial*>(maskOnly.mem, kUShaderSelfIlluminationMaskOffset, t4.Ptr());
+    CHECK(passes(maskOnly) == 0);
+
+    // Sides: a FinalBlend decides for the surface, the Shader's own TwoSided for the passes.
+    // TreatAsTwoSided (0x20) is about lighting and collision.
+    StubMat open = MakeShader(t1.Ptr(), t2.Ptr(), t3.Ptr(), nullptr, nullptr, 0x01u);
+    StubMat treat = MakeShader(t1.Ptr(), t2.Ptr(), t3.Ptr(), nullptr, nullptr, 0x20u);
+    StubMat openFront = MakeFinalBlend(open.Ptr(), 0, 0x03u);
+    StubMat glassBoth = MakeFinalBlend(glass.Ptr(), 0, 0x03u | 0x08u);
+    CHECK(translate(open).overlayPassTwoSided && !translate(glass).overlayPassTwoSided);
+    CHECK(!translate(treat).overlayPassTwoSided);
+    CHECK(translate(openFront).overlayPassTwoSided && !translate(openFront).twoSided);
+    CHECK(!translate(glassBoth).overlayPassTwoSided && translate(glassBoth).twoSided);
+}
+
 void TestProjectorMaterialAndTexCoordCount(UrGLBackend& backend, SidecarStore& sidecars) {
     FakeTexture projTex{};
     projTex.cacheId = 0x8101;
@@ -2467,6 +2548,7 @@ int main() {
     TestFinalBlendReplacesTextureRules(backend, sidecars);
     TestCombinerStockRules(backend, sidecars);
     TestStoredVertexAlpha(backend, sidecars);
+    TestOverlayPassFlags(backend, sidecars);
     TestProjectorMaterialAndTexCoordCount(backend, sidecars);
     TestProjectorSurfaceMaterial(backend, sidecars);
     TestShaderMaskExpressions(backend, sidecars);
