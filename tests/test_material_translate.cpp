@@ -348,7 +348,9 @@ void* gBitmapVtbl[48]{};
 void* gConstVtbl[48]{};
 void* gTexModVtbl[48]{};
 
-FMatrix* StubTexModifierGetMatrix(UMaterial*, FLOAT) { return nullptr; }
+FMatrix* StubTexModifierGetMatrix(UMaterial* mat, FLOAT) {
+    return ReadOffset<FMatrix*>(mat, kStubExtraPtrOffset);
+}
 
 void InitVtables() {
     auto initCommon = [](void** vtbl) {
@@ -1471,10 +1473,11 @@ void TestProjectorAndOverlayMaterials(UrGLBackend& backend) {
     CHECK(dStat.stages[0].coordSource == 0 && dStat.stages[0].projected);
     CHECK(Near(dStat.stages[0].texMatrix.m[0], 1.0f) && Near(dStat.stages[0].texMatrix.m[14], 0.0f));
     CHECK(!dStat.stages[1].isValid);
-    WriteOffset<DWORD>(dynProj.mem, kUProjectorMaterialFlagsOffset, 0x30u); // bStaticProjector | bNoFade
-    MaterialDesc dStatNoFade =
+    // bProjectOnBackfaces does not switch off the vertex fade of a plain static projector.
+    WriteOffset<DWORD>(dynProj.mem, kUProjectorMaterialFlagsOffset, 0x30u);
+    MaterialDesc dStatBackfaces =
         TranslateMaterial(backend, sidecars, dynProj.Ptr(), nullptr, 0.0f, false);
-    CHECK(!dStatNoFade.useVertexColor && dStatNoFade.stages[0].projected);
+    CHECK(dStatBackfaces.useVertexColor && dStatBackfaces.stages[0].projected);
 
     // 4. Normal character shader in a different mats package (UT3Mats_* -> UT3Tex_*) without
     //    overlay wrapper still replaces fake specular via PbrReplaceCombiner=true.
@@ -1707,6 +1710,143 @@ void TestProjectorMaterialAndTexCoordCount(UrGLBackend& backend, SidecarStore& s
     CHECK(desc.stages[0].texCoordCount == 4);
 }
 
+// Stock SetProjectorMaterial also looks at the material of the surface the projector lands on.
+void TestProjectorSurfaceMaterial(UrGLBackend& backend, SidecarStore& sidecars) {
+    FakeTexture projTex{}, proj2Tex{}, gradTex{}, diffTex{}, diff2Tex{}, maskTex{};
+    projTex.cacheId = 0x8301;
+    proj2Tex.cacheId = 0x8302;
+    gradTex.cacheId = 0x8303;
+    diffTex.cacheId = 0x8304;
+    diff2Tex.cacheId = 0x8305;
+    maskTex.cacheId = 0x8306;
+    StubMat proj = MakeTexture(projTex), proj2 = MakeTexture(proj2Tex), grad = MakeTexture(gradTex);
+    StubMat diff = MakeTexture(diffTex), diff2 = MakeTexture(diff2Tex), mask = MakeTexture(maskTex);
+    StubMat fence = MakeShader(diff.Ptr(), mask.Ptr());
+
+    FMatrix pm{};
+    for (int i = 0; i < 16; ++i) reinterpret_cast<float*>(&pm)[i] = static_cast<float>(i + 1);
+    StubMat p(gBaseVtbl, MT_ProjectorMaterial, gStubUProjectorMaterialClass);
+    WriteOffset<UMaterial*>(p.mem, kUProjectorMaterialProjectedOffset, proj.Ptr());
+    WriteOffset<UMaterial*>(p.mem, kUProjectorMaterialGradientOffset, grad.Ptr());
+    WriteOffset<BYTE>(p.mem, kUProjectorMaterialFrameBufferBlendingOffset, 1); // PB_Modulate
+    WriteOffset<FMatrix>(p.mem, kUProjectorMaterialMatrixOffset, pm);
+    const auto translate = [&](DWORD flags, UMaterial* surface, BYTE blending = 0) {
+        WriteOffset<DWORD>(p.mem, kUProjectorMaterialFlagsOffset, flags);
+        WriteOffset<UMaterial*>(p.mem, kUProjectorMaterialBaseMaterialOffset, surface);
+        WriteOffset<BYTE>(p.mem, kUProjectorMaterialMaterialBlendingOffset, blending);
+        return TranslateMaterial(backend, sidecars, p.Ptr(), nullptr, 0.0f, false);
+    };
+    const auto isMask = [](const TexStageDesc& s, std::uint64_t id, int uv) {
+        const Mat4 identity = Mat4::Identity();
+        return s.isValid && s.texCacheId == id && s.coordSource == uv && !s.projected &&
+               s.texCoordCount == 2 &&
+               std::memcmp(s.texMatrix.m, identity.m, sizeof(identity.m)) == 0;
+    };
+    const auto stageOf = [](const MaterialDesc& d, std::int32_t ref) -> const TexStageDesc& {
+        static const TexStageDesc none{};
+        return ref >= kExprStageBase && ref < kExprStageBase + static_cast<int>(kMaxTexStages)
+                   ? d.stages[ref - kExprStageBase] : none;
+    };
+
+    // Mask. A moving projector (player shadow, flags as ShadowProjector sets them) asks for it with
+    // bProjectOnAlpha and reads UV0. A static one always uses it and reads UV1.
+    MaterialDesc d = translate(0x0du, fence.Ptr());
+    CHECK(isMask(d.stages[2], maskTex.cacheId, 0));
+    CHECK(d.stages[0].texCacheId == projTex.cacheId && d.stages[1].texCacheId == gradTex.cacheId);
+    CHECK(d.projectorBaseBlend == kProjectorBaseNone && d.combinerExprRef == kExprUnused);
+    CHECK(!translate(0x05u, fence.Ptr()).stages[2].isValid);
+    CHECK(isMask(translate(0x20u, fence.Ptr()).stages[2], maskTex.cacheId, 1));
+    CHECK(!translate(0x20u, nullptr).stages[2].isValid);
+
+    // A masked or alpha texture is its own mask, a plain one has none.
+    CHECK(!translate(0x20u, diff.Ptr()).stages[2].isValid);
+    for (const DWORD texFlags : {0x01u, 0x02u}) {
+        WriteOffset<DWORD>(diff.mem, kUTextureFlagsOffset, texFlags);
+        CHECK(isMask(translate(0x20u, diff.Ptr()).stages[2], diffTex.cacheId, 1));
+    }
+    WriteOffset<DWORD>(diff.mem, kUTextureFlagsOffset, 0);
+
+    // The mask ignores its own texture movers; the picture of the surface keeps them.
+    FMatrix slide{};
+    slide.Planes[0].X = slide.Planes[1].Y = slide.Planes[2].Z = slide.Planes[3].W = 1.0f;
+    slide.Planes[2].X = 0.25f;
+    const auto mover = [&](UMaterial* inner) {
+        StubMat m(gTexModVtbl, MT_TexModifier, gStubUTexModifierClass);
+        WriteOffset<UMaterial*>(m.mem, kUModifierMaterialOffset, inner);
+        WriteOffset<BYTE>(m.mem, kUTexModifierTexCoordSourceOffset, kTexCoordSourceNoChange);
+        WriteOffset<FMatrix*>(m.mem, kStubExtraPtrOffset, &slide);
+        return m;
+    };
+    StubMat movingDiff = mover(diff.Ptr()), movingMask = mover(mask.Ptr());
+    StubMat movingFence = MakeShader(movingDiff.Ptr(), movingMask.Ptr());
+    for (const bool isStatic : {false, true}) {
+        d = translate(isStatic ? 0x20u : 0x0du, movingFence.Ptr(), 1);
+        CHECK(isMask(d.stages[2], maskTex.cacheId, isStatic ? 1 : 0));
+        CHECK(d.projectorBaseBlend == kProjectorBaseModulate2X);
+        const TexStageDesc& surface = stageOf(d, d.diffuseExprRef);
+        CHECK(surface.isValid && surface.texCacheId == diffTex.cacheId);
+        CHECK(surface.coordSource == (isStatic ? 1 : 0) && !surface.projected);
+        CHECK(Near(surface.texMatrix.m[8], 0.25f));
+    }
+
+    // PB_AlphaBlend mixes by the projected alpha; stock ignores PB_None and PB_Add here.
+    CHECK(translate(0x20u, diff.Ptr(), 2).projectorBaseBlend == kProjectorBaseAlphaBlend);
+    CHECK(translate(0x20u, diff.Ptr(), 3).projectorBaseBlend == kProjectorBaseNone);
+    CHECK(translate(0x20u, diff.Ptr(), 3).diffuseExprRef == kExprUnused);
+    CHECK(translate(0x20u, nullptr, 1).projectorBaseBlend == kProjectorBaseNone);
+
+    // A surface that is itself a combiner is evaluated as a whole.
+    StubMat wall = MakeCombiner(2 /* Multiply */, 3, diff.Ptr(), diff2.Ptr());
+    d = translate(0x20u, wall.Ptr(), 1);
+    CHECK(d.projectorBaseBlend == kProjectorBaseModulate2X);
+    CHECK(d.diffuseExprRef >= kExprNodeBase && d.numCombineNodes == 1);
+
+    // Fade on faces turned away: moving projectors only, and not with bProjectOnBackfaces.
+    CHECK(translate(0x0du, fence.Ptr()).projectorFacingFade);
+    CHECK(!translate(0x1du, fence.Ptr()).projectorFacingFade);
+    CHECK(!translate(0x20u, fence.Ptr()).projectorFacingFade);
+
+    // Vertex fade of static projectors, as stock decides it.
+    CHECK(!translate(0x0du, fence.Ptr()).useVertexColor);
+    CHECK(translate(0x20u, diff.Ptr(), 1).useVertexColor);
+    CHECK(translate(0x30u, diff.Ptr(), 0).useVertexColor);
+    CHECK(!translate(0x30u, diff.Ptr(), 1).useVertexColor);
+    CHECK(translate(0x34u, diff.Ptr(), 1).useVertexColor);
+
+    // A two-sided surface shader makes the projector two-sided as well.
+    StubMat leaf = MakeShader(diff.Ptr(), mask.Ptr(), nullptr, nullptr, nullptr, 0x01u);
+    CHECK(translate(0x20u, leaf.Ptr()).twoSided && !translate(0x20u, fence.Ptr()).twoSided);
+
+    // Water caustics: two moving pictures multiplied. Both must arrive, on the projector's coords.
+    StubMat movingA = mover(proj.Ptr());
+    StubMat caustics = MakeCombiner(2 /* Multiply */, 3, movingA.Ptr(), proj2.Ptr());
+    WriteOffset<UMaterial*>(p.mem, kUProjectorMaterialProjectedOffset, caustics.Ptr());
+    for (const bool isStatic : {false, true}) {
+        d = translate(isStatic ? 0x20u : 0x0du, fence.Ptr(), 1);
+        CHECK(d.numCombineNodes == 1 && d.combinerExprRef == kExprNodeBase);
+        if (d.numCombineNodes != 1) continue;
+        CHECK(d.combineNodes[0].op == CombineOp::Multiply);
+        const TexStageDesc& a = stageOf(d, d.combineNodes[0].arg1);
+        const TexStageDesc& b = stageOf(d, d.combineNodes[0].arg2);
+        CHECK(a.isValid && a.texCacheId == projTex.cacheId);
+        CHECK(b.isValid && b.texCacheId == proj2Tex.cacheId);
+        for (const TexStageDesc* s : {&a, &b}) {
+            CHECK(s->projected && s->texCoordCount == 3);
+            CHECK(s->coordSource == (isStatic ? 0 : kTexCoordSourceProjectorCoords));
+        }
+        CHECK(isMask(d.stages[2], maskTex.cacheId, isStatic ? 1 : 0));
+        CHECK(stageOf(d, d.diffuseExprRef).texCacheId == diffTex.cacheId);
+        CHECK(d.stages[0].isValid);
+    }
+
+    // A FinalBlend around the picture changes nothing.
+    StubMat fb = MakeFinalBlend(proj.Ptr(), 3);
+    WriteOffset<UMaterial*>(p.mem, kUProjectorMaterialProjectedOffset, fb.Ptr());
+    d = translate(0x20u, nullptr);
+    CHECK(d.combinerExprRef == kExprUnused && d.stages[0].texCacheId == projTex.cacheId);
+    CHECK(d.blendMode == BlendMode::Modulate);
+}
+
 void TestShaderMaskExpressions(UrGLBackend& backend, SidecarStore& sidecars) {
     FakeTexture diffTex{}, specTex{}, siTex{}, maskATex{}, maskBTex{};
     diffTex.cacheId = 0x8201;
@@ -1858,6 +1998,7 @@ int main() {
     TestProjectorAndOverlayMaterials(backend);
     TestDetailNormalMapNeedsSidecarPbr(backend, sidecars);
     TestProjectorMaterialAndTexCoordCount(backend, sidecars);
+    TestProjectorSurfaceMaterial(backend, sidecars);
     TestShaderMaskExpressions(backend, sidecars);
     TestDirectShaderOpacityModifier(backend, sidecars);
     TestNestedOpacityModifierInCombiner(backend, sidecars);

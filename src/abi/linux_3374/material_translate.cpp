@@ -1515,6 +1515,33 @@ int CompileMaterialExpr(ExprCompiler& c, UMaterial* mat, const ModifierAccum* ou
     return ref;
 }
 
+// What SetProjectorMaterial takes from the material of the surface a projector lands on.
+struct ProjectorSurface {
+    UMaterial* diffuse = nullptr;
+    UMaterial* mask = nullptr; // a bitmap whose alpha cuts holes into the surface
+    bool twoSided = false;
+};
+
+ProjectorSurface ReadProjectorSurface(UMaterial* mat, float timeSeconds) {
+    ProjectorSurface surface{};
+    if (!mat) return surface;
+    surface.diffuse = mat;
+    if (IsMat(mat, MT_Shader, &UShaderClass)) {
+        surface.diffuse = ReadOffset<UMaterial*>(mat, kUShaderDiffuseOffset);
+        surface.mask = ReadOffset<UMaterial*>(mat, kUShaderOpacityOffset);
+        surface.twoSided = (ReadOffset<DWORD>(mat, kUShaderFlagsOffset) & 0x01u) != 0;
+    } else if (ClassIsA(reinterpret_cast<const UObject*>(mat), &UTextureClass) &&
+               (ReadOffset<DWORD>(mat, kUTextureFlagsOffset) & 0x03u) != 0) {
+        surface.mask = mat; // bMasked or bAlphaTexture
+    }
+    if (surface.mask) {
+        ModifierAccum ignored{};
+        surface.mask = UnwrapModifiers(surface.mask, timeSeconds, ignored);
+        if (!IsBitmap(surface.mask)) surface.mask = nullptr;
+    }
+    return surface;
+}
+
 // Keep the color expression intact and replace just its alpha.
 int WithOpacity(ExprCompiler& expr, int color, UMaterial* opacity, const ModifierAccum* outer,
                 MaterialPath path) {
@@ -2267,8 +2294,7 @@ urgl::MaterialDesc TranslateMaterial(urgl::UrGLBackend& backend, urgl::SidecarSt
         desc.zTest = (ReadOffset<UBOOL>(base, kUParticleMaterialZTestOffset) != 0);
         desc.zWrite = (ReadOffset<UBOOL>(base, kUParticleMaterialZWriteOffset) != 0);
     } else if (IsMat(base, MT_ProjectorMaterial, &UProjectorMaterialClass)) {
-        // Verified against OpenGLDrv.so SetProjectorMaterial (offsets in the ABI header).
-        // Flags: bit 0 bProjected, bit 2 bGradient, bit 4 bNoFade, bit 5 bStaticProjector, bit 6 bTwoSided.
+        // Verified against OpenGLDrv.so SetProjectorMaterial (offsets and flags in the ABI header).
         // Vertex shader multiplies worldPos by uTexMatrix[i] for TCS_ProjectorCoords (12),
         // matching row-vector v_local * LocalToWorld * Matrix.
         UMaterial* projectedMat =
@@ -2280,24 +2306,30 @@ urgl::MaterialDesc TranslateMaterial(urgl::UrGLBackend& backend, urgl::SidecarSt
         const FMatrix gradMat =
             ReadOffset<FMatrix>(base, kUProjectorMaterialGradientMatrixOffset);
         const DWORD projFlags = ReadOffset<DWORD>(base, kUProjectorMaterialFlagsOffset);
-        const bool isProjected = (projFlags & 0x01u) != 0;
-        const bool hasGradient = (projFlags & 0x04u) != 0;
-        const bool noFade = (projFlags & 0x10u) != 0;
-        const bool isStaticProjector = (projFlags & 0x20u) != 0;
+        const bool isProjected = (projFlags & kProjectorFlagProjected) != 0;
+        const bool hasGradient = (projFlags & kProjectorFlagGradient) != 0;
+        const bool onBackfaces = (projFlags & kProjectorFlagOnBackfaces) != 0;
+        const bool isStaticProjector = (projFlags & kProjectorFlagStatic) != 0;
+        const ProjectorSurface surface = ReadProjectorSurface(
+            ReadOffset<UMaterial*>(base, kUProjectorMaterialBaseMaterialOffset), timeSeconds);
 
         desc.mode = urgl::MaterialMode::Projector;
         desc.unlit = true;
-        desc.useVertexColor = isStaticProjector && !noFade;
+        desc.useVertexColor = false;
         desc.zWrite = false;
         desc.zTest = true;
-        desc.twoSided = desc.twoSided || ((projFlags & 0x40u) != 0);
+        desc.twoSided = desc.twoSided || surface.twoSided ||
+                        (projFlags & kProjectorFlagTwoSided) != 0;
+        // The engine bakes the facing into the vertex fade of a static projector's batch.
+        desc.projectorFacingFade = !isStaticProjector && !onBackfaces;
         if (fbBlend == 2) desc.blendMode = urgl::BlendMode::AlphaBlend;
         else if (fbBlend == 3) desc.blendMode = urgl::BlendMode::Additive;
         else desc.blendMode = urgl::BlendMode::Modulate;
 
+        ModifierAccum projMod{};
+        bool wholePicture = true; // stage 0 alone shows all of the projected material
         if (projectedMat) {
             // A static projector's vertices already carry projected coordinates in UV0.
-            ModifierAccum projMod{};
             projMod.hasTexMod = true;
             if (isStaticProjector) {
                 // OpenGLDrv.so SetProjectorMaterial (0x30e2a) unconditionally enables projective
@@ -2313,6 +2345,10 @@ urgl::MaterialDesc TranslateMaterial(urgl::UrGLBackend& backend, urgl::SidecarSt
                 projMod.texCoordCount = isProjected ? 3 : 2;
                 std::memcpy(projMod.texMatrix.m, &projMat, sizeof(projMod.texMatrix.m));
             }
+            ModifierAccum ignored{};
+            wholePicture =
+                !IsMat(UnwrapModifiers(projectedMat, timeSeconds, ignored), MT_Combiner,
+                       &UCombinerClass);
             ResolveStage(backend, projectedMat, viewport, timeSeconds, &projMod, desc.stages[0],
                          nullptr, nullptr, nullptr);
             // Inner TexModifiers must not replace the projector's coordinate setup.
@@ -2332,6 +2368,39 @@ urgl::MaterialDesc TranslateMaterial(urgl::UrGLBackend& backend, urgl::SidecarSt
             desc.stages[1].projected = false;
             desc.stages[1].texCoordCount = 2;
         }
+        // The surface's own UVs: a static batch carries them in UV1, a moving projector redraws
+        // the surface itself.
+        const std::int32_t surfaceUv = isStaticProjector ? 1 : 0;
+        if (surface.mask && (isStaticProjector || (projFlags & kProjectorFlagOnAlpha) != 0)) {
+            ResolveStage(backend, surface.mask, viewport, timeSeconds, nullptr, desc.stages[2],
+                         nullptr, nullptr, nullptr);
+            // Stock drops the texture modifiers of the mask.
+            desc.stages[2].coordSource = surfaceUv;
+            desc.stages[2].projected = false;
+            desc.stages[2].texCoordCount = 2;
+            desc.stages[2].texMatrix = urgl::Mat4::Identity();
+        }
+        ExprCompiler expr{backend, viewport, timeSeconds, desc, base};
+        const BYTE baseBlend = ReadOffset<BYTE>(base, kUProjectorMaterialMaterialBlendingOffset);
+        if (surface.diffuse &&
+            (baseBlend == urgl::kProjectorBaseModulate2X ||
+             baseBlend == urgl::kProjectorBaseAlphaBlend)) {
+            ModifierAccum surfaceMod{};
+            surfaceMod.hasTexMod = true;
+            surfaceMod.coordSource = surfaceUv;
+            desc.diffuseExprRef = CompileMaterialExpr(expr, surface.diffuse, &surfaceMod);
+            if (desc.diffuseExprRef >= 0) desc.projectorBaseBlend = baseBlend;
+        }
+        if (!wholePicture) {
+            // Water caustics multiply two moving pictures.
+            desc.combinerExprRef = CompileMaterialExpr(expr, projectedMat, &projMod);
+        }
+        // Stock always applies the vertex fade to a plain picture. Its longer combiner chains skip
+        // it with bProjectOnBackfaces, unless there is a gradient in the fade.
+        const bool plainPicture =
+            wholePicture && desc.projectorBaseBlend == urgl::kProjectorBaseNone;
+        desc.useVertexColor =
+            isStaticProjector && (plainPicture || hasGradient || !onBackfaces);
         if (!desc.stages[0].isValid && !desc.stages[0].hasConstColor) {
             desc.blendMode = urgl::BlendMode::Invisible;
         }

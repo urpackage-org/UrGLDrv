@@ -1223,15 +1223,33 @@ void main() {
         cutAlpha = alpha;
         outColor = vec4(terrainRgb, alpha);
     } else if (mode == 5) {
-        // UProjectorMaterial: unlit projected texture (stage 0) with optional
-        // Gradient texture alpha (stage 1) and/or vertex alpha fade (useVertexColor).
-        vec4 proj = SAMPLE_STAGE(0, 1.0);
+        // UProjectorMaterial: unlit projected picture (stage 0, or an expression), mixed with the
+        // surface's own picture if asked for. Fades by Gradient alpha (stage 1), the surface's
+        // mask (stage 2), vertex alpha (static batches) and how much the surface faces it.
+        vec4 proj = (uCombinerExprRef >= 0) ? EvalOperand(uCombinerExprRef) : SAMPLE_STAGE(0, 1.0);
+        if ((uCombineInfo.z & (64 | 128)) != 0) {
+            vec3 surface = EvalOperand(uDiffuseExprRef).rgb;
+            proj.rgb = ((uCombineInfo.z & 64) != 0)
+                ? clamp(2.0 * surface * proj.rgb, 0.0, 1.0)
+                : mix(surface, proj.rgb, proj.a);
+        }
         float fade = (useVertexColor != 0) ? vColor.a : 1.0;
         if (STAGE_VALID(0) == 0 && STAGE_HAS_CONST(0) == 0) {
             fade = 0.0;
         }
         if (STAGE_VALID(1) != 0) {
             fade *= SAMPLE_STAGE(1, 1.0).a;
+        }
+        if (STAGE_VALID(2) != 0) {
+            fade *= SAMPLE_STAGE(2, 1.0).a;
+        }
+        if ((uCombineInfo.z & 32) != 0) {
+            // The projector looks along column 2 of its matrix, which 2D texture movers in the
+            // picture leave alone.
+            vec3 axis = vec3(uTexMatrix[0][0][2], uTexMatrix[0][1][2], uTexMatrix[0][2][2]);
+            float axisLenSq = dot(axis, axis);
+            if (axisLenSq >= 1e-8) axis *= inversesqrt(axisLenSq);
+            fade *= clamp(-dot(safeNormalize(vWorldNormal, vec3(0.0, 0.0, 1.0)), axis), 0.0, 1.0);
         }
         if (STAGE_PROJECTED(0) != 0) {
             float q = projectiveRawQ(0, vStageUV[0]);

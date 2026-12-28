@@ -273,6 +273,13 @@ constexpr std::int32_t kExprConstBase = 8;   // 8..11: extraConstColors[]
 constexpr std::int32_t kExprVertexColor = 12;
 constexpr std::int32_t kExprNodeBase = 16;   // 16..23: output of an earlier node
 
+// How MaterialMode::Projector mixes the picture of the surface into the projected one.
+enum ProjectorBaseBlend : std::uint8_t {
+    kProjectorBaseNone = 0,
+    kProjectorBaseModulate2X = 1, // 2 * surface * projected
+    kProjectorBaseAlphaBlend = 2, // surface to projected, by the projected alpha
+};
+
 struct CombineNode {
     CombineOp op = CombineOp::UseMat1;
     AlphaOp alphaOp = AlphaOp::UseAlphaMat1;
@@ -306,6 +313,12 @@ struct MaterialDesc {
     // of the vertex color (mesh particles).
     bool particleBlendFrames = false;
     bool particleTintFromGlobal = false;
+    // MaterialMode::Projector. Stage 0 is the projected picture (combinerExprRef when that is a
+    // combiner), stage 1 the gradient and stage 2 the mask of the surface it lands on; both fade by
+    // their alpha. diffuseExprRef is the surface's own picture, mixed in by projectorBaseBlend
+    // (ProjectorBaseBlend). Facing fade: also fade on faces turned away from the projector.
+    std::uint8_t projectorBaseBlend = 0;
+    bool projectorFacingFade = false;
     bool modulateLighting2X = true;
     bool useVertexColor = true;
     bool exprUsesVertexColorRgb = false;

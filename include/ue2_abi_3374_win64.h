@@ -333,6 +333,13 @@ constexpr std::size_t kUProjectorMaterialMaterialBlendingOffset = 0x90;
 constexpr std::size_t kUProjectorMaterialFrameBufferBlendingOffset = 0x91;
 constexpr std::size_t kUProjectorMaterialMatrixOffset = 0x94;
 constexpr std::size_t kUProjectorMaterialGradientMatrixOffset = 0xd4;
+// Flag names: see ue2_abi_3374_linux.h.
+constexpr DWORD kProjectorFlagProjected = 0x01;
+constexpr DWORD kProjectorFlagGradient = 0x04;
+constexpr DWORD kProjectorFlagOnAlpha = 0x08;
+constexpr DWORD kProjectorFlagOnBackfaces = 0x10;
+constexpr DWORD kProjectorFlagStatic = 0x20;
+constexpr DWORD kProjectorFlagTwoSided = 0x40;
 constexpr std::size_t kUProjectorMaterialFlagsOffset = 0x114;
 
 // --- Runtime imports ---------------------------------------------------------

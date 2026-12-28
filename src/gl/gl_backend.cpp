@@ -4322,7 +4322,10 @@ bool UrGLBackend::BindTexturesAndUniforms(bool hasColor, bool hasUV1, bool hasUV
                              (mat.exprUsesVertexColorAlpha ? 2 : 0) |
                              (mat.hasColorMod ? 4 : 0) |
                              (mat.particleBlendFrames ? 8 : 0) |
-                             (mat.particleTintFromGlobal ? 16 : 0);
+                             (mat.particleTintFromGlobal ? 16 : 0) |
+                             (mat.projectorFacingFade ? 32 : 0) |
+                             (mat.projectorBaseBlend == kProjectorBaseModulate2X ? 64 : 0) |
+                             (mat.projectorBaseBlend == kProjectorBaseAlphaBlend ? 128 : 0);
         ubo.combineInfo[3] = effCombineW;
         const float effPomScale = (pomEnabled_ && (pbrBits & 16) != 0)
             ? (mat.pomScale >= 0.0f ? std::clamp(mat.pomScale, 0.0f, 0.1f) : pomScale_)

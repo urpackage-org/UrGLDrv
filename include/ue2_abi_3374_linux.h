@@ -442,7 +442,14 @@ constexpr std::size_t kUProjectorMaterialMaterialBlendingOffset = 0x88;
 constexpr std::size_t kUProjectorMaterialFrameBufferBlendingOffset = 0x89;
 constexpr std::size_t kUProjectorMaterialMatrixOffset = 0x8c;
 constexpr std::size_t kUProjectorMaterialGradientMatrixOffset = 0xcc;
-// bit 0: bProjected, bit 2: bGradient, bit 3: bBaseMaterial, bit 4: bNoFade, bit 5: bStaticProjector, bit 6: bTwoSided
+// UProjectorMaterial flags. Bits 1 to 4 are the Projector properties of the same name; the names of
+// the others describe what the engine sets them for.
+constexpr DWORD kProjectorFlagProjected = 0x01;     // FOV != 0: divide the coordinates by q
+constexpr DWORD kProjectorFlagGradient = 0x04;      // bGradient
+constexpr DWORD kProjectorFlagOnAlpha = 0x08;       // bProjectOnAlpha: use the surface's mask
+constexpr DWORD kProjectorFlagOnBackfaces = 0x10;   // bProjectOnBackfaces: no fade by facing
+constexpr DWORD kProjectorFlagStatic = 0x20;        // batch with ready-made UVs and vertex fade
+constexpr DWORD kProjectorFlagTwoSided = 0x40;      // the surface is two-sided
 constexpr std::size_t kUProjectorMaterialFlagsOffset = 0x10c;
 
 template <typename T>

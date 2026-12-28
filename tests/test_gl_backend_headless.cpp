@@ -877,6 +877,93 @@ void TestProjector(UrGLBackend& b) {
     }
 }
 
+// The surface a projector lands on takes part too: its mask, its own picture and the way it faces.
+void TestProjectorSurface(UrGLBackend& b) {
+    constexpr std::uint64_t kDark = 9111, kMask = 9112, kWall = 9113, kHalf = 9114, kSplit = 9115;
+    const std::uint32_t dark = 0xff404040u, wall = 0xff804020u, half = 0x80808080u;
+    const std::uint32_t mask[] = {0xffffffffu, 0x00ffffffu}, split[] = {0xffffffffu, 0xff808080u};
+    CHECK(Upload(b, kDark, 1, 1, TexFormat::RGBA8, &dark, 4));
+    CHECK(Upload(b, kWall, 1, 1, TexFormat::RGBA8, &wall, 4));
+    CHECK(Upload(b, kHalf, 1, 1, TexFormat::RGBA8, &half, 4));
+    CHECK(Upload(b, kMask, 2, 1, TexFormat::RGBA8, mask, sizeof(mask)));
+    CHECK(Upload(b, kSplit, 2, 1, TexFormat::RGBA8, split, sizeof(split)));
+    const auto projector = [](std::uint64_t picture, BlendMode blend) {
+        MaterialDesc m = Textured(picture);
+        m.mode = MaterialMode::Projector;
+        m.blendMode = blend;
+        m.useVertexColor = false;
+        m.noSmooth = true;
+        TexStageDesc& s = m.stages[0];
+        s.coordSource = 12; // TCS_ProjectorCoords
+        s.projected = true;
+        s.texCoordCount = 3;
+        s.texMatrix.m[14] = 4.0f; // in front of the projector, which looks along +z
+        return m;
+    };
+    const auto draw = [&b](const MaterialDesc& m, float nx, float ny, float nz) {
+        Begin(b, 96, 96, 96);
+        b.SetMaterial(m);
+        std::vector<Vertex> quad = {MakeVertex(-1, 1, 0, kWhite, 0, 0), MakeVertex(1, 1, 0, kWhite, 1, 0),
+                                    MakeVertex(1, -1, 0, kWhite, 1, 1), MakeVertex(-1, 1, 0, kWhite, 0, 0),
+                                    MakeVertex(1, -1, 0, kWhite, 1, 1), MakeVertex(-1, -1, 0, kWhite, 0, 1)};
+        for (Vertex& v : quad) {
+            v.normal[0] = nx;
+            v.normal[1] = ny;
+            v.normal[2] = nz;
+        }
+        DrawTriangles(b, quad);
+        return Read(b);
+    };
+
+    // Mask: a shadow falls on the bars of a fence (left), not on the air between them (right).
+    MaterialDesc shadow = projector(kDark, BlendMode::Modulate);
+    MaterialDesc masked = shadow;
+    masked.stages[2].isValid = true;
+    masked.stages[2].texCacheId = kMask;
+    Image img = draw(masked, 0, 0, -1);
+    EXPECT_PIXEL(img, 16, 32, 48, 48, 48, __LINE__);
+    EXPECT_PIXEL(img, 48, 32, 96, 96, 96, __LINE__);
+
+    // Facing: full on a face that looks at the projector, half at 60 degrees, none from behind.
+    shadow.projectorFacingFade = true;
+    EXPECT_PIXEL(draw(shadow, 0, 0, -1), 32, 32, 48, 48, 48, __LINE__);
+    EXPECT_PIXEL(draw(shadow, 0.8660254f, 0, -0.5f), 32, 32, 72, 72, 72, __LINE__);
+    EXPECT_PIXEL(draw(shadow, 1, 0, 0), 32, 32, 96, 96, 96, __LINE__);
+    EXPECT_PIXEL(draw(shadow, 0, 0, 1), 32, 32, 96, 96, 96, __LINE__);
+    shadow.projectorFacingFade = false;
+    EXPECT_PIXEL(draw(shadow, 0, 0, 1), 32, 32, 48, 48, 48, __LINE__);
+
+    // Light spot that brings out the wall's own picture: background + 2 * wall * spot.
+    MaterialDesc spot = projector(kHalf, BlendMode::Additive);
+    spot.stages[3].isValid = true;
+    spot.stages[3].texCacheId = kWall;
+    spot.diffuseExprRef = kExprStageBase + 3;
+    spot.projectorBaseBlend = kProjectorBaseModulate2X;
+    EXPECT_PIXEL(draw(spot, 0, 0, -1), 32, 32, 224, 160, 128, __LINE__);
+
+    // Alpha blend: wall (128,64,32) to picture (128,128,128) by its alpha, then onto the screen.
+    spot.blendMode = BlendMode::AlphaBlend;
+    spot.projectorBaseBlend = kProjectorBaseAlphaBlend;
+    EXPECT_PIXEL(draw(spot, 0, 0, -1), 32, 32, 112, 96, 88, __LINE__);
+
+    // Water caustics: two pictures multiplied, the second one half dark on its right side.
+    MaterialDesc caustics = projector(kHalf, BlendMode::Additive);
+    caustics.stages[4] = caustics.stages[0];
+    caustics.stages[4].texCacheId = kSplit;
+    caustics.stages[4].texMatrix = caustics.stages[0].texMatrix;
+    caustics.stages[4].texMatrix.m[0] = 2.0f; // u = x / 2 + 0.5
+    caustics.stages[4].texMatrix.m[12] = 2.0f;
+    caustics.numCombineNodes = 1;
+    caustics.combineNodes[0].op = CombineOp::Multiply;
+    caustics.combineNodes[0].alphaOp = AlphaOp::UseAlphaMat1;
+    caustics.combineNodes[0].arg1 = kExprStageBase;
+    caustics.combineNodes[0].arg2 = kExprStageBase + 4;
+    caustics.combinerExprRef = kExprNodeBase;
+    img = draw(caustics, 0, 0, -1);
+    EXPECT_PIXEL(img, 16, 32, 224, 224, 224, __LINE__);
+    EXPECT_PIXEL(img, 48, 32, 160, 160, 160, __LINE__);
+}
+
 void TestShaderMaskExpressions(UrGLBackend& b) {
     Begin(b, 0, 0, 0);
     MaterialDesc m = Flat();
@@ -6255,6 +6342,7 @@ int main() {
                           {"lifecycle", TestLifecycle},
                           {"grade only", TestGradeOnly},
                           {"projector", TestProjector},
+                          {"projector surface", TestProjectorSurface},
                           {"shader mask expressions", TestShaderMaskExpressions},
                           {"spotlight and invalid light", TestSpotlightAndInvalidLight},
                           {"non-finite inputs", TestNonFiniteInputs},
