@@ -675,8 +675,14 @@ bool EnsureContext(DeviceState& s, SDL_Window* window, bool settingMode) {
         return false;
     }
     s.window = window;
-    if (!SDL_GL_MakeCurrent(window, s.context) || !s.backend.Init(&GetProc)) {
-        DestroyContext(s);
+    bool ok = false;
+    try {
+        ok = SDL_GL_MakeCurrent(window, s.context) && s.backend.Init(&GetProc);
+    } catch (...) { // most likely out of memory
+        Log("UrGLDrv: exception during OpenGL backend Init");
+    }
+    if (!ok) {
+        DestroyContext(s); // or the next Lock would take it for a working one
         return false;
     }
     SDL_GL_SetSwapInterval(s.config.vsync ? 1 : 0);

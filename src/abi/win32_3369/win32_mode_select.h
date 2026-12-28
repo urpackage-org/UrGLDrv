@@ -24,14 +24,32 @@ struct ViewportRollback {
     int saveSize = 0;
     bool resized = false;
 
+    // Sets nowFullscreen to what the viewport went back to.
     template <typename Resize>
-    bool Restore(bool displayRestored, Resize resize) const {
+    bool Restore(bool displayRestored, Resize resize, bool& nowFullscreen) const {
         if (!resized || width <= 0 || height <= 0) return true;
         // Without a prior working mode, restore windowed without saving a fallback size.
         const bool restoreMode = hasMode && displayRestored;
-        return resize(restoreMode && fullscreen, width, height, restoreMode ? saveSize : 0);
+        const bool full = restoreMode && fullscreen;
+        if (!resize(full, width, height, restoreMode ? saveSize : 0)) return false;
+        nowFullscreen = full;
+        return true;
     }
 };
+
+// Calls change(withPosition, withRefresh) until it returns 0. Virtual and RDP displays can refuse
+// an explicit position, and some drivers an explicit refresh rate. The rate is given up last, since
+// Windows may then pick a slower one, and never when exactRefresh is set.
+template <typename Change>
+auto ChangeDisplayMode(bool hasRefresh, bool exactRefresh, Change change) {
+    auto rc = change(true, hasRefresh);
+    if (rc != 0) rc = change(false, hasRefresh);
+    if (rc != 0 && hasRefresh && !exactRefresh) {
+        rc = change(true, false);
+        if (rc != 0) rc = change(false, false);
+    }
+    return rc;
+}
 
 class ContextRecovery {
 public:

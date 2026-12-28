@@ -338,31 +338,16 @@ static bool SetFullscreenMode(const void* owner, int width, int height, int bpp,
     mode.dmPelsWidth = static_cast<DWORD>(targetWidth);
     mode.dmPelsHeight = static_cast<DWORD>(targetHeight);
     mode.dmBitsPerPel = static_cast<DWORD>(targetBpp);
-    // Match OldUnreal UT99 OpenGLDrv (DM_PELSWIDTH | DM_PELSHEIGHT | DM_POSITION, without
-    // DM_BITSPERPEL which some Windows 10/11 drivers reject on mode transitions).
-    mode.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_POSITION;
-    if (bestHz > 1) {
-        mode.dmDisplayFrequency = bestHz;
-        mode.dmFields |= DM_DISPLAYFREQUENCY;
-    }
-
-    LONG rc = ChangeDisplaySettingsW(&mode, CDS_FULLSCREEN);
-    if (rc != DISP_CHANGE_SUCCESSFUL && allowSnap && (mode.dmFields & DM_DISPLAYFREQUENCY)) {
-        // Some drivers reject an explicitly enumerated frequency. Retry with driver default
-        // (only during forward mode selection; strict rollback must keep the exact prior Hz).
-        mode.dmFields &= ~DM_DISPLAYFREQUENCY;
-        mode.dmDisplayFrequency = 0;
-        rc = ChangeDisplaySettingsW(&mode, CDS_FULLSCREEN);
-    }
-    if (rc != DISP_CHANGE_SUCCESSFUL) {
-        // Retry without DM_POSITION in case a virtual/RDP display rejects explicit origin.
+    static_assert(DISP_CHANGE_SUCCESSFUL == 0);
+    const LONG rc = ChangeDisplayMode(bestHz > 1, !allowSnap, [&](bool position, bool refresh) {
+        // Match OldUnreal UT99 OpenGLDrv (DM_PELSWIDTH | DM_PELSHEIGHT | DM_POSITION, without
+        // DM_BITSPERPEL which some Windows 10/11 drivers reject on mode transitions).
         mode.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT;
-        if (!allowSnap && bestHz > 1) {
-            mode.dmDisplayFrequency = bestHz;
-            mode.dmFields |= DM_DISPLAYFREQUENCY;
-        }
-        rc = ChangeDisplaySettingsW(&mode, CDS_FULLSCREEN);
-    }
+        if (position) mode.dmFields |= DM_POSITION;
+        if (refresh) mode.dmFields |= DM_DISPLAYFREQUENCY;
+        mode.dmDisplayFrequency = refresh ? bestHz : 0;
+        return ChangeDisplaySettingsW(&mode, CDS_FULLSCREEN);
+    });
     if (rc != DISP_CHANGE_SUCCESSFUL) {
         if (log) {
             char buf[160];

@@ -857,26 +857,54 @@ void TestViewportRollback() {
         return true;
     };
     // A failed ResizeViewport needs no second resize. A later context failure does.
-    CHECK(previous.Restore(true, resize));
-    CHECK(calls == 0);
+    bool device = true; // what the driver remembers for the next failure
+    CHECK(previous.Restore(true, resize, device));
+    CHECK(calls == 0 && device);
     previous.resized = true;
-    CHECK(previous.Restore(true, resize));
+    CHECK(previous.Restore(true, resize, device));
     CHECK(width == 1280 && height == 720 && fullscreen && saved == 1);
-    CHECK(calls == 1);
+    CHECK(calls == 1 && device);
 
-    CHECK(previous.Restore(false, resize));
-    CHECK(!fullscreen && saved == 0);
+    CHECK(!previous.Restore(false, [](bool, int, int, int) { return false; }, device));
+    CHECK(device);
+    CHECK(previous.Restore(false, resize, device));
+    CHECK(!fullscreen && saved == 0 && !device);
     previous.hasMode = false;
-    CHECK(previous.Restore(true, resize));
+    CHECK(previous.Restore(true, resize, device));
     CHECK(!fullscreen && saved == 0);
     previous.hasMode = true;
     previous.fullscreen = false;
     previous.saveSize = 0;
-    CHECK(previous.Restore(true, resize));
+    CHECK(previous.Restore(true, resize, device));
     CHECK(!fullscreen && saved == 0 && calls == 4);
     previous.width = 0;
-    CHECK(previous.Restore(true, resize));
+    CHECK(previous.Restore(true, resize, device));
     CHECK(calls == 4);
+}
+
+void TestDisplayModeFallback() {
+    bool allowPosition = true, allowRefresh = true;
+    std::string tries;
+    const auto change = [&](bool position, bool refresh) {
+        tries += position ? (refresh ? "PR " : "P ") : (refresh ? "R " : "- ");
+        return (position && !allowPosition) || (refresh && !allowRefresh) ? -2L : 0L;
+    };
+    const auto run = [&](bool hasRefresh, bool exact) {
+        tries.clear();
+        return urgl_win32::ChangeDisplayMode(hasRefresh, exact, change);
+    };
+    CHECK(run(true, false) == 0 && tries == "PR ");
+    CHECK(run(false, false) == 0 && tries == "P ");
+    // A display that refuses a position still gets the chosen refresh rate.
+    allowPosition = false;
+    CHECK(run(true, false) == 0 && tries == "PR R ");
+    CHECK(run(false, false) == 0 && tries == "P - ");
+    allowRefresh = false;
+    CHECK(run(true, false) == 0 && tries == "PR R P - ");
+    allowPosition = true;
+    CHECK(run(true, false) == 0 && tries == "PR R P ");
+    // Going back to an earlier mode takes its exact rate or fails.
+    CHECK(run(true, true) == -2 && tries == "PR R ");
 }
 
 void TestLockContextRecovery() {
@@ -1038,6 +1066,7 @@ int main() {
     TestBatch2Helpers();
     TestFullscreenRefreshRoundTrip();
     TestViewportRollback();
+    TestDisplayModeFallback();
     TestLockContextRecovery();
     TestDesktopSizeSelection();
     TestMissingExportDiagnostic();

@@ -461,8 +461,14 @@ bool EnsureContext(DeviceState& s, void* window) {
         s.gl.Destroy();
     }
     if (!s.gl.Create(window, &Log)) return false;
-    if (!s.backend.Init(&urgl_win32::GetGLProc)) {
-        s.gl.Destroy();
+    bool ok = false;
+    try {
+        ok = s.backend.Init(&urgl_win32::GetGLProc);
+    } catch (...) { // most likely out of memory
+        Log("UrGLDrv: exception during OpenGL backend Init");
+    }
+    if (!ok) {
+        s.gl.Destroy(); // or the next Lock would take it for a working one
         return false;
     }
     ApplySwapInterval(s);
@@ -541,10 +547,11 @@ UBOOL __fastcall DeviceSetRes(UUrGLRenderDevice* self, void*, UViewport* viewpor
                    viewport, kBlitOpenGL | (full ? kBlitFullscreen : 0u), x, y, save) != 0;
     };
     const auto rollback = [&]() {
+        if (!devicePtr) return; // nothing was changed yet
         try {
             const bool restored = !displayChanged ||
                 urgl_win32::RollbackFullscreenState(devicePtr, prevFullscreen, &Log);
-            if (!previous.Restore(restored, resize)) {
+            if (!previous.Restore(restored, resize, devicePtr->fullscreen)) {
                 Log("UrGLDrv: could not restore the previous viewport size");
             }
         } catch (...) {

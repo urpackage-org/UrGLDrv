@@ -122,6 +122,13 @@ else()
     target_link_libraries(test_ut99_draw PRIVATE urgl_core)
     add_test(NAME ut99_draw COMMAND test_ut99_draw)
 
+    add_executable(test_ut2004_device tests/test_ut2004_device.cpp
+        src/abi/linux_3374/material_translate.cpp)
+    target_compile_options(test_ut2004_device PRIVATE -fno-rtti)
+    target_link_options(test_ut2004_device PRIVATE -rdynamic) # for dladdr1, as above
+    target_link_libraries(test_ut2004_device PRIVATE urgl_core)
+    add_test(NAME ut2004_device COMMAND test_ut2004_device)
+
     add_executable(test_sidecar_pbr tests/test_sidecar_pbr.cpp)
     target_link_libraries(test_sidecar_pbr PRIVATE urgl_core)
     add_test(NAME sidecar_pbr COMMAND test_sidecar_pbr)
