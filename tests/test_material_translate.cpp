@@ -462,6 +462,17 @@ void TestVertexColorDetection(UrGLBackend& backend, SidecarStore& sidecars) {
     StubMat t4 = MakeTexture(tex4);
     StubMat vcol = MakeVertexColor();
 
+    StubMat vertexOpacity = MakeShader(t1.Ptr(), vcol.Ptr());
+    const auto op = TranslateMaterial(backend, sidecars, vertexOpacity.Ptr(), nullptr, 0.0f, false);
+    CHECK(op.useVertexColor && op.exprUsesVertexColorAlpha);
+    CHECK(op.diffuseExprRef == kExprNodeBase && op.combineNodes[0].op == CombineOp::UseMat1 &&
+          op.combineNodes[0].arg1 == kExprStageBase &&
+          op.combineNodes[0].alphaOp == AlphaOp::UseAlphaMat2 &&
+          op.combineNodes[0].arg2 == kExprVertexColor);
+    // Stock SetShaderMaterial (0x2bcc5, 0x2c4eb) keeps the previous RGB at the opacity
+    // stage. With lighting disabled that is just the bitmap, without another vertex tint.
+    CHECK(op.exprUsesVertexColorRgb);
+
     // Linear nested UVertexColor inside UShader diffuse combiner.
     StubMat comb = MakeCombiner(2, 3, t1.Ptr(), vcol.Ptr());
     StubMat sh = MakeShader(comb.Ptr());
@@ -1275,6 +1286,7 @@ void TestV032MaterialFeatures(UrGLBackend& backend) {
     leaf5Tex.cacheId = 0x7013;
     leaf6Tex.cacheId = 0x7014;
     leaf7Tex.cacheId = 0x7015;
+    leaf7Tex.bgra[3] = 0;
     StubMat opaqueOrm = MakeTexture(opaqueOrmTex);
     WriteOffset<void*>(opaqueOrm.mem, kUObjectOuterOffset, pkgObj);
     WriteOffset<INT>(opaqueOrm.mem, kUObjectNameOffset, 5);
@@ -1318,6 +1330,50 @@ void TestV032MaterialFeatures(UrGLBackend& backend) {
         TranslateMaterial(backend, sidecars, m1CombSh.Ptr(), nullptr, 0.0f, false);
     CHECK(m1WithEmDesc.diffuseExprRef != kExprUnused && m1WithEmDesc.numCombineNodes > 0);
     CHECK(m1NoEmDesc.mode == MaterialMode::Shader);
+
+    // Only leaf7 is transparent. Follow the compiled alpha path through the operations below.
+    const auto diffuseAlpha = [&](const MaterialDesc& d) {
+        int alpha[kMaxCombineNodes]{};
+        int count = 0;
+        const auto read = [&](int ref) {
+            if (ref >= kExprNodeBase && ref - kExprNodeBase < count)
+                return alpha[ref - kExprNodeBase];
+            if (ref < kExprStageBase || ref >= kExprStageBase + static_cast<int>(kMaxTexStages))
+                return -1;
+            const auto& stage = d.stages[ref - kExprStageBase];
+            if (!stage.isValid) return -1;
+            return stage.texCacheId == leaf7Tex.cacheId ? leaf7Tex.bgra[3] : 255;
+        };
+        for (; count < d.numCombineNodes && count < static_cast<int>(kMaxCombineNodes); ++count) {
+            const auto& node = d.combineNodes[count];
+            const int a = read(node.arg1);
+            const int b = read(node.arg2);
+            if (node.alphaOp == AlphaOp::UseAlphaMat1) alpha[count] = a;
+            else if (node.alphaOp == AlphaOp::UseAlphaMat2) alpha[count] = b;
+            else if (node.alphaOp == AlphaOp::Multiply && a >= 0 && b >= 0)
+                alpha[count] = a * b / 255;
+            else return -1;
+        }
+        return read(d.diffuseExprRef);
+    };
+
+    // The diffuse tree supplies coverage when a masked shader has no separate opacity.
+    StubMat input = MakeOpacityMod(opaqueOrm.Ptr(), leaf7.Ptr());
+    StubMat inner = MakeCombiner(0, 3, input.Ptr(), hm.Ptr());
+    StubMat outer = MakeOpacityMod(diffCombNoEm.Ptr(), leaf7.Ptr());
+    StubMat second = MakeCombiner(0, 4, opaqueOrm.Ptr(), leaf7.Ptr());
+    const auto checkMasked = [&](bool replace) {
+        for (auto* diffuse : {inner.Ptr(), outer.Ptr(), second.Ptr()}) {
+            StubMat shader = MakeShader(diffuse);
+            WriteOffset<BYTE>(shader.mem, kUShaderOutputBlendingOffset, 1); // OB_Masked
+            const auto d = TranslateMaterial(backend, sidecars, shader.Ptr(), nullptr, 0.0f, false);
+            CHECK(d.alphaTest && d.hasPbrOrm && d.pbrReplaceCombiner == replace);
+            CHECK((d.legacySlotMask & (1u << 1u)) == 0);
+            CHECK(diffuseAlpha(d) == 0);
+        }
+    };
+    checkMasked(false);
+
     // Add PbrReplaceCombiner=true to OpaqueOrm and re-test case (b).
     {
         // Put under [Pkg.OpaqueOrm] by appending a fresh section.
@@ -1330,11 +1386,34 @@ void TestV032MaterialFeatures(UrGLBackend& backend) {
         }
     }
     sidecars.Clear();
+    checkMasked(true);
     MaterialDesc m1FoldDesc =
         TranslateMaterial(backend, sidecars, m1NoEmSh.Ptr(), nullptr, 0.0f, false);
     CHECK(m1FoldDesc.diffuseExprRef == kExprUnused && m1FoldDesc.numCombineNodes == 0);
     CHECK(m1FoldDesc.colorModTint.r > 0.95f && m1FoldDesc.colorModTint.g > 0.45f &&
           m1FoldDesc.colorModTint.g < 0.55f && m1FoldDesc.colorModTint.b < 0.3f);
+
+    // A combiner input can hide a tint or vertex color inside another shader's diffuse.
+    StubMat red = MakeColorMod(opaqueOrm.Ptr(), FColor{0, 0, 255, 255});
+    StubMat tintedShader = MakeShader(red.Ptr());
+    StubMat tintedInput = MakeCombiner(0, 3, tintedShader.Ptr(), nullptr);
+    StubMat tinted = MakeShader(tintedInput.Ptr());
+    const auto tint = TranslateMaterial(backend, sidecars, tinted.Ptr(), nullptr, 0.0f, false);
+    CHECK(tint.pbrReplaceCombiner && tint.hasPbrOrm);
+    CHECK(tint.diffuseExprRef == kExprNodeBase + 1 && tint.combineNodes[1].arg1 == kExprNodeBase);
+    CHECK(tint.combineNodes[0].op == CombineOp::Multiply &&
+          tint.combineNodes[0].arg2 == kExprConstBase);
+    CHECK(Near(tint.extraConstColors[0].r, 1.0f) && Near(tint.extraConstColors[0].g, 0.0f) &&
+          Near(tint.extraConstColors[0].b, 0.0f));
+
+    StubMat vertex = MakeVertexColor();
+    StubMat vertexShader = MakeShader(vertex.Ptr());
+    StubMat vertexInput = MakeCombiner(2, 3, opaqueOrm.Ptr(), vertexShader.Ptr());
+    StubMat colored = MakeShader(vertexInput.Ptr());
+    const auto vc = TranslateMaterial(backend, sidecars, colored.Ptr(), nullptr, 0.0f, false);
+    CHECK(vc.pbrReplaceCombiner && vc.hasPbrOrm);
+    CHECK(vc.diffuseExprRef == kExprNodeBase && vc.combineNodes[0].arg2 == kExprVertexColor);
+    CHECK(vc.exprUsesVertexColorRgb);
 
     // 8. M2: EmissiveOverride=true on MaterialMode::Combiner never clobbers stages 4/5.
     StubMat cInner1 = MakeCombiner(2, 3, leaf4.Ptr(), leaf5.Ptr());
@@ -1347,6 +1426,24 @@ void TestV032MaterialFeatures(UrGLBackend& backend) {
     CHECK(!cDesc.emissiveOverride);
     CHECK(cDesc.stages[4].isValid && cDesc.stages[4].texCacheId < kSidecarCacheIdBase);
     CHECK(cDesc.stages[5].isValid && cDesc.stages[5].texCacheId < kSidecarCacheIdBase);
+
+    // An opacity expression promotes a plain texture to Shader and borrows stage 4.
+    StubMat ab = MakeCombiner(2, 1, leaf4.Ptr(), leaf5.Ptr());
+    StubMat cd = MakeCombiner(2, 1, leaf6.Ptr(), leaf7.Ptr());
+    StubMat opacity = MakeCombiner(2, 1, ab.Ptr(), cd.Ptr());
+    StubMat wrapped = MakeOpacityMod(combEm.Ptr(), opacity.Ptr());
+    MaterialDesc masked = TranslateMaterial(backend, sidecars, wrapped.Ptr(), nullptr, 0.0f, false);
+    CHECK(masked.mode == MaterialMode::Shader && masked.emissiveOverride);
+    CHECK(diffuseAlpha(masked) == 0);
+    CHECK(masked.stages[4].texCacheId == leaf7Tex.cacheId);
+    CHECK((masked.legacySlotMask & ((1u << 4u) | (1u << 5u))) == 0);
+    CHECK(!masked.stages[5].isValid);
+
+    StubMat shortOpacity = MakeOpacityMod(combEm.Ptr(), ab.Ptr());
+    const auto glow = TranslateMaterial(backend, sidecars, shortOpacity.Ptr(), nullptr, 0.0f, false);
+    CHECK(diffuseAlpha(glow) == 255);
+    CHECK(glow.stages[4].isValid && glow.stages[4].texCacheId >= kSidecarCacheIdBase);
+    CHECK(glow.stages[5].isValid && glow.stages[5].texCacheId == glow.stages[4].texCacheId);
 
     gStubFNameNames = savedNames;
     std::error_code ec;

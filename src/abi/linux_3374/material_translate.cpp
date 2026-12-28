@@ -1092,9 +1092,11 @@ bool ApplySidecarPbr(urgl::UrGLBackend& backend, urgl::SidecarStore& sidecars,
 
             // Emissive takes the self-illumination slots when free, or when
             // EmissiveOverride=true on a Shader (or unused Simple) with a sidecar _E map.
-            // Never override stages 4..5 on Combiner where expression leaves may live.
+            // Simple opacity expressions also use Shader mode and can borrow these slots.
+            constexpr std::uint32_t selfIllumSlots = (1u << 4u) | (1u << 5u);
             const bool canOverrideEmissive =
-                desc.mode == urgl::MaterialMode::Shader ||
+                (desc.mode == urgl::MaterialMode::Shader &&
+                 (desc.legacySlotMask & selfIllumSlots) == selfIllumSlots) ||
                 (desc.mode == urgl::MaterialMode::Simple &&
                  !desc.stages[4].isValid && !desc.stages[4].hasConstColor &&
                  !desc.stages[5].isValid && !desc.stages[5].hasConstColor);
@@ -1391,6 +1393,10 @@ bool CombinerHasTintOrVertexColor(UMaterial* mat, float timeSeconds, MaterialPat
     if (mod.hasColorMod || IsMat(base, MT_VertexColor, &UVertexColorClass) ||
         IsMat(base, MT_ConstantMaterial, &UConstantMaterialClass)) {
         return true;
+    }
+    if (IsMat(base, MT_Shader, &UShaderClass)) {
+        return CombinerHasTintOrVertexColor(ReadOffset<UMaterial*>(base, kUShaderDiffuseOffset),
+                                            timeSeconds, path);
     }
     if (IsMat(base, MT_Combiner, &UCombinerClass)) {
         UMaterial* m1 = ReadOffset<UMaterial*>(base, kUCombinerMaterial1Offset);
@@ -2031,6 +2037,8 @@ urgl::MaterialDesc TranslateMaterial(urgl::UrGLBackend& backend, urgl::SidecarSt
             (desc.hasNormalMap || desc.hasPbrOrm || desc.hasPbrRm || hasSidecarDiff);
         const bool replaceDiff =
             replaceCombiner && diffExpr && diffIsCombiner &&
+            // Without a separate opacity input, coverage comes from the whole diffuse tree.
+            (hasOpacity || !EffectiveNeedsAlpha(desc, rootMod, iniAlphaCutout)) &&
             (!diffMod.hasColorMod || canFoldDiffTint) &&
             !CombinerHasTintOrVertexColor(diffBase, timeSeconds);
         const bool replaceSpec = replaceCombiner && !isOverlayShader;
