@@ -218,9 +218,14 @@ struct Line3D {
     // Depth where the line crosses screen point p, which came with p.Z.
     template <typename Point>
     float Depth(const FSceneNode& frame, const Point& p) const {
-        const auto passed = [&p](float z) { return std::fabs(p.Z * std::max(z, 1.0f) - 1) < 0.01f; };
-        // The editor's flat views hand over something else. Stock draws those lines at depth 1.
-        if (!passed(end[0][2]) && !passed(end[1][2])) return 1.0f;
+        const auto same = [](float a, float b) { return std::fabs(a - b) < 0.01f; };
+        const auto passed = [&](float z) { return same(p.Z * std::max(z, 1.0f), 1.0f); };
+        // The editor's flat views only divide by Zoom. Stock draws those lines at depth 1.
+        const auto flat = [&](const float(&e)[3]) {
+            return same(p.X, e[0] / frame.Zoom + frame.FX2) &&
+                   same(p.Y, e[1] / frame.Zoom + frame.FY2) && same(p.Z, e[2] / frame.Zoom);
+        };
+        if (flat(end[0]) || flat(end[1]) || (!passed(end[0][2]) && !passed(end[1][2]))) return 1.0f;
         const float ray[2] = {(p.X - frame.FX2) / frame.Proj.Z, (p.Y - frame.FY2) / frame.Proj.Z};
         const float dz = end[1][2] - end[0][2];
         const float run[2] = {end[1][0] - end[0][0] - ray[0] * dz,
@@ -481,10 +486,7 @@ struct HitTester {
         if (!EffectiveHitRect(frame, effMinX, effMinY, effMaxX, effMaxY)) return;
         float t0 = 0.0f;
         float t1 = 1.0f;
-        if (!ClipSegmentToBox(x0 + 0.5f, y0 + 0.5f, x1 + 0.5f, y1 + 0.5f, effMinX, effMinY,
-                              effMaxX, effMaxY, t0, t1)) {
-            return;
-        }
+        if (!ClipSegmentToBox(x0, y0, x1, y1, effMinX, effMinY, effMaxX, effMaxY, t0, t1)) return;
         float z = 0.0f;
         if (depthTested) {
             const float ndcZ0 = DepthToNdcZ(z0);
@@ -617,22 +619,23 @@ inline std::uint32_t PackBGRA(std::uint8_t b, std::uint8_t g, std::uint8_t r, st
            (static_cast<std::uint32_t>(r) << 16) | (static_cast<std::uint32_t>(a) << 24);
 }
 
-inline std::uint32_t PackFlatDiffuse(FColor color, DWORD polyFlags) {
-    const bool premultiplied =
-        ((polyFlags & PF_Highlighted) != 0) && !(polyFlags & (PF_Translucent | PF_Modulated));
-    if (premultiplied) {
-        const unsigned a = color.A;
-        const auto mul = [a](BYTE c) -> std::uint8_t {
-            return static_cast<std::uint8_t>((static_cast<unsigned>(c) * a + 127u) / 255u);
-        };
-        return PackBGRA(mul(color.B), mul(color.G), mul(color.R), color.A);
-    }
-    const bool alphaBlend =
-        ((polyFlags & PF_AlphaBlend) != 0) &&
-        !(polyFlags & (PF_Translucent | PF_Modulated | PF_Highlighted));
-    const std::uint8_t flatA = alphaBlend ? color.A : 255u;
-    return PackBGRA(color.B, color.G, color.R, flatA);
+#if defined(URGL_UT99_436)
+// Retail lays half a dark blue over selected walls, and draws flat shaded ones like any other.
+constexpr DWORD kEditorMarks = PF_Selected;
+inline FColor EditorMark(DWORD, FColor) { return {0, 0, 128, 128}; }
+#else
+constexpr DWORD kEditorMarks = PF_Selected | PF_FlatShaded;
+
+// The color the editor lays over a marked wall. The wall shows through by 1 - alpha.
+inline FColor EditorMark(DWORD flags, FColor color) {
+    const bool selected = (flags & PF_Selected) != 0;
+    if (!(flags & PF_FlatShaded)) return {0, 0, 31, 31};
+    const auto level = [selected](BYTE c) {
+        return static_cast<BYTE>(selected ? std::min(c * 3 / 2, 255) : c);
+    };
+    return {level(color.R), level(color.G), level(color.B), BYTE(selected ? 255 : 216)};
 }
+#endif
 
 constexpr std::uint64_t kMaskedP8Salt = 0x9e3779b97f4a7c15ULL;
 constexpr std::uint64_t kAlphaP8Salt = 0x517cc1b727220a95ULL;
@@ -992,10 +995,7 @@ struct DeviceState {
         INT frameY = 0;
         float detailScale = 0.0f;
         float detailScaleV = 0.0f;
-        bool hasLmBounds = false;
-        float lmMinU = 0.0f;
-        float lmMinV = 0.0f;
-        float lmMaxU = 1.0f;
+        float lmMaxU = 1.0f; // the surface's share of its light page
         float lmMaxV = 1.0f;
         urgl::MaterialDesc mat{};
         std::vector<UrGLVertex> verts;
@@ -1467,10 +1467,12 @@ void ApplySidecar(DeviceState& s, const FTextureInfo& info, std::uint64_t glKey,
     }
 
     // High-res diffuse replacement (_D): require plain UTexture class and skip realtime/procedural
-    // textures (FireTexture/WaterTexture/WetTexture/IceTexture/WaveTexture/ScriptedTexture).
-    if (wantDiff && side->diffuseId && isPlainTexture && info.bRealtime == 0 &&
-        info.bParametric == 0 && !realtimeChanged && info.bRealtimeChanged == 0 &&
-        s.realtimeChangedKeys.count(glKey) == 0 && origStage0.isValid && !origStage0.isCubemap) {
+    // textures (FireTexture/WaterTexture/WetTexture/IceTexture/WaveTexture/ScriptedTexture). It
+    // cannot stand in for a see-through picture with a clear color either.
+    if (wantDiff && side->diffuseId && isPlainTexture && !UsesBlackKey(info, polyFlags) &&
+        info.bRealtime == 0 && info.bParametric == 0 && !realtimeChanged &&
+        info.bRealtimeChanged == 0 && s.realtimeChangedKeys.count(glKey) == 0 &&
+        origStage0.isValid && !origStage0.isCubemap) {
         if (AspectMismatch(info.USize, info.VSize, side->diffuseWidth, side->diffuseHeight) &&
             s.warnedAspectIds.insert(origStage0.texCacheId).second) {
             char msg[192];
@@ -1565,9 +1567,7 @@ void FlushBatch(DeviceState& s) {
         }
     } else if (kind == DeviceState::BatchKind::Complex) {
         s.backend.SetLighting(false, b.lmKey != 0, b.useOverbright, b.lmKey, false);
-        if (b.lmKey != 0 && b.hasLmBounds) {
-            s.backend.SetLightmapBounds(b.lmMinU, b.lmMinV, b.lmMaxU, b.lmMaxV);
-        }
+        if (b.lmKey != 0) s.backend.SetLightmapBounds(0.0f, 0.0f, b.lmMaxU, b.lmMaxV);
     }
     const int effZBias = (kind == DeviceState::BatchKind::Gouraud) ? static_cast<int>(b.zBias) : 0;
     s.backend.State().zBias = effZBias;
@@ -1619,9 +1619,8 @@ void DestroyContext(DeviceState& s) {
         s.backend.Init(nullptr);
     }
     s.sidecars.Clear();
-    s.texMeta.clear();
+    s.texMeta.clear(); // but the game's changes to its pictures stay: keep realtimeChangedKeys
     s.plainTextureClass.clear();
-    s.realtimeChangedKeys.clear();
     s.warnedAspectIds.clear();
     s.hit.Reset();
     s.frameActive = false;
@@ -2273,41 +2272,29 @@ void URGL_HOOK DeviceDrawComplexSurface(UUrGLRenderDevice* self URGL_EDX_COMMA F
         }
         if (!s.frameActive || !s.backend.Ready()) return;
 
-        const bool flatShaded = (polyFlags & PF_FlatShaded) != 0;
-        const bool selected = (polyFlags & PF_Selected) != 0;
-        if (!surface.Texture && !flatShaded) return;
+        if (!surface.Texture) return;
+        const bool marked = (polyFlags & kEditorMarks) != 0;
 
         bool realtimeChanged = false;
-        std::uint64_t texKey = 0;
-        if (!flatShaded) {
-            texKey = EnsureTexture(s, *surface.Texture, polyFlags, false, false, false,
-                                   &realtimeChanged);
-            if (!texKey) return;
-        }
+        const std::uint64_t texKey = EnsureTexture(s, *surface.Texture, polyFlags, false, false,
+                                                   false, &realtimeChanged);
+        if (!texKey) return;
 
         const std::uint64_t lmKey =
             surface.LightMap ? EnsureTexture(s, *surface.LightMap, 0u, true, false) : 0u;
         const std::uint64_t macroKey =
-            (!flatShaded && surface.MacroTexture)
-                ? EnsureTexture(s, *surface.MacroTexture, 0u, false, false)
-                : 0u;
+            surface.MacroTexture ? EnsureTexture(s, *surface.MacroTexture, 0u, false, false) : 0u;
         // Allow FogMap on PF_Modulated so applyLayeredFog fades modulated surfaces toward 0.5.
         const bool useFogMap = surface.FogMap != nullptr;
         const std::uint64_t fogKey =
             useFogMap ? EnsureTexture(s, *surface.FogMap, 0u, false, true) : 0u;
         const std::uint64_t detKey =
-            (!flatShaded && surface.DetailTexture && self->DetailTextures)
+            (surface.DetailTexture && self->DetailTextures)
                 ? EnsureTexture(s, *surface.DetailTexture, 0u, false, false)
                 : 0u;
 
-        const float invDiffU =
-            (!flatShaded && surface.Texture)
-                ? SafeInvScale(surface.Texture->UScale, surface.Texture->USize)
-                : 0.0f;
-        const float invDiffV =
-            (!flatShaded && surface.Texture)
-                ? SafeInvScale(surface.Texture->VScale, surface.Texture->VSize)
-                : 0.0f;
+        const float invDiffU = SafeInvScale(surface.Texture->UScale, surface.Texture->USize);
+        const float invDiffV = SafeInvScale(surface.Texture->VScale, surface.Texture->VSize);
         const float invLmU =
             lmKey ? SafeInvScale(surface.LightMap->UScale, surface.LightMap->USize) : 0.0f;
         const float invLmV =
@@ -2325,12 +2312,6 @@ void URGL_HOOK DeviceDrawComplexSurface(UUrGLRenderDevice* self URGL_EDX_COMMA F
         const float invDetV =
             detKey ? SafeInvScale(surface.DetailTexture->VScale, surface.DetailTexture->VSize) : 0.0f;
 
-        const std::uint32_t flatDiffuse = PackFlatDiffuse(surface.FlatColor, polyFlags);
-
-        float lmMinU = std::numeric_limits<float>::infinity();
-        float lmMinV = std::numeric_limits<float>::infinity();
-        float lmMaxU = -std::numeric_limits<float>::infinity();
-        float lmMaxV = -std::numeric_limits<float>::infinity();
         const auto makeVert = [&](const FTransform* pt) -> UrGLVertex {
             UrGLVertex v{};
             v.pos[0] = pt->Point.X;
@@ -2339,27 +2320,19 @@ void URGL_HOOK DeviceDrawComplexSurface(UUrGLRenderDevice* self URGL_EDX_COMMA F
             v.norm[0] = facet.MapCoords.ZAxis.X;
             v.norm[1] = facet.MapCoords.ZAxis.Y;
             v.norm[2] = facet.MapCoords.ZAxis.Z;
-            v.diffuse = flatShaded ? flatDiffuse : 0xffffffffu;
+            v.diffuse = 0xffffffffu;
             v.specular = 0u;
 
             const FVector rel = SubVec(pt->Point, facet.MapCoords.Origin);
             const float u = DotVec(rel, facet.MapCoords.XAxis);
             const float vv = DotVec(rel, facet.MapCoords.YAxis);
-            if (!flatShaded && surface.Texture) {
-                const FTextureInfo& tex = *surface.Texture;
-                v.uv0[0] = (u - tex.Pan.X) * invDiffU;
-                v.uv0[1] = (vv - tex.Pan.Y) * invDiffV;
-            }
+            const FTextureInfo& tex = *surface.Texture;
+            v.uv0[0] = (u - tex.Pan.X) * invDiffU;
+            v.uv0[1] = (vv - tex.Pan.Y) * invDiffV;
             if (lmKey) {
                 const FTextureInfo& lm = *surface.LightMap;
                 v.uv1[0] = (u - lm.Pan.X + 0.5f * lm.UScale) * invLmU;
                 v.uv1[1] = (vv - lm.Pan.Y + 0.5f * lm.VScale) * invLmV;
-                if (std::isfinite(v.uv1[0]) && std::isfinite(v.uv1[1])) {
-                    lmMinU = std::min(lmMinU, v.uv1[0]);
-                    lmMinV = std::min(lmMinV, v.uv1[1]);
-                    lmMaxU = std::max(lmMaxU, v.uv1[0]);
-                    lmMaxV = std::max(lmMaxV, v.uv1[1]);
-                }
             }
             if (macroKey) {
                 const FTextureInfo& macro = *surface.MacroTexture;
@@ -2393,10 +2366,7 @@ void URGL_HOOK DeviceDrawComplexSurface(UUrGLRenderDevice* self URGL_EDX_COMMA F
         if (addVerts == 0) return;
 
         const bool useOverbright = !s.backend.OneXBlending();
-        // Each surface has its own lightmap atlas sub-chart bounds for bicubic clamping, so
-        // lightmapped surfaces flush per-surface when BicubicLightmaps is enabled.
-        const bool allowComplexBatch =
-            !realtimeChanged && !selected && (!lmKey || !s.backend.BicubicLightmaps());
+        const bool allowComplexBatch = !realtimeChanged && !marked;
         auto& b = s.batch;
         const bool canAppend =
             allowComplexBatch && b.kind == DeviceState::BatchKind::Complex &&
@@ -2411,21 +2381,16 @@ void URGL_HOOK DeviceDrawComplexSurface(UUrGLRenderDevice* self URGL_EDX_COMMA F
             FlushBatch(s);
             urgl::MaterialDesc mat{};
             mat.mode = urgl::MaterialMode::Simple;
-            mat.useVertexColor = flatShaded;
-            mat.useConstantColor = flatShaded;
-            mat.constantColor = {1.0f, 1.0f, 1.0f, 1.0f};
+            mat.useVertexColor = false;
             mat.modulateLighting2X = useOverbright;
             mat.zTest = true;
             mat.zWrite = WritesDepth(polyFlags);
             ConfigureBlendFromPolyFlags(polyFlags, mat);
             if (lmKey) mat.unlit = false;
 
-            if (!flatShaded) {
-                mat.stages[0].texCacheId = texKey;
-                mat.stages[0].isValid = true;
-                mat.stages[0].coordSource = 0;
-            }
-
+            mat.stages[0].texCacheId = texKey;
+            mat.stages[0].isValid = true;
+            mat.stages[0].coordSource = 0;
             if (macroKey) {
                 mat.hasMacro = true;
                 mat.stages[2].texCacheId = macroKey;
@@ -2447,9 +2412,7 @@ void URGL_HOOK DeviceDrawComplexSurface(UUrGLRenderDevice* self URGL_EDX_COMMA F
                 mat.detailScaleV = effDetScaleV;
                 mat.stages[5].coordSource = 4;
             }
-            if (!flatShaded && surface.Texture) {
-                ApplySidecar(s, *surface.Texture, texKey, polyFlags, mat, realtimeChanged);
-            }
+            ApplySidecar(s, *surface.Texture, texKey, polyFlags, mat, realtimeChanged);
 
             b.kind = DeviceState::BatchKind::Complex;
             b.texKey = texKey;
@@ -2466,7 +2429,13 @@ void URGL_HOOK DeviceDrawComplexSurface(UUrGLRenderDevice* self URGL_EDX_COMMA F
             b.frameY = frame->Y;
             b.detailScale = effDetScale;
             b.detailScaleV = effDetScaleV;
-            b.hasLmBounds = false;
+            // The engine may cut the polygon, but the light picture is always the whole wall's.
+            const auto share = [](INT dots, INT size) {
+                return dots > 0 && dots < size ? static_cast<float>(dots) / static_cast<float>(size)
+                                               : 1.0f;
+            };
+            b.lmMaxU = lmKey ? share(surface.LightMap->UClamp, surface.LightMap->USize) : 1.0f;
+            b.lmMaxV = lmKey ? share(surface.LightMap->VClamp, surface.LightMap->VSize) : 1.0f;
             b.mat = mat;
             b.verts.clear();
         }
@@ -2481,34 +2450,24 @@ void URGL_HOOK DeviceDrawComplexSurface(UUrGLRenderDevice* self URGL_EDX_COMMA F
                 b.verts.push_back(makeVert(poly->Pts[i + 1]));
             }
         }
-        if (selected) {
-            s.vertScratch.assign(b.verts.begin(), b.verts.end());
-        }
-        if (!allowComplexBatch) {
-            if (lmKey != 0 && lmMinU <= lmMaxU && lmMinV <= lmMaxV) {
-                b.hasLmBounds = true;
-                b.lmMinU = lmMinU;
-                b.lmMinV = lmMinV;
-                b.lmMaxU = lmMaxU;
-                b.lmMaxV = lmMaxV;
-            }
-            FlushBatch(s);
-        }
-        if (selected && s.vertScratch.size() >= 3u) {
+        if (marked) s.vertScratch.assign(b.verts.begin(), b.verts.end());
+        if (!allowComplexBatch) FlushBatch(s);
+        if (marked && s.vertScratch.size() >= 3u) {
             ScopedDrawState saved(s.backend);
             SyncViewport(s.backend, frame->XB, frame->YB, frame->X, frame->Y);
             s.backend.SetLighting(false, false, false, 0, false);
             s.backend.State().zBias = 1;
-            urgl::MaterialDesc selMat{};
-            selMat.mode = urgl::MaterialMode::Simple;
-            selMat.blendMode = urgl::BlendMode::AlphaBlend;
-            selMat.useConstantColor = true;
-            selMat.constantColor = {0.0f, 0.15f, 0.65f, 0.40f};
-            selMat.useVertexColor = false;
-            selMat.zTest = true;
-            selMat.zWrite = false;
-            selMat.twoSided = true;
-            s.backend.SetMaterial(selMat);
+            const FColor c = EditorMark(polyFlags, surface.FlatColor);
+            urgl::MaterialDesc mark{};
+            mark.mode = urgl::MaterialMode::Simple;
+            mark.blendMode = urgl::BlendMode::Premultiplied;
+            mark.useConstantColor = true;
+            mark.constantColor = {c.R / 255.0f, c.G / 255.0f, c.B / 255.0f, c.A / 255.0f};
+            mark.useVertexColor = false;
+            mark.zTest = true;
+            mark.zWrite = false;
+            mark.twoSided = true;
+            s.backend.SetMaterial(mark);
             EmitDynamicAndDraw(s, urgl::PrimitiveType::TriangleList,
                                static_cast<std::int32_t>(s.vertScratch.size() / 3u));
         }
@@ -2859,16 +2818,16 @@ void URGL_HOOK DeviceDraw2DLine(UUrGLRenderDevice* self URGL_EDX_COMMA FSceneNod
         const bool depthCued = (lineFlags & LINE_DepthCued) != 0;
         const float z1 = s.line3D ? s.line3D->Depth(*frame, p1) : p1.Z;
         const float z2 = s.line3D ? s.line3D->Depth(*frame, p2) : p2.Z;
+        const float center = s.line3D ? 0.0f : 0.5f; // 2D callers count whole pixels
         if (s.hit.active) {
-            const float xb = static_cast<float>(frame->XB);
-            const float yb = static_cast<float>(frame->YB);
+            const float xb = static_cast<float>(frame->XB) + center;
+            const float yb = static_cast<float>(frame->YB) + center;
             s.hit.TestSegment(*frame, xb + p1.X, yb + p1.Y, xb + p2.X, yb + p2.Y, z1, z2,
                               depthCued);
             return;
         }
         if (!s.frameActive || !s.backend.Ready()) return;
         FlushBatch(s);
-        const float center = s.line3D ? 0.0f : 0.5f; // 2D callers count whole pixels
         s.vertScratch.resize(2);
         auto& v0 = s.vertScratch[0] = {};
         v0.pos[0] = p1.X + center;
@@ -2910,9 +2869,13 @@ void URGL_HOOK DeviceDraw3DLine(UUrGLRenderDevice* self URGL_EDX_COMMA FSceneNod
                                 FVectorParam p2) {
     if (!self || !self->Device || !frame || !gBaseDraw3DLine) return;
     const Line3D line(*frame, p1, p2);
-    self->Device->line3D = &line;
+    struct Restore {
+        const Line3D*& slot;
+        const Line3D* previous;
+        ~Restore() { slot = previous; }
+    } restore{self->Device->line3D, self->Device->line3D};
+    restore.slot = &line;
     gBaseDraw3DLine(self, frame, color, lineFlags, p1, p2);
-    self->Device->line3D = nullptr;
 }
 
 void URGL_HOOK DeviceDraw2DPoint(UUrGLRenderDevice* self URGL_EDX_COMMA FSceneNode* frame,
@@ -3175,8 +3138,8 @@ void URGL_HOOK DeviceUpdateTextureRect(UUrGLRenderDevice* self URGL_EDX_COMMA FT
         }
 
         DeviceState& s = *self->Device;
-        if (!s.backend.Ready() || !s.gl.MakeCurrent()) return;
-        FlushBatch(s);
+        const bool current = s.backend.Ready() && s.gl.MakeCurrent();
+        if (current) FlushBatch(s);
 
         std::uint64_t keys[8];
         const int numKeys = CollectSiblingKeys(info, keys);
@@ -3186,11 +3149,11 @@ void URGL_HOOK DeviceUpdateTextureRect(UUrGLRenderDevice* self URGL_EDX_COMMA FT
             if (it == s.texMeta.end()) continue;
             anyFound = true;
             // A level-zero RGBA patch cannot refresh mip chains or compressed blocks.
-            if (fullUpload) it->second.stale = true;
+            if (fullUpload || !current) it->second.stale = true;
         }
         // Remember dynamic textures across frames and later clamp/alpha variants.
         s.realtimeChangedKeys.insert(keys, keys + numKeys);
-        if (!anyFound || fullUpload) return;
+        if (!anyFound || fullUpload || !current) return;
 
         TextureLoadGuard guard(info);
         if (!info.Mips[0] || !info.Mips[0]->DataPtr) return;

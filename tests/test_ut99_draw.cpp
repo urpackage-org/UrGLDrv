@@ -10,6 +10,8 @@
 #pragma GCC diagnostic pop
 #endif
 
+#include <unistd.h>
+
 // Engine imports, including the base class inspected during static registration.
 UClass::UClass(ENativeConstructor, DWORD, DWORD, UClass*, UClass*, FGuid, const TCHAR*,
                const TCHAR*, const TCHAR*, DWORD, void (*)(void*), void (UObject::*)()) {}
@@ -429,6 +431,33 @@ void TestLostContext() {
     CHECK(DeviceSetRes(&f.device, 800, 480, 4, 0));
     f.lock();
     CHECK(f.s.frameActive && contextAttempts == 3);
+
+    // A picture the game has painted on keeps its own look in the new context too.
+    DeviceUpdateTextureRect(&f.device, f.info, 0, 0, 4, 4);
+    CHECK(f.gouraud(0).stages[0].texCacheId == f.info.CacheID);
+    DestroyContext(f.s);
+    f.lock();
+    CHECK(f.s.frameActive && f.gouraud(0).stages[0].texCacheId == f.info.CacheID);
+    DeviceFlush(&f.device, 0);
+    CHECK(f.gouraud(0).stages[0].texCacheId != f.info.CacheID);
+}
+
+// A _D picture has no clear color, so a masked see-through picture that has one keeps its own.
+void TestBlackKeyDiffuse() {
+    SidecarFixture f({"Test_D.tga"});
+    FColor palette[256]{};
+    palette[0] = {200, 100, 50, 255};
+    f.info.Format = TEXF_P8;
+    f.info.Palette = palette;
+    const auto replaced = [&](DWORD flags) {
+        const auto id = f.gouraud(flags).stages[0].texCacheId;
+        return id == f.s.sidecars.Find(f.info.CacheID)->diffuseId;
+    };
+    CHECK(replaced(PF_None) && replaced(PF_Masked) && replaced(PF_Translucent));
+    CHECK(!replaced(PF_Translucent | PF_Masked));
+    palette[0] = {0, 0, 0, 255};
+    f.info.CacheID += 16;
+    CHECK(replaced(PF_Translucent | PF_Masked));
 }
 
 void TestRectFallback() {
@@ -437,6 +466,14 @@ void TestRectFallback() {
     f.info.bRealtimeChanged = 1;
     DeviceUpdateTextureRect(&f.device, f.info, 0, 0, 4, 4);
     CHECK(!f.info.bRealtimeChanged && !f.s.texMeta.at(base).stale);
+    // Without a context the change waits, and every copy is uploaded again.
+    f.s.realtimeChangedKeys.clear();
+    failBind = true;
+    DeviceUpdateTextureRect(&f.device, f.info, 0, 0, 4, 4);
+    failBind = false;
+    CHECK(f.s.texMeta.at(base).stale && f.s.realtimeChangedKeys.count(base));
+    uploads = 0;
+    CHECK(EnsureTexture(f.s, f.info, 0, false, false) == base && uploads == 1);
     FMipmapBase mip1 = f.mip;
     mip1.USize = mip1.VSize = 32;
     f.info.Mips[1] = &mip1;
@@ -542,7 +579,7 @@ void TestLineDepth() {
     CHECK(at(0, 0, 240, 40) && at(1, 320, 240, 80));
     // The editor's flat views have no perspective: all lines share one depth.
     lineView = LineView::Flat;
-    for (float z : {-500.0f, 4.0f, 500.0f}) {
+    for (float z : {-500.0f, std::sqrt(8.0f), 4.0f, 500.0f}) {
         line(LINE_DepthCued, {80, 0, z}, {0, 80, z * 2});
         CHECK(at(0, 330, 240, 1) && at(1, 320, 250, 1));
     }
@@ -563,6 +600,31 @@ void TestLineDepth() {
     }
     f.s.hit.Reset();
     CHECK(picked == 1);
+
+    // It meets a line where the line is drawn: 3D ones exactly, 2D ones in the middle of a pixel.
+    const auto hits = [&](int x, bool flat) {
+        size = 1;
+        f.s.hit.Begin(&picked, &size, 1, x, 230, 1, 1);
+        DevicePushHit(&f.device, &picked, 1);
+        if (flat) {
+            DeviceDraw2DLine(&f.device, &f.frame, {}, LINE_None, {320.75f, 0, 1}, {320.75f, 480, 1});
+        } else {
+            line(LINE_DepthCued, {0.75f, -320, 320}, {0.75f, 320, 320});
+        }
+        DevicePopHit(&f.device, 1, 0);
+        f.s.hit.Reset();
+        return size == 1;
+    };
+    CHECK(hits(320, false) && !hits(321, false));
+    CHECK(!hits(320, true) && hits(321, true));
+
+    // An error in the engine must not leave its line behind for the next 2D line.
+    gBaseDraw3DLine = [](UUrGLRenderDevice*, FSceneNode*, FPlane, DWORD, FVector, FVector) { throw 1; };
+    try {
+        line(LINE_DepthCued, {0, 0, 80}, {0, 0, 90});
+    } catch (int) {
+    }
+    CHECK(!f.s.line3D);
 }
 
 void TestTileDepth() {
@@ -624,6 +686,27 @@ void TestSurfaceLight() {
     CHECK(!f.s.backend.State().useStaticLighting && f.s.backend.State().lightmapCacheId == 0);
 }
 
+// The engine cuts walls at the screen edge and along BSP planes. The smooth light filter must know
+// the whole part of the page a wall owns, or its light changes next to the cut.
+void TestLightmapBounds() {
+    Fixture f;
+    FTextureInfo light = f.picture(0x2000);
+    FSurfaceInfo surface{};
+    surface.Texture = &f.info;
+    surface.LightMap = &light;
+    f.s.backend.SetBicubicLightmaps(true);
+    const auto check = [&](INT uClamp, INT vClamp, float u, float v) {
+        light.UClamp = uClamp;
+        light.VClamp = vClamp;
+        f.wall(surface);
+        const auto& bounds = f.s.backend.State().lightmapBounds;
+        CHECK(bounds[0] == 0 && bounds[1] == 0 && bounds[2] * 64 == u && bounds[3] * 64 == v);
+    };
+    check(13, 40, 13, 40);
+    check(1, 64, 1, 64);
+    check(0, 65, 64, 64); // unusable sizes: the whole page
+}
+
 void TestTranslucentColor() {
     Fixture f;
     const DWORD both = PF_Translucent | PF_Modulated;
@@ -648,28 +731,51 @@ void TestTranslucentColor() {
     CHECK(tile(PF_Modulated) == 0xffffffffu);
 }
 
-// Some maps were saved with a wall still selected in the editor.
+// The editor draws a marked wall as usual and lays a plain color over it. Some maps were saved with a
+// wall still marked, so the game must ignore the marks.
 void TestEditorMarks() {
     Fixture f;
+    FTextureInfo light = f.picture(0x2000), detail = f.picture(0x3000);
     FSurfaceInfo surface{};
     surface.Texture = &f.info;
-    surface.FlatColor = {255, 0, 0, 255};
+    surface.LightMap = &light;
+    surface.DetailTexture = &detail;
+    f.device.DetailTextures = 1;
+    surface.FlatColor.R = 50;
+    surface.FlatColor.G = 200;
+    surface.FlatColor.B = 100;
     const auto passes = [&](DWORD flags) {
         surface.PolyFlags = flags;
         draws = 0;
         f.wall(surface);
         return draws;
     };
-    for (DWORD base : {PF_None, PF_Translucent, PF_Masked}) {
-        CHECK(passes(base | PF_Selected) == 1);
-        CHECK(f.s.backend.State().material.stages[0].texCacheId != 0);
-        CHECK(passes(base | PF_FlatShaded) == 1);
-        CHECK(!f.s.backend.State().material.useConstantColor);
-        CHECK(f.s.backend.State().material.stages[0].isValid);
+    const struct {
+        DWORD flags;
+        int r, g, b, a;
+    } marks[] = {
+        {PF_Selected, 0, 0, 31, 31},
+        {PF_FlatShaded, 50, 200, 100, 216},
+        {PF_Selected | PF_FlatShaded, 75, 255, 150, 255},
+    };
+    for (GIsEditor = 0; GIsEditor <= 1; ++GIsEditor) {
+        for (DWORD base : {PF_None, PF_Translucent, PF_Masked}) {
+            for (const auto& m : marks) {
+                CHECK(passes(base | m.flags) == (GIsEditor ? 2 : 1));
+                const auto& state = f.s.backend.State();
+                CHECK(state.material.stages[0].texCacheId == f.info.CacheID);
+                CHECK(state.material.hasDetail && !state.material.useConstantColor);
+                CHECK(state.lightmapCacheId == light.CacheID);
+                CHECK(lastMaterial.useConstantColor == (GIsEditor != 0));
+                if (!GIsEditor) continue;
+                CHECK(lastMaterial.blendMode == BlendMode::Premultiplied);
+                CHECK(lastMaterial.zTest && !lastMaterial.zWrite);
+                const auto& c = lastMaterial.constantColor;
+                CHECK(std::lround(c.r * 255) == m.r && std::lround(c.g * 255) == m.g);
+                CHECK(std::lround(c.b * 255) == m.b && std::lround(c.a * 255) == m.a);
+            }
+        }
     }
-    GIsEditor = 1;
-    CHECK(passes(PF_Selected) == 2 && lastMaterial.useConstantColor);
-    CHECK(passes(PF_FlatShaded) == 1 && lastMaterial.useConstantColor);
     GIsEditor = 0;
 }
 
@@ -890,9 +996,11 @@ void TestSkippedLock() {
 
 int main() {
     unsetenv("HOME");
-    unsetenv("URGL_DUMP_PATH");
-    unsetenv("URGL_SIDECAR_DIR");
-    unsetenv("URGL_TRACE_DRAWS");
+    for (char** var = environ; *var;) {
+        const std::string name(*var, std::strcspn(*var, "="));
+        if (name.rfind("URGL_", 0) == 0) unsetenv(name.c_str());
+        else ++var;
+    }
     TestEndFlash();
     TestDeviceSettings();
     TestLodBias();
@@ -901,12 +1009,14 @@ int main() {
     TestMacroEmissive();
     TestPrecacheSidecars();
     TestLostContext();
+    TestBlackKeyDiffuse();
     TestRectFallback();
     TestTileBatch();
     TestTileScale();
     TestLineDepth();
     TestTileDepth();
     TestSurfaceLight();
+    TestLightmapBounds();
     TestTranslucentColor();
     TestEditorMarks();
     TestSurfaceExtras();

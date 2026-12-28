@@ -516,25 +516,7 @@ void TestBatch2Helpers() {
     }
     CHECK(NdcZToDepth(-2.0f) == 0.5f && NdcZToDepth(2.0f) == 131072.0f);
 
-    // 4. PF_FlatShaded premultiplied alpha packing (M7).
-    {
-        const FColor fc{200, 100, 50, 128};
-        const std::uint32_t hl = PackFlatDiffuse(fc, PF_FlatShaded | PF_Highlighted);
-        CHECK((hl & 0xFFu) == 25u && ((hl >> 8) & 0xFFu) == 50u &&
-              ((hl >> 16) & 0xFFu) == 100u && ((hl >> 24) & 0xFFu) == 128u);
-        const std::uint32_t ab = PackFlatDiffuse(fc, PF_FlatShaded | PF_AlphaBlend);
-        CHECK((ab & 0xFFu) == 50u && ((ab >> 8) & 0xFFu) == 100u &&
-              ((ab >> 16) & 0xFFu) == 200u && ((ab >> 24) & 0xFFu) == 128u);
-        const std::uint32_t tr =
-            PackFlatDiffuse(fc, PF_FlatShaded | PF_Translucent | PF_Highlighted);
-        CHECK((tr & 0xFFu) == 50u && ((tr >> 16) & 0xFFu) == 200u && ((tr >> 24) & 0xFFu) == 255u);
-        const std::uint32_t mod =
-            PackFlatDiffuse(fc, PF_FlatShaded | PF_Modulated | PF_Highlighted);
-        CHECK((mod & 0xFFu) == 50u && ((mod >> 16) & 0xFFu) == 200u &&
-              ((mod >> 24) & 0xFFu) == 255u);
-    }
-
-    // 5. HitTester H1: oversized hit rejection preserves prior valid hit, bestZ, and canary.
+    // 4. HitTester H1: oversized hit rejection preserves prior valid hit, bestZ, and canary.
     {
         FSceneNode node{};
         node.XB = 0;
@@ -589,7 +571,7 @@ void TestBatch2Helpers() {
         CHECK(!ht.active && ht.hitData == nullptr && ht.hitSize == nullptr);
     }
 
-    // 6. HitTester H2: 3D vertical orientation with nonzero frame.XB/YB (no Y mirror!).
+    // 5. HitTester H2: 3D vertical orientation with nonzero frame.XB/YB (no Y mirror!).
     {
         FSceneNode node{};
         node.XB = 40;
@@ -633,7 +615,7 @@ void TestBatch2Helpers() {
         CHECK(hitSize == 0);
     }
 
-    // 7. HitTester M1: corner-overlap triangle uses exact clipped overlap depth, not center extrapolation.
+    // 6. HitTester M1: corner-overlap triangle uses exact clipped overlap depth, not center extrapolation.
     {
         FSceneNode node{};
         node.XB = 0;
@@ -668,7 +650,7 @@ void TestBatch2Helpers() {
         CHECK(std::fabs(ht.bestZ - 60.0f) < 1e-2f);
     }
 
-    // 8. HitTester M2: far plane, NearClip plane, and viewport scissor rejection.
+    // 7. HitTester M2: far plane, NearClip plane, and viewport scissor rejection.
     {
         FSceneNode node{};
         node.XB = 50;
@@ -720,7 +702,7 @@ void TestBatch2Helpers() {
         CHECK(hitSize == 0);
     }
 
-    // 9. HitTester M3: depth-cued 2D line perspective NDC depth interpolation and +0.5f offset.
+    // 8. HitTester M3: depth-cued 2D line perspective NDC depth interpolation.
     {
         FSceneNode node{};
         node.XB = 0;
@@ -741,37 +723,36 @@ void TestBatch2Helpers() {
         ht.Pop(4, 0);
         CHECK(hitSize == 4 && buf[0] == 0x01);
 
-        // Depth-cued line from (0,10, Z=1.0) to (100,10, Z=1000.0):
+        // Depth-cued line from (0,10.5, Z=1.0) to (100,10.5, Z=1000.0):
         // At midpoint t~0.5, linear Z would be ~500 (>10, would lose!),
         // but NDC-interpolated depth is ~2.0 (<10, MUST win!).
         ht.Push(recLine, 4);
-        ht.TestSegment(node, 0.0f, 10.0f, 100.0f, 10.0f, 1.0f, 1000.0f, true);
+        ht.TestSegment(node, 0.0f, 10.5f, 100.0f, 10.5f, 1.0f, 1000.0f, true);
         ht.Pop(4, 0);
         CHECK(hitSize == 4 && buf[0] == 0x02);
         CHECK(ht.bestZ > 1.5f && ht.bestZ < 2.5f);
 
-        // +0.5f pixel-center bias: vertical line at x=10 (shifted to 10.5) hits [10,11]
-        // and misses adjacent [9,10] and [11,12].
+        // A vertical line at x=10.5 hits [10,11] and misses adjacent [9,10] and [11,12].
         ht.Begin(buf, &hitSize, 8, 10, 10, 1, 1);
         ht.Push(recLine, 4);
-        ht.TestSegment(node, 10.0f, 0.0f, 10.0f, 20.0f, 10.0f, 10.0f, false);
+        ht.TestSegment(node, 10.5f, 0.0f, 10.5f, 20.0f, 10.0f, 10.0f, false);
         ht.Pop(4, 0);
         CHECK(hitSize == 4 && buf[0] == 0x02);
 
         ht.Begin(buf, &hitSize, 8, 9, 10, 1, 1);
         ht.Push(recLine, 4);
-        ht.TestSegment(node, 10.0f, 0.0f, 10.0f, 20.0f, 10.0f, 10.0f, false);
+        ht.TestSegment(node, 10.5f, 0.0f, 10.5f, 20.0f, 10.0f, 10.0f, false);
         ht.Pop(4, 0);
         CHECK(hitSize == 0);
 
         ht.Begin(buf, &hitSize, 8, 11, 10, 1, 1);
         ht.Push(recLine, 4);
-        ht.TestSegment(node, 10.0f, 0.0f, 10.0f, 20.0f, 10.0f, 10.0f, false);
+        ht.TestSegment(node, 10.5f, 0.0f, 10.5f, 20.0f, 10.0f, 10.0f, false);
         ht.Pop(4, 0);
         CHECK(hitSize == 0);
     }
 
-    // 10. HitTester M4: ClearZ commits pending hit, resets depth, and preserves stack.
+    // 9. HitTester M4: ClearZ commits pending hit, resets depth, and preserves stack.
     {
         FSceneNode node{};
         node.XB = 0;
@@ -801,7 +782,7 @@ void TestBatch2Helpers() {
         CHECK(hitSize == 8 && buf[4] == 0xB1);
     }
 
-    // 11. HitTester L1 & L2: rejected >1MiB push balanced by pop + positive-area rect overlap.
+    // 10. HitTester L1 & L2: rejected >1MiB push balanced by pop + positive-area rect overlap.
     {
         FSceneNode node{};
         node.XB = 0;

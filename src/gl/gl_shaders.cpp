@@ -543,10 +543,9 @@ vec3 sampleLightmap(vec2 uv) {
         return texture(uLightmap, uv).rgb;
     }
     vec2 invSize = 1.0 / texSize;
-    // First and last dot of this surface's part of the page. Its real edges lie on dots. A side cut
-    // by the screen or a BSP plane lies between two, and the outer one is still its own.
-    vec2 lo = clamp(floor(uLightmapBounds.xy * texSize - 0.45), vec2(0.0), texSize - 1.0);
-    vec2 hi = clamp(ceil(uLightmapBounds.zw * texSize - 0.55), lo, texSize - 1.0);
+    // First and last dot of this surface's part of the page.
+    vec2 lo = clamp(round(uLightmapBounds.xy * texSize), vec2(0.0), texSize - 1.0);
+    vec2 hi = clamp(round(uLightmapBounds.zw * texSize) - 1.0, lo, texSize - 1.0);
     vec2 tc = clamp(uv * texSize - 0.5, lo, hi);
     vec2 base = clamp(floor(tc), lo, max(hi - 1.0, lo));
     vec2 f = tc - base;

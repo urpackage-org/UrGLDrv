@@ -1494,7 +1494,7 @@ void TestPhase32Shading(UrGLBackend& b) {
         b.SetBicubicLightmaps(bicubic);
         Begin(b, 0, 0, 0);
         b.SetLighting(false, true, false, 306, false, allowBicubic);
-        if (clampBounds) b.SetLightmapBounds(0.375f, 0.375f, 0.375f, 0.375f);
+        if (clampBounds) b.SetLightmapBounds(0.25f, 0.25f, 0.5f, 0.5f);
         b.SetMaterial(Flat());
         QuadDesc q;
         q.u0 = q.u1 = 0.375f;
@@ -5492,19 +5492,23 @@ void TestLightmapFilterEdges(UrGLBackend& b) {
         CHECK(Upload(b, id, vertical ? 2 : 16, vertical ? 16 : 2, TexFormat::RGBA8, texels,
                      sizeof(texels)) != 0);
     };
-    // Draws the part of a surface between screen shares a and b (0 to 1), lit by dots first to last.
-    const auto strip = [&](std::uint64_t id, bool vertical, float a, float c, float first, float last) {
+    // Draws the part of a surface between screen shares a and c (0 to 1), lit by dots first to last.
+    // Dots from own0 to own1 of the page belong to the surface.
+    const auto strip = [&](std::uint64_t id, bool vertical, float a, float c, float first, float last,
+                           float own0, float own1) {
         b.SetLighting(false, true, false, id, false, true);
+        own0 /= 16.0f;
+        own1 = (own1 + 1.0f) / 16.0f;
         const float lo = (first + 0.5f) / 16.0f;
         const float hi = (last + 0.5f) / 16.0f;
         QuadDesc q;
         if (vertical) {
-            b.SetLightmapBounds(0.25f, lo, 0.75f, hi);
+            b.SetLightmapBounds(0.0f, own0, 1.0f, own1);
             q.y1 = 1.0f - 2.0f * a;
             q.y0 = 1.0f - 2.0f * c;
             q.u0 = 0.25f, q.u1 = 0.75f, q.v0 = lo, q.v1 = hi;
         } else {
-            b.SetLightmapBounds(lo, 0.25f, hi, 0.75f);
+            b.SetLightmapBounds(own0, 0.0f, own1, 1.0f);
             q.x0 = -1.0f + 2.0f * a;
             q.x1 = -1.0f + 2.0f * c;
             q.u0 = lo, q.u1 = hi, q.v0 = 0.25f, q.v1 = 0.75f;
@@ -5522,8 +5526,8 @@ void TestLightmapFilterEdges(UrGLBackend& b) {
         const std::uint64_t rampId = vertical ? 19861 : 19860;
         page(rampId, ramp, vertical);
         Begin(b, 0, 0, 0);
-        strip(rampId, vertical, 0.0f, 0.5f, 0.0f, 7.0f);
-        strip(rampId, vertical, 0.5f, 1.0f, 8.0f, 15.0f);
+        strip(rampId, vertical, 0.0f, 0.5f, 0.0f, 7.0f, 0.0f, 7.0f);
+        strip(rampId, vertical, 0.5f, 1.0f, 8.0f, 15.0f, 8.0f, 15.0f);
         const Image both = Read(b);
         for (int i = 0; i < 64; ++i) {
             const int want = static_cast<int>(3.5f * (static_cast<float>(i) + 0.5f) + 0.5f);
@@ -5539,13 +5543,13 @@ void TestLightmapFilterEdges(UrGLBackend& b) {
         const std::uint64_t softId = vertical ? 19863 : 19862;
         page(softId, soft, vertical);
         Begin(b, 0, 0, 0);
-        strip(softId, vertical, 0.0f, 1.0f, 2.0f, 13.0f);
+        strip(softId, vertical, 0.0f, 1.0f, 2.0f, 13.0f, 2.0f, 13.0f);
         const Image whole = Read(b);
         CHECK(Near(at(whole, 0), 21, 1) && Near(at(whole, 63), 141, 2)); // no light from next door
         const float cut = 5.4f / 11.0f;
         Begin(b, 0, 0, 0);
-        strip(softId, vertical, 0.0f, cut, 2.0f, 7.4f);
-        strip(softId, vertical, cut, 1.0f, 7.4f, 13.0f);
+        strip(softId, vertical, 0.0f, cut, 2.0f, 7.4f, 2.0f, 13.0f);
+        strip(softId, vertical, cut, 1.0f, 7.4f, 13.0f, 2.0f, 13.0f);
         const Image parts = Read(b);
         for (int i = 0; i < 64; ++i) {
             if (std::abs(at(parts, i) - at(whole, i)) > 1) {
