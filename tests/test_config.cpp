@@ -100,6 +100,28 @@ void TestParse() {
     CHECK(c.msaa == 8);
 }
 
+void TestIniValues() {
+    Config c;
+    ParseConfigIni("[UrGLDrv.UrGLRenderDevice]\nBloom= YeS ; comment\nUseVSync=oN\n"
+                   "SidecarPBR=nO\nSidecarDiffuse=OfF\n",
+                   c);
+    CHECK(c.bloom && c.vsync && !c.sidecarPbr && !c.sidecarDiffuse);
+
+    ParseConfigIni("[UrGLDrv.UrGLRenderDevice]\nBloom=no\nBloom=unknown\nBloom=\n"
+                   "SidecarPBR=maybe\nSidecarPBR=on\nSidecarDiffuse=maybe\n",
+                   c);
+    CHECK(!c.bloom && c.sidecarPbr && !c.sidecarDiffuse);
+
+    for (const std::string value : {"4x", "", "nan", "inf", "+-0.5",
+                                    "9999999999999999999999999999999999999999"}) {
+        Config defaults;
+        ParseConfigIni("[UrGLDrv.UrGLRenderDevice]\nDetailMax=" + value + "\nExposure=" + value, defaults);
+        CHECK(defaults.detailMax == 2 && defaults.exposure == 1.0f);
+    }
+    ParseConfigIni("[UrGLDrv.UrGLRenderDevice]\nExposure=+1.5\n", c);
+    CHECK(c.exposure == 1.5f);
+}
+
 int SetEnv(const char* name, const char* value) {
 #if defined(_WIN32)
     return _putenv_s(name, value ? value : "");
@@ -217,8 +239,9 @@ void TestEnv() {
 }
 
 void TestLoad(const fs::path& dir) {
-    std::ofstream(dir / "UT2004.ini") << "[UrGLDrv.UrGLRenderDevice]\nMSAA=2\nBloom=True\n";
-    std::ofstream(dir / "UrGLDrv.ini") << "[UrGLDrv.UrGLRenderDevice]\nMSAA=8\n";
+    std::ofstream(dir / "UT2004.ini")
+        << "[UrGLDrv.UrGLRenderDevice]\nMSAA=2\nBloom=True\nUseVSync=maybe\n";
+    std::ofstream(dir / "UrGLDrv.ini") << "[UrGLDrv.UrGLRenderDevice]\nMSAA=8\nusevsync=maybe\n";
     std::ofstream(dir / "Huge.ini")
         << "[UrGLDrv.UrGLRenderDevice]\nUseVSync=1\n" << std::string(1024 * 1024, ';');
 
@@ -293,6 +316,7 @@ void TestHomeFallback(const fs::path& dir) {
 
 int main() {
     TestParse();
+    TestIniValues();
     TestEnv();
 
     const auto dir = MakeTestDir("urgl-config-");

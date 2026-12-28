@@ -5,8 +5,10 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <set>
 #include <string>
 #include <system_error>
 
@@ -54,7 +56,10 @@ bool ParseInt(std::string_view s, int& out) {
 }
 
 bool ParseFloat(std::string_view s, float& out) {
-    if (!s.empty() && s.front() == '+') s.remove_prefix(1);
+    if (!s.empty() && s.front() == '+') {
+        s.remove_prefix(1);
+        if (s.empty() || s.front() == '-') return false;
+    }
     float value = 0.0f;
     const auto res = std::from_chars(s.data(), s.data() + s.size(), value);
     if (res.ec != std::errc{} || res.ptr != s.data() + s.size() || !std::isfinite(value)) {
@@ -64,10 +69,12 @@ bool ParseFloat(std::string_view s, float& out) {
     return true;
 }
 
-void ParseIniBool(std::string_view s, bool& out) {
+bool ParseIniBool(std::string_view s, bool& out) {
     const std::string v = Lower(s);
-    if (v == "1" || v == "true") out = true;
-    else if (v == "0" || v == "false") out = false;
+    if (v == "1" || v == "true" || v == "yes" || v == "on") out = true;
+    else if (v == "0" || v == "false" || v == "no" || v == "off") out = false;
+    else return false;
+    return true;
 }
 
 // Unreal saves an INI as UTF-16LE once it holds non-ANSI text. The settings are all ASCII.
@@ -148,7 +155,9 @@ bool EnvFlagSet(const char* name) {
     return value && EnvValueEnables(value);
 }
 
-void ParseConfigIni(std::string_view text, Config& config) {
+namespace {
+
+void ParseConfigIni(std::string_view text, Config& config, std::set<std::string>& warned) {
     std::string narrowed;
     if (text.substr(0, 2) == "\xFF\xFE") {
         narrowed = NarrowUtf16(text);
@@ -172,6 +181,12 @@ void ParseConfigIni(std::string_view text, Config& config) {
         if (!inSection || eq == std::string_view::npos) continue;
         const std::string key = Lower(Trim(line.substr(0, eq)));
         const std::string_view value = Trim(line.substr(eq + 1));
+        const auto parseBool = [&](bool& setting) {
+            if (!ParseIniBool(value, setting) && warned.insert(key).second) {
+                std::fprintf(stderr, "UrGLDrv: invalid INI boolean for %s; keeping previous value\n",
+                             key.c_str());
+            }
+        };
         int n = 0;
         float f = 0.0f;
         if (key == "msaa") {
@@ -179,59 +194,66 @@ void ParseConfigIni(std::string_view text, Config& config) {
         } else if (key == "anisotropy") {
             if (ParseInt(value, n) && n >= 1 && n <= 16) config.anisotropy = n;
         } else if (key == "bloom") {
-            ParseIniBool(value, config.bloom);
+            parseBool(config.bloom);
         } else if (key == "bloomthreshold") {
             if (ParseFloat(value, f)) config.bloomThreshold = std::clamp(f, 0.0f, 16.0f);
         } else if (key == "bloomintensity") {
             if (ParseFloat(value, f)) config.bloomIntensity = std::clamp(f, 0.0f, 4.0f);
         } else if (key == "usevsync") {
-            ParseIniBool(value, config.vsync);
+            parseBool(config.vsync);
         } else if (key == "sidecarpbr") {
-            ParseIniBool(value, config.sidecarPbr);
+            parseBool(config.sidecarPbr);
         } else if (key == "sidecardiffuse") {
-            ParseIniBool(value, config.sidecarDiffuse);
+            parseBool(config.sidecarDiffuse);
         } else if (key == "menupreviewpbr") {
-            ParseIniBool(value, config.menuPreviewPbr);
+            parseBool(config.menuPreviewPbr);
         } else if (key == "pom") {
-            ParseIniBool(value, config.pom);
+            parseBool(config.pom);
         } else if (key == "pomscale") {
             if (ParseFloat(value, f)) config.pomScale = std::clamp(f, 0.0f, 0.1f);
         } else if (key == "specularaa") {
-            ParseIniBool(value, config.specularAA);
+            parseBool(config.specularAA);
         } else if (key == "skinscatter") {
-            ParseIniBool(value, config.skinScatter);
+            parseBool(config.skinScatter);
         } else if (key == "ambientibl") {
-            ParseIniBool(value, config.ambientIbl);
+            parseBool(config.ambientIbl);
         } else if (key == "bicubiclightmaps") {
-            ParseIniBool(value, config.bicubicLightmaps);
+            parseBool(config.bicubicLightmaps);
         } else if (key == "tonemap") {
             if (ParseInt(value, n) && n >= 0 && n <= 3) config.toneMap = n;
         } else if (key == "exposure") {
             if (ParseFloat(value, f)) config.exposure = std::clamp(f, 0.1f, 8.0f);
         } else if (key == "softparticles") {
-            ParseIniBool(value, config.softParticles);
+            parseBool(config.softParticles);
         } else if (key == "softparticledepth") {
             if (ParseFloat(value, f)) config.softParticleDepth = std::clamp(f, 1.0f, 256.0f);
         } else if (key == "gtao") {
-            ParseIniBool(value, config.gtao);
+            parseBool(config.gtao);
         } else if (key == "gtaostrength") {
             if (ParseFloat(value, f)) config.gtaoStrength = std::clamp(f, 0.0f, 1.5f);
         } else if (key == "gtaoradius") {
             if (ParseFloat(value, f)) config.gtaoRadius = std::clamp(f, 1.0f, 256.0f);
         } else if (key == "ssr") {
-            ParseIniBool(value, config.ssr);
+            parseBool(config.ssr);
         } else if (key == "ssrstrength") {
             if (ParseFloat(value, f)) config.ssrStrength = std::clamp(f, 0.0f, 1.0f);
         } else if (key == "fxaa") {
-            ParseIniBool(value, config.fxaa);
+            parseBool(config.fxaa);
         } else if (key == "sharpen") {
             if (ParseFloat(value, f)) config.sharpen = std::clamp(f, 0.0f, 1.0f);
         } else if (key == "onexblending") {
-            ParseIniBool(value, config.oneXBlending);
+            parseBool(config.oneXBlending);
         } else if (key == "detailmax") {
             if (ParseInt(value, n)) config.detailMax = std::clamp(n, 1, 3);
         }
     }
+}
+
+} // namespace
+
+void ParseConfigIni(std::string_view text, Config& config) {
+    std::set<std::string> warned;
+    ParseConfigIni(text, config, warned);
 }
 
 void ApplyConfigEnv(Config& config, EnvFn env) {
@@ -318,9 +340,10 @@ Config LoadConfig(const std::vector<fs::path>& iniFiles, EnvFn env) {
     Config config;
     // No exception may escape into the engine; an unreadable file leaves the defaults.
     try {
+        std::set<std::string> warned;
         for (const fs::path& ini : iniFiles) {
             std::string text;
-            if (ReadIni(ini, text)) ParseConfigIni(text, config);
+            if (ReadIni(ini, text)) ParseConfigIni(text, config, warned);
         }
     } catch (...) {
     }
