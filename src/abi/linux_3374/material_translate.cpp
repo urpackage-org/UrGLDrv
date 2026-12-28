@@ -1521,8 +1521,10 @@ int AddExprStage(ExprCompiler& c, const urgl::TexStageDesc& leaf) {
             return urgl::kExprStageBase + static_cast<int>(i);
         }
     }
-    // Stage 0 goes last: its UVs drive detail, normal and ORM maps.
-    for (std::size_t n = 1; n <= urgl::kMaxTexStages; ++n) {
+    // Stage 0 goes last: its UVs drive detail, normal and ORM maps. A projector fades by the alpha
+    // of stages 1 and 2 (gradient and mask), so no other picture may go there.
+    const bool isProjector = c.desc.mode == urgl::MaterialMode::Projector;
+    for (std::size_t n = isProjector ? 3 : 1; n <= urgl::kMaxTexStages; ++n) {
         const std::size_t i = n % urgl::kMaxTexStages;
         urgl::TexStageDesc& s = c.desc.stages[i];
         if (s.isValid || s.hasConstColor) continue;

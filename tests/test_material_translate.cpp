@@ -2346,6 +2346,17 @@ void TestProjectorSurfaceMaterial(UrGLBackend& backend, SidecarStore& sidecars) 
     CHECK(d.projectorBaseBlend == kProjectorBaseModulate2X);
     CHECK(d.diffuseExprRef >= kExprNodeBase && d.numCombineNodes == 1);
 
+    // Stages 1 and 2 fade the projector by their alpha. Without a gradient or a mask they stay
+    // empty: the alpha of a mixed-in picture may be anything (AS-Convoy's floor has its shine
+    // there).
+    for (const BYTE blending : {BYTE{1}, BYTE{2}}) {
+        for (UMaterial* surface : {diff.Ptr(), wall.Ptr()}) {
+            d = translate(0x20u, surface, blending);
+            CHECK(d.projectorBaseBlend == blending && d.diffuseExprRef >= 0);
+            CHECK(!d.stages[1].isValid && !d.stages[2].isValid);
+        }
+    }
+
     // Fade on faces turned away: moving projectors only, and not with bProjectOnBackfaces.
     CHECK(translate(0x0du, fence.Ptr()).projectorFacingFade);
     CHECK(!translate(0x1du, fence.Ptr()).projectorFacingFade);
@@ -2382,6 +2393,11 @@ void TestProjectorSurfaceMaterial(UrGLBackend& backend, SidecarStore& sidecars) 
         CHECK(isMask(d.stages[2], maskTex.cacheId, isStatic ? 1 : 0));
         CHECK(stageOf(d, d.diffuseExprRef).texCacheId == diffTex.cacheId);
         CHECK(d.stages[0].isValid);
+
+        d = translate(isStatic ? 0x20u : 0x01u, wall.Ptr(), 1);
+        CHECK(d.numCombineNodes == 2 && d.combinerExprRef >= kExprNodeBase);
+        CHECK(d.diffuseExprRef >= kExprNodeBase && d.diffuseExprRef != d.combinerExprRef);
+        CHECK(!d.stages[1].isValid && !d.stages[2].isValid);
     }
 
     // A FinalBlend around the picture changes nothing.
