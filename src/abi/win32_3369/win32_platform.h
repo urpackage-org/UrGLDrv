@@ -28,14 +28,19 @@ struct FullscreenSnapshot {
 };
 
 // CDS_FULLSCREEN mode switch, owned by the device that made it. Restore is a no-op for
-// anyone but the current owner.
+// anyone but the current owner. When outWidth/outHeight are non-null, writes the actual
+// (possibly snapped) display mode dimensions applied.
 FullscreenSnapshot SaveFullscreenState();
-bool ApplyFullscreenMode(const void* owner, int width, int height, int bpp);
-void RestoreFullscreenMode(const void* owner);
-void RollbackFullscreenState(const void* caller, const FullscreenSnapshot& prev);
+bool ApplyFullscreenMode(const void* owner, int width, int height, int bpp,
+                         int* outWidth = nullptr, int* outHeight = nullptr,
+                         LogFn log = nullptr);
+bool RestoreFullscreenMode(const void* owner, LogFn log = nullptr,
+                           bool releaseOwnerOnFailure = false);
+bool RollbackFullscreenState(const void* caller, const FullscreenSnapshot& prev,
+                             LogFn log = nullptr);
 void DesktopSize(int* width, int* height);
 
-// One OpenGL 4.5 Core context bound to one window.
+// One OpenGL 4.3+ Core context bound to one window.
 class WglContext {
 public:
     WglContext() = default;
@@ -43,7 +48,7 @@ public:
     WglContext& operator=(const WglContext&) = delete;
     ~WglContext() { Destroy(); }
 
-    bool Create(void* hwnd, LogFn log);
+    bool Create(void* hwnd, LogFn log, bool requireStencil = true);
     // False when hwnd is not the window this context is bound to, or it died.
     bool MakeCurrent(void* hwnd);
     bool MakeCurrent() { return MakeCurrent(window_); }
@@ -51,16 +56,23 @@ public:
     bool Rebind(void* hwnd);
     void Destroy();
     bool HasContext() const { return context_ != nullptr; }
+    bool IsBoundTo(void* hwnd) const { return context_ != nullptr && hwnd != nullptr && hwnd == window_; }
     void SetSwapInterval(int interval);
-    void Swap();
+    bool Swap();
 
 private:
     void ReleaseWindow();
+    void LogMakeCurrentFailure(const char* reason);
 
     void* window_ = nullptr;  // HWND
     void* dc_ = nullptr;      // HDC
     void* context_ = nullptr; // HGLRC
-    LogFn log_ = nullptr;     // from Create(), so Rebind() can report failures
+    LogFn log_ = nullptr;     // from Create(), so Rebind()/MakeCurrent()/Swap() can report failures
+    bool requireStencil_ = true;
+    int pixelFormat_ = 0;     // pixel format index used when creating context_
+    int stencilBits_ = -1;    // actual stencil depth of context_'s original window
+    unsigned makeCurrentFailCount_ = 0;
+    unsigned swapFailCount_ = 0;
 };
 
 } // namespace urgl_win32

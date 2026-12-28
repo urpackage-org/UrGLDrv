@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "../include/ue1_abi_469_linux.h"
+#include "../src/abi/win32_3369/win32_mode_select.h"
 #include "../src/gl/gl_backend.h"
 
 // Exercise the adapter's actual draw rules without linking SDL or registering a UClass.
@@ -130,6 +131,7 @@ void FakeTexSubImage2D(GLenum, GLint, GLint x, GLint y, GLsizei w, GLsizei h, GL
 }
 
 void FakeTexImage2DMultisample(GLenum, GLsizei, GLenum, GLsizei, GLsizei, GLboolean) {}
+GLenum FakeGetError() { return 0; }
 void* FakeGetProc(const char* name) {
     if (std::strcmp(name, "glTexImage2DMultisample") == 0)
         return reinterpret_cast<void*>(&FakeTexImage2DMultisample);
@@ -162,6 +164,7 @@ void* FakeGetProc(const char* name) {
         return reinterpret_cast<void*>(&FakeBufferSubData);
     if (std::strcmp(name, "glTexSubImage2D") == 0)
         return reinterpret_cast<void*>(&FakeTexSubImage2D);
+    if (std::strcmp(name, "glGetError") == 0) return reinterpret_cast<void*>(&FakeGetError);
     return reinterpret_cast<void*>(&Noop);
 }
 
@@ -822,6 +825,70 @@ void TestBatch2Helpers() {
     }
 }
 
+void TestWin32ModeSelectionAndBlitParity() {
+    // Legion Go 16:10 enumerated modes: default UT99 1024x768 is absent and must snap cleanly
+    // instead of failing fullscreen startup.
+    const urgl_win32::DisplayModeInfo modes[] = {
+        {640, 480, 16, 60},
+        {640, 480, 32, 60},
+        {960, 540, 32, 60},
+        {960, 600, 32, 60},
+        {960, 600, 32, 144},
+        {1280, 720, 32, 60},
+        {1280, 800, 32, 60},
+        {1920, 1080, 32, 60},
+        {1920, 1200, 32, 60},
+        {1920, 1200, 32, 144},
+    };
+    const auto snapped = urgl_win32::SelectClosestDisplayMode(
+        modes, sizeof(modes) / sizeof(modes[0]), 1024, 768, 32, 60);
+    CHECK(snapped.found && !snapped.exactSize && snapped.width == 960 && snapped.height == 600 &&
+          snapped.refreshHz == 60);
+
+    const auto exact = urgl_win32::SelectClosestDisplayMode(
+        modes, sizeof(modes) / sizeof(modes[0]), 1920, 1200, 32, 144);
+    CHECK(exact.found && exact.exactSize && exact.width == 1920 && exact.height == 1200 &&
+          exact.refreshHz == 144);
+
+    // 16bpp request upgrades to 32bpp so modern Windows does not reject legacy v436 defaults.
+    const auto upgraded = urgl_win32::SelectClosestDisplayMode(
+        modes, sizeof(modes) / sizeof(modes[0]), 640, 480, 16, 60);
+    CHECK(upgraded.found && upgraded.bpp == 32 && upgraded.width == 640 && upgraded.height == 480);
+
+    // Empty or invalid inputs never produce a mode.
+    CHECK(!urgl_win32::SelectClosestDisplayMode(nullptr, 0, 1024, 768, 32, 60).found);
+    CHECK(!urgl_win32::SelectClosestDisplayMode(modes, sizeof(modes) / sizeof(modes[0]), 0, 768, 32,
+                                                60)
+               .found);
+
+    // Stock OpenGLDrv sets stencil=0; UT99 (requireStencil=false) must accept it while UT2004
+    // (requireStencil=true) still enforces 8-bit stencil.
+    urgl_win32::PixelFormatSummary stockGl{};
+    stockGl.drawToWindow = true;
+    stockGl.supportOpenGL = true;
+    stockGl.doubleBuffer = true;
+    stockGl.rgba = true;
+    stockGl.colorBits = 32;
+    stockGl.depthBits = 24;
+    stockGl.stencilBits = 0;
+    CHECK(urgl_win32::IsUsablePixelFormatSummary(stockGl, false));
+    CHECK(!urgl_win32::IsUsablePixelFormatSummary(stockGl, true));
+    stockGl.stencilBits = 8;
+    CHECK(urgl_win32::IsUsablePixelFormatSummary(stockGl, true));
+    stockGl.doubleBuffer = false;
+    CHECK(!urgl_win32::IsUsablePixelFormatSummary(stockGl, false));
+
+    // Fullscreen BLIT flags must never set BLIT_HardwarePaint (triggers re-entrant WM_PAINT).
+    const DWORD fullFlags = urgl_win32::MakeUt99BlitFlags(
+        true, BLIT_Fullscreen, BLIT_OpenGL, BLIT_HardwarePaint);
+    const DWORD winFlags = urgl_win32::MakeUt99BlitFlags(
+        false, BLIT_Fullscreen, BLIT_OpenGL, BLIT_HardwarePaint);
+    CHECK(fullFlags == (BLIT_Fullscreen | BLIT_OpenGL));
+    CHECK((fullFlags & BLIT_HardwarePaint) == 0);
+    CHECK(winFlags == (BLIT_HardwarePaint | BLIT_OpenGL));
+    CHECK((winFlags & BLIT_Fullscreen) == 0);
+}
+
 } // namespace
 
 int main() {
@@ -829,6 +896,7 @@ int main() {
     TestPolyFlags();
     TestBackendUe1Extensions();
     TestBatch2Helpers();
+    TestWin32ModeSelectionAndBlitParity();
     if (failures) {
         std::printf("%d failure(s)\n", failures);
         return 1;

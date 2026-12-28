@@ -489,7 +489,7 @@ void CleanupDevice(UUrGLRenderDevice* self) {
     s->sidecars.Clear();
     urgl_linux::ClearTextureAnalysis();
     s->gl.Destroy();
-    urgl_win32::RestoreFullscreenMode(s);
+    (void)urgl_win32::RestoreFullscreenMode(s, &Log, /*releaseOwnerOnFailure=*/true);
     delete s;
     self->Device = nullptr;
 }
@@ -515,42 +515,59 @@ UBOOL DeviceInit(UUrGLRenderDevice* self) {
 
 UBOOL DeviceSetRes(UUrGLRenderDevice* self, UViewport* viewport, INT newX, INT newY,
                    UBOOL fullscreen, INT /*colorBytes*/, UBOOL saveSize) {
-    if (!viewport) return 0;
-    DeviceState& s = StateOf(self);
+    urgl_win32::FullscreenSnapshot prevFullscreen{};
+    DeviceState* devicePtr = nullptr;
+    bool displayChanged = false;
+    try {
+        if (!viewport) return 0;
+        DeviceState& s = StateOf(self);
+        devicePtr = &s;
 
-    // As the stock driver does, the display mode is ours to change, not WinDrv's.
-    const urgl_win32::FullscreenSnapshot prevFullscreen = urgl_win32::SaveFullscreenState();
-    if (fullscreen) {
-        if (!urgl_win32::ApplyFullscreenMode(&s, newX, newY, 32)) {
-            Log("UrGLDrv: display mode not available, using the desktop resolution");
-            urgl_win32::RestoreFullscreenMode(&s);
-            urgl_win32::DesktopSize(&newX, &newY);
+        // As the stock driver does, the display mode is ours to change, not WinDrv's.
+        prevFullscreen = urgl_win32::SaveFullscreenState();
+        if (fullscreen) {
+            if (urgl_win32::ApplyFullscreenMode(&s, newX, newY, 32, &newX, &newY, &Log)) {
+                displayChanged = true;
+            } else {
+                Log("UrGLDrv: display mode not available, using the desktop resolution");
+                if (!urgl_win32::RestoreFullscreenMode(&s, &Log)) return 0;
+                urgl_win32::DesktopSize(&newX, &newY);
+                displayChanged = (prevFullscreen.owner == &s);
+            }
+        } else {
+            if (!urgl_win32::RestoreFullscreenMode(&s, &Log)) return 0;
+            displayChanged = (prevFullscreen.owner == &s);
         }
-    } else {
-        urgl_win32::RestoreFullscreenMode(&s);
-    }
 
-    using ResizeFn = INT (*)(UViewport*, DWORD, INT, INT, INT);
-    if (!reinterpret_cast<ResizeFn>(VTableSlot(viewport, kViewportResizeSlot))(
-            viewport, kBlitOpenGL | (fullscreen ? kBlitFullscreen : 0u), newX, newY, saveSize)) {
-        Log("UrGLDrv: ResizeViewport returned 0");
-        urgl_win32::RollbackFullscreenState(&s, prevFullscreen);
+        using ResizeFn = INT (*)(UViewport*, DWORD, INT, INT, INT);
+        if (!reinterpret_cast<ResizeFn>(VTableSlot(viewport, kViewportResizeSlot))(
+                viewport, kBlitOpenGL | (fullscreen ? kBlitFullscreen : 0u), newX, newY,
+                saveSize)) {
+            Log("UrGLDrv: ResizeViewport returned 0");
+            (void)urgl_win32::RollbackFullscreenState(&s, prevFullscreen, &Log);
+            return 0;
+        }
+
+        void* window = ViewportWindow(viewport);
+        if (!window || !EnsureContext(s, window)) {
+            Log(window ? "UrGLDrv: SetRes failed" : "UrGLDrv: viewport has no window");
+            if (!s.gl.HasContext()) SetRenderDeviceCaps(self, false);
+            (void)urgl_win32::RollbackFullscreenState(&s, prevFullscreen, &Log);
+            return 0;
+        }
+        s.backend.Resize(ViewportInt(viewport, kViewportSizeXOffset),
+                         ViewportInt(viewport, kViewportSizeYOffset));
+        SetRenderDeviceCaps(self, true);
+        if (gImports.isOpenGL) *gImports.isOpenGL = 1;
+        if (gImports.isPixomatic) *gImports.isPixomatic = 0;
+        return 1;
+    } catch (...) {
+        Log("UrGLDrv: exception during SetRes");
+        if (displayChanged && devicePtr) {
+            (void)urgl_win32::RollbackFullscreenState(devicePtr, prevFullscreen, &Log);
+        }
         return 0;
     }
-
-    void* window = ViewportWindow(viewport);
-    if (!window || !EnsureContext(s, window)) {
-        Log(window ? "UrGLDrv: SetRes failed" : "UrGLDrv: viewport has no window");
-        if (!s.gl.HasContext()) SetRenderDeviceCaps(self, false);
-        urgl_win32::RollbackFullscreenState(&s, prevFullscreen);
-        return 0;
-    }
-    s.backend.Resize(ViewportInt(viewport, kViewportSizeXOffset),
-                     ViewportInt(viewport, kViewportSizeYOffset));
-    SetRenderDeviceCaps(self, true);
-    if (gImports.isOpenGL) *gImports.isOpenGL = 1;
-    if (gImports.isPixomatic) *gImports.isPixomatic = 0;
-    return 1;
 }
 
 void DeviceExit(UUrGLRenderDevice* self, UViewport*) { CleanupDevice(self); }

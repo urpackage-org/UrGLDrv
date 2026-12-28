@@ -8,9 +8,11 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 
 #include "../../gl/urgl_config.h"
+#include "win32_mode_select.h"
 #include "win32_platform.h"
 
 namespace urgl_win32 {
@@ -54,7 +56,7 @@ T WglProc(const char* name) {
     return ValidProc(proc) ? reinterpret_cast<T>(proc) : nullptr;
 }
 
-PIXELFORMATDESCRIPTOR LegacyFormat() {
+PIXELFORMATDESCRIPTOR LegacyFormat(BYTE stencilBits = 8) {
     PIXELFORMATDESCRIPTOR pfd{};
     pfd.nSize = sizeof(pfd);
     pfd.nVersion = 1;
@@ -63,8 +65,12 @@ PIXELFORMATDESCRIPTOR LegacyFormat() {
     pfd.cColorBits = 32;
     pfd.cAlphaBits = 8;
     pfd.cDepthBits = 24;
-    pfd.cStencilBits = 8;
+    pfd.cStencilBits = stencilBits;
     return pfd;
+}
+
+void EmitLog(LogFn log, const char* msg) {
+    if (log && msg) log(msg);
 }
 
 // The ARB entry points only resolve with a context current, so use a throwaway window.
@@ -110,43 +116,123 @@ bool LoadWglExtensions() {
     return gWgl.createContext != nullptr;
 }
 
-bool UsablePixelFormat(HDC dc, int format) {
+bool UsablePixelFormat(HDC dc, int format, bool requireStencil,
+                       PIXELFORMATDESCRIPTOR* outPfd = nullptr) {
     PIXELFORMATDESCRIPTOR pfd{};
     if (!DescribePixelFormat(dc, format, sizeof(pfd), &pfd)) return false;
-    constexpr DWORD kRequired = PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER;
-    return (pfd.dwFlags & kRequired) == kRequired && pfd.iPixelType == PFD_TYPE_RGBA &&
-           pfd.cColorBits >= 24 && pfd.cDepthBits >= 16 && pfd.cStencilBits >= 8;
+    if (outPfd) *outPfd = pfd;
+    PixelFormatSummary summary{};
+    summary.drawToWindow = (pfd.dwFlags & PFD_DRAW_TO_WINDOW) != 0;
+    summary.supportOpenGL = (pfd.dwFlags & PFD_SUPPORT_OPENGL) != 0;
+    summary.doubleBuffer = (pfd.dwFlags & PFD_DOUBLEBUFFER) != 0;
+    summary.rgba = (pfd.iPixelType == PFD_TYPE_RGBA);
+    summary.colorBits = pfd.cColorBits;
+    summary.depthBits = pfd.cDepthBits;
+    summary.stencilBits = pfd.cStencilBits;
+    return IsUsablePixelFormatSummary(summary, requireStencil);
 }
 
 // A window's pixel format can only ever be set once.
-bool EnsurePixelFormat(HDC dc, LogFn log) {
+// When requiredStencilPresence >= 0 (0 = stencil-less, 1 = stencil >= 8), both existing and
+// newly-selected pixel formats must match that stencil class so an existing HGLRC stays valid.
+bool EnsurePixelFormat(HDC dc, LogFn log, bool requireStencil, bool preferStencil = true,
+                       int preferredFormat = 0, int requiredStencilPresence = -1) {
+    const auto matchesStencilClass = [&](const PIXELFORMATDESCRIPTOR& pfd) -> bool {
+        if (requiredStencilPresence < 0) return true;
+        return requiredStencilPresence > 0 ? (pfd.cStencilBits >= 8) : (pfd.cStencilBits == 0);
+    };
     if (const int existing = GetPixelFormat(dc); existing != 0) {
-        if (UsablePixelFormat(dc, existing)) return true;
-        if (log) log("UrGLDrv: the window's existing pixel format is incompatible");
+        PIXELFORMATDESCRIPTOR pfd{};
+        if (UsablePixelFormat(dc, existing, requireStencil, &pfd) && matchesStencilClass(pfd)) {
+            return true;
+        }
+        char buf[256];
+        std::snprintf(buf, sizeof(buf),
+                      "UrGLDrv: existing pixel format %d incompatible (flags=0x%lx type=%u "
+                      "color=%u depth=%u stencil=%u requireStencil=%d reqClass=%d)",
+                      existing, static_cast<unsigned long>(pfd.dwFlags),
+                      static_cast<unsigned>(pfd.iPixelType),
+                      static_cast<unsigned>(pfd.cColorBits),
+                      static_cast<unsigned>(pfd.cDepthBits),
+                      static_cast<unsigned>(pfd.cStencilBits), requireStencil ? 1 : 0,
+                      requiredStencilPresence);
+        EmitLog(log, buf);
         return false;
+    }
+    if (preferredFormat > 0) {
+        PIXELFORMATDESCRIPTOR prefPfd{};
+        if (UsablePixelFormat(dc, preferredFormat, requireStencil, &prefPfd) &&
+            matchesStencilClass(prefPfd) && SetPixelFormat(dc, preferredFormat, &prefPfd)) {
+            return true;
+        }
     }
     int format = 0;
     if (gWgl.choosePixelFormat) {
-        const int attribs[] = {
-            kDrawToWindow, 1,  kSupportOpenGL, 1,         kDoubleBuffer, 1,
-            kAcceleration, kFullAcceleration,  kPixelType, kTypeRgba,
-            kColorBits,    24, kAlphaBits,     8,         kDepthBits,    24,
-            kStencilBits,  8,  0,
+        const auto tryArb = [&](int alphaBits, int depthBits, int stencilBits) -> int {
+            const int attribs[] = {
+                kDrawToWindow, 1,         kSupportOpenGL, 1,
+                kDoubleBuffer, 1,         kAcceleration,  kFullAcceleration,
+                kPixelType,    kTypeRgba, kColorBits,     24,
+                kAlphaBits,    alphaBits, kDepthBits,     depthBits,
+                kStencilBits,  stencilBits, 0,
+            };
+            int picked = 0;
+            UINT count = 0;
+            if (!gWgl.choosePixelFormat(dc, attribs, nullptr, 1, &picked, &count) || !count) {
+                return 0;
+            }
+            PIXELFORMATDESCRIPTOR pickedPfd{};
+            return (UsablePixelFormat(dc, picked, requireStencil, &pickedPfd) &&
+                    matchesStencilClass(pickedPfd))
+                       ? picked
+                       : 0;
         };
-        UINT count = 0;
-        if (!gWgl.choosePixelFormat(dc, attribs, nullptr, 1, &format, &count) || !count) {
+        if (preferStencil || requireStencil) {
+            format = tryArb(8, 24, 8);
+            if (!format && !requireStencil) format = tryArb(0, 24, 0);
+            if (!format && !requireStencil) format = tryArb(0, 16, 0);
+        } else {
+            format = tryArb(0, 24, 0);
+            if (!format) format = tryArb(0, 16, 0);
+            if (!format) format = tryArb(8, 24, 8);
+        }
+    }
+    PIXELFORMATDESCRIPTOR pfd = LegacyFormat((preferStencil || requireStencil) ? 8 : 0);
+    if (!format) {
+        format = ChoosePixelFormat(dc, &pfd);
+        PIXELFORMATDESCRIPTOR chosen{};
+        if (format &&
+            (!UsablePixelFormat(dc, format, requireStencil, &chosen) ||
+             !matchesStencilClass(chosen))) {
             format = 0;
         }
     }
-    PIXELFORMATDESCRIPTOR pfd = LegacyFormat();
-    if (format && !UsablePixelFormat(dc, format)) format = 0;
-    if (!format) format = ChoosePixelFormat(dc, &pfd);
-    if (!format || !UsablePixelFormat(dc, format)) {
-        if (log) log("UrGLDrv: no pixel format with RGBA, double buffer, depth and stencil");
+    if (!format && !requireStencil) {
+        pfd = LegacyFormat((preferStencil || requireStencil) ? 0 : 8);
+        format = ChoosePixelFormat(dc, &pfd);
+        PIXELFORMATDESCRIPTOR chosen{};
+        if (format && (!UsablePixelFormat(dc, format, false, &chosen) ||
+                       !matchesStencilClass(chosen))) {
+            format = 0;
+        }
+    }
+    if (!format) {
+        char buf[192];
+        std::snprintf(buf, sizeof(buf),
+                      "UrGLDrv: no usable OpenGL pixel format (requireStencil=%d, err=%lu)",
+                      requireStencil ? 1 : 0, static_cast<unsigned long>(GetLastError()));
+        EmitLog(log, buf);
         return false;
     }
     DescribePixelFormat(dc, format, sizeof(pfd), &pfd);
-    return SetPixelFormat(dc, format, &pfd) != FALSE;
+    if (!SetPixelFormat(dc, format, &pfd)) {
+        char buf[160];
+        std::snprintf(buf, sizeof(buf), "UrGLDrv: SetPixelFormat(%d) failed (err=%lu)", format,
+                      static_cast<unsigned long>(GetLastError()));
+        EmitLog(log, buf);
+        return false;
+    }
+    return true;
 }
 
 } // namespace
@@ -191,80 +277,177 @@ FullscreenSnapshot SaveFullscreenState() {
                               static_cast<unsigned>(gModeRefresh)};
 }
 
-static bool SetFullscreenMode(const void* owner, int width, int height, int bpp, DWORD preferredHz) {
+static bool SetFullscreenMode(const void* owner, int width, int height, int bpp, DWORD preferredHz,
+                              bool allowSnap, int* outWidth, int* outHeight, LogFn log) {
     if (width <= 0 || height <= 0 || bpp <= 0) return false;
     // The WGL context is always 32-bit RGBA; modern Windows rejects 16bpp modes (UT99 v436 default).
     const int targetBpp = (bpp < 32) ? 32 : bpp;
-    DEVMODEW mode{};
-    mode.dmSize = sizeof(mode);
-    mode.dmPelsWidth = static_cast<DWORD>(width);
-    mode.dmPelsHeight = static_cast<DWORD>(height);
-    mode.dmBitsPerPel = static_cast<DWORD>(targetBpp);
-    mode.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL;
+
     DEVMODEW cur{};
     cur.dmSize = sizeof(cur);
     if (!preferredHz && EnumDisplaySettingsW(nullptr, ENUM_CURRENT_SETTINGS, &cur)) {
         preferredHz = cur.dmDisplayFrequency;
     }
 
-    // Prefer the current rate, otherwise the closest enumerated rate for this mode.
-    // Values 0 and 1 mean the driver's default, not a physical refresh rate.
-    DWORD bestHz = 0;
-    DWORD bestDistance = MAXDWORD;
-    for (DWORD i = 0; ; ++i) {
+    // Stream available display modes with zero heap allocation and snap to the closest mode
+    // when allowSnap is true and the requested resolution (e.g. UT99 default 1024x768) is not
+    // listed by the display driver.
+    DisplayModeSelector selector(width, height, targetBpp, static_cast<unsigned>(preferredHz));
+    for (DWORD i = 0; i < 4096; ++i) {
         DEVMODEW candidate{};
         candidate.dmSize = sizeof(candidate);
         if (!EnumDisplaySettingsW(nullptr, i, &candidate)) break;
-        const DWORD hz = candidate.dmDisplayFrequency;
-        if (candidate.dmPelsWidth != mode.dmPelsWidth || candidate.dmPelsHeight != mode.dmPelsHeight ||
-            candidate.dmBitsPerPel != mode.dmBitsPerPel || hz <= 1) continue;
-        const DWORD distance = hz > preferredHz ? hz - preferredHz : preferredHz - hz;
-        if (preferredHz <= 1 || distance < bestDistance) {
-            bestHz = hz;
-            bestDistance = distance;
-            if (preferredHz <= 1 || !distance) break;
-        }
+        if (candidate.dmPelsWidth == 0 || candidate.dmPelsHeight == 0) continue;
+        selector.Consider(DisplayModeInfo{
+            static_cast<int>(candidate.dmPelsWidth),
+            static_cast<int>(candidate.dmPelsHeight),
+            static_cast<int>(candidate.dmBitsPerPel),
+            static_cast<unsigned>(candidate.dmDisplayFrequency),
+        });
     }
-    if (bestHz) {
+
+    int targetWidth = width;
+    int targetHeight = height;
+    DWORD bestHz = preferredHz;
+    const SelectedDisplayMode& selected = selector.Best();
+    if (selected.found && allowSnap) {
+        targetWidth = selected.width;
+        targetHeight = selected.height;
+        bestHz = static_cast<DWORD>(selected.refreshHz);
+        if (!selected.exactSize && log) {
+            char buf[160];
+            std::snprintf(buf, sizeof(buf),
+                          "UrGLDrv: fullscreen mode %dx%d unavailable; snapping to %dx%d",
+                          width, height, targetWidth, targetHeight);
+            log(buf);
+        }
+    } else if (!allowSnap && preferredHz <= 1 && selected.found && selected.exactSize) {
+        bestHz = static_cast<DWORD>(selected.refreshHz);
+    }
+
+    DEVMODEW mode{};
+    mode.dmSize = sizeof(mode);
+    mode.dmPelsWidth = static_cast<DWORD>(targetWidth);
+    mode.dmPelsHeight = static_cast<DWORD>(targetHeight);
+    mode.dmBitsPerPel = static_cast<DWORD>(targetBpp);
+    // Match OldUnreal UT99 OpenGLDrv (DM_PELSWIDTH | DM_PELSHEIGHT | DM_POSITION, without
+    // DM_BITSPERPEL which some Windows 10/11 drivers reject on mode transitions).
+    mode.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_POSITION;
+    if (bestHz > 1) {
         mode.dmDisplayFrequency = bestHz;
         mode.dmFields |= DM_DISPLAYFREQUENCY;
     }
-    if (ChangeDisplaySettingsW(&mode, CDS_FULLSCREEN) != DISP_CHANGE_SUCCESSFUL) {
-        if (!bestHz) return false;
-        // Some drivers reject an explicitly enumerated frequency. Retry with their default.
+
+    LONG rc = ChangeDisplaySettingsW(&mode, CDS_FULLSCREEN);
+    if (rc != DISP_CHANGE_SUCCESSFUL && allowSnap && (mode.dmFields & DM_DISPLAYFREQUENCY)) {
+        // Some drivers reject an explicitly enumerated frequency. Retry with driver default
+        // (only during forward mode selection; strict rollback must keep the exact prior Hz).
         mode.dmFields &= ~DM_DISPLAYFREQUENCY;
         mode.dmDisplayFrequency = 0;
-        if (ChangeDisplaySettingsW(&mode, CDS_FULLSCREEN) != DISP_CHANGE_SUCCESSFUL) return false;
+        rc = ChangeDisplaySettingsW(&mode, CDS_FULLSCREEN);
     }
-    gModeRefresh = mode.dmDisplayFrequency;
+    if (rc != DISP_CHANGE_SUCCESSFUL) {
+        // Retry without DM_POSITION in case a virtual/RDP display rejects explicit origin.
+        mode.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT;
+        if (!allowSnap && bestHz > 1) {
+            mode.dmDisplayFrequency = bestHz;
+            mode.dmFields |= DM_DISPLAYFREQUENCY;
+        }
+        rc = ChangeDisplaySettingsW(&mode, CDS_FULLSCREEN);
+    }
+    if (rc != DISP_CHANGE_SUCCESSFUL) {
+        if (log) {
+            char buf[160];
+            std::snprintf(buf, sizeof(buf),
+                          "UrGLDrv: ChangeDisplaySettingsW(%dx%d) failed (rc=%ld)",
+                          targetWidth, targetHeight, static_cast<long>(rc));
+            log(buf);
+        }
+        return false;
+    }
+    // Query the actual active display frequency so rollback restores the real Hz even when
+    // the driver-default retry cleared mode.dmDisplayFrequency to 0.
+    DWORD actualHz = mode.dmDisplayFrequency;
+    DEVMODEW actual{};
+    actual.dmSize = sizeof(actual);
+    if (EnumDisplaySettingsW(nullptr, ENUM_CURRENT_SETTINGS, &actual) &&
+        actual.dmDisplayFrequency > 1) {
+        actualHz = actual.dmDisplayFrequency;
+    }
+    gModeRefresh = actualHz;
     gModeOwner = owner;
-    gModeWidth = width;
-    gModeHeight = height;
+    gModeWidth = targetWidth;
+    gModeHeight = targetHeight;
     gModeBpp = targetBpp;
+    if (outWidth) *outWidth = targetWidth;
+    if (outHeight) *outHeight = targetHeight;
     return true;
 }
 
-bool ApplyFullscreenMode(const void* owner, int width, int height, int bpp) {
-    return SetFullscreenMode(owner, width, height, bpp, 0);
+bool ApplyFullscreenMode(const void* owner, int width, int height, int bpp,
+                         int* outWidth, int* outHeight, LogFn log) {
+    return SetFullscreenMode(owner, width, height, bpp, 0, /*allowSnap=*/true, outWidth, outHeight,
+                             log);
 }
 
-void RestoreFullscreenMode(const void* owner) {
-    if (!owner || gModeOwner != owner) return;
-    if (ChangeDisplaySettingsW(nullptr, 0) == DISP_CHANGE_SUCCESSFUL) {
+bool RestoreFullscreenMode(const void* owner, LogFn log, bool releaseOwnerOnFailure) {
+    if (!owner || gModeOwner != owner) return true;
+    const LONG rc = ChangeDisplaySettingsW(nullptr, 0);
+    if (rc == DISP_CHANGE_SUCCESSFUL) {
+        gModeOwner = nullptr;
+        gModeWidth = 0;
+        gModeHeight = 0;
+        gModeBpp = 0;
+        gModeRefresh = 0;
+        return true;
+    }
+    if (log) {
+        char buf[160];
+        std::snprintf(buf, sizeof(buf),
+                      "UrGLDrv: ChangeDisplaySettingsW(desktop restore) failed (rc=%ld)",
+                      static_cast<long>(rc));
+        log(buf);
+    }
+    if (releaseOwnerOnFailure) {
         gModeOwner = nullptr;
         gModeWidth = 0;
         gModeHeight = 0;
         gModeBpp = 0;
         gModeRefresh = 0;
     }
+    return false;
 }
 
-void RollbackFullscreenState(const void* caller, const FullscreenSnapshot& prev) {
-    if (prev.owner == caller && prev.width > 0 && prev.height > 0 && prev.bpp > 0) {
-        SetFullscreenMode(prev.owner, prev.width, prev.height, prev.bpp, prev.refreshHz);
-    } else {
-        RestoreFullscreenMode(caller);
+bool RollbackFullscreenState(const void* caller, const FullscreenSnapshot& prev, LogFn log) {
+    if (prev.owner != nullptr && prev.width > 0 && prev.height > 0 && prev.bpp > 0) {
+        // Restore the previous fullscreen owner's exact mode (including when caller took over
+        // fullscreen from another device instance). Never silently snap during rollback.
+        if (gModeOwner != caller && gModeOwner != nullptr) return true;
+        if (SetFullscreenMode(prev.owner, prev.width, prev.height, prev.bpp, prev.refreshHz,
+                              /*allowSnap=*/false, nullptr, nullptr, log)) {
+            return true;
+        }
+        EmitLog(log, "UrGLDrv: rollback failed to restore previous fullscreen mode; restoring desktop");
+        const LONG rc = ChangeDisplaySettingsW(nullptr, 0);
+        if (rc == DISP_CHANGE_SUCCESSFUL) {
+            gModeOwner = nullptr;
+            gModeWidth = 0;
+            gModeHeight = 0;
+            gModeBpp = 0;
+            gModeRefresh = 0;
+        } else if (log) {
+            char buf[160];
+            std::snprintf(buf, sizeof(buf),
+                          "UrGLDrv: ChangeDisplaySettingsW(rollback desktop) failed (rc=%ld)",
+                          static_cast<long>(rc));
+            log(buf);
+        }
+        return false;
     }
+    if (gModeOwner == caller) {
+        return RestoreFullscreenMode(caller, log);
+    }
+    return true;
 }
 
 void DesktopSize(int* width, int* height) {
@@ -289,9 +472,12 @@ void DesktopSize(int* width, int* height) {
     *height = GetSystemMetrics(SM_CYSCREEN);
 }
 
-bool WglContext::Create(void* hwnd, LogFn log) {
+bool WglContext::Create(void* hwnd, LogFn log, bool requireStencil) {
     Destroy();
     log_ = log;
+    requireStencil_ = requireStencil;
+    makeCurrentFailCount_ = 0;
+    swapFailCount_ = 0;
     const auto emitLog = [log](const char* msg) {
         if (log) log(msg);
     };
@@ -306,15 +492,25 @@ bool WglContext::Create(void* hwnd, LogFn log) {
     const HWND window = static_cast<HWND>(hwnd);
     const HDC dc = GetDC(window);
     if (!dc) {
-        emitLog("UrGLDrv: GetDC failed");
+        char buf[128];
+        std::snprintf(buf, sizeof(buf), "UrGLDrv: GetDC failed (err=%lu)",
+                      static_cast<unsigned long>(GetLastError()));
+        emitLog(buf);
         return false;
     }
     window_ = window;
     dc_ = dc;
-    if (!EnsurePixelFormat(dc, log_)) {
+    if (!EnsurePixelFormat(dc, log_, requireStencil_)) {
         emitLog("UrGLDrv: no usable pixel format");
         Destroy();
         return false;
+    }
+    pixelFormat_ = GetPixelFormat(dc);
+    PIXELFORMATDESCRIPTOR chosenPfd{};
+    if (pixelFormat_ > 0 && DescribePixelFormat(dc, pixelFormat_, sizeof(chosenPfd), &chosenPfd)) {
+        stencilBits_ = static_cast<int>(chosenPfd.cStencilBits);
+    } else {
+        stencilBits_ = requireStencil_ ? 8 : -1;
     }
     const int attribs[] = {
         kMajorVersion, 4, kMinorVersion, 3, kProfileMask, kCoreProfileBit,
@@ -322,36 +518,115 @@ bool WglContext::Create(void* hwnd, LogFn log) {
     };
     context_ = gWgl.createContext(dc, nullptr, attribs);
     if (!context_ || !wglMakeCurrent(dc, static_cast<HGLRC>(context_))) {
-        emitLog("UrGLDrv: cannot create an OpenGL 4.3 Core context");
+        char buf[160];
+        std::snprintf(buf, sizeof(buf),
+                      "UrGLDrv: cannot create/bind OpenGL 4.3 Core context (ctx=%d err=%lu)",
+                      context_ ? 1 : 0, static_cast<unsigned long>(GetLastError()));
+        emitLog(buf);
         Destroy();
         return false;
     }
     return true;
 }
 
+void WglContext::LogMakeCurrentFailure(const char* reason) {
+    constexpr unsigned kMaxLogged = 5;
+    ++makeCurrentFailCount_;
+    if (log_ && makeCurrentFailCount_ <= kMaxLogged) {
+        char buf[192];
+        std::snprintf(buf, sizeof(buf), "UrGLDrv: MakeCurrent failed (%s, err=%lu, count=%u)",
+                      reason, static_cast<unsigned long>(GetLastError()), makeCurrentFailCount_);
+        log_(buf);
+    }
+}
+
 bool WglContext::MakeCurrent(void* hwnd) {
-    if (!context_ || !hwnd || hwnd != window_ || !IsWindow(static_cast<HWND>(hwnd))) return false;
+    if (!context_) {
+        LogMakeCurrentFailure("no context");
+        return false;
+    }
+    if (!hwnd || hwnd != window_) {
+        LogMakeCurrentFailure("window handle mismatch");
+        return false;
+    }
+    if (!IsWindow(static_cast<HWND>(hwnd))) {
+        LogMakeCurrentFailure("window destroyed");
+        return false;
+    }
     const HDC dc = static_cast<HDC>(dc_);
-    if (!dc) return false;
+    if (!dc) {
+        LogMakeCurrentFailure("null DC");
+        return false;
+    }
     // Guard against recycled HWND/HDC handles belonging to a different window.
-    if (WindowFromDC(dc) != static_cast<HWND>(window_)) return false;
-    if (GetPixelFormat(dc) == 0) return false;
-    if (wglGetCurrentContext() == context_ && wglGetCurrentDC() == dc) return true;
-    return wglMakeCurrent(dc, static_cast<HGLRC>(context_)) != FALSE;
+    if (WindowFromDC(dc) != static_cast<HWND>(window_)) {
+        LogMakeCurrentFailure("stale DC");
+        return false;
+    }
+    if (GetPixelFormat(dc) == 0) {
+        LogMakeCurrentFailure("pixel format unset");
+        return false;
+    }
+    if (wglGetCurrentContext() == context_ && wglGetCurrentDC() == dc) {
+        if (makeCurrentFailCount_ > 0) {
+            if (log_) log_("UrGLDrv: MakeCurrent recovered");
+            makeCurrentFailCount_ = 0;
+        }
+        return true;
+    }
+    if (wglMakeCurrent(dc, static_cast<HGLRC>(context_)) == FALSE) {
+        LogMakeCurrentFailure("wglMakeCurrent returned FALSE");
+        return false;
+    }
+    if (makeCurrentFailCount_ > 0) {
+        if (log_) log_("UrGLDrv: MakeCurrent recovered");
+        makeCurrentFailCount_ = 0;
+    }
+    return true;
 }
 
 bool WglContext::Rebind(void* hwnd) {
     if (!context_ || !hwnd) return false;
     const HWND window = static_cast<HWND>(hwnd);
     const HDC dc = GetDC(window);
-    if (!dc) return false;
-    if (!EnsurePixelFormat(dc, log_) ||!wglMakeCurrent(dc, static_cast<HGLRC>(context_))) {
+    if (!dc) {
+        if (log_) {
+            char buf[128];
+            std::snprintf(buf, sizeof(buf), "UrGLDrv: Rebind GetDC failed (err=%lu)",
+                          static_cast<unsigned long>(GetLastError()));
+            log_(buf);
+        }
+        return false;
+    }
+    const bool preferStencil = (stencilBits_ != 0);
+    const int reqStencilClass = (stencilBits_ >= 0) ? (stencilBits_ > 0 ? 1 : 0) : -1;
+    if (!EnsurePixelFormat(dc, log_, requireStencil_, preferStencil, pixelFormat_,
+                           reqStencilClass)) {
+        if (log_) {
+            char buf[160];
+            std::snprintf(buf, sizeof(buf), "UrGLDrv: Rebind pixel format failed (err=%lu)",
+                          static_cast<unsigned long>(GetLastError()));
+            log_(buf);
+        }
+        ReleaseDC(window, dc);
+        return false;
+    }
+    if (!wglMakeCurrent(dc, static_cast<HGLRC>(context_))) {
+        if (log_) {
+            char buf[160];
+            std::snprintf(buf, sizeof(buf), "UrGLDrv: Rebind wglMakeCurrent failed (err=%lu)",
+                          static_cast<unsigned long>(GetLastError()));
+            log_(buf);
+        }
         ReleaseDC(window, dc);
         return false;
     }
     ReleaseWindow();
     window_ = window;
     dc_ = dc;
+    pixelFormat_ = GetPixelFormat(dc);
+    makeCurrentFailCount_ = 0;
+    swapFailCount_ = 0;
     return true;
 }
 
@@ -368,14 +643,45 @@ void WglContext::Destroy() {
         context_ = nullptr;
     }
     ReleaseWindow();
+    pixelFormat_ = 0;
+    stencilBits_ = -1;
+    makeCurrentFailCount_ = 0;
+    swapFailCount_ = 0;
 }
 
 void WglContext::SetSwapInterval(int interval) {
     if (gWgl.swapInterval) gWgl.swapInterval(interval);
 }
 
-void WglContext::Swap() {
-    if (dc_) SwapBuffers(static_cast<HDC>(dc_));
+bool WglContext::Swap() {
+    constexpr unsigned kMaxLogged = 5;
+    const HDC dc = static_cast<HDC>(dc_);
+    if (!dc) {
+        ++swapFailCount_;
+        if (log_ && swapFailCount_ <= kMaxLogged) {
+            log_("UrGLDrv: SwapBuffers skipped (null DC)");
+        }
+        return false;
+    }
+    if (SwapBuffers(dc) == FALSE) {
+        ++swapFailCount_;
+        if (log_ && swapFailCount_ <= kMaxLogged) {
+            const DWORD err = GetLastError();
+            const HWND hwnd = static_cast<HWND>(window_);
+            char buf[224];
+            std::snprintf(buf, sizeof(buf),
+                          "UrGLDrv: SwapBuffers failed (err=%lu, isWindow=%d, dcMatch=%d, count=%u)",
+                          static_cast<unsigned long>(err), hwnd && IsWindow(hwnd) ? 1 : 0,
+                          (WindowFromDC(dc) == hwnd) ? 1 : 0, swapFailCount_);
+            log_(buf);
+        }
+        return false;
+    }
+    if (swapFailCount_ > 0) {
+        if (log_) log_("UrGLDrv: SwapBuffers recovered");
+        swapFailCount_ = 0;
+    }
+    return true;
 }
 
 HINSTANCE gModuleInstance = nullptr;
@@ -395,6 +701,7 @@ bool ModuleFilePath(wchar_t* out, int capacity) {
 
 } // namespace urgl_win32
 
+#ifndef URGL_NO_DLLMAIN
 BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID) {
     if (reason == DLL_PROCESS_ATTACH) {
         urgl_win32::gModuleInstance = instance;
@@ -404,3 +711,4 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID) {
     }
     return TRUE;
 }
+#endif

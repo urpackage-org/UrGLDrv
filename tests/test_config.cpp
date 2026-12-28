@@ -261,11 +261,24 @@ void TestHomeFallback(const fs::path& dir) {
     fs::remove("UT2004.ini");
     fs::remove("System/UrGLDrv.ini");
 
+    // UT99 UnrealTournament.ini must NOT override UT2004 LoadConfig() (UT99 uses LoadUt99Config).
+    std::ofstream("UT2004.ini") << "[UrGLDrv.UrGLRenderDevice]\nBloom=False\nMSAA=2\n";
+    std::ofstream("UnrealTournament.ini") << "[UrGLDrv.UrGLRenderDevice]\nBloom=True\nMSAA=8\n";
+    const auto ut2004Only = LoadConfig();
+    CHECK(!ut2004Only.bloom && ut2004Only.msaa == 2);
+    fs::remove("UT2004.ini");
+    fs::remove("UnrealTournament.ini");
+
 #if !defined(_WIN32)
     const auto system = home / ".ut2004" / "System";
     fs::create_directories(system);
     std::ofstream(system / "UT2004.ini") << "[UrGLDrv.UrGLRenderDevice]\nBloom=True\n";
     std::ofstream(system / "UrGLDrv.ini") << "[UrGLDrv.UrGLRenderDevice]\nMSAA=8\n";
+    // User UT99 files under ~/.utpg/System must not bleed into UT2004 LoadConfig().
+    const auto utpg = home / ".utpg" / "System";
+    fs::create_directories(utpg);
+    std::ofstream(utpg / "UnrealTournament.ini") << "[UrGLDrv.UrGLRenderDevice]\nBloom=False\n";
+    std::ofstream(utpg / "UrGLDrv.ini") << "[UrGLDrv.UrGLRenderDevice]\nMSAA=0\n";
     const auto config = LoadConfig();
     CHECK(config.bloom && config.msaa == 8);
     // Shipping System/UrGLDrv.ini supplies defaults, while user home UrGLDrv.ini overlays them.

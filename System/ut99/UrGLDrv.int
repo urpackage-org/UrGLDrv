@@ -1,5 +1,6 @@
 [Public]
-Object=(Name=UrGLDrv.UrGLRenderDevice,Class=Class,MetaClass=Engine.RenderDevice,Autodetect=)
+Object=(Name=UrGLDrv.UrGLRenderDevice,Class=Class,MetaClass=Engine.RenderDevice,Autodetect=opengl32.dll)
+Preferences=(Caption="UrGLDrv (OpenGL 4.3+ Core)",Parent="Rendering",Class=UrGLDrv.UrGLRenderDevice,Immediate=True)
 
 [UrGLRenderDevice]
 ClassCaption="UrGLDrv (OpenGL 4.3+ Core)"

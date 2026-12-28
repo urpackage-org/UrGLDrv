@@ -427,6 +427,10 @@ void* FakeProc(const char* name) {
     if (is("glReadBuffer")) return reinterpret_cast<void*>(&FakeReadBuffer);
     if (is("glColorMaski")) return reinterpret_cast<void*>(&FakeColorMaski);
     if (is("glClearBufferfv")) return reinterpret_cast<void*>(&FakeClearBufferfv);
+    if (is("glGetError")) {
+        static auto fakeGetError = +[]() -> urgl::GLenum { return 0; };
+        return reinterpret_cast<void*>(fakeGetError);
+    }
     return reinterpret_cast<void*>(&Noop);
 }
 

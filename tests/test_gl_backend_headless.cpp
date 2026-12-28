@@ -1208,9 +1208,8 @@ void TestStateAndResources(UrGLBackend& b) {
 }
 
 void TestPhase32Shading(UrGLBackend& b) {
-    // 1. Split Stock vs PBR shader programs both compile/link and switch cleanly per draw.
-    CHECK(b.ShaderHandle() != 0 && b.PbrShaderHandle() != 0 &&
-          b.ShaderHandle() != b.PbrShaderHandle());
+    // 1. Split Stock vs PBR shader programs switch cleanly per draw (PBR compiles lazily on demand).
+    CHECK(b.ShaderHandle() != 0);
     Begin(b, 0, 0, 0);
     b.SetMaterial(Flat());
     DrawQuad(b);
@@ -1220,6 +1219,7 @@ void TestPhase32Shading(UrGLBackend& b) {
     Begin(b, 0, 0, 0);
     b.SetMaterial(Pbr(kAlbedo, kFlatN, kOrmSmooth));
     DrawLit(b, kWhite);
+    CHECK(b.PbrShaderHandle() != 0 && b.ShaderHandle() != b.PbrShaderHandle());
     CHECK(b.ActiveProgramHandle() == b.PbrShaderHandle());
 
     Begin(b, 0, 0, 0);
@@ -5224,6 +5224,82 @@ void TestMenuPreviewPbr(UrGLBackend& b) {
     b.SetTransform(TransformType::CameraToScreen, Mat4::Identity());
 }
 
+void TestLazyOptionalShadersAndZeroResize(UrGLBackend& b) {
+    // Fresh Init() must compile only the core stock shader so cold first-run startup never
+    // stalls the UI thread compiling unused PBR, SSR, or soft-particle shader variants.
+    CHECK(b.ShaderHandle() != 0);
+    CHECK(b.PbrShaderHandle() == 0);
+    CHECK(b.StockSsrShaderHandle() == 0);
+    CHECK(b.PbrSsrShaderHandle() == 0);
+    CHECK(b.SoftShaderHandle() == 0);
+
+    // Stock rendering must keep all optional shaders uncompiled, and ClearDefaultFramebufferBlack()
+    // must keep cached GL state (colorMask/scissor/FBO) coherent without relying on BeginFrame().
+    Begin(b, 255, 0, 0);
+    b.SetMaterial(Flat());
+    DrawQuad(b);
+    // Clear the default framebuffer mid-frame and immediately draw without another BeginFrame().
+    b.ClearDefaultFramebufferBlack();
+    EXPECT_PIXEL(Read(b), 32, 32, 0, 0, 0, __LINE__);
+    b.SetMaterial(Flat());
+    DrawQuad(b);
+    b.EndFrame();
+    CHECK(b.ActiveProgramHandle() == b.ShaderHandle());
+    CHECK(b.PbrShaderHandle() == 0);
+    CHECK(b.StockSsrShaderHandle() == 0);
+    CHECK(b.PbrSsrShaderHandle() == 0);
+    CHECK(b.SoftShaderHandle() == 0);
+    EXPECT_PIXEL(Read(b), 32, 32, 255, 255, 255, __LINE__);
+
+    // Minimized / 0x0 viewport resize must not crash or emit GL errors, and must recover cleanly.
+    b.Resize(0, 0);
+    b.BeginFrame(0, 0);
+    b.EndFrame();
+    CHECK(b.Width() == 0 && b.Height() == 0);
+    b.Resize(64, 64);
+    Begin(b, 0, 0, 0);
+    b.SetMaterial(Flat());
+    DrawQuad(b);
+    b.EndFrame();
+    EXPECT_PIXEL(Read(b), 32, 32, 255, 255, 255, __LINE__);
+
+    // Enabling SoftParticles compiles only the soft-particle shader lazily.
+    b.SetSoftParticles(true, 24.0f);
+    Begin(b, 0, 0, 0);
+    b.SetMaterial(Flat());
+    DrawQuad(b);
+    b.EndFrame();
+    CHECK(b.SoftShaderHandle() != 0);
+    CHECK(b.StockSsrShaderHandle() == 0);
+    CHECK(b.PbrShaderHandle() == 0);
+    CHECK(b.PbrSsrShaderHandle() == 0);
+    b.SetSoftParticles(false, 24.0f);
+
+    // Enabling SSR compiles stockSsrShader_ lazily without compiling pbrSsrShader_ until PBR draws.
+    b.SetSsr(true, 1.0f);
+    Begin(b, 0, 0, 0);
+    b.SetMaterial(Flat());
+    DrawQuad(b);
+    b.EndFrame();
+    CHECK(b.StockSsrShaderHandle() != 0);
+    CHECK(b.PbrSsrShaderHandle() == 0);
+    CHECK(b.PbrShaderHandle() == 0);
+
+    // Drawing a glossy PBR surface under SSR lazily compiles pbrSsrShader_ mid-frame and binds it.
+    UploadPbrTextures(b);
+    Begin(b, 0, 0, 0);
+    MaterialDesc glossyPbr = Pbr(kAlbedo, kFlatN, kOrmSmooth);
+    glossyPbr.blendMode = BlendMode::Overwrite;
+    glossyPbr.zWrite = true;
+    glossyPbr.ormChannels = 7;
+    b.SetMaterial(glossyPbr);
+    DrawQuad(b);
+    CHECK(b.PbrSsrShaderHandle() != 0);
+    CHECK(b.ActiveProgramHandle() == b.PbrSsrShaderHandle());
+    b.EndFrame();
+    b.SetSsr(false, 1.0f);
+}
+
 } // namespace
 
 int main() {
@@ -5265,7 +5341,8 @@ int main() {
         const char* name;
         void (*run)(UrGLBackend&);
     };
-    const Test tests[] = {{"lifecycle", TestLifecycle},
+    const Test tests[] = {{"lazy optional shaders and zero resize", TestLazyOptionalShadersAndZeroResize},
+                          {"lifecycle", TestLifecycle},
                           {"grade only", TestGradeOnly},
                           {"projector", TestProjector},
                           {"shader mask expressions", TestShaderMaskExpressions},

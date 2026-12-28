@@ -82,7 +82,7 @@ for i in range(0, len(data), step * 3):
 mean = sum(vals) / len(vals)
 var = sum((v - mean) ** 2 for v in vals) / len(vals)
 print(f"  screenshot {w}x{h}: mean_luma={mean:.1f}, stddev={var**0.5:.1f}")
-if mean < 3.0 or var < 4.0:
+if mean < 3.0 or mean > 250.0 or var < 4.0:
     raise SystemExit(f"screenshot looks blank or uniform (mean={mean:.1f}, var={var:.1f})")
 PY
 }
@@ -91,7 +91,7 @@ check_log_clean() {
     local log="$1"
     local runlog="$2"
     local label="$3"
-    local err_pat="UrGLDrv:.*(GL debug|GL error|failed|shader compile|shader link|error|incomplete|unavailable|unsupported|cannot|missing|required)"
+    local err_pat="UrGLDrv:.*(GL debug|GL error|OpenGL error|failed|exception|skipped|SwapWindow|shader compile|shader link|error|incomplete|unavailable|unsupported|cannot|missing|required)"
     if [[ ! -f "$log" ]] || ! grep -q "UrGLDrv:" "$log"; then
         echo "FAIL [$label]: UrGLDrv did not log initialization in $log" >&2
         return 1
@@ -137,7 +137,7 @@ prepare_game_sandbox() {
         local name
         name="$(basename "$item")"
         case "$name" in
-            Running.ini|Detected.ini|UT2004.ini|UnrealTournament.ini|User.ini) continue ;;
+            Running.ini|Detected.ini|UT2004.ini|UnrealTournament.ini|User.ini|UrGLDrv.ini) continue ;;
         esac
         cp -L "$item" "$sb/game/System/$name"
     done
@@ -168,8 +168,8 @@ run_sandboxed_game() {
             HOME="$sb/home" \
             XDG_CONFIG_HOME="$sb/xdg-config" \
             XDG_DATA_HOME="$sb/xdg-data" \
-            URGL_GL_DEBUG=1 URGL_MSAA=4 URGL_BLOOM=1 URGL_FPS_LOG=1 \
-            URGL_DUMP_FRAME=30 URGL_DUMP_PATH="$ppm" \
+            URGL_GL_DEBUG=1 URGL_MSAA="${URGL_SMOKE_MSAA:-4}" URGL_BLOOM="${URGL_SMOKE_BLOOM:-1}" URGL_FPS_LOG=1 \
+            URGL_DUMP_FRAME="${URGL_SMOKE_FRAME:-30}" URGL_DUMP_PATH="$ppm" \
             timeout -k 5s -s TERM "${outer_wait}s" \
             gamescope --backend headless -W 1280 -H 720 -- \
             bwrap --dev-bind / / --ro-bind "$src_dir" "$src_dir" --die-with-parent -- \
@@ -338,6 +338,70 @@ PY
     echo "PASS [UT99 $map]"
 }
 
+run_ut99_default_fullscreen() {
+    local sb="$SANDBOX_BASE/ut99-default-fullscreen"
+    prepare_game_sandbox "$UT99_DIR" "$sb"
+
+    cp -L "$UT99_DIR/System/ut-bin-amd64" "$sb/game/System/ut-bin-sandbox"
+    chmod +x "$sb/game/System/ut-bin-sandbox"
+    cp "$BUILD_DIR/ut99/UrGLDrv.so" "$sb/game/System/UrGLDrv.so"
+    cp "$REPO_ROOT/System/ut99/UrGLDrv.int" "$sb/game/System/UrGLDrv.int"
+    if [[ -f "$UT99_DIR/System/User.ini" ]]; then
+        cp "$UT99_DIR/System/User.ini" "$sb/game/System/User.ini"
+    elif [[ -f "$UT99_DIR/System/DefUser.ini" ]]; then
+        cp "$UT99_DIR/System/DefUser.ini" "$sb/game/System/User.ini"
+    fi
+    if [[ -f "$UT99_DIR/System/Default.ini" ]]; then
+        cp "$UT99_DIR/System/Default.ini" "$sb/game/System/UnrealTournament.ini"
+    else
+        cp "$UT99_DIR/System/UnrealTournament.ini" "$sb/game/System/UnrealTournament.ini"
+    fi
+    python3 - "$sb/game/System/UnrealTournament.ini" <<'PY'
+import re, sys
+p = sys.argv[1]
+txt = open(p, encoding="latin-1").read()
+txt = re.sub(r"(?m)^FirstRun=.*$", "FirstRun=469", txt)
+txt = re.sub(r"(?m)^GameRenderDevice=.*$", "GameRenderDevice=UrGLDrv.UrGLRenderDevice", txt)
+txt = re.sub(r"(?m)^WindowedRenderDevice=.*$", "WindowedRenderDevice=UrGLDrv.UrGLRenderDevice", txt)
+txt = re.sub(r"(?m)^RenderDevice=.*$", "RenderDevice=UrGLDrv.UrGLRenderDevice", txt)
+txt = re.sub(r"(?m)^ViewportManager=.*$", "ViewportManager=SDLDrv.SDLClient", txt)
+txt = re.sub(r"(?m)^AudioDevice=.*$", "AudioDevice=ALAudio.ALAudioSubsystem", txt)
+txt = re.sub(r"(?m)^StartupFullscreen=.*$", "StartupFullscreen=True", txt)
+txt = re.sub(r"(?m)^FullscreenViewportX=.*$", "FullscreenViewportX=1280", txt)
+txt = re.sub(r"(?m)^FullscreenViewportY=.*$", "FullscreenViewportY=720", txt)
+open(p, "w", encoding="latin-1").write(txt)
+PY
+
+    local ppm="$sb/out/frame.ppm"
+    local log="$sb/out/UnrealTournament.log"
+    local runlog="$sb/out/run.log"
+    echo "[UT99] default fullscreen CityIntro (stock defaults, GL_DEBUG=1)..."
+    if ! URGL_SMOKE_MSAA=0 URGL_SMOKE_BLOOM=0 URGL_SMOKE_FRAME=150 \
+            run_sandboxed_game "$UT99_DIR" "$sb" "$ppm" "$log" "$runlog" \
+            ./ut-bin-sandbox -nohomedir -nosound -forcelogflush \
+            -ini=UnrealTournament.ini -userini=User.ini -log="$log"; then
+        FAILED=1
+        tail -n 30 "$log" "$runlog" 2>/dev/null >&2 || true
+        return 1
+    fi
+    if [[ ! -f "$ppm" ]]; then
+        FAILED=1
+        echo "FAIL [UT99 default fullscreen]: screenshot was not dumped" >&2
+        tail -n 30 "$log" "$runlog" 2>/dev/null >&2 || true
+        return 1
+    fi
+    if ! check_ppm_nonblank "$ppm" || ! check_log_clean "$log" "$runlog" "UT99 default fullscreen"; then
+        FAILED=1
+        return 1
+    fi
+    if ! grep -Eq "UrGLDrv: SetRes [0-9]+x[0-9]+ fullscreen" "$log"; then
+        FAILED=1
+        echo "FAIL [UT99 default fullscreen]: missing fullscreen SetRes confirmation in log" >&2
+        return 1
+    fi
+    echo "PASS [UT99 default fullscreen]"
+}
+
 RAN=0
 SKIPPED=0
 if [[ "$RUN_UT2004" -eq 1 ]]; then
@@ -353,6 +417,7 @@ fi
 
 if [[ "$RUN_UT99" -eq 1 ]]; then
     if [[ -f "$BUILD_DIR/ut99/UrGLDrv.so" && -x "$UT99_DIR/System/ut-bin-amd64" ]]; then
+        run_ut99_default_fullscreen
         run_ut99_map "DM-Deck16]["
         run_ut99_map "CTF-Coret"
         run_ut99_map "DM-Fractal"

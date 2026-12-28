@@ -125,6 +125,8 @@ public:
                bool useStencil, std::uint32_t stencil);
     // Call just before swapping: keeps a copy so ReadPixels works after present.
     void EndFrame();
+    // Clears the default framebuffer to opaque black without advancing frame counters.
+    void ClearDefaultFramebufferBlack();
     // out_bgra must hold w*h*4 bytes. flipped=false gives top row first.
     void ReadPixels(int w, int h, std::uint8_t* out_bgra, bool flipped);
 
@@ -393,7 +395,12 @@ private:
     void GradeTexture(GLuint dstFbo, GLuint srcTex);
     void CheckUiPhaseTransition();
     bool HasValidVertexLayout(const StreamLayout& layout) const;
-    bool WillUsePbr() const;
+    bool EnsureStockSsrShader();
+    bool EnsurePbrShader();
+    bool EnsurePbrSsrShader();
+    bool EnsureSoftShader();
+    void CheckGLErrors(const char* stage);
+    bool WillUsePbr();
     bool IsSoftParticleEligible(bool wantPbr) const;
     void PrepareSoftDepth();
     void DestroyRenderTarget(RenderTargetEntry& rt);
@@ -530,6 +537,10 @@ private:
     ShaderProgram pbrShader_;
     ShaderProgram pbrSsrShader_;
     ShaderProgram softShader_;
+    bool stockSsrShaderAttempted_ = false;
+    bool pbrShaderAttempted_ = false;
+    bool pbrSsrShaderAttempted_ = false;
+    bool softShaderAttempted_ = false;
     GLuint vao_ = 0;
     static constexpr int kRingSlots = 3;
     GLuint dynVbo_[kRingSlots]{};

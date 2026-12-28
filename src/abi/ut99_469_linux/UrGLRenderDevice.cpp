@@ -930,6 +930,11 @@ struct DeviceState {
     bool glLibraryLoaded = false;
     bool frameActive = false;
     bool flashPending = false;
+    unsigned lockContextFailures = 0;
+    unsigned lockExceptions = 0;
+    unsigned unlockMakeCurrentFails = 0;
+    unsigned swapFails = 0;
+    unsigned unlockExceptions = 0;
     FPlane flashScale{0.5f, 0.5f, 0.5f, 0.0f};
     FPlane flashFog{0.0f, 0.0f, 0.0f, 0.0f};
     int width = 0;
@@ -1767,11 +1772,13 @@ UBOOL DeviceSetRes(UUrGLRenderDevice* self, INT newX, INT newY, INT newColorByte
         using ResizeFn = UBOOL (*)(UViewport*, DWORD, INT, INT, INT);
         const auto resize = reinterpret_cast<ResizeFn>(ViewportSlot(viewport, kViewportResizeSlot));
         const auto apply = [&](INT x, INT y, INT bytes, bool full) {
-            const DWORD flags = (full ? BLIT_Fullscreen : 0u) | BLIT_OpenGL | BLIT_HardwarePaint;
+            // Match OldUnreal UT99 OpenGL.cpp:608 (never pass BLIT_HardwarePaint in fullscreen).
+            const DWORD flags = (full ? BLIT_Fullscreen : BLIT_HardwarePaint) | BLIT_OpenGL;
             if (!resize(viewport, flags, x, y, std::max(bytes, 4))) return false;
             // ResizeViewport can replace the SDL window, including on rollback.
             const INT width = ViewportInt(viewport, kViewportSizeXOffset);
             const INT height = ViewportInt(viewport, kViewportSizeYOffset);
+            const bool hadContext = (s.context != nullptr);
             if (width <= 0 || height <= 0 || !EnsureContext(s, ViewportWindow(viewport))) {
                 return false;
             }
@@ -1779,6 +1786,14 @@ UBOOL DeviceSetRes(UUrGLRenderDevice* self, INT newX, INT newY, INT newColorByte
             s.backend.Resize(width, height);
             s.width = width;
             s.height = height;
+            if (!hadContext && s.window) {
+                s.backend.ClearDefaultFramebufferBlack();
+                (void)SDL_GL_SwapWindow(s.window);
+            }
+            char msg[128];
+            std::snprintf(msg, sizeof(msg), "UrGLDrv: SetRes %dx%d %s", width, height,
+                          full ? "fullscreen" : "windowed");
+            Log(msg);
             return true;
         };
         try {
@@ -1981,9 +1996,21 @@ void DeviceLock(UUrGLRenderDevice* self, FPlane flashScale, FPlane flashFog, FPl
 
         SyncViewportBrightness(self->Viewport, s.backend);
         SDL_Window* window = ViewportWindow(self->Viewport);
-        if (!window || !EnsureContext(s, window) || !s.backend.Ready()) return;
-        s.width = ViewportInt(self->Viewport, kViewportSizeXOffset);
-        s.height = ViewportInt(self->Viewport, kViewportSizeYOffset);
+        if (!window || !EnsureContext(s, window) || !s.backend.Ready()) {
+            if (++s.lockContextFailures <= 5) {
+                Log("UrGLDrv: Lock skipped (OpenGL context not ready)");
+            }
+            return;
+        }
+        const int vpW = ViewportInt(self->Viewport, kViewportSizeXOffset);
+        const int vpH = ViewportInt(self->Viewport, kViewportSizeYOffset);
+        if (vpW <= 0 || vpH <= 0) {
+            s.frameActive = false;
+            s.flashPending = false;
+            return;
+        }
+        s.width = vpW;
+        s.height = vpH;
         s.flashScale = flashScale;
         s.flashFog = flashFog;
         s.flashPending = true;
@@ -1995,9 +2022,12 @@ void DeviceLock(UUrGLRenderDevice* self, FPlane flashScale, FPlane flashFog, FPl
                         Clamp01(screenClear.Z), 1.0f, true, 1.0f, false, 0);
     } catch (...) {
         if (self && self->Device) {
+            if (++self->Device->lockExceptions <= 5) Log("UrGLDrv: exception during Lock");
             self->Device->hit.Reset();
             self->Device->frameActive = false;
             self->Device->flashPending = false;
+        } else {
+            Log("UrGLDrv: exception during Lock");
         }
     }
 }
@@ -2078,6 +2108,9 @@ void DeviceUnlock(UUrGLRenderDevice* self, UBOOL blit) {
         }
         if (!s.frameActive) return;
         if (!MakeDeviceCurrent(s)) {
+            if (++s.unlockMakeCurrentFails <= 5) {
+                Log("UrGLDrv: Unlock skipped (SDL_GL_MakeCurrent failed)");
+            }
             DiscardBatch(s);
             s.backend.FlushDiagnostics();
             s.frameActive = false;
@@ -2088,14 +2121,24 @@ void DeviceUnlock(UUrGLRenderDevice* self, UBOOL blit) {
         DeviceEndFlash(self);
         s.backend.EndFrame();
         MaybeDumpFrame(s, self->Viewport);
-        if (blit && s.window) SDL_GL_SwapWindow(s.window);
+        if (blit && s.window) {
+            if (!SDL_GL_SwapWindow(s.window)) {
+                if (++s.swapFails <= 5) Log("UrGLDrv: SDL_GL_SwapWindow failed");
+            } else if (s.swapFails > 0) {
+                Log("UrGLDrv: SDL_GL_SwapWindow recovered");
+                s.swapFails = 0;
+            }
+        }
         s.backend.FlushDiagnostics();
         s.frameActive = false;
     } catch (...) {
         if (self && self->Device) {
+            if (++self->Device->unlockExceptions <= 5) Log("UrGLDrv: exception during Unlock");
             self->Device->hit.Reset();
             self->Device->frameActive = false;
             self->Device->flashPending = false;
+        } else {
+            Log("UrGLDrv: exception during Unlock");
         }
     }
 }

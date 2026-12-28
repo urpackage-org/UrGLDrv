@@ -378,20 +378,72 @@ bool UrGLBackend::HasGLExtension(const char* name) const {
     return false;
 }
 
+bool UrGLBackend::EnsureStockSsrShader() {
+    if (stockSsrShader_.Handle()) return true;
+    if (stockSsrShaderAttempted_) return false;
+    stockSsrShaderAttempted_ = true;
+    const bool ok = stockSsrShader_.Init(gl_, log_, false, false, true);
+    glState_.programBound = false;
+    glState_.program = 0;
+    if (!ok) Log("UrGLDrv: stock SSR shader init failed; SSR disabled");
+    return ok;
+}
+
+bool UrGLBackend::EnsurePbrShader() {
+    if (pbrShader_.Handle()) return true;
+    if (pbrShaderAttempted_) return false;
+    pbrShaderAttempted_ = true;
+    const bool ok = pbrShader_.Init(gl_, log_, true, false, false);
+    glState_.programBound = false;
+    glState_.program = 0;
+    if (!ok) Log("UrGLDrv: PBR shader init failed; falling back to stock shader");
+    return ok;
+}
+
+bool UrGLBackend::EnsurePbrSsrShader() {
+    if (pbrSsrShader_.Handle()) return true;
+    if (pbrSsrShaderAttempted_) return false;
+    pbrSsrShaderAttempted_ = true;
+    const bool ok = pbrSsrShader_.Init(gl_, log_, true, false, true);
+    glState_.programBound = false;
+    glState_.program = 0;
+    if (!ok) Log("UrGLDrv: PBR SSR shader init failed; falling back to stock SSR shader");
+    return ok;
+}
+
+bool UrGLBackend::EnsureSoftShader() {
+    if (softShader_.Handle()) return true;
+    if (softShaderAttempted_) return false;
+    softShaderAttempted_ = true;
+    const bool ok = softShader_.Init(gl_, log_, false, true, false);
+    glState_.programBound = false;
+    glState_.program = 0;
+    if (!ok) Log("UrGLDrv: soft-particle shader init failed; soft particles disabled");
+    return ok;
+}
+
+void UrGLBackend::CheckGLErrors(const char* stage) {
+    if (!gl_.GetError) return;
+    int logged = 0;
+    for (int i = 0; i < 16; ++i) {
+        const GLenum err = gl_.GetError();
+        if (err == 0u) break; // GL_NO_ERROR
+        if (logged < 8) {
+            Log("UrGLDrv: OpenGL error 0x%04x during %s", static_cast<unsigned>(err),
+                stage ? stage : "unknown");
+            ++logged;
+        }
+    }
+}
+
 bool UrGLBackend::InitPipelineObjects() {
+    // Compile only the lean stock shader during Init() so cold first-run startup never stalls
+    // the UI thread compiling unused PBR/SSR/soft-particle variants.
+    stockSsrShaderAttempted_ = false;
+    pbrShaderAttempted_ = false;
+    pbrSsrShaderAttempted_ = false;
+    softShaderAttempted_ = false;
     if (!shader_.Init(gl_, log_, false, false, false)) return false;
-    if (!stockSsrShader_.Init(gl_, log_, false, false, true)) {
-        Log("UrGLDrv: stock SSR shader init failed; SSR disabled");
-    }
-    if (!pbrShader_.Init(gl_, log_, true, false, false)) {
-        Log("UrGLDrv: PBR shader init failed; falling back to stock shader");
-    }
-    if (!pbrSsrShader_.Init(gl_, log_, true, false, true)) {
-        Log("UrGLDrv: PBR SSR shader init failed; SSR disabled");
-    }
-    if (!softShader_.Init(gl_, log_, false, true, false)) {
-        Log("UrGLDrv: soft-particle shader init failed; soft particles disabled");
-    }
 
     gl_.GenVertexArrays(1, &vao_);
     gl_.BindVertexArray(vao_);
@@ -553,6 +605,10 @@ void UrGLBackend::DestroyPipelineObjects() {
     pbrShader_.Destroy(gl_);
     pbrSsrShader_.Destroy(gl_);
     softShader_.Destroy(gl_);
+    stockSsrShaderAttempted_ = false;
+    pbrShaderAttempted_ = false;
+    pbrSsrShaderAttempted_ = false;
+    softShaderAttempted_ = false;
     bool anySampler = false;
     for (GLuint s : samplers_) anySampler = anySampler || (s != 0);
     if (anySampler) {
@@ -670,6 +726,10 @@ bool UrGLBackend::Init(GetProcFn getProc) {
     pbrShader_.Reset();
     pbrSsrShader_.Reset();
     softShader_.Reset();
+    stockSsrShaderAttempted_ = false;
+    pbrShaderAttempted_ = false;
+    pbrSsrShaderAttempted_ = false;
+    softShaderAttempted_ = false;
     vao_ = 0;
     for (GLuint& handle : dynVbo_) handle = 0;
     dynVboIndex_ = 0;
@@ -793,6 +853,7 @@ bool UrGLBackend::Init(GetProcFn getProc) {
         SetDetailMax(envCfg.detailMax);
     }
     ready_ = true;
+    CheckGLErrors("Init");
     return true;
 }
 
@@ -1052,6 +1113,7 @@ bool UrGLBackend::CreateSceneTargets(const SceneTargetConfig& cfg) {
             width_, height_, cfg.samples, cfg.hdr ? 1 : 0, cfg.bloom ? 1 : 0,
             cfg.needDepthTex ? 1 : 0, cfg.needUi ? 1 : 0, cfg.gtao ? 1 : 0, cfg.ssr ? 1 : 0,
             cfg.needLdr ? 1 : 0);
+        CheckGLErrors("CreateSceneTargets");
         DestroySceneTargets();
     }
     return ok;
@@ -1092,13 +1154,14 @@ void UrGLBackend::PrepareSceneTargets() {
     if (requestGtao) ensure(Feature::Gtao);
     if (fxaaEnabled_) ensure(Feature::Fxaa);
     if (sharpen_ > 0.0f) ensure(Feature::Cas);
-    const bool canSsr = requestSsr && stockSsrShader_.Handle() && pbrSsrShader_.Handle() &&
-                        gl_.DrawBuffers && gl_.ReadBuffer && gl_.ColorMaski && gl_.ClearBufferfv;
+    const bool hasSsrCaps =
+        gl_.DrawBuffers && gl_.ReadBuffer && gl_.ColorMaski && gl_.ClearBufferfv;
+    const bool canSsr = requestSsr && hasSsrCaps && EnsureStockSsrShader();
     if (canSsr) ensure(Feature::Ssr);
     const bool ssrReady = canSsr && post_.ssrTrace && post_.ssrApply;
     if (samples && ssrReady) ensure(Feature::SsrResolve);
     const bool wantBloom = requestBloom && post_.bright && post_.blur;
-    const bool wantSoft = softParticles_ && (softShader_.Handle() != 0);
+    const bool wantSoft = softParticles_ && EnsureSoftShader();
     const bool wantGtao =
         requestGtao && (post_.gtao != 0 && post_.gtaoBlur != 0 && post_.gtaoApply != 0);
     if (samples && (wantSoft || wantGtao || ssrReady)) ensure(Feature::DepthResolve);
@@ -1971,20 +2034,19 @@ void UrGLBackend::CheckUiPhaseTransition() {
     }
 }
 
-bool UrGLBackend::WillUsePbr() const {
-    if (!pbrShader_.Handle()) return false;
+bool UrGLBackend::WillUsePbr() {
     const MaterialDesc& mat = state_.material;
     const std::int32_t effMode = state_.lightingOnly
         ? static_cast<std::int32_t>(MaterialMode::LightingOnly)
         : static_cast<std::int32_t>(mat.mode);
     if (!(effMode <= 2 || effMode == static_cast<std::int32_t>(MaterialMode::Terrain))) return false;
-    if (mat.hasPbrOrm) return true;
-    if (mat.hasNormalMap && mat.normalMapCacheId) {
+    bool hasPbr = mat.hasPbrOrm;
+    if (!hasPbr && mat.hasNormalMap && mat.normalMapCacheId) {
         bool isCube = false;
         const GLuint tex = LookupTextureInfo(mat.normalMapCacheId, &isCube, nullptr);
-        if (tex && !isCube) return true;
+        if (tex && !isCube) hasPbr = true;
     }
-    return false;
+    return hasPbr && EnsurePbrShader();
 }
 
 bool UrGLBackend::IsSoftParticleEligible(bool wantPbr) const {
@@ -2381,8 +2443,21 @@ void UrGLBackend::EndFrame() {
         gl_.Enable(GL_SCISSOR_TEST);
     }
     presented_ = true;
+    if (ready_ && frameCounter_ == 1) CheckGLErrors("FirstFrame");
     if (debugEnabled_) DrainDebugMessages();
     if (fpsLog_ && ready_) CountFrame();
+}
+
+void UrGLBackend::ClearDefaultFramebufferBlack() {
+    if (!ready_) return;
+    gl_.BindFramebuffer(GL_FRAMEBUFFER, 0);
+    gl_.Disable(GL_SCISSOR_TEST);
+    gl_.ColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    gl_.ClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+    gl_.Clear(GL_COLOR_BUFFER_BIT);
+    gl_.Enable(GL_SCISSOR_TEST);
+    glState_.fboValid = false;
+    glState_.valid = false;
 }
 
 void UrGLBackend::ReadPixels(int w, int h, std::uint8_t* out_bgra, bool flipped) {
@@ -3810,16 +3885,17 @@ bool UrGLBackend::BindTexturesAndUniforms(bool hasColor, bool hasUV1, bool hasUV
         wantPbr && mat.blendMode == BlendMode::Overwrite && mat.zWrite && hasRm;
     const bool needGbufWrite =
         ssrScene && (isGlossyPbr || (gbufDirty_ && mat.zWrite) || !gl_.ColorMaski);
-    const bool usePbr =
-        wantPbr && ((needGbufWrite && pbrSsrShader_.Handle() != 0) ||
-                    (!needGbufWrite && pbrShader_.Handle() != 0));
+    const bool usePbrSsr = wantPbr && needGbufWrite && EnsurePbrSsrShader();
+    const bool usePbr = usePbrSsr || (wantPbr && EnsurePbrShader());
+    const bool writeGbuf =
+        usePbr ? usePbrSsr : (needGbufWrite && stockSsrShader_.Handle() != 0);
     const bool useSoft = IsSoftParticleEligible(usePbr);
-    GLuint targetProg = (needGbufWrite && stockSsrShader_.Handle() != 0)
+    GLuint targetProg = (writeGbuf && stockSsrShader_.Handle() != 0)
         ? stockSsrShader_.Handle()
         : shader_.Handle();
     if (usePbr) {
-        targetProg = needGbufWrite ? pbrSsrShader_.Handle() : pbrShader_.Handle();
-        if (ssrScene && isGlossyPbr) {
+        targetProg = usePbrSsr ? pbrSsrShader_.Handle() : pbrShader_.Handle();
+        if (ssrScene && isGlossyPbr && usePbrSsr) {
             gbufDirty_ = true;
             if (segmentHasPerspective_) segmentHasSsrCandidate_ = true;
         }
@@ -4108,7 +4184,7 @@ bool UrGLBackend::BindTexturesAndUniforms(bool hasColor, bool hasUV1, bool hasUV
     }
 
     if (anyUboUploaded) gl_.BindBuffer(GL_UNIFORM_BUFFER, 0);
-    return needGbufWrite;
+    return writeGbuf;
 }
 
 void UrGLBackend::DrawPrimitive(PrimitiveType type, std::int32_t firstIndex,

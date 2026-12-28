@@ -1,0 +1,129 @@
+// Pure display-mode selection, pixel-format validation, and UT99 BLIT flag helpers.
+// Kept free of <windows.h> so both Linux and Windows unit tests exercise the exact same logic.
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+
+namespace urgl_win32 {
+
+struct DisplayModeInfo {
+    int width = 0;
+    int height = 0;
+    int bpp = 0;
+    unsigned refreshHz = 0;
+};
+
+struct SelectedDisplayMode {
+    bool found = false;
+    int width = 0;
+    int height = 0;
+    int bpp = 0;
+    unsigned refreshHz = 0;
+    bool exactSize = false;
+};
+
+// Matches OldUnreal UT99 v469f OpenGL.cpp mode snapping: choose the enumerated mode with
+// bpp >= minBpp minimizing squared pixel distance (dx^2 + dy^2), breaking ties by closest
+// refresh rate to preferredHz (or highest refresh rate when preferredHz <= 1).
+// Streaming selector performs zero heap allocations so Win32 ABI paths remain noexcept.
+class DisplayModeSelector {
+public:
+    DisplayModeSelector(int reqWidth, int reqHeight, int minBpp, unsigned preferredHz) noexcept
+        : reqWidth_(reqWidth),
+          reqHeight_(reqHeight),
+          targetBpp_((minBpp < 32) ? 32 : minBpp),
+          preferredHz_(preferredHz) {}
+
+    void Consider(const DisplayModeInfo& m) noexcept {
+        if (reqWidth_ <= 0 || reqHeight_ <= 0) return;
+        if (m.width <= 0 || m.height <= 0 || m.bpp < targetBpp_) return;
+        const std::int64_t dx =
+            static_cast<std::int64_t>(m.width) - static_cast<std::int64_t>(reqWidth_);
+        const std::int64_t dy =
+            static_cast<std::int64_t>(m.height) - static_cast<std::int64_t>(reqHeight_);
+        // Clamp large deltas to avoid signed overflow on untrusted inputs.
+        if (dx > 1000000 || dx < -1000000 || dy > 1000000 || dy < -1000000) return;
+        const std::int64_t err = dx * dx + dy * dy;
+        const unsigned hz = (m.refreshHz > 1u) ? m.refreshHz : 0u;
+        const std::uint64_t hzDist =
+            (preferredHz_ > 1u && hz > 1u)
+                ? static_cast<std::uint64_t>(hz > preferredHz_ ? hz - preferredHz_
+                                                               : preferredHz_ - hz)
+                : (hz > 1u ? 0u : 0xFFFFFFFFu);
+
+        bool better = false;
+        if (!best_.found || err < bestErr_) {
+            better = true;
+        } else if (err == bestErr_) {
+            if (preferredHz_ > 1u) {
+                if (hzDist < bestHzDist_ || (hzDist == bestHzDist_ && hz > best_.refreshHz)) {
+                    better = true;
+                }
+            } else if (hz > best_.refreshHz) {
+                better = true;
+            }
+        }
+        if (better) {
+            best_.found = true;
+            best_.width = m.width;
+            best_.height = m.height;
+            best_.bpp = m.bpp;
+            best_.refreshHz = hz;
+            best_.exactSize = (m.width == reqWidth_ && m.height == reqHeight_);
+            bestErr_ = err;
+            bestHzDist_ = hzDist;
+        }
+    }
+
+    const SelectedDisplayMode& Best() const noexcept { return best_; }
+
+private:
+    int reqWidth_ = 0;
+    int reqHeight_ = 0;
+    int targetBpp_ = 32;
+    unsigned preferredHz_ = 0;
+    SelectedDisplayMode best_{};
+    std::int64_t bestErr_ = -1;
+    std::uint64_t bestHzDist_ = 0;
+};
+
+inline SelectedDisplayMode SelectClosestDisplayMode(const DisplayModeInfo* modes,
+                                                    std::size_t count, int reqWidth, int reqHeight,
+                                                    int minBpp, unsigned preferredHz) noexcept {
+    DisplayModeSelector selector(reqWidth, reqHeight, minBpp, preferredHz);
+    if (!modes || count == 0) return selector.Best();
+    for (std::size_t i = 0; i < count; ++i) {
+        selector.Consider(modes[i]);
+    }
+    return selector.Best();
+}
+
+struct PixelFormatSummary {
+    bool drawToWindow = false;
+    bool supportOpenGL = false;
+    bool doubleBuffer = false;
+    bool rgba = false;
+    int colorBits = 0;
+    int depthBits = 0;
+    int stencilBits = 0;
+};
+
+// Validates a WGL pixel format descriptor. UT2004 needs default-FB stencil (requireStencil=true);
+// UT99 does not use default-FB stencil, so accepting existing stencil=0 formats (such as a window
+// previously configured by stock OpenGLDrv) avoids rejecting valid hardware OpenGL windows.
+inline bool IsUsablePixelFormatSummary(const PixelFormatSummary& pf, bool requireStencil) {
+    return pf.drawToWindow && pf.supportOpenGL && pf.doubleBuffer && pf.rgba &&
+           pf.colorBits >= 24 && pf.depthBits >= 16 && (!requireStencil || pf.stencilBits >= 8);
+}
+
+// Matches OldUnreal UT99 v469f OpenGL.cpp:608, 696:
+// Fullscreen sets BLIT_Fullscreen | BLIT_OpenGL (never BLIT_HardwarePaint, which triggers
+// re-entrant WM_PAINT Repaint(1) in WinViewport.cpp). Windowed sets BLIT_HardwarePaint | BLIT_OpenGL.
+inline std::uint32_t MakeUt99BlitFlags(bool fullscreen, std::uint32_t blitFullscreen,
+                                       std::uint32_t blitOpenGL,
+                                       std::uint32_t blitHardwarePaint) {
+    return (fullscreen ? blitFullscreen : blitHardwarePaint) | blitOpenGL;
+}
+
+} // namespace urgl_win32

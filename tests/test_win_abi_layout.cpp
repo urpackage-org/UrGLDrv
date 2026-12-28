@@ -2,6 +2,7 @@
 #include <cstddef>
 #include <cstdio>
 
+#include "../src/abi/win32_3369/win32_mode_select.h"
 #include "../src/gl/gl_backend.h"
 #include "../src/gl/sidecar_pbr.h"
 
@@ -115,6 +116,40 @@ int main() {
     backend.UnlockScratch();
     CHECK(backend.LockScratch(&data, 1, 32) == 1 && data);
     backend.UnlockScratch();
+
+    // Verify Windows fullscreen display-mode snapping and pixel-format rules.
+    const urgl_win32::DisplayModeInfo modes[] = {
+        {640, 480, 32, 60},
+        {960, 600, 32, 60},
+        {1280, 800, 32, 60},
+        {1920, 1200, 32, 144},
+    };
+    const auto snapped = urgl_win32::SelectClosestDisplayMode(
+        modes, sizeof(modes) / sizeof(modes[0]), 1024, 768, 32, 60);
+    CHECK(snapped.found && !snapped.exactSize && snapped.width == 960 && snapped.height == 600);
+    const auto exact = urgl_win32::SelectClosestDisplayMode(
+        modes, sizeof(modes) / sizeof(modes[0]), 1920, 1200, 32, 144);
+    CHECK(exact.found && exact.exactSize && exact.width == 1920 && exact.height == 1200);
+
+    urgl_win32::PixelFormatSummary stockGl{};
+    stockGl.drawToWindow = true;
+    stockGl.supportOpenGL = true;
+    stockGl.doubleBuffer = true;
+    stockGl.rgba = true;
+    stockGl.colorBits = 32;
+    stockGl.depthBits = 24;
+    stockGl.stencilBits = 0;
+    CHECK(urgl_win32::IsUsablePixelFormatSummary(stockGl, false));
+    CHECK(!urgl_win32::IsUsablePixelFormatSummary(stockGl, true));
+#if defined(URGL_TEST_UT99_WIN)
+    const DWORD fullFlags = urgl_win32::MakeUt99BlitFlags(
+        true, BLIT_Fullscreen, BLIT_OpenGL, BLIT_HardwarePaint);
+    const DWORD winFlags = urgl_win32::MakeUt99BlitFlags(
+        false, BLIT_Fullscreen, BLIT_OpenGL, BLIT_HardwarePaint);
+    CHECK(fullFlags == (BLIT_Fullscreen | BLIT_OpenGL));
+    CHECK((fullFlags & BLIT_HardwarePaint) == 0);
+    CHECK(winFlags == (BLIT_HardwarePaint | BLIT_OpenGL));
+#endif
     std::puts("Windows ABI and headless state checks passed");
     return 0;
 }

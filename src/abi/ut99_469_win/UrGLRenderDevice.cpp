@@ -21,6 +21,7 @@
 #include "../../gl/gl_backend.h"
 #include "../../gl/sidecar_pbr.h"
 #include "../../gl/urgl_config.h"
+#include "../win32_3369/win32_mode_select.h"
 #include "../win32_3369/win32_platform.h"
 
 extern "C" {
@@ -893,6 +894,10 @@ struct DeviceState {
     urgl_win32::WglContext gl;
     bool frameActive = false;
     bool flashPending = false;
+    bool isFullscreen = false;
+    unsigned lockContextFailures = 0;
+    unsigned lockExceptions = 0;
+    unsigned unlockExceptions = 0;
     FPlane flashScale{0.5f, 0.5f, 0.5f, 0.0f};
     FPlane flashFog{0.0f, 0.0f, 0.0f, 0.0f};
     int width = 0;
@@ -1538,14 +1543,19 @@ void DestroyContext(DeviceState& s) {
 bool EnsureContext(DeviceState& s, void* hwnd) {
     if (!hwnd) return false;
     if (s.gl.HasContext()) {
-        if (s.backend.Ready() && (s.gl.MakeCurrent(hwnd) || s.gl.Rebind(hwnd))) return true;
+        const bool currentOk =
+            s.gl.IsBoundTo(hwnd) ? s.gl.MakeCurrent(hwnd) : s.gl.Rebind(hwnd);
+        if (s.backend.Ready() && currentOk) return true;
         DestroyContext(s);
     }
-    if (!s.gl.Create(hwnd, &Log)) return false;
+    // UT99 does not use default-framebuffer stencil, so allow stencil-less existing pixel formats
+    // (such as a window previously configured by stock OpenGLDrv) while still preferring stencil=8.
+    if (!s.gl.Create(hwnd, &Log, /*requireStencil=*/false)) return false;
     bool ok = false;
     try {
         ok = s.backend.Init(&urgl_win32::GetGLProc);
     } catch (...) {
+        Log("UrGLDrv: exception during OpenGL backend Init");
         ok = false;
     }
     if (!ok) {
@@ -1620,7 +1630,7 @@ DeviceState& StateOf(UUrGLRenderDevice* self) {
 
 void DeleteDevice(UUrGLRenderDevice* self) {
     if (!self) return;
-    urgl_win32::RestoreFullscreenMode(self);
+    (void)urgl_win32::RestoreFullscreenMode(self, &Log, /*releaseOwnerOnFailure=*/true);
     if (!self->Device) return;
     DestroyContext(*self->Device);
     delete self->Device;
@@ -1665,6 +1675,7 @@ UBOOL URGL_HOOK DeviceSetRes(UUrGLRenderDevice* self URGL_EDX_COMMA INT newX, IN
     int prevX = 0;
     int prevY = 0;
     int prevColorBytes = 4;
+    bool prevFullscreen = false;
     using ResizeFn = UBOOL(URGL_CALL_THIS*)(UViewport*, DWORD, INT, INT, INT);
     ResizeFn resizeViewport = nullptr;
     try {
@@ -1676,6 +1687,7 @@ UBOOL URGL_HOOK DeviceSetRes(UUrGLRenderDevice* self URGL_EDX_COMMA INT newX, IN
         prevX = ViewportInt(viewport, kViewportSizeXOffset);
         prevY = ViewportInt(viewport, kViewportSizeYOffset);
         prevColorBytes = ViewportInt(viewport, kViewportColorBytesOffset);
+        prevFullscreen = s.isFullscreen;
         prevMode = urgl_win32::SaveFullscreenState();
         int reqX = newX;
         int reqY = newY;
@@ -1694,22 +1706,25 @@ UBOOL URGL_HOOK DeviceSetRes(UUrGLRenderDevice* self URGL_EDX_COMMA INT newX, IN
 
         if (fullscreen) {
             const int displayBpp = (colorBytes <= 8) ? std::max(32, colorBytes * 8) : 32;
-            if (!urgl_win32::ApplyFullscreenMode(self, reqX, reqY, displayBpp)) {
-                Log("UrGLDrv: ApplyFullscreenMode failed");
-                return 0;
+            if (urgl_win32::ApplyFullscreenMode(self, reqX, reqY, displayBpp, &reqX, &reqY, &Log)) {
+                displayChanged = true;
+            } else {
+                Log("UrGLDrv: fullscreen display mode unavailable; using desktop resolution");
+                if (!urgl_win32::RestoreFullscreenMode(self, &Log)) return 0;
+                urgl_win32::DesktopSize(&reqX, &reqY);
+                displayChanged = (prevMode.owner == self);
             }
-            displayChanged = true;
         } else {
-            urgl_win32::RestoreFullscreenMode(self);
+            if (!urgl_win32::RestoreFullscreenMode(self, &Log)) return 0;
             displayChanged = (prevMode.owner == self);
         }
 
-        const DWORD blitFlags =
-            (fullscreen ? BLIT_Fullscreen : 0u) | BLIT_OpenGL | BLIT_HardwarePaint;
+        const DWORD blitFlags = urgl_win32::MakeUt99BlitFlags(
+            fullscreen != 0, BLIT_Fullscreen, BLIT_OpenGL, BLIT_HardwarePaint);
         resizeViewport =
             reinterpret_cast<ResizeFn>(ViewportSlot(viewport, kViewportResizeSlot));
         if (!resizeViewport(viewport, blitFlags, reqX, reqY, colorBytes)) {
-            urgl_win32::RollbackFullscreenState(self, prevMode);
+            (void)urgl_win32::RollbackFullscreenState(self, prevMode, &Log);
             displayChanged = false;
             Log("UrGLDrv: ResizeViewport returned 0");
             return 0;
@@ -1717,15 +1732,18 @@ UBOOL URGL_HOOK DeviceSetRes(UUrGLRenderDevice* self URGL_EDX_COMMA INT newX, IN
         viewportResized = true;
 
         void* hwnd = ViewportWindow(viewport);
+        const bool hadContext = s.gl.HasContext();
         if (!hwnd || !EnsureContext(s, hwnd)) {
-            urgl_win32::RollbackFullscreenState(self, prevMode);
+            const bool rolledBackDisplay = urgl_win32::RollbackFullscreenState(self, prevMode, &Log);
             displayChanged = false;
             if (prevX > 0 && prevY > 0) {
-                const bool prevFullscreen = (prevMode.owner == self);
-                const DWORD prevBlit =
-                    (prevFullscreen ? BLIT_Fullscreen : 0u) | BLIT_OpenGL | BLIT_HardwarePaint;
-                (void)resizeViewport(viewport, prevBlit, prevX, prevY,
-                                     prevColorBytes > 0 ? prevColorBytes : 4);
+                const bool restoreFullscreen = prevFullscreen && rolledBackDisplay;
+                const DWORD prevBlit = urgl_win32::MakeUt99BlitFlags(
+                    restoreFullscreen, BLIT_Fullscreen, BLIT_OpenGL, BLIT_HardwarePaint);
+                if (resizeViewport(viewport, prevBlit, prevX, prevY,
+                                   prevColorBytes > 0 ? prevColorBytes : 4)) {
+                    s.isFullscreen = restoreFullscreen;
+                }
             }
             viewportResized = false;
             Log("UrGLDrv: failed to create/bind OpenGL 4.3+ context");
@@ -1733,23 +1751,45 @@ UBOOL URGL_HOOK DeviceSetRes(UUrGLRenderDevice* self URGL_EDX_COMMA INT newX, IN
         }
 
         s.gl.SetSwapInterval(s.config.vsync ? 1 : 0);
-        s.width = ViewportInt(viewport, kViewportSizeXOffset);
-        s.height = ViewportInt(viewport, kViewportSizeYOffset);
+        int curW = ViewportInt(viewport, kViewportSizeXOffset);
+        int curH = ViewportInt(viewport, kViewportSizeYOffset);
+        if (curW <= 0 || curH <= 0) {
+            curW = std::max(reqX, 0);
+            curH = std::max(reqY, 0);
+        }
+        s.width = curW;
+        s.height = curH;
+        s.isFullscreen = (fullscreen != 0);
         s.backend.Resize(s.width, s.height);
+        if (!hadContext) {
+            // Paint the new window black immediately so Windows never displays an unpainted
+            // white client rectangle while the engine finishes loading.
+            s.backend.ClearDefaultFramebufferBlack();
+            (void)s.gl.Swap();
+        }
+        char msg[128];
+        std::snprintf(msg, sizeof(msg), "UrGLDrv: SetRes %dx%d %s", s.width, s.height,
+                      fullscreen ? "fullscreen" : "windowed");
+        Log(msg);
         displayChanged = false;
         viewportResized = false;
         return 1;
     } catch (...) {
+        Log("UrGLDrv: exception during SetRes");
+        bool rolledBackDisplay = true;
         if (displayChanged && self) {
-            urgl_win32::RollbackFullscreenState(self, prevMode);
+            rolledBackDisplay = urgl_win32::RollbackFullscreenState(self, prevMode, &Log);
         }
         if (viewportResized && viewport && resizeViewport && prevX > 0 && prevY > 0) {
-            const bool prevFullscreen = (prevMode.owner == self);
-            const DWORD prevBlit =
-                (prevFullscreen ? BLIT_Fullscreen : 0u) | BLIT_OpenGL | BLIT_HardwarePaint;
+            const bool restoreFullscreen = prevFullscreen && rolledBackDisplay;
+            const DWORD prevBlit = urgl_win32::MakeUt99BlitFlags(
+                restoreFullscreen, BLIT_Fullscreen, BLIT_OpenGL, BLIT_HardwarePaint);
             try {
-                (void)resizeViewport(viewport, prevBlit, prevX, prevY,
-                                     prevColorBytes > 0 ? prevColorBytes : 4);
+                if (resizeViewport(viewport, prevBlit, prevX, prevY,
+                                   prevColorBytes > 0 ? prevColorBytes : 4) &&
+                    self && self->Device) {
+                    self->Device->isFullscreen = restoreFullscreen;
+                }
             } catch (...) {
             }
         }
@@ -1955,10 +1995,22 @@ void URGL_HOOK DeviceLock(UUrGLRenderDevice* self URGL_EDX_COMMA FPlaneParam fla
 
         SyncViewportBrightness(self->Viewport, s.backend);
         void* hwnd = ViewportWindow(self->Viewport);
-        if (!hwnd || !EnsureContext(s, hwnd) || !s.backend.Ready()) return;
+        if (!hwnd || !EnsureContext(s, hwnd) || !s.backend.Ready()) {
+            if (++s.lockContextFailures <= 5) {
+                Log("UrGLDrv: Lock skipped (OpenGL context not ready)");
+            }
+            return;
+        }
 
-        s.width = ViewportInt(self->Viewport, kViewportSizeXOffset);
-        s.height = ViewportInt(self->Viewport, kViewportSizeYOffset);
+        const int vpW = ViewportInt(self->Viewport, kViewportSizeXOffset);
+        const int vpH = ViewportInt(self->Viewport, kViewportSizeYOffset);
+        if (vpW <= 0 || vpH <= 0) {
+            s.frameActive = false;
+            s.flashPending = false;
+            return;
+        }
+        s.width = vpW;
+        s.height = vpH;
         s.flashScale = ToPlane(flashScale);
         s.flashFog = ToPlane(flashFog);
         s.flashPending = true;
@@ -1970,9 +2022,12 @@ void URGL_HOOK DeviceLock(UUrGLRenderDevice* self URGL_EDX_COMMA FPlaneParam fla
                         Clamp01(screenClear.Z), 1.0f, true, 1.0f, false, 0);
     } catch (...) {
         if (self && self->Device) {
+            if (++self->Device->lockExceptions <= 5) Log("UrGLDrv: exception during Lock");
             self->Device->hit.Reset();
             self->Device->frameActive = false;
             self->Device->flashPending = false;
+        } else {
+            Log("UrGLDrv: exception during Lock");
         }
     }
 }
@@ -2067,14 +2122,17 @@ void URGL_HOOK DeviceUnlock(UUrGLRenderDevice* self URGL_EDX_COMMA UBOOL blit) {
         DoEndFlash(s);
         s.backend.EndFrame();
         MaybeDumpFrame(s, self->Viewport);
-        if (blit) s.gl.Swap();
+        if (blit) (void)s.gl.Swap();
         s.backend.FlushDiagnostics();
         s.frameActive = false;
     } catch (...) {
         if (self && self->Device) {
+            if (++self->Device->unlockExceptions <= 5) Log("UrGLDrv: exception during Unlock");
             self->Device->hit.Reset();
             self->Device->frameActive = false;
             self->Device->flashPending = false;
+        } else {
+            Log("UrGLDrv: exception during Unlock");
         }
     }
 }
