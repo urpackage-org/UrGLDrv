@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import ctypes
 import json
 import math
 import os
@@ -21,7 +22,9 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -79,31 +82,107 @@ def record_game_exit(command: list[str]) -> list[str]:
             "harness", *command]
 
 
-def game_exit_status(wrapper_rc: int, run_log: str) -> int:
+def game_exit_status(wrapper_rc: int, run_log: str, shutdown_requested: bool = False) -> int:
     exits = re.findall(r"^harness game exit: (\d+)$", run_log, re.M)
-    if wrapper_rc not in (0, 130, -signal.SIGINT):
+    if wrapper_rc and not (shutdown_requested and wrapper_rc in (130, -signal.SIGINT)):
         return wrapper_rc
     return int(exits[-1]) if exits else 1
 
 
+@contextmanager
+def game_sandbox(prefix: str):
+    def terminate(signum, frame):
+        raise SystemExit(128 + signum)
+
+    main_thread = threading.current_thread() is threading.main_thread()
+    if main_thread:
+        previous = signal.signal(signal.SIGTERM, terminate)
+    try:
+        with tempfile.TemporaryDirectory(prefix=prefix) as directory:
+            yield Path(directory)
+    finally:
+        if main_thread:
+            signal.signal(signal.SIGTERM, previous)
+
+
+def launch_game(command: list[str], sys_dir: Path, env: dict[str, str], runlog: Path,
+                timeout_s: float, shutdown_timeout_s: float = 4) -> int:
+    # An exception inside Popen can lose the only handle to the new group.
+    pending = []
+
+    def defer(signum, frame):
+        pending.append(signum)
+
+    # Adopt orphaned grandchildren on Linux so we can reap our group even if its wrapper exits first.
+    prctl = ctypes.CDLL(None).prctl
+    set_subreaper, get_subreaper = 36, 37
+    previous = ctypes.c_int()
+    if prctl(get_subreaper, ctypes.byref(previous), 0, 0, 0) or prctl(set_subreaper, 1, 0, 0, 0):
+        raise RuntimeError("Could not enable child reaping")
+    try:
+        with open(runlog, "wb") as rl:
+            handlers = {}
+            if threading.current_thread() is threading.main_thread():
+                for sig in (signal.SIGINT, signal.SIGTERM):
+                    handlers[sig] = signal.signal(sig, defer)
+            try:
+                proc = subprocess.Popen(command, cwd=str(sys_dir), env=env, stdout=rl,
+                                        stderr=subprocess.STDOUT, start_new_session=True)
+            finally:
+                for sig, handler in handlers.items():
+                    signal.signal(sig, handler)
+            if pending:
+                wait_for_game(proc, 0, shutdown_timeout_s)
+                raise SystemExit(128 + pending[0])
+            return wait_for_game(proc, timeout_s, shutdown_timeout_s)
+    finally:
+        prctl(set_subreaper, previous.value, 0, 0, 0)
+
+
 def wait_for_game(proc: subprocess.Popen, timeout_s: float, shutdown_timeout_s: float = 4) -> int:
+    group = False
+    if isinstance(proc.pid, int) and proc.pid > 1:
+        with suppress(ProcessLookupError):
+            group = os.getpgid(proc.pid) == proc.pid
     try:
         return proc.wait(timeout=timeout_s)
     except subprocess.TimeoutExpired:
-        proc.send_signal(signal.SIGTERM)
-        try:
-            proc.wait(timeout=shutdown_timeout_s)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait()
         return 124
+    finally:
+        if proc.returncode is None:
+            if group:
+                with suppress(ProcessLookupError):
+                    os.killpg(proc.pid, signal.SIGTERM)
+            else:
+                proc.terminate()
+            try:
+                proc.wait(timeout=shutdown_timeout_s)
+            except subprocess.TimeoutExpired:
+                if group:
+                    with suppress(ProcessLookupError):
+                        os.killpg(proc.pid, signal.SIGKILL)
+                else:
+                    proc.kill()
+                proc.wait()
+        if group:
+            # Only touch children in this launch's private process group.
+            with suppress(ChildProcessError):
+                while True:
+                    pid, _ = os.waitpid(-proc.pid, os.WNOHANG)
+                    if not pid:
+                        with suppress(ProcessLookupError):
+                            os.killpg(proc.pid, signal.SIGKILL)
+                        os.waitpid(-proc.pid, 0)
 
 
 def collect_run_errors(log: str, run_log: str, renderer: str) -> tuple[list[str], list[str]]:
     lines = (log + "\n" + run_log).splitlines()
     gl_re = re.compile(r"\b(?:OpenGL|GL) error\b", re.I)
     urgl_re = re.compile(
-        r"UrGLDrv:.*(GL debug|failed|shader compile|shader link|error|incomplete|unavailable|unsupported|cannot|missing|required)",
+        r"UrGLDrv:.*(?:GL debug|failed|shader compile|shader link|error|incomplete|unavailable|unsupported|"
+        r"cannot|missing|required|exception during|skipped|ResizeViewport returned 0|could not restore|"
+        r"not available|not supported|no usable|incompatible|null window|has no window|invalid INI|"
+        r"combiner tree exceeds|differs from original|the rest are ignored|requires non-empty alpha)",
         re.I,
     )
     crash_re = re.compile(r"Segmentation fault|Assertion failed|Signal: SIGSEGV|Critical:|Developer Backtrace:", re.I)
@@ -111,6 +190,19 @@ def collect_run_errors(log: str, run_log: str, renderer: str) -> tuple[list[str]
                  if gl_re.search(line) or (renderer == "urgl" and urgl_re.search(line))]
     crashes = [line.strip() for line in lines if crash_re.search(line)]
     return gl_errors, crashes
+
+
+def renderer_failure(log: str, renderer: str) -> str | None:
+    if not log.strip():
+        return "missing or empty engine log"
+    if renderer == "urgl":
+        if "UrGLDrv: GL_VERSION" not in log:
+            return "missing UrGLDrv: GL_VERSION in engine log"
+    else:
+        after_init = log.partition("Initializing OpenGLDrv...")[2]
+        if "UrGLDrv: Init" in log or not re.search(r"^(?:Log: |Warning: )?GL_RENDERER\s*:", after_init, re.M):
+            return "stock OpenGLDrv startup not confirmed in engine log"
+    return None
 
 
 def capture_failure(filename: str | None) -> str | None:
@@ -127,11 +219,16 @@ def capture_failure(filename: str | None) -> str | None:
 
 def run_failures(run: dict[str, Any], captures: tuple[str | None, ...] = ()) -> list[str]:
     failures = []
-    if run["rc"] not in (0, 130, -signal.SIGINT):
+    if run.get("exit_frame", 0) > 0 and not run.get("frame_complete"):
+        failures.append(f"did not reach exit frame {run['exit_frame']}")
+    if run["rc"] and not (run.get("frame_complete") and run["rc"] in (130, -signal.SIGINT)):
         failure = f"exit code {run['rc']}"
         if run.get("run_log"):
             failure += f" (see {run['run_log']})"
         failures.append(failure)
+    for key in ("renderer_failure", "recording_failure", "travel_failure"):
+        if run.get(key):
+            failures.append(run[key])
     for key, label in (("crashes", "crash"), ("gl_errors", "GL error")):
         if run[key]:
             detail = run[key][0] if isinstance(run[key], list) else f"{run[key]} logged"
@@ -191,12 +288,34 @@ def compile_shim(out_so: Path) -> None:
     subprocess.run(cmd, check=True)
 
 
+def valid_demo(path: Path) -> bool:
+    return not path.parent.is_symlink() and not path.is_symlink() and path.is_file() and path.stat().st_size > 0
+
+
+def private_file(path: Path) -> Path:
+    if path.parent.is_symlink():
+        raise ValueError(f"Linked sandbox directory: {path.parent}")
+    if path.is_symlink():
+        path.unlink()
+    return path
+
+
+def sandbox_shim(shim_so: Path, sb: Path) -> str:
+    dest = private_file(sb / "ab_capture_shim.so")
+    shutil.copy2(shim_so, dest)
+    # ld.so cannot escape separators, even if TMPDIR itself contains one.
+    return "../../ab_capture_shim.so" if re.search(r"[:\s]", str(dest)) else str(dest)
+
+
 def prepare_game_sandbox(src_dir: Path, sb: Path) -> None:
-    for sub in ("game/System", "game/Cache", "game/Save", "game/Logs", "game/ScreenShots",
+    for sub in ("game", "game/System", "game/Demos", "game/Cache", "game/Save", "game/Logs", "game/ScreenShots",
                 "home", "xdg-config", "xdg-data", "out"):
+        if (sb / sub).is_symlink():
+            raise ValueError(f"Linked sandbox directory: {sb / sub}")
         (sb / sub).mkdir(parents=True, exist_ok=True)
     for item in src_dir.iterdir():
-        if item.name in ("System", "Cache", "Save", "Logs", "ScreenShots"):
+        if (item.name in ("System", "Demos", "Cache", "Save", "Logs", "ScreenShots")
+                or item.suffix.lower() in (".dem", ".demo4")):
             continue
         os.symlink(item, sb / "game" / item.name)
     for item in (src_dir / "System").iterdir():
@@ -204,7 +323,8 @@ def prepare_game_sandbox(src_dir: Path, sb: Path) -> None:
         if name in ("UT2004", "ut2004-bin", "ut2004-bin-amd64", "ut-bin", "ut-bin-amd64",
                     "ut2004-sandbox", "ut-bin-sandbox", "UrGLDrv.so", "UrGLDrv.int"):
             continue
-        if name.endswith((".ini", ".log", ".ucl")):
+        if (name.endswith((".ini", ".log", ".ucl")) or item.suffix.lower() in (".dem", ".demo4")
+                or name.lower() in ("ab_exec.txt", "step_cmd.txt")):
             continue
         os.symlink(item, sb / "game/System" / name)
     for pattern in ("*.ucl", "*.ini"):
@@ -213,7 +333,7 @@ def prepare_game_sandbox(src_dir: Path, sb: Path) -> None:
                 continue
             if item.name in ("Running.ini", "Detected.ini", "UT2004.ini", "UnrealTournament.ini", "User.ini"):
                 continue
-            shutil.copy2(item, sb / "game/System" / item.name, follow_symlinks=True)
+            shutil.copy2(item, private_file(sb / "game/System" / item.name), follow_symlinks=True)
 
 
 def set_ini_key(text: str, section: str, key: str, value: str) -> str:
@@ -309,9 +429,9 @@ def run_single(
     extra_env: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     src_dir = ut2004_dir if scene.game == "ut2004" else ut99_dir
+    out_dir = out_dir.resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
-    sb = Path(tempfile.mkdtemp(prefix=f"urgl-ab-{scene.name}-{renderer}-"))
-    try:
+    with game_sandbox(f"urgl-ab-{scene.name}-{renderer}-") as sb:
         prepare_game_sandbox(src_dir, sb)
         sys_dir = sb / "game/System"
         if scene.game == "ut2004":
@@ -319,17 +439,17 @@ def run_single(
             if not src_bin.is_file():
                 src_bin = src_dir / "System/ut2004-bin-amd64"
             dst_bin = sys_dir / "ut2004-sandbox"
-            shutil.copy2(src_bin, dst_bin, follow_symlinks=True)
+            shutil.copy2(src_bin, private_file(dst_bin), follow_symlinks=True)
             dst_bin.chmod(0o755)
-            shutil.copy2(build_dir / "UrGLDrv.so", sys_dir / "UrGLDrv.so")
-            shutil.copy2(REPO_ROOT / "System/UrGLDrv.int", sys_dir / "UrGLDrv.int")
+            shutil.copy2(build_dir / "UrGLDrv.so", private_file(sys_dir / "UrGLDrv.so"))
+            shutil.copy2(REPO_ROOT / "System/UrGLDrv.int", private_file(sys_dir / "UrGLDrv.int"))
             if (src_dir / "System/User.ini").is_file():
-                shutil.copy2(src_dir / "System/User.ini", sys_dir / "User.ini")
+                shutil.copy2(src_dir / "System/User.ini", private_file(sys_dir / "User.ini"))
             ini_src = src_dir / "System/UT2004.ini"
             if not ini_src.is_file():
                 ini_src = src_dir / "System/Default.ini"
             ini_dst = sys_dir / "UT2004.ini"
-            shutil.copy2(ini_src, ini_dst)
+            shutil.copy2(ini_src, private_file(ini_dst))
             txt = ini_dst.read_text(encoding="latin-1")
             rdev = "OpenGLDrv.OpenGLRenderDevice" if renderer == "stock" else "UrGLDrv.UrGLRenderDevice"
             txt = set_ini_key(txt, "Engine.Engine", "RenderDevice", rdev)
@@ -355,7 +475,7 @@ def run_single(
                 txt = set_ini_key(txt, "UrGLDrv.UrGLRenderDevice", "BicubicLightmaps", "False")
             ini_dst.write_text(txt, encoding="latin-1")
             if scene.exec_script:
-                (sys_dir / "ab_exec.txt").write_text(scene.exec_script, encoding="latin-1")
+                private_file(sys_dir / "ab_exec.txt").write_text(scene.exec_script, encoding="latin-1")
             log_path = out_dir / f"{renderer}.log"
             game_cmd = ["./ut2004-sandbox"]
             if scene.url:
@@ -370,19 +490,19 @@ def run_single(
         else:
             src_bin = src_dir / "System/ut-bin-amd64"
             dst_bin = sys_dir / "ut-bin-sandbox"
-            shutil.copy2(src_bin, dst_bin, follow_symlinks=True)
+            shutil.copy2(src_bin, private_file(dst_bin), follow_symlinks=True)
             dst_bin.chmod(0o755)
-            shutil.copy2(build_dir / "ut99/UrGLDrv.so", sys_dir / "UrGLDrv.so")
-            shutil.copy2(REPO_ROOT / "System/ut99/UrGLDrv.int", sys_dir / "UrGLDrv.int")
+            shutil.copy2(build_dir / "ut99/UrGLDrv.so", private_file(sys_dir / "UrGLDrv.so"))
+            shutil.copy2(REPO_ROOT / "System/ut99/UrGLDrv.int", private_file(sys_dir / "UrGLDrv.int"))
             if (src_dir / "System/User.ini").is_file():
-                shutil.copy2(src_dir / "System/User.ini", sys_dir / "User.ini")
+                shutil.copy2(src_dir / "System/User.ini", private_file(sys_dir / "User.ini"))
             elif (src_dir / "System/DefUser.ini").is_file():
-                shutil.copy2(src_dir / "System/DefUser.ini", sys_dir / "User.ini")
+                shutil.copy2(src_dir / "System/DefUser.ini", private_file(sys_dir / "User.ini"))
             ini_src = src_dir / "System/Default.ini"
             if not ini_src.is_file():
                 ini_src = src_dir / "System/UnrealTournament.ini"
             ini_dst = sys_dir / "UnrealTournament.ini"
-            shutil.copy2(ini_src, ini_dst)
+            shutil.copy2(ini_src, private_file(ini_dst))
             txt = ini_dst.read_text(encoding="latin-1")
             rdev = "OpenGLDrv.OpenGLRenderDevice" if renderer == "stock" else "UrGLDrv.UrGLRenderDevice"
             txt = set_ini_key(txt, "FirstRun", "FirstRun", "469")
@@ -436,14 +556,16 @@ def run_single(
         if extra_env:
             env.update(extra_env)
 
+        exit_marker = sb / "exit_frame"
         shim_env = [
             "env",
-            f"LD_PRELOAD={shim_so}",
+            f"LD_PRELOAD={sandbox_shim(shim_so, sb)}",
             f"AB_TIMING_CSV={timing_csv}",
             f"AB_MEM_CSV={mem_csv}",
             f"AB_DUMP_DIR={dump_dir}",
             f"AB_DUMP_FRAMES={scene.dump_frame if scene.dump_frame > 0 else ''}",
             f"AB_EXIT_FRAME={scene.exit_frame}",
+            f"AB_EXIT_MARKER={exit_marker}",
             f"AB_WIDTH={scene.width}",
             f"AB_HEIGHT={scene.height}",
         ]
@@ -457,20 +579,23 @@ def run_single(
         ] + record_game_exit(shim_env + game_cmd)
 
         t0 = time.monotonic()
-        with open(runlog, "wb") as rl:
-            proc = subprocess.Popen(full_cmd, cwd=str(sys_dir), env=env, stdout=rl, stderr=subprocess.STDOUT)
-            rc = wait_for_game(proc, timeout_s)
+        rc = launch_game(full_cmd, sys_dir, env, runlog, timeout_s)
         elapsed = time.monotonic() - t0
 
         log_txt = log_path.read_text(encoding="latin-1", errors="replace") if log_path.is_file() else ""
         run_txt = runlog.read_text(encoding="latin-1", errors="replace") if runlog.is_file() else ""
         gl_errors, crashes = collect_run_errors(log_txt, run_txt, renderer)
 
+        frame_complete = (scene.exit_frame > 0 and exit_marker.is_file()
+                          and exit_marker.read_bytes().strip() == str(scene.exit_frame).encode())
         timing_stats = summarize_timing(timing_csv)
         mem_stats = summarize_mem(mem_csv)
         return {
             "renderer": renderer,
-            "rc": game_exit_status(rc, run_txt),
+            "renderer_failure": renderer_failure(log_txt, renderer),
+            "rc": game_exit_status(rc, run_txt, frame_complete),
+            "exit_frame": scene.exit_frame,
+            "frame_complete": frame_complete,
             "elapsed_s": round(elapsed, 2),
             "ppm": str(ppm_path) if ppm_path.is_file() else None,
             "gl_errors": gl_errors,
@@ -480,13 +605,12 @@ def run_single(
             "log": str(log_path),
             "run_log": str(runlog),
         }
-    finally:
-        shutil.rmtree(sb, ignore_errors=True)
 
 
 def summarize_timing(csv_path: Path, warmup_frames: int = 15) -> dict[str, Any]:
     if not csv_path.is_file():
         return {"frames": 0}
+    consecutive_frame = 1  # The first swap starts the clock.
     dts_all: list[float] = []
     dts_steady: list[float] = []
     with open(csv_path, newline="") as f:
@@ -495,8 +619,12 @@ def summarize_timing(csv_path: Path, warmup_frames: int = 15) -> dict[str, Any]:
             try:
                 fr = int(row["frame"])
                 dt_ms = float(row["dt_us"]) / 1000.0
-            except (KeyError, ValueError):
+            except (KeyError, TypeError, ValueError):
                 continue
+            if not math.isfinite(dt_ms) or dt_ms < 0:
+                continue
+            if fr == consecutive_frame + 1:
+                consecutive_frame = fr
             dts_all.append(dt_ms)
             if fr > warmup_frames:
                 dts_steady.append(dt_ms)
@@ -518,6 +646,7 @@ def summarize_timing(csv_path: Path, warmup_frames: int = 15) -> dict[str, Any]:
     low01_fps = 1000.0 / float(np.mean(sorted_desc[:n01]))
     return {
         "frames": int(len(dts_all)),
+        "consecutive_frame": consecutive_frame,
         "steady_frames": int(arr.size),
         "avg_fps": round(1000.0 / mean_ms, 2),
         "p50_fps": round(1000.0 / p50_ms, 2),
@@ -588,7 +717,7 @@ def compare_images(stock_ppm: Path, urgl_ppm: Path, out_dir: Path, label: str) -
     im_s = Image.open(stock_ppm).convert("RGB")
     im_u = Image.open(urgl_ppm).convert("RGB")
     if im_s.size != im_u.size:
-        im_u = im_u.resize(im_s.size, Image.Resampling.BILINEAR)
+        raise ValueError(f"screenshot size mismatch: stock {im_s.size}, urgl {im_u.size}")
     a = np.asarray(im_s, dtype=np.float64)
     b = np.asarray(im_u, dtype=np.float64)
     diff = np.abs(a - b)
@@ -666,6 +795,8 @@ def main() -> int:
     ap.add_argument("--timeout", type=int, default=45)
     ap.add_argument("--urgl-only", action="store_true")
     args = ap.parse_args()
+    args.out_dir = args.out_dir.resolve()
+    args.build_dir = args.build_dir.resolve()
 
     scenes: list[SceneSpec] = []
     if args.game in ("all", "ut2004"):

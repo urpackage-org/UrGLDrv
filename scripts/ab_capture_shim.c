@@ -9,6 +9,7 @@
  *   - AB_DUMP_DIR:    directory to write frame_NNNN.ppm via glReadPixels(FBO 0)
  *   - AB_DUMP_FRAMES: comma-separated 1-based frame numbers to dump (e.g. "30,60")
  *   - AB_EXIT_FRAME:  1-based frame number after which to send SIGINT for clean exit
+ *   - AB_EXIT_MARKER: path to write the frame number before sending SIGINT
  *   - AB_WIDTH / AB_HEIGHT: fallback capture dimensions if viewport query fails
  *
  * UT2004 keeps its log in memory until it exits. The shim writes it out while the
@@ -280,6 +281,14 @@ int SDL_GL_SwapWindow(void* window) {
         g_sent_sigint = 1;
         if (g_timing_fp) fflush(g_timing_fp);
         if (g_mem_fp) fflush(g_mem_fp);
+        const char* marker = getenv("AB_EXIT_MARKER");
+        if (marker && *marker) {
+            FILE* f = fopen(marker, "w");
+            if (f) {
+                fprintf(f, "%llu\n", (unsigned long long)g_frame);
+                fclose(f);
+            }
+        }
         raise(SIGINT);
     }
     return rc;
