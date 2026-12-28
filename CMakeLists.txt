@@ -115,6 +115,13 @@ else()
     target_link_libraries(test_ut99_abi_layout PRIVATE urgl_core)
     add_test(NAME ut99_abi_layout COMMAND test_ut99_abi_layout)
 
+    add_executable(test_ut99_draw tests/test_ut99_draw.cpp)
+    target_compile_options(test_ut99_draw PRIVATE -fno-rtti)
+    # The adapter checks the size of the engine class symbol with dladdr1.
+    target_link_options(test_ut99_draw PRIVATE -rdynamic)
+    target_link_libraries(test_ut99_draw PRIVATE urgl_core)
+    add_test(NAME ut99_draw COMMAND test_ut99_draw)
+
     add_executable(test_sidecar_pbr tests/test_sidecar_pbr.cpp)
     target_link_libraries(test_sidecar_pbr PRIVATE urgl_core)
     add_test(NAME sidecar_pbr COMMAND test_sidecar_pbr)

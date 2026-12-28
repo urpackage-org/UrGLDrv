@@ -1487,7 +1487,7 @@ void FlushBatch(DeviceState& s) {
     b.kind = DeviceState::BatchKind::None;
     const std::size_t numVerts = b.verts.size();
     const std::int32_t numTris = static_cast<std::int32_t>(numVerts / 3u);
-    if (numTris <= 0 || !s.backend.Ready()) {
+    if (numTris <= 0 || !s.frameActive || !s.backend.Ready()) {
         b.verts.clear();
         return;
     }
@@ -1916,7 +1916,7 @@ void DeviceSetSceneNode(UUrGLRenderDevice* self, FSceneNode* frame) {
         }
         DeviceState& s = *self->Device;
         if (s.hit.active) return;
-        if (!s.backend.Ready()) return;
+        if (!s.frameActive || !s.backend.Ready()) return;
         FlushBatch(s);
         if (s.backend.TracingDraws()) {
             char buf[192];
@@ -1975,9 +1975,16 @@ void DeviceLock(UUrGLRenderDevice* self, FPlane flashScale, FPlane flashFog, FPl
     const INT hitCap = hitSize ? *hitSize : 0;
     if (hitSize) *hitSize = 0;
     try {
-        if (!self || !self->Viewport) return;
+        if (!self) return;
+        // UViewport::Lock reports success even when the device skips this frame.
+        if (self->Device) {
+            self->Device->frameActive = false;
+            self->Device->flashPending = false;
+            self->Device->hit.Reset();
+            DiscardBatch(*self->Device);
+        }
+        if (!self->Viewport) return;
         DeviceState& s = StateOf(self);
-
         const bool hitTesting =
             (hitData != nullptr && hitSize != nullptr && hitCap > 0 &&
              ViewportInt(self->Viewport, kViewportHitTestingOffset) != 0);
@@ -1988,11 +1995,8 @@ void DeviceLock(UUrGLRenderDevice* self, FPlane flashScale, FPlane flashFog, FPl
                         ViewportInt(self->Viewport, kViewportHitXLOffset),
                         ViewportInt(self->Viewport, kViewportHitYLOffset));
             s.frameActive = true;
-            s.flashPending = false;
-            DiscardBatch(s);
             return;
         }
-        s.hit.Reset();
 
         SyncViewportBrightness(self->Viewport, s.backend);
         SDL_Window* window = ViewportWindow(self->Viewport);
@@ -2004,18 +2008,13 @@ void DeviceLock(UUrGLRenderDevice* self, FPlane flashScale, FPlane flashFog, FPl
         }
         const int vpW = ViewportInt(self->Viewport, kViewportSizeXOffset);
         const int vpH = ViewportInt(self->Viewport, kViewportSizeYOffset);
-        if (vpW <= 0 || vpH <= 0) {
-            s.frameActive = false;
-            s.flashPending = false;
-            return;
-        }
+        if (vpW <= 0 || vpH <= 0) return;
         s.width = vpW;
         s.height = vpH;
         s.flashScale = flashScale;
         s.flashFog = flashFog;
         s.flashPending = true;
         s.frameActive = true;
-        DiscardBatch(s);
         s.backend.BeginFrame(s.width, s.height);
         const bool clearColor = (renderLockFlags & LOCKR_ClearScreen) != 0;
         s.backend.Clear(clearColor, Clamp01(screenClear.X), Clamp01(screenClear.Y),
@@ -2150,6 +2149,7 @@ void DeviceClearZ(UUrGLRenderDevice* self, FSceneNode* frame) {
             self->Device->hit.ClearZ();
             return;
         }
+        if (!self->Device->frameActive) return;
         if (!MakeDeviceCurrent(*self->Device)) return;
         FlushBatch(*self->Device);
         auto& backend = self->Device->backend;
@@ -2177,7 +2177,7 @@ void DeviceDrawComplexSurface(UUrGLRenderDevice* self, FSceneNode* frame, FSurfa
             }
             return;
         }
-        if (!s.backend.Ready()) return;
+        if (!s.frameActive || !s.backend.Ready()) return;
 
         const bool flatShaded = (polyFlags & PF_FlatShaded) != 0;
         const bool selected = (polyFlags & PF_Selected) != 0;
@@ -2437,7 +2437,7 @@ void DeviceDrawGouraudPolygon(UUrGLRenderDevice* self, FSceneNode* frame, FTextu
             }
             return;
         }
-        if (!s.backend.Ready()) return;
+        if (!s.frameActive || !s.backend.Ready()) return;
 
         bool realtimeChanged = false;
         const std::uint64_t texKey =
@@ -2570,8 +2570,8 @@ void EmitTileRun(DeviceState& s, const FSceneNode* frame, const FTextureInfo& in
                              ? frame->RProj.Z
                              : 1.0f;
     const float rz = z * rprojZ;
-    const float invUSize = (info.USize > 0) ? (1.0f / static_cast<float>(info.USize)) : 0.0f;
-    const float invVSize = (info.VSize > 0) ? (1.0f / static_cast<float>(info.VSize)) : 0.0f;
+    const float invUSize = SafeInvScale(info.UScale, info.USize);
+    const float invVSize = SafeInvScale(info.VScale, info.VSize);
     const bool hasFog = (polyFlags & PF_RenderFog) != 0;
 
     std::uint32_t diffuse = 0xffffffffu;
@@ -2583,8 +2583,7 @@ void EmitTileRun(DeviceState& s, const FSceneNode* frame, const FTextureInfo& in
                            FloatToByte(color.X * a), FloatToByte(a));
     } else if ((polyFlags & PF_AlphaBlend) &&
                !(polyFlags & (PF_Translucent | PF_Modulated | PF_Highlighted))) {
-        const float a = (color.W > 0.0f) ? Clamp01(color.W) : 1.0f;
-        diffuse = PackPlaneBGRA(color, a);
+        diffuse = PackPlaneBGRA(color, Clamp01(color.W));
     } else {
         diffuse = PackPlaneBGRA(color, 1.0f);
     }
@@ -2606,8 +2605,10 @@ void EmitTileRun(DeviceState& s, const FSceneNode* frame, const FTextureInfo& in
         mat.useVertexColor = true;
         mat.useVertexFog = hasFog;
         mat.zTest = (Z > 1.01f);
-        mat.zWrite = false;
-        mat.softParticle = (Z > 1.01f);
+        // Stock ExecDraw_Quad_GLSL3 adds PF_Occlude unless translucent, modulated
+        // or highlighted. Also leave depth untouched for straight-alpha fades.
+        mat.zWrite = mat.zTest && !(polyFlags & kBlendMask);
+        mat.softParticle = mat.zTest && !mat.zWrite;
         ConfigureBlendFromPolyFlags(polyFlags, mat);
         mat.stages[0].texCacheId = texKey;
         mat.stages[0].isValid = true;
@@ -2695,12 +2696,12 @@ void EmitTileList(DeviceState& s, const FSceneNode* frame, const FTextureInfo& i
         }
         return;
     }
-    if (!s.backend.Ready()) return;
+    if (!s.frameActive || !s.backend.Ready()) return;
     // Fallback UI transition when EndFlash is missing or late; coronas use PF_Translucent and
     // world sprites use Z > 1.01f.
     if (Z <= 1.01f && !(polyFlags & PF_Translucent) && !s.backend.InUiPhase()) {
         if (s.batch.kind != DeviceState::BatchKind::None &&
-            s.batch.kind != DeviceState::BatchKind::Tile) {
+            (s.batch.kind != DeviceState::BatchKind::Tile || !s.batch.hud)) {
             FlushBatch(s);
         }
         if (s.backend.HasPerspectiveDraw()) {
@@ -2709,9 +2710,9 @@ void EmitTileList(DeviceState& s, const FSceneNode* frame, const FTextureInfo& i
         }
     }
 
-    const bool canClamp = (info.USize > 0 && info.VSize > 0);
-    const float maxU = static_cast<float>(info.USize);
-    const float maxV = static_cast<float>(info.VSize);
+    const float maxU = info.UScale * static_cast<float>(info.USize);
+    const float maxV = info.VScale * static_cast<float>(info.VSize);
+    const bool canClamp = maxU > 0 && maxV > 0 && std::isfinite(maxU) && std::isfinite(maxV);
     for (INT start = 0; start < numTiles;) {
         const bool clampUV = canClamp && TileStaysInBounds(tiles[start], maxU, maxV);
         INT end = start + 1;
@@ -2757,7 +2758,7 @@ void DeviceDraw2DLine(UUrGLRenderDevice* self, FSceneNode* frame, FPlane color, 
                               depthCued);
             return;
         }
-        if (!s.backend.Ready()) return;
+        if (!s.frameActive || !s.backend.Ready()) return;
         FlushBatch(s);
         s.vertScratch.resize(2);
         auto& v0 = s.vertScratch[0] = {};
@@ -2808,7 +2809,7 @@ void DeviceDraw2DPoint(UUrGLRenderDevice* self, FSceneNode* frame, FPlane color,
             s.hit.TestRect(*frame, xb + left, yb + top, xb + right, yb + bottom, Z, depthCued);
             return;
         }
-        if (!s.backend.Ready()) return;
+        if (!s.frameActive || !s.backend.Ready()) return;
         FlushBatch(s);
         const float ndcZ = depthCued ? DepthToNdcZ(Z) : 0.0f;
 
