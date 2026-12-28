@@ -239,7 +239,7 @@ struct FakeDxt : FakeTexture {
     ETextureFormat format = TEXF_DXT1;
     INT levels = 1;
     int unloads = 0;
-    BYTE blocks[2][32]{};
+    BYTE blocks[2][64]{};
     BYTE owner[0x110]{};
     BYTE mips[2][0x40]{};
     INT sizes[2]{8, 8};
@@ -1445,10 +1445,23 @@ void TestV032MaterialFeatures(UrGLBackend& backend) {
     CHECK(!masked.stages[5].isValid);
 
     StubMat shortOpacity = MakeOpacityMod(combEm.Ptr(), ab.Ptr());
-    const auto glow = TranslateMaterial(backend, sidecars, shortOpacity.Ptr(), nullptr, 0.0f, false);
-    CHECK(diffuseAlpha(glow) == 255);
-    CHECK(glow.stages[4].isValid && glow.stages[4].texCacheId >= kSidecarCacheIdBase);
-    CHECK(glow.stages[5].isValid && glow.stages[5].texCacheId == glow.stages[4].texCacheId);
+    StubMat shortShader = MakeShader(combEm.Ptr(), ab.Ptr());
+    for (StubMat* m : {&shortOpacity, &shortShader}) {
+        const auto glow = TranslateMaterial(backend, sidecars, m->Ptr(), nullptr, 0.0f, false);
+        CHECK(diffuseAlpha(glow) == 255);
+        CHECK(glow.stages[4].isValid && glow.stages[4].texCacheId >= kSidecarCacheIdBase);
+        CHECK(glow.stages[5].isValid && glow.stages[5].texCacheId == glow.stages[4].texCacheId);
+    }
+
+    // The same for a Shader's own Opacity: the stock pictures go before our glow map.
+    StubMat fullShader = MakeShader(combEm.Ptr(), opacity.Ptr());
+    masked = TranslateMaterial(backend, sidecars, fullShader.Ptr(), nullptr, 0.0f, false);
+    CHECK(masked.mode == MaterialMode::Shader && diffuseAlpha(masked) == 0);
+    CHECK((masked.legacySlotMask & ((1u << 4u) | (1u << 5u))) == 0);
+    for (const TexStageDesc& stage : masked.stages) {
+        CHECK(!stage.isValid || stage.texCacheId < kSidecarCacheIdBase ||
+              &stage == &masked.stages[0]);
+    }
 
     gStubFNameNames = savedNames;
     std::error_code ec;
@@ -1743,6 +1756,22 @@ void TestDetailNormalMapNeedsSidecarPbr(UrGLBackend& backend, SidecarStore& side
     CHECK(desc.hasNormalMap && desc.normalMapCacheId == normalTex.cacheId);
     CHECK(!desc.hasDetail);
     CHECK(Near(desc.alphaCutout, 0.5f));
+
+    // The engine decodes a DXT mip without looking at its length, so never ask for a short one.
+    FakeDxt dxt;
+    dxt.cacheId = 0x8003;
+    dxt.width = 20;
+    dxt.levels = 2;
+    dxt.sizes[0] = 40;
+    dxt.sizes[1] = 24;
+    StubMat packed = MakeTexture(dxt);
+    WriteOffset<UMaterial*>(sh.mem, kUShaderDetailOffset, packed.Ptr());
+    TranslateMaterial(backend, sidecars, sh.Ptr(), nullptr, 0.0f, false);
+    CHECK(dxt.reads == 1); // the 10x2 mip is the first one small enough
+    dxt.sizes[1] = 16;
+    ++dxt.revision;
+    desc = TranslateMaterial(backend, sidecars, sh.Ptr(), nullptr, 0.0f, false);
+    CHECK(dxt.reads == 1 && desc.hasDetail && !desc.hasNormalMap);
 }
 
 // Stock places the detail texture by the modifiers around the whole material, then DetailScale,
@@ -2065,6 +2094,14 @@ void TestCombinerStockRules(UrGLBackend& backend, SidecarStore& sidecars) {
     CHECK(!d.combinerLightsFirst && d.ignoreVertexAlpha && d.numCombineNodes == 2);
     CHECK(d.combineNodes[0].marks == 0 && root(d).marks == 0);
 
+    // CO_Use_Color_From_Mask shows its mask, so there the mask gets the light and nothing else.
+    StubMat innerUseMask = MakeCombiner(7, 0, t1.Ptr(), t2.Ptr(), t3.Ptr());
+    StubMat useMaskFirst = MakeCombiner(3, 0, innerUseMask.Ptr(), t1.Ptr());
+    d = translate(useMaskFirst);
+    CHECK(d.combinerLightsFirst && !d.ignoreVertexAlpha && d.numCombineNodes == 2);
+    CHECK(d.combineNodes[0].op == CombineOp::UseMask && d.combineNodes[0].marks == kLitMask);
+    CHECK(root(d).marks == 0);
+
     // Inside a Shader the light comes after the mix and leaves its alpha alone.
     StubMat mixed = MakeCombiner(3, 0, t1.Ptr(), t2.Ptr());
     StubMat mixedShader = MakeShader(mixed.Ptr());
@@ -2104,6 +2141,23 @@ void TestStoredVertexAlpha(UrGLBackend& backend, SidecarStore& sidecars) {
     d = translate(glow);
     CHECK(d.ignoreVertexAlpha && d.alphaTest);
     CHECK(d.stages[1].isValid && d.stages[1].texCacheId == tex2.cacheId);
+    StubMat clear = MakeConstant(FColor{10, 20, 30, 0});
+    WriteOffset<UMaterial*>(glow.mem, kUShaderSelfIlluminationOffset, clear.Ptr());
+    d = translate(glow);
+    CHECK(d.stages[1].hasConstColor && d.stages[1].constColor.a == 0.0f);
+    CHECK(!d.specularPass && !d.selfIllumPass);
+    StubMat glowMix = MakeCombiner(2, 1, t2.Ptr(), clear.Ptr());
+    WriteOffset<UMaterial*>(glow.mem, kUShaderSelfIlluminationOffset, glowMix.Ptr());
+    d = translate(glow);
+    const int cover = d.diffuseExprRef - kExprNodeBase;
+    CHECK(cover >= 0 && cover < d.numCombineNodes);
+    if (cover >= 0 && cover < d.numCombineNodes) {
+        const CombineNode& node = d.combineNodes[cover];
+        CHECK(node.op == CombineOp::UseMat1 && node.arg1 == kExprStageBase);
+        CHECK(node.alphaOp == AlphaOp::UseAlphaMat2 && node.arg2 == d.selfIllumExprRef);
+    }
+    CHECK(d.ignoreVertexAlpha && !d.specularPass && !d.selfIllumPass);
+    WriteOffset<UMaterial*>(glow.mem, kUShaderSelfIlluminationOffset, t2.Ptr());
     WriteOffset<UMaterial*>(glow.mem, kUShaderSelfIlluminationMaskOffset, t1.Ptr());
     d = translate(glow);
     CHECK(!d.ignoreVertexAlpha && !d.stages[1].isValid);

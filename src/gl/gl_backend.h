@@ -425,8 +425,8 @@ private:
     bool HasWorldScene() const;
     bool DrawsHdrScene() const;
     bool StateDrawsFrom(GLuint buffer) const;
-    bool RotateDynamicRing(std::vector<GLuint>& ring, std::size_t& index, std::size_t& capacity,
-                           std::size_t sizeBytes);
+    bool RotateDynamicRing(std::vector<GLuint>& ring, std::vector<std::size_t>& slotSizes,
+                           std::size_t& index, std::size_t& capacity, std::size_t sizeBytes);
     bool FillStaticBuffer(BufferEntry& entry, std::int32_t revision, const void* data,
                           std::size_t sizeBytes);
     bool UploadDeferred(const TextureEntry& entry) const;
@@ -582,14 +582,17 @@ private:
     bool softShaderAttempted_ = false;
     GLuint vao_ = 0;
     // Dynamic ring slots: kRingSlots to start with, plus one whenever saved states pin them all.
+    // SlotSizes is the storage behind each one, 0 after a failed upload.
     static constexpr int kRingSlots = 3;
     std::vector<GLuint> dynVbo_;
+    std::vector<std::size_t> dynVboSlotSizes_;
     std::size_t dynVboIndex_ = 0;
     std::size_t dynVboCapacity_ = 0;
     std::size_t dynVboOffset_ = 0;
     std::int32_t lastDynVboOffset_ = 0;
     bool dynVboLegacyPending_ = false;
     std::vector<GLuint> dynIbo_;
+    std::vector<std::size_t> dynIboSlotSizes_;
     std::size_t dynIboIndex_ = 0;
     std::size_t dynIboCapacity_ = 0;
     std::size_t dynIboOffset_ = 0;

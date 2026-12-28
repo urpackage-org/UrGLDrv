@@ -484,6 +484,7 @@ bool UrGLBackend::InitPipelineObjects() {
     // Triple-buffered streaming dynamic ring buffers (rotate on wrap so saved slices stay valid).
     dynVboIndex_ = 0;
     dynVboCapacity_ = kDynVboInitialCapacity;
+    dynVboSlotSizes_.assign(kRingSlots, dynVboCapacity_);
     dynVboOffset_ = 0;
     for (GLuint vbo : dynVbo_) {
         gl_.BindBuffer(GL_ARRAY_BUFFER, vbo);
@@ -493,6 +494,7 @@ bool UrGLBackend::InitPipelineObjects() {
 
     dynIboIndex_ = 0;
     dynIboCapacity_ = kDynIboInitialCapacity;
+    dynIboSlotSizes_.assign(kRingSlots, dynIboCapacity_);
     dynIboOffset_ = 0;
     for (GLuint ibo : dynIbo_) {
         gl_.BindBuffer(GL_ARRAY_BUFFER, ibo);
@@ -1680,7 +1682,12 @@ void UrGLBackend::ApplyEffectsBeforeForeground(bool sprites) {
     case BlendMode::Additive:
         break;
     default: // Modulate and Darken scale what is behind them, just like GTAO
-        return;
+        // The passes that a Shader adds for its glow and shine do not.
+        if (mat.mode != MaterialMode::Shader ||
+            !(mat.selfIllumPass || (mat.specularPass && !mat.modulateSpecular2X))) {
+            return;
+        }
+        break;
     }
     // Meshes with a see-through section are often mixed with solid ones: these only start the
     // first pass, so that the others are left for particles and sprites.
@@ -2320,12 +2327,12 @@ void UrGLBackend::BeginFrame(int w, int h) {
         // Rotate and orphan dynamic ring buffers at frame start only if >75% consumed.
         if (!dynVbo_.empty() && dynVboCapacity_ > 0 &&
             dynVboOffset_ > (dynVboCapacity_ * 3u) / 4u &&
-            RotateDynamicRing(dynVbo_, dynVboIndex_, dynVboCapacity_, 0)) {
+            RotateDynamicRing(dynVbo_, dynVboSlotSizes_, dynVboIndex_, dynVboCapacity_, 0)) {
             dynVboOffset_ = 0;
         }
         if (!dynIbo_.empty() && dynIboCapacity_ > 0 &&
             dynIboOffset_ > (dynIboCapacity_ * 3u) / 4u &&
-            RotateDynamicRing(dynIbo_, dynIboIndex_, dynIboCapacity_, 0)) {
+            RotateDynamicRing(dynIbo_, dynIboSlotSizes_, dynIboIndex_, dynIboCapacity_, 0)) {
             dynIboOffset_ = 0;
         }
 
@@ -2895,8 +2902,9 @@ bool UrGLBackend::StateDrawsFrom(GLuint buffer) const {
     return uses(state_) || std::any_of(stack_.begin(), stack_.end(), uses);
 }
 
-bool UrGLBackend::RotateDynamicRing(std::vector<GLuint>& ring, std::size_t& index,
-                                    std::size_t& capacity, std::size_t sizeBytes) {
+bool UrGLBackend::RotateDynamicRing(std::vector<GLuint>& ring, std::vector<std::size_t>& slotSizes,
+                                    std::size_t& index, std::size_t& capacity,
+                                    std::size_t sizeBytes) {
     // Orphaning drops a buffer's contents, so step over every slot the live or a pushed state
     // still draws from. The current slot is never reused either: an upload the caller has not
     // bound yet may be in it.
@@ -2910,23 +2918,27 @@ bool UrGLBackend::RotateDynamicRing(std::vector<GLuint>& ring, std::size_t& inde
     }
     const std::size_t wanted = std::max(capacity, AlignUp16(sizeBytes));
     const bool added = next == index;
-    const bool newStorage = added || wanted != capacity;
+    if (added) next = ring.size();
+    const bool newStorage = added || wanted != slotSizes[next];
     if (newStorage) CheckGLErrors("an earlier call");
     if (added) {
-        next = ring.size();
         ring.push_back(0);
+        slotSizes.push_back(0);
         gl_.GenBuffers(1, &ring[next]);
     }
     gl_.BindBuffer(GL_ARRAY_BUFFER, ring[next]);
     gl_.BufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(wanted), nullptr, GL_DYNAMIC_DRAW);
     if (newStorage && CheckGLErrors("a dynamic buffer upload")) {
         // Stay on the current slot. Whatever slot is picked next gets its storage again.
+        slotSizes[next] = 0;
         if (added) {
             gl_.DeleteBuffers(1, &ring[next]);
             ring.pop_back();
+            slotSizes.pop_back();
         }
         return false;
     }
+    slotSizes[next] = wanted;
     index = next;
     capacity = wanted;
     return true;
@@ -2940,7 +2952,10 @@ GLuint UrGLBackend::UploadDynamicVertexBuffer(const void* data, std::size_t size
 
     std::size_t offset = AlignUp16(dynVboOffset_);
     if (offset + sizeBytes > dynVboCapacity_) {
-        if (!RotateDynamicRing(dynVbo_, dynVboIndex_, dynVboCapacity_, sizeBytes)) return 0;
+        if (!RotateDynamicRing(dynVbo_, dynVboSlotSizes_, dynVboIndex_, dynVboCapacity_,
+                               sizeBytes)) {
+            return 0;
+        }
         offset = 0;
     } else {
         gl_.BindBuffer(GL_ARRAY_BUFFER, dynVbo_[dynVboIndex_]);
@@ -2985,7 +3000,10 @@ GLuint UrGLBackend::UploadDynamicIndexBuffer(const void* data, std::size_t sizeB
 
     std::size_t offset = AlignUp16(dynIboOffset_);
     if (offset + sizeBytes > dynIboCapacity_) {
-        if (!RotateDynamicRing(dynIbo_, dynIboIndex_, dynIboCapacity_, sizeBytes)) return 0;
+        if (!RotateDynamicRing(dynIbo_, dynIboSlotSizes_, dynIboIndex_, dynIboCapacity_,
+                               sizeBytes)) {
+            return 0;
+        }
         offset = 0;
     } else {
         gl_.BindBuffer(GL_ARRAY_BUFFER, dynIbo_[dynIboIndex_]);
@@ -4400,6 +4418,11 @@ void UrGLBackend::DrawPasses(const char* kind, int count, bool hasColor, bool ha
         return;
     }
     const MaterialDesc surface = mat;
+    // A picture that could not be uploaded would paint the surface black, so skip its pass.
+    const auto hasInput = [&](std::int32_t exprRef, std::size_t slot) {
+        const TexStageDesc& stage = surface.stages[slot];
+        return exprRef >= 0 || stage.hasConstColor || LookupTexture(stage.texCacheId) != 0;
+    };
     mat.zTest = true;
     mat.zWrite = false;
     mat.alphaTest = false;
@@ -4411,8 +4434,10 @@ void UrGLBackend::DrawPasses(const char* kind, int count, bool hasColor, bool ha
         materialDirty_ = true;
         pass();
     };
-    if (surface.selfIllumPass) over(ShaderPass::SelfIllum, BlendMode::AlphaBlend);
-    if (surface.specularPass) {
+    if (surface.selfIllumPass && hasInput(surface.selfIllumExprRef, 4)) {
+        over(ShaderPass::SelfIllum, BlendMode::AlphaBlend);
+    }
+    if (surface.specularPass && hasInput(surface.specularExprRef, 2)) {
         over(ShaderPass::Specular,
              surface.modulateSpecular2X ? BlendMode::Modulate : BlendMode::Additive);
     }

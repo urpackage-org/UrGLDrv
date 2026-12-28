@@ -356,9 +356,10 @@ struct MaterialDesc {
     bool performLightingOnSpecular = false;
     bool modulateSpecular2X = false;
     // UT2004 Shader with an Opacity: the masked self-illumination and the specular go over the
-    // finished surface in draws of their own (that order), so neither the opacity nor
-    // OutputBlending touches them. They are unlit, untinted, test depth without writing it, have
-    // no alpha test, and are two-sided only if the Shader itself is.
+    // finished surface in draws of their own (that order), so OutputBlending does not touch them.
+    // The glow covers mask * opacity of what is there; the specular does not fade at all. Both are
+    // unlit, untinted, test depth without writing it, have no alpha test, and are two-sided only
+    // if the Shader itself is.
     bool selfIllumPass = false;
     bool specularPass = false;
     bool overlayPassTwoSided = false;

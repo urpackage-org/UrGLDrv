@@ -1256,7 +1256,7 @@ void main() {
         if (uSelfIllumExprRef >= 0) selfIllum = EvalOperand(uSelfIllumExprRef).rgb;
         else if (hasSlot(4)) selfIllum = SAMPLE_STAGE(4, 1.0).rgb;
         float selfIllumMask = lit4 ? (hasSlot(5) ? SAMPLE_STAGE(5, 1.0).a : 1.0) : 0.0;
-        if (uExprRefs2.y >= 0) selfIllumMask = EvalOperand(uExprRefs2.y).a;
+        if (lit4 && uExprRefs2.y >= 0) selfIllumMask = EvalOperand(uExprRefs2.y).a;
         vec3 base = applyDetail(diff.rgb);
         vec3 diffLit = base * lighting;
         if (uViewFlags.w == 2) diffLit = clamp(diffLit, 0.0, 1.0);

@@ -5655,9 +5655,9 @@ void TestDetailOwnCoordinates(UrGLBackend& b) {
 // lights on BSP. Stock switches GL lighting off for those and shows the vertex colour alone.
 void TestAmbientNeedsDynamicLighting(UrGLBackend& b) {
     ResetPostEffects(b);
-    constexpr std::uint64_t kWhite = 19707, kNormal = 19708;
+    constexpr std::uint64_t kWhiteTex = 19707, kNormal = 19708;
     const std::uint8_t flat[4] = {255, 128, 128, 255};
-    CHECK(UploadSolid(b, kWhite, 255, 255, 255) != 0);
+    CHECK(UploadSolid(b, kWhiteTex, 255, 255, 255) != 0);
     CHECK(Upload(b, kNormal, 1, 1, TexFormat::RGBA8, flat, sizeof(flat)) != 0);
     const auto render = [&b](const MaterialDesc& mat, bool dynamic, bool isStatic, bool twice) {
         Begin(b, 0, 0, 0);
@@ -5672,7 +5672,7 @@ void TestAmbientNeedsDynamicLighting(UrGLBackend& b) {
         b.SetLighting(false, false, false, 0, false);
         return Read(b);
     };
-    MaterialDesc plain = Textured(kWhite);
+    MaterialDesc plain = Textured(kWhiteTex);
     MaterialDesc bumpy = plain;
     bumpy.hasNormalMap = true;
     bumpy.normalMapCacheId = kNormal;
@@ -6184,6 +6184,19 @@ void TestOverlayPasses(UrGLBackend& b) {
     EXPECT_PIXEL(render(glow), 32, 32, 178, 142, 122, __LINE__);
     glow.emissiveScale = 0.0f; // sidecar INI can switch the glow off
     EXPECT_PIXEL(render(glow), 32, 32, 150, 160, 140, __LINE__);
+
+    // A shine or glow picture that could not be uploaded leaves the surface as it is.
+    constexpr std::uint64_t kMissing = 19778;
+    stage(times, 2, kMissing);
+    EXPECT_PIXEL(render(times), 32, 32, 180, 140, 220, __LINE__);
+    glow.emissiveScale = 1.0f;
+    stage(glow, 4, kMissing);
+    glow.selfIllumMaskExpr = kExprStageBase + 5;
+    EXPECT_PIXEL(render(glow), 32, 32, 150, 160, 140, __LINE__);
+    glow.selfIllumPass = glow.specularPass = false; // one pass: no Opacity
+    glow.stages[1] = glow.stages[2] = TexStageDesc{};
+    glow.blendMode = BlendMode::Overwrite;
+    EXPECT_PIXEL(render(glow), 32, 32, 80, 40, 120, __LINE__);
 
     // Fog: far away the surface takes the fog color and the shine is gone.
     begin(500.0f);
@@ -6720,6 +6733,16 @@ void TestFailedUploadIsRetried(UrGLBackend&) {
         CHECK(c.IsBufferCached(502, 1, true, bytes.size()));
         CHECK(c.UploadDynamicVertexBuffer(big.data(), big.size(), &offset) != 0 && offset == 0);
         CHECK(c.UploadDynamicIndexBuffer(big.data(), big.size(), 2, &offset) != 0 && offset == 0);
+        // The other slots still have to grow, and that can fail too.
+        g_failUploads = true;
+        CHECK(c.UploadDynamicVertexBuffer(big.data(), big.size(), &offset) == 0);
+        CHECK(c.UploadDynamicIndexBuffer(big.data(), big.size(), 2, &offset) == 0);
+        g_failUploads = false;
+        for (int slot = 0; slot < 4; ++slot) {
+            CHECK(c.UploadDynamicVertexBuffer(big.data(), big.size(), &offset) != 0 && offset == 0);
+            CHECK(c.UploadDynamicIndexBuffer(big.data(), big.size(), 2, &offset) != 0 &&
+                  offset == 0);
+        }
         CHECK(gl.GetError() == 0);
         c.Shutdown();
     }
@@ -6759,6 +6782,10 @@ void TestEffectsStayBehindForeground(UrGLBackend& b) {
         b.SetMaterial(seeThrough(mode));
         DrawQuad(b, QuadDesc{-kSpan, -kSpan, kSpan, 0.0f, 40.0f, color});
     };
+    constexpr std::uint64_t kBlackTex = 19781, kGrayTex = 19782, kShineTex = 19783;
+    CHECK(UploadSolid(b, kBlackTex, 0, 0, 0) != 0);
+    CHECK(UploadSolid(b, kGrayTex, 128, 128, 128) != 0);
+    CHECK(UploadSolid(b, kShineTex, 64, 64, 64) != 0);
     constexpr std::uint32_t kGray = 0xff808080u;
     constexpr int kTop = 20;    // not covered
     constexpr int kBottom = 44; // covered
@@ -6793,6 +6820,28 @@ void TestEffectsStayBehindForeground(UrGLBackend& b) {
             EXPECT_PIXEL(img, 29, kBottom, cover.expected, cover.expected, cover.expected,
                          __LINE__, 2);
             CHECK(Near(img.At(29, kTop).r, dark, 1)); // the bare part keeps its contact shadow
+        }
+
+        // A Shader that only darkens or modulates can still add a shine or a glow of its own.
+        for (const BlendMode mode : {BlendMode::Darken, BlendMode::Modulate}) {
+            for (const bool shine : {true, false}) {
+                // Neither surface changes what is behind it.
+                MaterialDesc m = Textured(mode == BlendMode::Darken ? kBlackTex : kGrayTex);
+                m.mode = MaterialMode::Shader;
+                m.blendMode = mode;
+                m.zTest = m.overlayPassTwoSided = true;
+                m.useVertexColor = false;
+                m.stages[shine ? 2 : 4].texCacheId = kShineTex;
+                m.stages[shine ? 2 : 4].isValid = true;
+                (shine ? m.specularPass : m.selfIllumPass) = true;
+                begin(msaa, true, false);
+                corner(kGray);
+                b.SetMaterial(m);
+                DrawQuad(b, QuadDesc{-kSpan, -kSpan, kSpan, 0.0f, 40.0f});
+                b.EndFrame();
+                const int expected = shine ? dark + 64 : 64;
+                EXPECT_PIXEL(Read(b), 29, kBottom, expected, expected, expected, __LINE__, 2);
+            }
         }
 
         // Screen-space sprites (coronas) come without a perspective transform.

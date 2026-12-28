@@ -134,6 +134,18 @@ bool DxtMipTruncated(FTexture* tex, INT mip, const void* raw, std::size_t requir
            static_cast<std::size_t>(bytes.ArrayNum) < required;
 }
 
+// The engine decodes a DXT mip without looking at its length, so ask before GetTextureData.
+bool DxtMipDamaged(FTexture* tex, INT mip, int w, int h) {
+    const ETextureFormat fmt = tex->GetFormat();
+    std::size_t size = 0;
+    if (!IsDxt(fmt) || !RawMipSize(fmt, w, h, &size)) return false;
+    const void* raw = tex->GetRawTextureData(mip);
+    if (!raw) return false;
+    const bool damaged = DxtMipTruncated(tex, mip, raw, size);
+    tex->UnloadRawTextureData(mip);
+    return damaged;
+}
+
 bool DecodeDxtMip(ETextureFormat fmt, int w, int h, const void* raw, std::size_t size,
                   std::vector<BYTE>& pixels) {
     if (w > urgl::kMaxSidecarDimension || h > urgl::kMaxSidecarDimension) return false;
@@ -487,6 +499,7 @@ CombinerInputs ReadCombiner(const UMaterial* base, float timeSeconds) {
         in.m2 = m2;
     }
     if (in.op == 5 || in.op == 7 || in.alphaOp == 0) in.mask = mask;
+    if (in.op == 7) in.first = in.mask; // the only picture whose color shows
     in.invertMask = in.invertMask && in.mask;
     in.maskIsFirst = in.mask && in.mask == in.first;
     return in;
@@ -500,7 +513,7 @@ bool LightsWholeMix(UMaterial* mat, float timeSeconds, MaterialPath path = {}) {
     UMaterial* base = UnwrapModifiers(mat, timeSeconds, ignored);
     if (!path.Enter(base) || !IsMat(base, MT_Combiner, &UCombinerClass)) return false;
     const CombinerInputs in = ReadCombiner(base, timeSeconds);
-    return in.op >= 6 || LightsWholeMix(in.first, timeSeconds, path);
+    return in.op == 6 || LightsWholeMix(in.first, timeSeconds, path);
 }
 
 // A Combiner that takes more than one texture stage. A Shader around it lights only its color.
@@ -622,6 +635,7 @@ bool SampleLooksLikeNormalMap(FTexture* tex) {
     const std::size_t w = static_cast<std::size_t>(std::max(1, width >> pick));
     const std::size_t h = static_cast<std::size_t>(std::max(1, height >> pick));
     if (w > 4096 || h > 4096) return false;
+    if (DxtMipDamaged(tex, pick, static_cast<int>(w), static_cast<int>(h))) return false;
     // Padded to whole 4x4 blocks in case the engine decodes tiny DXT mips block-wise.
     std::vector<std::uint8_t> bgra(((w + 3) & ~std::size_t{3}) * ((h + 3) & ~std::size_t{3}) * 4u);
     tex->GetTextureData(pick, bgra.data(), static_cast<INT>(w * 4), TEXF_RGBA8, 0);
@@ -1397,6 +1411,7 @@ struct ExprCompiler {
     urgl::MaterialDesc& desc;
     const UMaterial* root; // only used to report overflow
     int numConsts = 0;
+    bool lostPicture = false; // there was no stage left for one of them
 };
 
 constexpr std::size_t kMaxExprOverflowWarnings = 8;
@@ -1528,6 +1543,7 @@ int AddExprStage(ExprCompiler& c, const urgl::TexStageDesc& leaf) {
         s = leaf;
         return urgl::kExprStageBase + static_cast<int>(i);
     }
+    c.lostPicture = true;
     WarnExprOverflow(c);
     return urgl::kExprUnused;
 }
@@ -2093,9 +2109,16 @@ urgl::MaterialDesc TranslateMaterial(urgl::UrGLBackend& backend, urgl::SidecarSt
         // Self-illumination without a mask takes the place of the diffuse, alpha included. Stock
         // also leaves the stored alpha out once an opacity map or a second stage sets it.
         const bool glowOnly = selfIllumMat && !selfIllumMaskMat;
-        if (glowOnly && !opacityMat && selfIllumMat != diffuseMat && desc.stages[4].isValid &&
+        UMaterial* coverMat = opacityExpr ? opacityMat : nullptr; // an alpha that needs a mix
+        const ModifierAccum* coverOuter = opacityOuter;
+        if (glowOnly && !opacityMat && selfIllumMat != diffuseMat &&
             EffectiveNeedsAlpha(desc, rootMod, false)) {
-            desc.stages[1] = desc.stages[4];
+            if (selfExpr) {
+                coverMat = selfIllumMat;
+                coverOuter = &rootMod;
+            } else if (desc.stages[4].isValid || desc.stages[4].hasConstColor) {
+                desc.stages[1] = desc.stages[4];
+            }
         }
         UMaterial* ownOpacity = ReadOffset<UMaterial*>(base, kUShaderOpacityOffset);
         desc.ignoreVertexAlpha = glowOnly || (ownOpacity && ownOpacity != diffuseMat) ||
@@ -2168,7 +2191,7 @@ urgl::MaterialDesc TranslateMaterial(urgl::UrGLBackend& backend, urgl::SidecarSt
         const bool anyMaskExpr = effSpecMaskExpr || effSelfMaskExpr;
 
         // Reserve slot 1 before expression compilation when fixed diffuse needs original alpha.
-        if (!effDiffExpr && !opacityExpr && (effSpecExpr || effSelfExpr || anyMaskExpr) &&
+        if (!effDiffExpr && !coverMat && (effSpecExpr || effSelfExpr || anyMaskExpr) &&
             !desc.stages[1].isValid && !desc.stages[1].hasConstColor &&
             sideState.wantDiff && sideState.side && sideState.side->diffuseId &&
             !sideState.side->diffuseHasAlpha && IsPlainStaticTexture(sideState.bitmap) &&
@@ -2177,7 +2200,7 @@ urgl::MaterialDesc TranslateMaterial(urgl::UrGLBackend& backend, urgl::SidecarSt
         }
 
         // Last, so expression leaves only take stages the fixed slots left free.
-        if (effDiffExpr || opacityExpr || effSpecExpr || effSelfExpr || anyMaskExpr) {
+        const auto compileInputs = [&] {
             std::uint32_t used = 0;
             for (std::size_t i = 0; i < urgl::kMaxTexStages; ++i) {
                 if (desc.stages[i].isValid || desc.stages[i].hasConstColor) used |= 1u << i;
@@ -2186,20 +2209,20 @@ urgl::MaterialDesc TranslateMaterial(urgl::UrGLBackend& backend, urgl::SidecarSt
             if (effDiffExpr) {
                 desc.diffuseExprRef = CompileMaterialExpr(expr, diffuseMat, &rootMod);
             }
-            if (opacityExpr) {
+            if (coverMat) {
                 // Fixed opacity takes precedence over diffuse alpha in the fragment shader.
                 int color = desc.diffuseExprRef;
                 if (color < 0 && hasConstDiff) {
                     color = AddExprConst(expr, constDiff);
                 }
                 if (color < 0 && (used & 1u)) color = urgl::kExprStageBase;
-                const int ref = WithOpacity(expr, color, opacityMat, opacityOuter);
+                const int ref = WithOpacity(expr, color, coverMat, coverOuter);
                 if (ref >= 0) {
                     desc.diffuseExprRef = ref;
                     desc.useConstantColor = false;
                     desc.legacySlotMask &= ~(1u << 1);
                 } else if (!desc.stages[1].isValid && !desc.stages[1].hasConstColor) {
-                    ResolveStage(backend, opacityMat, viewport, timeSeconds, opacityOuter,
+                    ResolveStage(backend, coverMat, viewport, timeSeconds, coverOuter,
                                  desc.stages[1], nullptr, nullptr, nullptr);
                     if (desc.stages[1].isValid || desc.stages[1].hasConstColor) {
                         desc.legacySlotMask |= (1u << 1);
@@ -2237,13 +2260,25 @@ urgl::MaterialDesc TranslateMaterial(urgl::UrGLBackend& backend, urgl::SidecarSt
                 // SelfIllumination replaces lit color via mix() and never feeds vertex color alpha.
                 desc.exprUsesVertexColorRgb = true;
             }
+        };
+        if (effDiffExpr || coverMat || effSpecExpr || effSelfExpr || anyMaskExpr) {
+            const urgl::MaterialDesc before = desc;
+            compileInputs();
+            if (expr.lostPicture && sidecarEmissive && !selfIllumMat) {
+                // The material's own pictures go before our glow map.
+                desc = before;
+                desc.stages[4] = desc.stages[5] = urgl::TexStageDesc{};
+                expr.numConsts = 0;
+                compileInputs();
+            }
         }
-        ApplySidecarDiffuse(backend, sideState, desc, rootMod, iniAlphaCutout, opacityExpr);
+        ApplySidecarDiffuse(backend, sideState, desc, rootMod, iniAlphaCutout, coverMat != nullptr);
 
         // See MaterialDesc::specularPass. A sidecar _E is ours, not stock's: it stays in the surface.
-        const auto hasInput = [&desc](std::int32_t expr, std::size_t slot) {
-            return expr >= 0 || ((desc.legacySlotMask & (1u << slot)) != 0 &&
-                                 (desc.stages[slot].isValid || desc.stages[slot].hasConstColor));
+        const auto hasInput = [&desc](std::int32_t exprRef, std::size_t slot) {
+            return exprRef >= 0 ||
+                   ((desc.legacySlotMask & (1u << slot)) != 0 &&
+                    (desc.stages[slot].isValid || desc.stages[slot].hasConstColor));
         };
         desc.specularPass = hasOpacity && hasInput(desc.specularExprRef, 2);
         desc.selfIllumPass = hasOpacity && selfIllumMaskMat && !sidecarEmissive &&
