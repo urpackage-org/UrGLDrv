@@ -165,7 +165,6 @@ void* FakeGetProc(const char* name) {
     if (std::strcmp(name, "glTexSubImage2D") == 0)
         return reinterpret_cast<void*>(&FakeTexSubImage2D);
     if (std::strcmp(name, "glGetError") == 0) return reinterpret_cast<void*>(&FakeGetError);
-    if (is("glGetError")) return reinterpret_cast<void*>(+[]() -> GLenum { return 0; });
     return reinterpret_cast<void*>(&Noop);
 }
 
