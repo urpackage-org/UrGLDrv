@@ -197,7 +197,9 @@ void main() {
     vSpecular = aSpecular;
     vLightUV = (uObjectFlags.x != 0) ? aTexCoord1 : aTexCoord0.xy;
     vBaseUV = aTexCoord0.xy;
-    vFogDepth = abs(camPos.z);
+    // Signed: a triangle that passes behind the camera interpolates wrongly when each vertex
+    // takes the absolute value. The fragment shader takes it per pixel instead.
+    vFogDepth = camPos.z;
 }
 )GLSL";
 
@@ -453,10 +455,12 @@ vec4 shaderDiffuse() {
     return SAMPLE_STAGE(0, 1.0);
 }
 
-// Stock Modulate2X detail texture, fading out by 380 units of view depth.
-// UE1 (detailUsesTexCoord) supports up to 3 cascading octaves (scale/maxDist *= 4.223).
+// Stock Modulate2X detail texture. UT2004 draws it at every distance (OpenGLDrv HandleDetail has
+// no depth term). UE1 (detailUsesTexCoord) fades it out by 380 units of view depth and supports
+// up to 3 cascading octaves (scale *= 4.223, maxDist /= 4.223).
 vec3 applyDetail(vec3 rgb) {
     if (uMatFlags3.x == 0) return rgb;
+    float viewDepth = abs(vFogDepth);
     vec2 detailUv;
     if ((uCombineInfo.w & 8) != 0) {
         detailUv = vStageUV[5].xy;
@@ -468,16 +472,17 @@ vec3 applyDetail(vec3 rgb) {
             float scale = 1.0;
             float maxDist = 380.0;
             for (int i = 0; i < octaves; ++i) {
-                float fade = clamp(1.0 - vFogDepth / maxDist, 0.0, 1.0);
-                if (fade > 0.0) {
-                    vec3 detail = texture(uDetailTex, detailUv * scale).rgb;
-                    rgb *= mix(vec3(1.0), detail * 2.0039, fade);
-                }
+                float fade = clamp(1.0 - viewDepth / maxDist, 0.0, 1.0);
+                // Sample outside any branch: implicit mip selection is undefined inside one.
+                vec3 detail = texture(uDetailTex, detailUv * scale).rgb;
+                rgb *= mix(vec3(1.0), detail * 2.0039, fade);
                 scale *= 4.223;
                 maxDist /= 4.223;
             }
             return rgb;
         }
+        vec3 detail = texture(uDetailTex, detailUv).rgb;
+        return rgb * mix(vec3(1.0), detail * 2.0, clamp(1.0 - viewDepth / 380.0, 0.0, 1.0));
     } else {
         vec4 coord = vStageUV[0];
         vec2 uv = coord.xy / projectiveDivisor(0, coord);
@@ -486,9 +491,8 @@ vec3 applyDetail(vec3 rgb) {
         detailUv += gPomDelta * uMatParams.y;
 #endif
     }
-    vec3 detail = texture(uDetailTex, detailUv).rgb;
-    float fade = clamp(1.0 - vFogDepth / 380.0, 0.0, 1.0);
-    return rgb * mix(vec3(1.0), detail * 2.0, fade);
+    // The +0.5 cancels the samplers' -0.5 LOD bias: stock's DetailTexMipBias default is 0.
+    return rgb * texture(uDetailTex, detailUv, 0.5).rgb * 2.0;
 }
 
 // 4-tap cubic B-spline lightmap filtering (smooth C1, zero ringing/overshoot).
@@ -927,7 +931,7 @@ float softFade() {
     float denom = ndc * uProj[2][3] - uProj[2][2];
     if (abs(denom) <= 1e-7) return 1.0;
     float z = (uProj[3][2] - ndc * uProj[3][3]) / denom;
-    return smoothstep(0.0, 1.0, clamp((abs(z) - vFogDepth) / softDepth, 0.0, 1.0));
+    return smoothstep(0.0, 1.0, clamp((abs(z) - abs(vFogDepth)) / softDepth, 0.0, 1.0));
 }
 #endif
 
@@ -1167,13 +1171,19 @@ void main() {
         float selfIllumMask = lit4 ? (hasSlot(5) ? SAMPLE_STAGE(5, 1.0).a : 1.0) : 0.0;
         if (uExprRefs2.y >= 0) selfIllumMask = EvalOperand(uExprRefs2.y).a;
         vec3 base = applyDetail(diff.rgb);
-        vec3 specTerm = spec * specMask
-            * ((modulateSpecular2X != 0) ? 2.0 : 1.0)
-            * ((performLightingOnSpecular != 0) ? lighting : vec3(1.0))
-            * reflDamp;
         vec3 diffLit = base * lighting;
         if (uViewFlags.w == 2) diffLit = clamp(diffLit, 0.0, 1.0);
-        vec3 lit = diffLit + specTerm;
+        vec3 lit;
+        if (modulateSpecular2X != 0 && (uSpecularExprRef >= 0 || hasSlot(2))) {
+            // Stock ModulateSpecular2X multiplies the lit surface by the specular input at 2X
+            // (OpenGLDrv SetShaderMaterial: GL_MODULATE, RGB scale 2). SpecularityMask and
+            // PerformLightingOnSpecularPass play no part in it.
+            if (uViewFlags.w != 1) diffLit = clamp(diffLit, 0.0, 1.0);
+            lit = diffLit * mix(vec3(1.0), spec * 2.0, reflDamp);
+        } else {
+            lit = diffLit + spec * specMask * reflDamp
+                * ((performLightingOnSpecular != 0) ? lighting : vec3(1.0));
+        }
         cutAlpha = opac;
         float emMask = (uFxParams2.y > 0.0) ? clamp(selfIllumMask, 0.0, 1.0) : 0.0;
         if (emMask > 0.0) {
@@ -1241,7 +1251,7 @@ void main() {
     if (blendMode == 1 || blendMode == 4 || blendMode == 5 || blendMode == 7 || blendMode == 9) {
         pbrSpec = vec3(0.0);
         pbrSpecExtra = vec3(0.0);
-    } else if (blendMode == 8) {
+    } else if (blendMode == 8 || blendMode == 3) {
         float premulA = clamp(outColor.a, 0.0, 1.0);
         // ue1BakedPbr (uCombineInfo.w & 16) with no dynamic/baked lights takes baseLight from
         // vColor.rgb, which is already premultiplied by vertex alpha on UT99 PF_Highlighted draws;
@@ -1294,7 +1304,7 @@ void main() {
 
     if (fogEnabled != 0) {
         float denom = max(fogEnd - fogStart, 1e-4);
-        float fogFactor = clamp((vFogDepth - fogStart) / denom, 0.0, 1.0);
+        float fogFactor = clamp((abs(vFogDepth) - fogStart) / denom, 0.0, 1.0);
         vec3 fogRgb = uFogColor.rgb;
         if (blendMode == 4 || blendMode == 5 || blendMode == 6 || blendMode == 9) {
             fogRgb = vec3(0.0);

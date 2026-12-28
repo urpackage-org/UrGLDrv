@@ -448,8 +448,10 @@ bool UrGLBackend::InitPipelineObjects() {
     gl_.GenVertexArrays(1, &vao_);
     gl_.BindVertexArray(vao_);
 
-    gl_.GenBuffers(kRingSlots, dynVbo_);
-    gl_.GenBuffers(kRingSlots, dynIbo_);
+    dynVbo_.assign(kRingSlots, 0);
+    dynIbo_.assign(kRingSlots, 0);
+    gl_.GenBuffers(kRingSlots, dynVbo_.data());
+    gl_.GenBuffers(kRingSlots, dynIbo_.data());
     gl_.GenBuffers(1, &quadIbo_);
     gl_.GenBuffers(1, &uboViewFog_);
     gl_.GenBuffers(1, &uboObjectLight_);
@@ -635,17 +637,9 @@ void UrGLBackend::DestroyPipelineObjects() {
         gl_.DeleteBuffers(1, &uboMaterial_);
         uboMaterial_ = 0;
     }
-    for (GLuint& vbo : dynVbo_) {
-        if (vbo) {
-            gl_.DeleteBuffers(1, &vbo);
-            vbo = 0;
-        }
-    }
-    for (GLuint& ibo : dynIbo_) {
-        if (ibo) {
-            gl_.DeleteBuffers(1, &ibo);
-            ibo = 0;
-        }
+    for (std::vector<GLuint>* ring : {&dynVbo_, &dynIbo_}) {
+        if (!ring->empty()) gl_.DeleteBuffers(static_cast<GLsizei>(ring->size()), ring->data());
+        ring->clear();
     }
     if (quadIbo_) {
         gl_.DeleteBuffers(1, &quadIbo_);
@@ -731,9 +725,9 @@ bool UrGLBackend::Init(GetProcFn getProc) {
     pbrSsrShaderAttempted_ = false;
     softShaderAttempted_ = false;
     vao_ = 0;
-    for (GLuint& handle : dynVbo_) handle = 0;
+    dynVbo_.clear();
     dynVboIndex_ = 0;
-    for (GLuint& handle : dynIbo_) handle = 0;
+    dynIbo_.clear();
     dynIboIndex_ = 0;
     quadIbo_ = 0;
     uboViewFog_ = 0;
@@ -1125,7 +1119,8 @@ void UrGLBackend::PrepareSceneTargets() {
     const bool requestBloom = bloomEnabled_ && bloomIntensity_ > 0.0f;
     const bool requestGtao = gtaoEnabled_ && gtaoStrength_ > 0.0f;
     const bool requestSsr = ssrEnabled_ && ssrStrength_ > 0.0f;
-    const bool hdr = bloomEnabled_ || (toneMapMode_ != 0);
+    // Bloom alone keeps the 0..1 scene, so stock clamping and the Translucent screen blend stay.
+    const bool hdr = toneMapMode_ != 0;
     const bool gradeIsIdentity = std::fabs(brightness_ - 0.5f) < 1e-4f &&
                                  std::fabs(contrast_ - 0.5f) < 1e-4f &&
                                  std::fabs(gamma_ - 1.0f) < 1e-4f;
@@ -1364,6 +1359,7 @@ void UrGLBackend::ResolveSceneDepth() {
         gl_.Enable(GL_DEPTH_TEST);
         gl_.DepthFunc(GL_ALWAYS);
         gl_.DepthMask(GL_TRUE);
+        glState_.depthFunc = GL_ALWAYS;
         gl_.BindFramebuffer(GL_FRAMEBUFFER, depthResolve_.fbo);
         gl_.Viewport(0, 0, width_, height_);
         gl_.BindVertexArray(postVao_);
@@ -1760,7 +1756,7 @@ void UrGLBackend::CompositeFromScene(GLuint dstFbo, bool applyGrade, GLuint srcC
         gl_.DrawArrays(GL_TRIANGLES, 0, 3);
     };
 
-    const bool hasScene = hasPerspectiveDraw_ && (hasMainWorldPerspective_ || !hasPreSceneUiDraw_);
+    const bool hasScene = HasWorldScene();
     const bool clippedBloom =
         hasPerspBounds_ && (perspMinX_ > 0 || perspMinY_ > 0 || perspMaxX_ < width_ ||
                             perspMaxY_ < height_);
@@ -1875,7 +1871,7 @@ void UrGLBackend::BeginUiPhase() {
         return;
     }
     if (TracingDraws()) TraceNote("BeginUiPhase");
-    const bool hasScene = hasPerspectiveDraw_ && (hasMainWorldPerspective_ || !hasPreSceneUiDraw_);
+    const bool hasScene = HasWorldScene();
     const bool runFxaa =
         hasScene && scene_.active.needLdr && ldr_.fbo && fxaaEnabled_ && post_.fxaa != 0;
     const bool runCas = hasScene && scene_.active.needLdr && ldr_.fbo &&
@@ -2032,6 +2028,16 @@ void UrGLBackend::CheckUiPhaseTransition() {
         uiPhase_ = true;
         materialDirty_ = true;
     }
+}
+
+bool UrGLBackend::HasWorldScene() const {
+    return hasPerspectiveDraw_ && (hasMainWorldPerspective_ || !hasPreSceneUiDraw_);
+}
+
+bool UrGLBackend::DrawsHdrScene() const {
+    // Frames without a world scene (menus, loading screens) are composited without tone mapping,
+    // so their draws keep the stock 0..1 clamp and screen blend.
+    return scene_.active.hdr && !state_.offscreenTarget && !uiPhase_ && HasWorldScene();
 }
 
 bool UrGLBackend::WillUsePbr() {
@@ -2216,20 +2222,14 @@ void UrGLBackend::BeginFrame(int w, int h) {
     viewFogUploaded_ = objectLightUploaded_ = materialUploaded_ = false;
     if (ready_) {
         // Rotate and orphan dynamic ring buffers at frame start only if >75% consumed.
-        if (dynVbo_[0] && dynVbo_[1] && dynVbo_[2] && dynVboCapacity_ > 0 &&
+        if (!dynVbo_.empty() && dynVboCapacity_ > 0 &&
             dynVboOffset_ > (dynVboCapacity_ * 3u) / 4u) {
-            dynVboIndex_ = (dynVboIndex_ + 1) % kRingSlots;
-            gl_.BindBuffer(GL_ARRAY_BUFFER, dynVbo_[dynVboIndex_]);
-            gl_.BufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(dynVboCapacity_), nullptr,
-                           GL_DYNAMIC_DRAW);
+            RotateDynamicRing(dynVbo_, dynVboIndex_, dynVboCapacity_);
             dynVboOffset_ = 0;
         }
-        if (dynIbo_[0] && dynIbo_[1] && dynIbo_[2] && dynIboCapacity_ > 0 &&
+        if (!dynIbo_.empty() && dynIboCapacity_ > 0 &&
             dynIboOffset_ > (dynIboCapacity_ * 3u) / 4u) {
-            dynIboIndex_ = (dynIboIndex_ + 1) % kRingSlots;
-            gl_.BindBuffer(GL_ARRAY_BUFFER, dynIbo_[dynIboIndex_]);
-            gl_.BufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(dynIboCapacity_), nullptr,
-                           GL_DYNAMIC_DRAW);
+            RotateDynamicRing(dynIbo_, dynIboIndex_, dynIboCapacity_);
             dynIboOffset_ = 0;
         }
 
@@ -2517,7 +2517,7 @@ void UrGLBackend::ReadPixels(int w, int h, std::uint8_t* out_bgra, bool flipped)
                 }
             }
             const bool hasScene =
-                hasPerspectiveDraw_ && (hasMainWorldPerspective_ || !hasPreSceneUiDraw_);
+                HasWorldScene();
             const bool runFxaa = hasScene && scene_.active.needLdr && ldr_.fbo &&
                                  fxaaEnabled_ && post_.fxaa != 0;
             const bool runCas = hasScene && scene_.active.needLdr && ldr_.fbo &&
@@ -2739,7 +2739,7 @@ void UrGLBackend::BindVertexStreams(const StreamLayout& layout) {
     if (state_.streams.streamCount > kMaxVertexStreams)
         state_.streams.streamCount = static_cast<std::uint32_t>(kMaxVertexStreams);
     if (dynVboLegacyPending_) {
-        const GLuint activeDynVbo = dynVbo_[dynVboIndex_];
+        const GLuint activeDynVbo = dynVbo_.empty() ? 0 : dynVbo_[dynVboIndex_];
         for (std::uint32_t s = 0; s < state_.streams.streamCount; ++s) {
             StreamBinding& sb = state_.streams.streams[s];
             if (sb.cacheId == 0 && sb.vbo == activeDynVbo && sb.baseOffset == 0) {
@@ -2759,7 +2759,7 @@ void UrGLBackend::BindIndexBuffer(std::uint64_t cacheId, GLuint handle, std::int
     state_.indexBufferHandle = handle;
     state_.indexSize = (indexSize == 4) ? 4 : 2;
     state_.baseIndex = baseIndex;
-    if (byteOffset == 0 && dynIboLegacyPending_ && cacheId == 0 &&
+    if (byteOffset == 0 && dynIboLegacyPending_ && cacheId == 0 && !dynIbo_.empty() &&
         handle == dynIbo_[dynIboIndex_]) {
         state_.indexBufferByteOffset = lastDynIboOffset_;
         dynIboLegacyPending_ = false;
@@ -2781,28 +2781,50 @@ GLuint UrGLBackend::UploadVertexBuffer(std::uint64_t cacheId, std::int32_t revis
     return entry.handle;
 }
 
+bool UrGLBackend::StateDrawsFrom(GLuint buffer) const {
+    const auto uses = [buffer](const RenderState& s) {
+        if (s.indexBufferHandle == buffer) return true;
+        for (std::uint32_t i = 0; i < s.streams.streamCount; ++i) {
+            if (s.streams.streams[i].vbo == buffer) return true;
+        }
+        return false;
+    };
+    return uses(state_) || std::any_of(stack_.begin(), stack_.end(), uses);
+}
+
+void UrGLBackend::RotateDynamicRing(std::vector<GLuint>& ring, std::size_t& index,
+                                    std::size_t capacity) {
+    // Orphaning drops a buffer's contents, so step over every slot the live or a pushed state
+    // still draws from. The current slot is never reused either: an upload the caller has not
+    // bound yet may be in it.
+    std::size_t next = index;
+    for (std::size_t step = 1; step < ring.size(); ++step) {
+        const std::size_t candidate = (index + step) % ring.size();
+        if (!StateDrawsFrom(ring[candidate])) {
+            next = candidate;
+            break;
+        }
+    }
+    if (next == index) {
+        next = ring.size();
+        ring.push_back(0);
+        gl_.GenBuffers(1, &ring[next]);
+    }
+    index = next;
+    gl_.BindBuffer(GL_ARRAY_BUFFER, ring[index]);
+    gl_.BufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(capacity), nullptr, GL_DYNAMIC_DRAW);
+}
+
 GLuint UrGLBackend::UploadDynamicVertexBuffer(const void* data, std::size_t sizeBytes,
                                               std::int32_t* outByteOffset) {
     if (outByteOffset) *outByteOffset = 0;
-    if (!ready_ || !dynVbo_[0] || !dynVbo_[1] || !dynVbo_[2] || !data || !sizeBytes ||
-        sizeBytes > kMaxDynamicUploadBytes) {
+    if (!ready_ || dynVbo_.empty() || !data || !sizeBytes || sizeBytes > kMaxDynamicUploadBytes)
         return 0;
-    }
 
     std::size_t offset = AlignUp16(dynVboOffset_);
-    if (sizeBytes > dynVboCapacity_) {
-        dynVboIndex_ = (dynVboIndex_ + 1) % kRingSlots;
-        dynVboCapacity_ = AlignUp16(sizeBytes);
-        gl_.BindBuffer(GL_ARRAY_BUFFER, dynVbo_[dynVboIndex_]);
-        gl_.BufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(dynVboCapacity_), nullptr,
-                       GL_DYNAMIC_DRAW);
-        offset = 0;
-    } else if (offset + sizeBytes > dynVboCapacity_) {
-        // Rotate to the alternate ring buffer and orphan it so saved slices stay valid.
-        dynVboIndex_ = (dynVboIndex_ + 1) % kRingSlots;
-        gl_.BindBuffer(GL_ARRAY_BUFFER, dynVbo_[dynVboIndex_]);
-        gl_.BufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(dynVboCapacity_), nullptr,
-                       GL_DYNAMIC_DRAW);
+    if (offset + sizeBytes > dynVboCapacity_) {
+        dynVboCapacity_ = std::max(dynVboCapacity_, AlignUp16(sizeBytes));
+        RotateDynamicRing(dynVbo_, dynVboIndex_, dynVboCapacity_);
         offset = 0;
     } else {
         gl_.BindBuffer(GL_ARRAY_BUFFER, dynVbo_[dynVboIndex_]);
@@ -2846,24 +2868,13 @@ GLuint UrGLBackend::UploadDynamicIndexBuffer(const void* data, std::size_t sizeB
                                              std::int32_t /*indexSize*/,
                                              std::int32_t* outByteOffset) {
     if (outByteOffset) *outByteOffset = 0;
-    if (!ready_ || !dynIbo_[0] || !dynIbo_[1] || !dynIbo_[2] || !data || !sizeBytes ||
-        sizeBytes > kMaxDynamicUploadBytes) {
+    if (!ready_ || dynIbo_.empty() || !data || !sizeBytes || sizeBytes > kMaxDynamicUploadBytes)
         return 0;
-    }
 
     std::size_t offset = AlignUp16(dynIboOffset_);
-    if (sizeBytes > dynIboCapacity_) {
-        dynIboIndex_ = (dynIboIndex_ + 1) % kRingSlots;
-        dynIboCapacity_ = AlignUp16(sizeBytes);
-        gl_.BindBuffer(GL_ARRAY_BUFFER, dynIbo_[dynIboIndex_]);
-        gl_.BufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(dynIboCapacity_), nullptr,
-                       GL_DYNAMIC_DRAW);
-        offset = 0;
-    } else if (offset + sizeBytes > dynIboCapacity_) {
-        dynIboIndex_ = (dynIboIndex_ + 1) % kRingSlots;
-        gl_.BindBuffer(GL_ARRAY_BUFFER, dynIbo_[dynIboIndex_]);
-        gl_.BufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(dynIboCapacity_), nullptr,
-                       GL_DYNAMIC_DRAW);
+    if (offset + sizeBytes > dynIboCapacity_) {
+        dynIboCapacity_ = std::max(dynIboCapacity_, AlignUp16(sizeBytes));
+        RotateDynamicRing(dynIbo_, dynIboIndex_, dynIboCapacity_);
         offset = 0;
     } else {
         gl_.BindBuffer(GL_ARRAY_BUFFER, dynIbo_[dynIboIndex_]);
@@ -3550,7 +3561,7 @@ void UrGLBackend::ApplyRenderState(bool writeGbuf) {
         }
         glState_.blendEnabled = blendEnabled;
     }
-    const bool hdrScene = scene_.active.hdr && !state_.offscreenTarget && !uiPhase_;
+    const bool hdrScene = DrawsHdrScene();
     if (blendEnabled &&
         (!valid || !glState_.blendFuncValid || glState_.blendMode != mat.blendMode ||
          glState_.blendHdrScene != hdrScene)) {
@@ -3938,7 +3949,8 @@ bool UrGLBackend::BindTexturesAndUniforms(bool hasColor, bool hasUV1, bool hasUV
     bool anyUboUploaded = false;
 
     // UBO 0: ViewFogBlock
-    if (viewFogDirty_ || !viewFogUploaded_) {
+    const std::int32_t hdrFlag = DrawsHdrScene() ? (toneMapMode_ == 3 ? 2 : 1) : 0;
+    if (viewFogDirty_ || !viewFogUploaded_ || lastViewFog_.viewFlags[3] != hdrFlag) {
         ViewFogUBO ubo{};
         ubo.view = state_.view;
         ubo.proj = state_.proj;
@@ -3956,8 +3968,7 @@ bool UrGLBackend::BindTexturesAndUniforms(bool hasColor, bool hasUV1, bool hasUV
         ubo.viewFlags[0] = state_.offscreenTarget ? 1 : 0;
         ubo.viewFlags[1] = state_.fog.enabled ? 1 : 0;
         ubo.viewFlags[2] = state_.clipPlaneEnabled ? 1 : 0;
-        const bool hdrScene = scene_.active.hdr && !state_.offscreenTarget && !uiPhase_;
-        ubo.viewFlags[3] = hdrScene ? (toneMapMode_ == 3 ? 2 : 1) : 0;
+        ubo.viewFlags[3] = hdrFlag;
         ubo.clipPlane[0] = state_.clipPlane[0];
         ubo.clipPlane[1] = state_.clipPlane[1];
         ubo.clipPlane[2] = state_.clipPlane[2];

@@ -5300,6 +5300,330 @@ void TestLazyOptionalShadersAndZeroResize(UrGLBackend& b) {
     b.SetSsr(false, 1.0f);
 }
 
+void ResetPostEffects(UrGLBackend& b) {
+    b.SetMsaaSamples(0);
+    b.SetToneMap(0, 1.0f);
+    b.SetBloom(false, 0.8f, 0.5f);
+    b.SetGtao(false, 0.75f, 24.0f);
+    b.SetSsr(false, 1.0f);
+    b.SetFxaa(false);
+    b.SetSharpen(0.0f);
+    b.SetSoftParticles(false, 24.0f);
+    b.SetColorCorrection(0.5f, 0.5f, 1.0f);
+}
+
+// Identity projection apart from Z, so a quad can sit at any view depth and still be on screen.
+void SetFlatViewAtDepth(UrGLBackend& b, float depth) {
+    Mat4 view = Mat4::Identity();
+    view.m[14] = depth;
+    Mat4 proj = Mat4::Identity();
+    proj.m[10] = 1e-4f;
+    b.SetTransform(TransformType::WorldToCamera, view);
+    b.SetTransform(TransformType::CameraToScreen, proj);
+}
+
+// Stock UT2004 draws the Modulate2X detail texture at every distance. Only UT99 fades it.
+void TestDetailTextureDistance(UrGLBackend& b) {
+    ResetPostEffects(b);
+    constexpr std::uint64_t kBase = 19701, kDetail = 19702;
+    CHECK(UploadSolid(b, kBase, 80, 80, 80) != 0);
+    CHECK(UploadSolid(b, kDetail, 192, 192, 192) != 0);
+    const auto render = [&b](bool ue1, int octaves, float depth) {
+        Begin(b, 0, 0, 0);
+        SetFlatViewAtDepth(b, depth);
+        b.SetLighting(false, false, false, 0, false);
+        MaterialDesc m = Textured(kBase);
+        m.useVertexColor = false;
+        m.hasDetail = true;
+        m.detailCacheId = kDetail;
+        m.detailUsesTexCoord = ue1;
+        m.detailOctaves = octaves;
+        b.SetMaterial(m);
+        DrawQuad(b);
+        b.EndFrame();
+        return Read(b).At(32, 32).r;
+    };
+    // 80 * 2 * 192/255 = 120 with full detail, 80 without.
+    CHECK(Near(render(false, 1, 0.0f), 120, 2));
+    CHECK(Near(render(false, 1, 190.0f), 120, 2));
+    CHECK(Near(render(false, 1, 5000.0f), 120, 2));
+    CHECK(Near(render(true, 1, 0.0f), 120, 2));
+    CHECK(Near(render(true, 1, 190.0f), 100, 2));
+    CHECK(Near(render(true, 1, 1000.0f), 80, 2));
+    CHECK(Near(render(true, 3, 1000.0f), 80, 2));
+}
+
+// Stock UShader.ModulateSpecular2X multiplies the lit surface by the specular input at 2X and
+// ignores the specular mask. Without the flag the masked specular is added.
+void TestSpecularModulate2X(UrGLBackend& b) {
+    ResetPostEffects(b);
+    constexpr std::uint64_t kBase = 19711, kSpec = 19712, kClearMask = 19713;
+    const std::uint8_t clear[4] = {255, 255, 255, 0};
+    CHECK(UploadSolid(b, kBase, 100, 100, 100) != 0);
+    CHECK(UploadSolid(b, kSpec, 64, 128, 192) != 0);
+    CHECK(Upload(b, kClearMask, 1, 1, TexFormat::RGBA8, clear, sizeof(clear)) != 0);
+
+    const auto render = [&b](const MaterialDesc& m) {
+        Begin(b, 0, 0, 0);
+        b.SetTransform(TransformType::WorldToCamera, Mat4::Identity());
+        b.SetTransform(TransformType::CameraToScreen, Mat4::Identity());
+        b.SetLighting(false, false, false, 0, false);
+        b.SetMaterial(m);
+        DrawQuad(b);
+        b.EndFrame();
+        return Read(b);
+    };
+    MaterialDesc m = Textured(kBase);
+    m.mode = MaterialMode::Shader;
+    m.useVertexColor = false;
+    m.stages[2].texCacheId = kSpec;
+    m.stages[2].isValid = true;
+    EXPECT_PIXEL(render(m), 32, 32, 164, 228, 255, __LINE__);
+
+    m.modulateSpecular2X = true;
+    EXPECT_PIXEL(render(m), 32, 32, 50, 100, 151, __LINE__);
+
+    MaterialDesc masked = m;
+    masked.stages[3].texCacheId = kClearMask;
+    masked.stages[3].isValid = true;
+    EXPECT_PIXEL(render(masked), 32, 32, 50, 100, 151, __LINE__);
+    masked.modulateSpecular2X = false;
+    EXPECT_PIXEL(render(masked), 32, 32, 100, 100, 100, __LINE__);
+
+    MaterialDesc expr = m;
+    expr.specularExprRef = kExprStageBase + 2;
+    expr.performLightingOnSpecular = true;
+    EXPECT_PIXEL(render(expr), 32, 32, 50, 100, 151, __LINE__);
+
+    // Nothing to multiply by: the surface must not turn black.
+    MaterialDesc none = Textured(kBase);
+    none.mode = MaterialMode::Shader;
+    none.useVertexColor = false;
+    none.modulateSpecular2X = true;
+    EXPECT_PIXEL(render(none), 32, 32, 100, 100, 100, __LINE__);
+}
+
+// The MSAA depth resolve draws with GL_ALWAYS. A draw without depth testing right after it must
+// not make the backend believe the old depth function is still in place.
+void TestDepthFuncAfterMsaaResolve(UrGLBackend& b) {
+    for (const int samples : {0, 4}) {
+        for (const bool uiPhase : {false, true}) {
+            ResetPostEffects(b);
+            b.SetMsaaSamples(samples);
+            b.SetGtao(true, 0.75f, 24.0f);
+            Begin(b, 0, 0, 0);
+            b.SetTransform(TransformType::WorldToCamera, Mat4::Identity());
+            b.SetTransform(TransformType::CameraToScreen, MakePerspectiveZ(true, 1.0f, 1000.0f));
+            MaterialDesc solid = Flat();
+            solid.zTest = solid.zWrite = true;
+            b.SetMaterial(solid);
+            DrawQuad(b, QuadDesc{-100.0f, -100.0f, 100.0f, 100.0f, 90.0f, 0xff404040u});
+            if (uiPhase) {
+                b.BeginUiPhase();
+            } else {
+                b.Clear(false, 0.0f, 0.0f, 0.0f, 1.0f, true, 1.0f, false, 0);
+            }
+            b.SetMaterial(Flat()); // no depth test, no depth write
+            DrawQuad(b, QuadDesc{-90.0f, 80.0f, -80.0f, 90.0f, 90.0f, kWhite});
+            b.SetMaterial(solid);
+            DrawQuad(b, QuadDesc{-100.0f, -100.0f, 100.0f, 100.0f, 20.0f, kRed});
+            DrawQuad(b, QuadDesc{-100.0f, -100.0f, 100.0f, 100.0f, 40.0f, kGreen});
+            GLint func = 0;
+            gl.GetIntegerv(0x0B74 /* GL_DEPTH_FUNC */, &func);
+            CHECK(func == 0x0203 /* GL_LEQUAL */);
+            b.EndFrame();
+            EXPECT_PIXEL(Read(b), 32, 32, 255, 0, 0, __LINE__);
+        }
+    }
+    ResetPostEffects(b);
+}
+
+// A surface that passes behind the camera must be fogged by the depth of the visible part, the
+// same as if the engine had cut it at the near plane first.
+void TestFogAcrossCameraPlane(UrGLBackend& b) {
+    ResetPostEffects(b);
+    const auto render = [&b](float zStart) {
+        Begin(b, 0, 0, 0);
+        b.SetTransform(TransformType::WorldToCamera, Mat4::Identity());
+        b.SetTransform(TransformType::CameraToScreen, MakePerspectiveZ(true, 1.0f, 1000.0f));
+        b.SetFog(FogDesc{true, 0.0f, 100.0f, Color4f{1.0f, 0.0f, 0.0f, 1.0f}});
+        b.SetMaterial(Flat());
+        // y = z - 10, so the screen centre looks at depth 10.
+        const auto v = [](float x, float z) { return MakeVertex(x, z - 10.0f, z, 0xff000000u, 0, 0); };
+        DrawTriangles(b, {v(-200, zStart), v(200, zStart), v(200, 100), v(-200, zStart), v(200, 100),
+                          v(-200, 100)});
+        b.EndFrame();
+        return Read(b);
+    };
+    const Image clipped = render(1.0f);
+    const Image crossing = render(-100.0f);
+    CHECK(Near(clipped.At(32, 32).r, 25, 4));
+    for (const int y : {12, 20, 32, 40}) {
+        CHECK(Near(crossing.At(32, y).r, clipped.At(32, y).r, 2));
+    }
+    b.SetFog(FogDesc{});
+}
+
+// Bloom without tone mapping keeps the stock screen blend and the stock 0..1 range.
+void TestBloomKeepsStockBlending(UrGLBackend& b) {
+    const auto render = [&b](bool bloom, BlendMode blend) {
+        ResetPostEffects(b);
+        b.SetBloom(bloom, 1.0f, 0.5f); // threshold 1: nothing in this scene blooms
+        Begin(b, 128, 128, 128);
+        b.SetTransform(TransformType::WorldToCamera, Mat4::Identity());
+        b.SetTransform(TransformType::CameraToScreen, MakePerspectiveZ(true, 1.0f, 100.0f));
+        b.SetMaterial(Flat(blend));
+        QuadDesc q{-10.0f, -10.0f, 10.0f, 10.0f, 2.0f, 0xff808080u};
+        DrawQuad(b, q);
+        b.EndFrame();
+        return Read(b);
+    };
+    EXPECT_PIXEL(render(false, BlendMode::Translucent), 32, 32, 192, 192, 192, __LINE__);
+    EXPECT_PIXEL(render(true, BlendMode::Translucent), 32, 32, 192, 192, 192, __LINE__);
+
+    // Two overbright layers: stock clamps after each draw, so 2 * white * 0.5 is white, not 2x.
+    const auto overbright = [&b](bool bloom) {
+        ResetPostEffects(b);
+        b.SetBloom(bloom, 1.0f, 0.0f);
+        Begin(b, 0, 0, 0);
+        b.SetTransform(TransformType::WorldToCamera, Mat4::Identity());
+        b.SetTransform(TransformType::CameraToScreen, MakePerspectiveZ(true, 1.0f, 100.0f));
+        const QuadDesc full{-10.0f, -10.0f, 10.0f, 10.0f, 2.0f, kWhite};
+        MaterialDesc bright = Flat();
+        bright.hasColorMod = true;
+        bright.colorModTint = {2.0f, 2.0f, 2.0f, 1.0f};
+        b.SetMaterial(bright);
+        DrawQuad(b, full);
+        QuadDesc dark = full;
+        dark.color = 0xff404040u;
+        b.SetMaterial(Flat(BlendMode::Modulate));
+        DrawQuad(b, dark);
+        b.EndFrame();
+        return Read(b);
+    };
+    EXPECT_PIXEL(overbright(false), 32, 32, 128, 128, 128, __LINE__);
+    EXPECT_PIXEL(overbright(true), 32, 32, 128, 128, 128, __LINE__);
+    ResetPostEffects(b);
+}
+
+// AlphaModulate is premultiplied, so a fully transparent texel adds no PBR highlight.
+void TestAlphaModulatePbrHighlight(UrGLBackend& b) {
+    ResetPostEffects(b);
+    constexpr std::uint64_t kClear = 19721, kNormal = 19722, kOrm = 19723;
+    const std::uint8_t clear[4] = {0, 0, 0, 0};
+    CHECK(Upload(b, kClear, 1, 1, TexFormat::RGBA8, clear, sizeof(clear)) != 0);
+    CHECK(UploadSolid(b, kNormal, 128, 128, 255) != 0);
+    CHECK(UploadSolid(b, kOrm, 255, 89, 0) != 0);
+    for (const BlendMode blend : {BlendMode::Premultiplied, BlendMode::AlphaModulate}) {
+        Begin(b, 64, 64, 64);
+        b.SetTransform(TransformType::CameraToScreen, Mat4::Identity());
+        b.SetLighting(true, false, false, 0, false);
+        LightDesc l;
+        l.enabled = true;
+        l.directional = true;
+        l.direction = {0.0f, 0.0f, 1.0f};
+        l.color = {1.0f, 1.0f, 1.0f};
+        b.SetLight(0, l);
+        MaterialDesc m = Pbr(kClear, kNormal, kOrm);
+        m.blendMode = blend;
+        m.specularScale = 4.0f;
+        b.SetMaterial(m);
+        DrawLit(b, kWhite);
+        EXPECT_PIXEL(Read(b), 32, 32, 64, 64, 64, __LINE__);
+        b.SetLight(0, LightDesc{});
+    }
+    b.SetTransform(TransformType::WorldToCamera, Mat4::Identity());
+    b.SetLighting(false, false, false, 0, false);
+}
+
+// Saved states keep drawing from the ring slot they were bound to, however often the ring wraps.
+void TestDynamicRingKeepsPushedState(UrGLBackend& b) {
+    ResetPostEffects(b);
+    Begin(b, 0, 0, 0);
+    b.SetTransform(TransformType::WorldToCamera, Mat4::Identity());
+    b.SetTransform(TransformType::CameraToScreen, Mat4::Identity());
+    b.SetLighting(false, false, false, 0, false);
+    b.SetMaterial(Flat());
+
+    const auto quad = [](float x0, float x1, std::uint32_t color) {
+        return std::vector<Vertex>{
+            MakeVertex(x0, 1.0f, 0.5f, color, 0, 0), MakeVertex(x1, 1.0f, 0.5f, color, 1, 0),
+            MakeVertex(x1, -1.0f, 0.5f, color, 1, 1), MakeVertex(x0, -1.0f, 0.5f, color, 0, 1)};
+    };
+    const std::uint16_t order[6] = {0, 1, 2, 0, 2, 3};
+    const auto bind = [&](const std::vector<Vertex>& v) {
+        std::int32_t vOff = 0, iOff = 0;
+        const GLuint vbo = b.UploadDynamicVertexBuffer(v.data(), v.size() * sizeof(Vertex), &vOff);
+        const GLuint ibo = b.UploadDynamicIndexBuffer(order, sizeof(order), 2, &iOff);
+        CHECK(vbo != 0 && ibo != 0);
+        b.BindVertexStreams(VertexLayout(0, vbo, vOff));
+        b.BindIndexBuffer(0, ibo, 2, 0, iOff);
+    };
+    // Five nested scopes: more than the ring has slots, each followed by enough data to wrap it.
+    constexpr int kScopes = 5;
+    const std::uint32_t colors[kScopes] = {0xffff0000u, 0xff00ff00u, 0xff0000ffu, 0xffffff00u,
+                                           0xffff00ffu};
+    std::vector<Vertex> filler;
+    const std::vector<Vertex> white = quad(-1.0f, 1.0f, kWhite);
+    while (filler.size() * sizeof(Vertex) < 5u * 1024u * 1024u)
+        filler.insert(filler.end(), white.begin(), white.end());
+    const std::vector<std::uint16_t> fillerIndices(768u * 1024u, 0);
+    for (int i = 0; i < kScopes; ++i) {
+        const float x0 = -1.0f + 2.0f * static_cast<float>(i) / kScopes;
+        bind(quad(x0, x0 + 2.0f / kScopes, colors[i]));
+        b.PushState();
+        for (int wrap = 0; wrap < 3; ++wrap) {
+            std::int32_t off = 0;
+            CHECK(b.UploadDynamicVertexBuffer(filler.data(), filler.size() * sizeof(Vertex),
+                                              &off) != 0);
+            CHECK(b.UploadDynamicIndexBuffer(fillerIndices.data(), fillerIndices.size() * 2, 2,
+                                             &off) != 0);
+        }
+    }
+    for (int i = 0; i < kScopes; ++i) {
+        b.PopState();
+        b.DrawPrimitive(PrimitiveType::TriangleList, 0, 2, 0, 3);
+    }
+    b.EndFrame();
+    const Image img = Read(b);
+    for (int i = 0; i < kScopes; ++i) {
+        const int x = static_cast<int>(64.0f * (static_cast<float>(i) + 0.5f) / kScopes);
+        EXPECT_PIXEL(img, x, 32, static_cast<int>((colors[i] >> 16) & 255u),
+                     static_cast<int>((colors[i] >> 8) & 255u), static_cast<int>(colors[i] & 255u),
+                     __LINE__);
+    }
+}
+
+// A frame that is only 2D (menus, loading screens) is never tone mapped, so it must blend and
+// clamp the way stock does.
+void TestToneMappedMenusKeepStockBlending(UrGLBackend& b) {
+    for (const int toneMap : {0, 1, 2, 3}) {
+        ResetPostEffects(b);
+        b.SetToneMap(toneMap, 1.0f);
+        Begin(b, 0, 0, 0);
+        b.SetTransform(TransformType::WorldToCamera, Mat4::Identity());
+        b.SetTransform(TransformType::CameraToScreen, Mat4::Identity());
+        const QuadDesc grey{-1.0f, -1.0f, 1.0f, 1.0f, 0.5f, 0xff808080u};
+        b.SetMaterial(Flat());
+        DrawQuad(b, grey);
+        b.SetMaterial(Flat(BlendMode::Translucent));
+        DrawQuad(b, grey);
+        // Left half: an overbright tile under a 2X modulate stays clamped between the draws.
+        MaterialDesc bright = Flat();
+        bright.hasColorMod = true;
+        bright.colorModTint = {2.0f, 2.0f, 2.0f, 1.0f};
+        b.SetMaterial(bright);
+        DrawQuad(b, QuadDesc{-1.0f, -1.0f, 0.0f, 1.0f, 0.5f, kWhite});
+        b.SetMaterial(Flat(BlendMode::Modulate));
+        DrawQuad(b, QuadDesc{-1.0f, -1.0f, 0.0f, 1.0f, 0.5f, 0xff404040u});
+        b.EndFrame();
+        const Image img = Read(b);
+        EXPECT_PIXEL(img, 48, 32, 192, 192, 192, __LINE__);
+        EXPECT_PIXEL(img, 16, 32, 128, 128, 128, __LINE__);
+    }
+    ResetPostEffects(b);
+}
+
 } // namespace
 
 int main() {
@@ -5375,6 +5699,14 @@ int main() {
                           {"metallic IBL, SSR, overlay, and projector parity",
                            TestMetallicIblSsrOverlayProjectorParity},
                           {"UE1 parity and RG8", TestUe1ParityAndRg8},
+                          {"detail texture distance", TestDetailTextureDistance},
+                          {"specular modulate 2X", TestSpecularModulate2X},
+                          {"depth function after MSAA resolve", TestDepthFuncAfterMsaaResolve},
+                          {"fog across the camera plane", TestFogAcrossCameraPlane},
+                          {"bloom keeps stock blending", TestBloomKeepsStockBlending},
+                          {"AlphaModulate PBR highlight", TestAlphaModulatePbrHighlight},
+                          {"dynamic ring keeps pushed state", TestDynamicRingKeepsPushedState},
+                          {"tone mapped menus blend like stock", TestToneMappedMenusKeepStockBlending},
                           {"combiner tree", TestCombinerTree},
                           {"render target", TestRenderTarget},
                           {"post process", TestPostProcess},

@@ -314,8 +314,9 @@ struct MaterialDesc {
     bool modulate4X = false;
     bool performLightingOnSpecular = false;
     bool modulateSpecular2X = false;
-    // Stock distance-faded Modulate2X detail texture, tiled detailScale times over stage 0 UVs.
-    // When detailUsesTexCoord is true (UT99), detailScale/detailScaleV hold the detail/diffuse UV ratio for POM.
+    // Stock Modulate2X detail texture, tiled detailScale times over stage 0 UVs at every distance.
+    // When detailUsesTexCoord is true (UT99), it fades out by 380 units of view depth and
+    // detailScale/detailScaleV hold the detail/diffuse UV ratio for POM.
     float detailScale = 8.0f;
     float detailScaleV = 0.0f;
     bool hasDetail = false;

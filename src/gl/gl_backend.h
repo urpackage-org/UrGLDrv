@@ -401,6 +401,10 @@ private:
     bool EnsureSoftShader();
     void CheckGLErrors(const char* stage);
     bool WillUsePbr();
+    bool HasWorldScene() const;
+    bool DrawsHdrScene() const;
+    bool StateDrawsFrom(GLuint buffer) const;
+    void RotateDynamicRing(std::vector<GLuint>& ring, std::size_t& index, std::size_t capacity);
     bool IsSoftParticleEligible(bool wantPbr) const;
     void PrepareSoftDepth();
     void DestroyRenderTarget(RenderTargetEntry& rt);
@@ -542,15 +546,16 @@ private:
     bool pbrSsrShaderAttempted_ = false;
     bool softShaderAttempted_ = false;
     GLuint vao_ = 0;
+    // Dynamic ring slots: kRingSlots to start with, plus one whenever saved states pin them all.
     static constexpr int kRingSlots = 3;
-    GLuint dynVbo_[kRingSlots]{};
-    int dynVboIndex_ = 0;
+    std::vector<GLuint> dynVbo_;
+    std::size_t dynVboIndex_ = 0;
     std::size_t dynVboCapacity_ = 0;
     std::size_t dynVboOffset_ = 0;
     std::int32_t lastDynVboOffset_ = 0;
     bool dynVboLegacyPending_ = false;
-    GLuint dynIbo_[kRingSlots]{};
-    int dynIboIndex_ = 0;
+    std::vector<GLuint> dynIbo_;
+    std::size_t dynIboIndex_ = 0;
     std::size_t dynIboCapacity_ = 0;
     std::size_t dynIboOffset_ = 0;
     std::int32_t lastDynIboOffset_ = 0;
