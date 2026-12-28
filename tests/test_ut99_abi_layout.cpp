@@ -210,13 +210,16 @@ void TestPolyFlags() {
     static_assert((retail::PF_NoOcclude & 0x10020000u) == 0);
     static_assert(SLOT_Draw3DLine == 36 && SLOT_Draw2DClippedLine == 37);
 
+    static_assert(OneBlendMode(kBlendMask | PF_Masked | PF_Unlit) ==
+                  (PF_Translucent | PF_Masked | PF_Unlit));
+    static_assert(OneBlendMode(PF_Modulated | PF_AlphaBlend) == (PF_Modulated | PF_AlphaBlend));
+    static_assert(SurfaceFlags(PF_Selected | PF_FlatShaded | PF_Masked, false) == PF_Masked);
+    static_assert(SurfaceFlags(PF_Selected | PF_FlatShaded, true) == (PF_Selected | PF_FlatShaded));
+    static_assert(SurfaceFlags(PF_Translucent | PF_Modulated, true) == PF_Translucent);
+
     FTextureInfo texture{};
     texture.CacheID = 123;
     texture.Format = TEXF_P8;
-    FSurfaceInfo surface{};
-    CHECK(!UseMacro(surface) && !UseDetail(surface, true));
-    surface.MacroTexture = surface.DetailTexture = &texture;
-    CHECK(UseMacro(surface) && UseDetail(surface, true) && !UseDetail(surface, false));
     CHECK(WritesDepth(PF_None) && WritesDepth(PF_Masked) && !WritesDepth(PF_Invisible));
     MaterialDesc masked{};
     ConfigureBlendFromPolyFlags(PF_Masked, masked);
@@ -226,32 +229,31 @@ void TestPolyFlags() {
     struct BlendCase {
         DWORD flags;
         BlendMode mode;
-        bool macro;
+        bool cutOut; // with PF_Masked
         bool paletteAlpha;
     };
     constexpr BlendCase cases[] = {
-        {PF_Translucent, BlendMode::Translucent, true, false},
-        {PF_Modulated, BlendMode::Modulate, false, false},
-        {PF_Highlighted, BlendMode::Premultiplied, true, true},
-        {PF_AlphaBlend, BlendMode::AlphaBlend, true, true},
-        {PF_Translucent | PF_Highlighted, BlendMode::Translucent, true, false},
+        {PF_Translucent, BlendMode::Translucent, false, false},
+        {PF_Modulated, BlendMode::Modulate, true, false},
+        {PF_Highlighted, BlendMode::Premultiplied, false, true},
+        {PF_AlphaBlend, BlendMode::AlphaBlend, false, true},
+        {PF_Translucent | PF_Highlighted, BlendMode::Translucent, false, false},
         {PF_Modulated | PF_AlphaBlend, BlendMode::Modulate, false, false},
-        {PF_AlphaBlend | PF_Highlighted, BlendMode::Premultiplied, true, true},
+        {PF_AlphaBlend | PF_Highlighted, BlendMode::Premultiplied, false, true},
     };
     for (const auto& c : cases) {
         const DWORD flags = c.flags | PF_Masked;
         MaterialDesc mat{};
         ConfigureBlendFromPolyFlags(flags, mat);
-        CHECK(mat.blendMode == c.mode && !mat.alphaTest);
+        CHECK(mat.blendMode == c.mode && mat.alphaTest == c.cutOut);
+        CHECK(!c.cutOut || mat.alphaRef == 127);
         CHECK(!WritesDepth(flags) && WritesDepth(flags | PF_Occlude));
-        CHECK(!UsesMask(flags) && UsesPaletteAlpha(flags) == c.paletteAlpha);
+        CHECK(UsesMask(flags) == c.cutOut && UsesPaletteAlpha(flags) == c.paletteAlpha);
         for (bool clamp : {false, true}) {
-            CHECK(MakeTextureKey(texture, flags, clamp) == MakeTextureKey(texture, c.flags, clamp));
-            CHECK((MakeTextureKey(texture, flags, clamp) != MakeTextureKey(texture, 0, clamp)) ==
-                  c.paletteAlpha);
+            const auto key = [&](DWORD f) { return MakeTextureKey(texture, f, clamp); };
+            CHECK(key(flags) == key(c.cutOut ? DWORD(PF_Masked) : c.flags));
+            CHECK((key(c.flags) != key(PF_None)) == c.paletteAlpha);
         }
-        surface.PolyFlags = flags;
-        CHECK(UseMacro(surface) == c.macro && !UseDetail(surface, true));
     }
     FColor palette[256]{};
     CHECK(!HasPaletteAlpha(palette));
@@ -261,9 +263,24 @@ void TestPolyFlags() {
     BYTE pixels[8]{};
     P8Palette(palette, false, true).Expand(indices, pixels, 2);
     CHECK(pixels[3] == 0 && pixels[4] == 60 && pixels[7] == 255);
-    const DWORD modulated = PF_Modulated | PF_Masked;
-    P8Palette(palette, UsesMask(modulated), UsesPaletteAlpha(modulated)).Expand(indices, pixels, 2);
-    CHECK(pixels[0] == 30 && pixels[2] == 10 && pixels[3] == 255);
+
+    // Masked see-through pictures: palette entry 0 turns black, unless it is black already.
+    const DWORD glass = PF_Translucent | PF_Masked;
+    texture.Palette = palette;
+    CHECK(UsesBlackKey(texture, glass) && !UsesBlackKey(texture, PF_Translucent));
+    CHECK(!UsesBlackKey(texture, PF_Masked) && !UsesBlackKey(texture, PF_Modulated | PF_Masked));
+    for (DWORD flags : {PF_None, PF_Masked, PF_Highlighted}) {
+        CHECK(MakeTextureKey(texture, glass, false) != MakeTextureKey(texture, flags, false));
+    }
+    std::memset(pixels, 0xff, sizeof(pixels));
+    P8Palette(palette, false, false, true).Expand2D(indices, pixels, 2, 1);
+    CHECK(pixels[0] == 0 && pixels[1] == 0 && pixels[2] == 0 && pixels[4] == 60);
+    const FColor first = palette[0];
+    palette[0] = {0, 0, 0, 255};
+    CHECK(MakeTextureKey(texture, glass, false) == MakeTextureKey(texture, PF_None, false));
+    palette[0] = first;
+    texture.Format = TEXF_BGRA8;
+    CHECK(!UsesBlackKey(texture, glass));
     palette[255].A = 255;
     CHECK(HasPaletteAlpha(palette));
     for (auto& color : palette) color.A = 255;

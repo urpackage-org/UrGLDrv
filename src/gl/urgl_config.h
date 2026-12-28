@@ -3,6 +3,7 @@
 #pragma once
 
 #include <filesystem>
+#include <optional>
 #include <string_view>
 #include <vector>
 
@@ -37,6 +38,9 @@ struct Config {
     float bloomIntensity = 0.5f;     // 0.0..4.0
     bool oneXBlending = false;       // UE1 1X lightmap blending (no 2X boost)
     int detailMax = 2;               // 1..3 UE1 detail texture cascade octaves
+    // UE1 see-through HUD pictures cover what is behind them instead of only adding light.
+    // Unset: what the game's own OpenGL renderer does (on for v469, off for v436).
+    std::optional<bool> shaderAlphaHud{};
 };
 
 // Same contract as std::getenv; replaceable so tests need not touch the process environment.

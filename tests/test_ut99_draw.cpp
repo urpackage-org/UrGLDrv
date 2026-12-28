@@ -25,6 +25,7 @@ const TCHAR* UObject::GetFullName(TCHAR*) const { return L"Texture Pkg.Test"; }
 void FTextureInfo::Load() {}
 void FTextureInfo::Unload() {}
 FOutputDevice* GLog = nullptr;
+UBOOL GIsEditor = 0;
 void FOutputDevice::Logf(const TCHAR*, ...) {}
 
 namespace {
@@ -37,6 +38,7 @@ int draws = 0;
 int clears = 0;
 bool depthMask = false;
 bool lastDrawWroteDepth = false;
+float lowestLodBias = 0;
 GLuint drawTarget = 0;
 std::vector<GLuint> tileTargets;
 GLuint nextId = 1;
@@ -61,6 +63,9 @@ GLApi FakeGL() {
         };
     gl.CheckFramebufferStatus = [](GLenum) { return GL_FRAMEBUFFER_COMPLETE; };
     gl.DepthMask = [](GLboolean enabled) { depthMask = enabled; };
+    gl.SamplerParameterf = [](GLuint, GLenum name, GLfloat value) {
+        if (name == GL_TEXTURE_LOD_BIAS) lowestLodBias = std::min(lowestLodBias, value);
+    };
     gl.TexImage2D = [](GLenum, GLint, GLint, GLsizei, GLsizei, GLint, GLenum, GLenum,
                        const void* data) {
         if (data) ++uploads;
@@ -191,6 +196,38 @@ struct Fixture {
         DeviceDrawTile(&device, &frame, info, 0, 0, 64, 64, 0, 0, ul, vl, nullptr, z,
                        {1, 1, 1, alpha}, {}, flags);
     }
+
+    FTextureInfo picture(QWORD cacheId) const {
+        FTextureInfo out = info;
+        out.CacheID = cacheId;
+        return out;
+    }
+
+    // Draws one triangle of a wall and returns the material it was drawn with.
+    const MaterialDesc& wall(FSurfaceInfo& surface) {
+        struct {
+            FSavedPoly head{};
+            FTransform* rest[2]{};
+        } poly;
+        static_assert(offsetof(decltype(poly), rest) ==
+                      offsetof(FSavedPoly, Pts) + sizeof(FTransform*));
+        FTransform pts[3]{};
+        pts[0].Point = {-50, -50, 100};
+        pts[1].Point = {50, -50, 100};
+        pts[2].Point = {0, 50, 100};
+        poly.head.NumPts = 3;
+        poly.head.Pts[0] = &pts[0];
+        poly.rest[0] = &pts[1];
+        poly.rest[1] = &pts[2];
+        FSurfaceFacet facet{};
+        facet.MapCoords.XAxis = {1, 0, 0};
+        facet.MapCoords.YAxis = {0, 1, 0};
+        facet.MapCoords.ZAxis = {0, 0, -1};
+        facet.Polys = &poly.head;
+        DeviceDrawComplexSurface(&device, &frame, surface, facet);
+        FlushBatch(s);
+        return s.backend.State().material;
+    }
 };
 
 struct SidecarFixture : Fixture {
@@ -271,6 +308,13 @@ void TestDeviceSettings() {
     defaults.StaticConstructor();
     CHECK(defaults.VolumetricLighting && defaults.ShinySurfaces && defaults.Coronas);
     CHECK(defaults.HighDetailActors && defaults.DetailTextures);
+}
+
+// Stock UT99 ships LODBias=0. Only UT2004 pulls distant textures half a mip level sharper.
+void TestLodBias() {
+    lowestLodBias = 1;
+    Fixture f;
+    CHECK(lowestLodBias == 0);
 }
 
 void TestTextureVariants() {
@@ -446,13 +490,89 @@ void TestTileScale() {
     CHECK(b.verts[2].uv0[0] == 0.5f && b.verts[2].uv0[1] == 1.5f);
 }
 
+// The engine's URenderDevice::Draw3DLine: Draw2DLine gets 1/z in Z. Retail v436 also trims the line
+// to the screen, may swap its ends, and leaves Z as it was.
+enum class LineView { Perspective, Trimmed, Flat } lineView{};
+void EngineDraw3DLine(UUrGLRenderDevice* self, FSceneNode* frame, FPlane color, DWORD flags,
+                      FVector p1, FVector p2) {
+    const bool flat = lineView == LineView::Flat;
+    if (!flat && p1.Z < 1) p1 = {p1.X + (p2.X - p1.X) * (1 - p1.Z) / (p2.Z - p1.Z), p1.Y, 1};
+    for (FVector* p : {&p1, &p2}) {
+        const float scale = 1 / (flat ? frame->Zoom : p->Z);
+        const float size = flat ? scale : scale * frame->Proj.Z;
+        *p = {p->X * size + frame->FX2, p->Y * size + frame->FY2, flat ? p->Z * scale : scale};
+    }
+    if (lineView == LineView::Trimmed) {
+        if (p1.X > p2.X) std::swap(p1, p2);
+        if (p1.X < 0) p1 = {0, p1.Y - p1.X * (p2.Y - p1.Y) / (p2.X - p1.X), p1.Z};
+    }
+    DeviceDraw2DLine(self, frame, color, flags, p1, p2);
+}
+
+void TestLineDepth() {
+    Fixture f;
+    gBaseDraw3DLine = &EngineDraw3DLine;
+    f.frame.Coords.XAxis.X = f.frame.Coords.YAxis.Y = f.frame.Coords.ZAxis.Z = 1;
+    f.frame.Zoom = 8;
+    const auto line = [&](DWORD flags, FVector p1, FVector p2) {
+        lastDrawWroteDepth = false;
+        DeviceDraw3DLine(&f.device, &f.frame, {1, 1, 1, 1}, flags, p1, p2);
+    };
+    const auto at = [&](int end, float x, float y, float z) {
+        const float(&pos)[3] = f.s.vertScratch[end].pos;
+        const auto near = [](float a, float b) { return std::fabs(a - b) < 0.001f * b + 0.01f; };
+        return near(pos[0], x) && near(pos[1], y) && near(NdcZToDepth(pos[2]), z);
+    };
+
+    // A 3D line lies at its own depth and hides what is behind it, like in stock.
+    lineView = LineView::Perspective;
+    line(LINE_DepthCued, {100, 0, 100}, {0, 4000, 4000});
+    CHECK(at(0, 640, 240, 100) && at(1, 320, 560, 4000));
+    CHECK(lastMaterial.zTest && lastDrawWroteDepth);
+    // From behind the camera it starts at depth 1.
+    line(LINE_DepthCued, {0, 0, -99}, {0, 0, 101});
+    CHECK(at(0, 320, 240, 1) && at(1, 320, 240, 101));
+    // Stock ignores LINE_Transparent. Without LINE_DepthCued a line is always on top.
+    line(LINE_Transparent, {100, 0, 100}, {0, 4000, 4000});
+    CHECK(lastMaterial.blendMode == BlendMode::Overwrite);
+    CHECK(!lastMaterial.zTest && !lastDrawWroteDepth);
+    // Right end first and the near left end off screen: depth 40 where the line meets the edge.
+    lineView = LineView::Trimmed;
+    line(LINE_DepthCued, {0, 0, 80}, {-60, 0, 20});
+    CHECK(at(0, 0, 240, 40) && at(1, 320, 240, 80));
+    // The editor's flat views have no perspective: all lines share one depth.
+    lineView = LineView::Flat;
+    for (float z : {-500.0f, 4.0f, 500.0f}) {
+        line(LINE_DepthCued, {80, 0, z}, {0, 80, z * 2});
+        CHECK(at(0, 330, 240, 1) && at(1, 320, 250, 1));
+    }
+    // Lines drawn straight in 2D bring their real depth.
+    DeviceDraw2DLine(&f.device, &f.frame, {1, 1, 1, 1}, LINE_DepthCued, {0, 0, 0.75f}, {9, 0, 20});
+    CHECK(at(0, 0.5f, 0.5f, 0.75f) && at(1, 9.5f, 0.5f, 20));
+
+    // Clicking in the editor picks the nearer line, not the one drawn last.
+    lineView = LineView::Perspective;
+    BYTE picked = 0;
+    INT size = 0;
+    f.s.hit.Begin(&picked, &size, 1, 310, 230, 20, 20);
+    for (BYTE id : {BYTE(1), BYTE(2)}) {
+        DevicePushHit(&f.device, &id, 1);
+        const float z = id == 1 ? 50 : 800;
+        line(LINE_DepthCued, {-z, 0, z}, {z, 0, z});
+        DevicePopHit(&f.device, 1, 0);
+    }
+    f.s.hit.Reset();
+    CHECK(picked == 1);
+}
+
 void TestTileDepth() {
     Fixture f;
     const auto check = [&](float z, DWORD flags, bool write) {
         f.tile(z, flags);
         const auto& mat = f.s.batch.mat;
         CHECK(mat.zTest == (z > 1.01f));
-        CHECK(mat.alphaTest == (flags == PF_Masked));
+        CHECK(mat.alphaTest ==
+              (flags == PF_Masked || flags == (PF_Modulated | PF_Masked)));
         const int before = draws;
         FlushBatch(f.s);
         CHECK(draws == before + 1 && lastDrawWroteDepth == write);
@@ -463,11 +583,207 @@ void TestTileDepth() {
         check(100, flags, false);
         check(100, flags | PF_Masked, false);
     }
+    check(1, PF_Modulated | PF_Masked, false);
     check(100, PF_Masked, true);
     check(100, PF_Occlude, true);
     check(1, PF_None, false);
     check(1, PF_Masked, false);
     check(1, PF_Occlude, false);
+}
+
+// Translucent beats every other blend flag, and the light map counts whenever there is one.
+void TestSurfaceLight() {
+    Fixture f;
+    FTextureInfo light = f.picture(0x2000);
+    FSurfaceInfo surface{};
+    surface.Texture = &f.info;
+    surface.LightMap = &light;
+    const struct {
+        DWORD flags;
+        BlendMode blend;
+    } cases[] = {
+        {PF_None, BlendMode::Overwrite},
+        {PF_Unlit, BlendMode::Overwrite},
+        {PF_Translucent, BlendMode::Translucent},
+        {PF_Modulated, BlendMode::Modulate},
+        {PF_Translucent | PF_Modulated, BlendMode::Translucent},
+        {PF_Translucent | PF_Modulated | PF_Highlighted | PF_AlphaBlend, BlendMode::Translucent},
+    };
+    for (const auto& c : cases) {
+        f.s.backend.SetLighting(false, false, false, 0, false);
+        surface.PolyFlags = c.flags;
+        const auto& mat = f.wall(surface);
+        CHECK(mat.blendMode == c.blend && !mat.unlit && !mat.alphaTest);
+        const auto& state = f.s.backend.State();
+        CHECK(state.useStaticLighting && state.lightmapCacheId == light.CacheID);
+        CHECK(state.modulateLighting2X && mat.modulateLighting2X);
+    }
+    surface.LightMap = nullptr;
+    surface.PolyFlags = PF_Unlit;
+    CHECK(f.wall(surface).unlit);
+    CHECK(!f.s.backend.State().useStaticLighting && f.s.backend.State().lightmapCacheId == 0);
+}
+
+void TestTranslucentColor() {
+    Fixture f;
+    const DWORD both = PF_Translucent | PF_Modulated;
+    FTransTexture pts[3]{};
+    for (auto& pt : pts) pt.Light = {1.0f, 0.5f, 0.25f, 1.0f};
+    FTransTexture* tri[] = {&pts[0], &pts[1], &pts[2]};
+    const auto polygon = [&](DWORD flags) {
+        DeviceDrawGouraudPolygon(&f.device, &f.frame, f.info, tri, 3, flags, nullptr);
+        CHECK(!f.s.batch.verts.empty());
+        return f.s.batch.verts.back().diffuse;
+    };
+    CHECK(polygon(both) == polygon(PF_Translucent) && polygon(both) != 0xffffffffu);
+    CHECK(polygon(PF_Modulated) == 0xffffffffu);
+
+    const auto tile = [&](DWORD flags) {
+        DeviceDrawTile(&f.device, &f.frame, f.info, 0, 0, 64, 64, 0, 0, 64, 64, nullptr, 1,
+                       {1.0f, 0.5f, 0.25f, 1.0f}, {}, flags);
+        CHECK(!f.s.batch.verts.empty());
+        return f.s.batch.verts.back().diffuse;
+    };
+    CHECK(tile(both) == tile(PF_Translucent) && tile(both) != 0xffffffffu);
+    CHECK(tile(PF_Modulated) == 0xffffffffu);
+}
+
+// Some maps were saved with a wall still selected in the editor.
+void TestEditorMarks() {
+    Fixture f;
+    FSurfaceInfo surface{};
+    surface.Texture = &f.info;
+    surface.FlatColor = {255, 0, 0, 255};
+    const auto passes = [&](DWORD flags) {
+        surface.PolyFlags = flags;
+        draws = 0;
+        f.wall(surface);
+        return draws;
+    };
+    for (DWORD base : {PF_None, PF_Translucent, PF_Masked}) {
+        CHECK(passes(base | PF_Selected) == 1);
+        CHECK(f.s.backend.State().material.stages[0].texCacheId != 0);
+        CHECK(passes(base | PF_FlatShaded) == 1);
+        CHECK(!f.s.backend.State().material.useConstantColor);
+        CHECK(f.s.backend.State().material.stages[0].isValid);
+    }
+    GIsEditor = 1;
+    CHECK(passes(PF_Selected) == 2 && lastMaterial.useConstantColor);
+    CHECK(passes(PF_FlatShaded) == 1 && lastMaterial.useConstantColor);
+    GIsEditor = 0;
+}
+
+// Detail and macro pictures go on every surface the engine hands them over for.
+void TestSurfaceExtras() {
+    Fixture f;
+    FTextureInfo detail = f.picture(0x2000), macro = f.picture(0x3000);
+    FSurfaceInfo surface{};
+    surface.Texture = &f.info;
+    surface.DetailTexture = &detail;
+    surface.MacroTexture = &macro;
+    for (DWORD flags : {PF_None, PF_Masked, PF_Translucent, PF_Modulated, PF_Highlighted,
+                        PF_AlphaBlend}) {
+        surface.PolyFlags = flags;
+        f.device.DetailTextures = 1;
+        const auto& mat = f.wall(surface);
+        CHECK(mat.hasDetail && mat.detailCacheId == detail.CacheID && mat.detailUsesTexCoord);
+        CHECK(mat.hasMacro && mat.stages[2].texCacheId == macro.CacheID);
+        f.device.DetailTextures = 0;
+        CHECK(!f.wall(surface).hasDetail);
+    }
+}
+
+void TestMaskedBlends() {
+    Fixture f;
+    FColor palette[256]{};
+    f.info.Format = TEXF_P8;
+    f.info.Palette = palette;
+    palette[0] = {200, 100, 50, 255};
+    FSurfaceInfo surface{};
+    surface.Texture = &f.info;
+    const auto draw = [&](DWORD flags) -> const MaterialDesc& {
+        surface.PolyFlags = flags;
+        return f.wall(surface);
+    };
+    const auto plain = draw(PF_None).stages[0].texCacheId;
+    const auto cutOut = draw(PF_Masked).stages[0].texCacheId;
+    CHECK(plain != cutOut);
+
+    // Modulated keeps the cut-out, but leaves the depth alone.
+    const auto& modulated = draw(PF_Modulated | PF_Masked);
+    CHECK(modulated.blendMode == BlendMode::Modulate && modulated.alphaTest);
+    CHECK(modulated.alphaRef == 127 && !modulated.zWrite);
+    CHECK(modulated.stages[0].texCacheId == cutOut);
+
+    // See-through pictures only get their first color turned black.
+    const auto& glass = draw(PF_Translucent | PF_Masked);
+    CHECK(glass.blendMode == BlendMode::Translucent && !glass.alphaTest && !glass.zWrite);
+    const auto black = glass.stages[0].texCacheId;
+    CHECK(black != plain && black != cutOut);
+    CHECK(draw(PF_Translucent).stages[0].texCacheId == plain);
+
+    // The other blends drop the mask.
+    for (DWORD flags : {PF_Highlighted, PF_AlphaBlend}) {
+        const auto key = draw(flags).stages[0].texCacheId;
+        const auto& mat = draw(flags | PF_Masked);
+        CHECK(mat.stages[0].texCacheId == key && !mat.alphaTest);
+    }
+
+    palette[0] = {0, 0, 0, 255};
+    f.info.CacheID += 16;
+    f.info.PaletteCacheID = 1;
+    CHECK(draw(PF_Translucent | PF_Masked).stages[0].texCacheId ==
+          draw(PF_Translucent).stages[0].texCacheId);
+}
+
+void TestPolygonFog() {
+    Fixture f;
+    FTransTexture pts[3]{};
+    for (auto& pt : pts) pt.Fog = {0.5f, 0.5f, 0.5f, 0.5f};
+    FTransTexture* tri[] = {&pts[0], &pts[1], &pts[2]};
+    const auto fogged = [&](DWORD flags) {
+        DeviceDrawGouraudPolygon(&f.device, &f.frame, f.info, tri, 3, flags | PF_RenderFog,
+                                 nullptr);
+        CHECK(f.s.batch.mat.useVertexFog == (f.s.batch.verts.back().specular != 0));
+        return f.s.batch.mat.useVertexFog;
+    };
+    CHECK(fogged(PF_None) && fogged(PF_Masked) && fogged(PF_Modulated));
+    CHECK(fogged(PF_Highlighted) && fogged(PF_AlphaBlend));
+    CHECK(!fogged(PF_Translucent) && !fogged(PF_Translucent | PF_Modulated));
+}
+
+// v469 draws see-through tiles that follow EndFlash with an opacity taken from their brightness.
+void TestAlphaHud() {
+    Fixture f;
+    const auto tile = [&](DWORD flags, float z = 1) -> const MaterialDesc& {
+        f.tile(z, flags);
+        return f.s.batch.mat;
+    };
+    const auto isPlain = [](const MaterialDesc& mat) {
+        return mat.blendMode == BlendMode::Translucent && !mat.alphaHud;
+    };
+    const auto isHud = [](const MaterialDesc& mat) {
+        return mat.blendMode == BlendMode::Premultiplied && mat.alphaHud;
+    };
+    CHECK(isPlain(tile(PF_Translucent)));
+    DeviceEndFlash(&f.device); // nothing to flash, but the picture behind the HUD is done
+    CHECK(isHud(tile(PF_Translucent)) && isHud(tile(PF_Translucent, 100)));
+    CHECK(isHud(tile(PF_Translucent | PF_Modulated)) && isHud(tile(PF_Translucent | PF_Masked)));
+    for (DWORD flags : {PF_None, PF_Masked, PF_Modulated, PF_Highlighted, PF_AlphaBlend}) {
+        CHECK(!tile(flags).alphaHud);
+    }
+    DeviceUnlock(&f.device, 0);
+    f.lock();
+    CHECK(isPlain(tile(PF_Translucent)));
+    f.s.flashScale = {0.25f, 0.25f, 0.25f, 0};
+    DeviceEndFlash(&f.device);
+    CHECK(isHud(tile(PF_Translucent)));
+    DeviceUnlock(&f.device, 0);
+
+    f.s.shaderAlphaHud = false; // ShaderAlphaHUD=False
+    f.lock();
+    DeviceEndFlash(&f.device);
+    CHECK(isPlain(tile(PF_Translucent)));
 }
 
 void TestTileAlpha() {
@@ -579,6 +895,7 @@ int main() {
     unsetenv("URGL_TRACE_DRAWS");
     TestEndFlash();
     TestDeviceSettings();
+    TestLodBias();
     TestTextureVariants();
     TestHighlightedDiffuse();
     TestMacroEmissive();
@@ -587,7 +904,15 @@ int main() {
     TestRectFallback();
     TestTileBatch();
     TestTileScale();
+    TestLineDepth();
     TestTileDepth();
+    TestSurfaceLight();
+    TestTranslucentColor();
+    TestEditorMarks();
+    TestSurfaceExtras();
+    TestMaskedBlends();
+    TestPolygonFog();
+    TestAlphaHud();
     TestTileAlpha();
     TestHudTransition();
     TestSkippedLock();

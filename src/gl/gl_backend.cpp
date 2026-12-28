@@ -567,7 +567,7 @@ bool UrGLBackend::InitPipelineObjects() {
     gl_.TexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_MAX_LEVEL, 0);
     gl_.BindTexture(GL_TEXTURE_CUBE_MAP, 0);
 
-    // Samplers: 0=WW, 1=WC, 2=CW, 3=CC (trilinear, -0.5 LOD bias, up to 8x aniso),
+    // Samplers: 0=WW, 1=WC, 2=CW, 3=CC (trilinear, lodBias_, up to 8x aniso),
     // 4=Clamp/Clamp linear with 0 bias and 1x aniso (lightmaps/render targets).
     GLint major = 0, minor = 0;
     gl_.GetIntegerv(GL_MAJOR_VERSION, &major);
@@ -597,7 +597,7 @@ bool UrGLBackend::InitPipelineObjects() {
         gl_.SamplerParameteri(s, GL_TEXTURE_WRAP_S, static_cast<GLint>(kWrapModes[i][0]));
         gl_.SamplerParameteri(s, GL_TEXTURE_WRAP_T, static_cast<GLint>(kWrapModes[i][1]));
         gl_.SamplerParameteri(s, GL_TEXTURE_WRAP_R, static_cast<GLint>(GL_CLAMP_TO_EDGE));
-        gl_.SamplerParameterf(s, GL_TEXTURE_LOD_BIAS, -0.5f);
+        gl_.SamplerParameterf(s, GL_TEXTURE_LOD_BIAS, lodBias_);
         if (useAniso) gl_.SamplerParameterf(s, GL_TEXTURE_MAX_ANISOTROPY, targetAniso);
     }
     for (const std::size_t i : {std::size_t{4}, std::size_t{9}}) {
@@ -4224,7 +4224,8 @@ bool UrGLBackend::BindTexturesAndUniforms(bool hasColor, bool hasUV1, bool hasUV
         (hasRm ? 64 : 0) |
         (mat.preserveSpecularOverlay ? 128 : 0) |
         (menuPreviewPbr ? 256 : 0) |
-        (std::clamp(mat.detailCoordStage + 1, 0, static_cast<std::int32_t>(kMaxTexStages)) << 9);
+        (std::clamp(mat.detailCoordStage + 1, 0, static_cast<std::int32_t>(kMaxTexStages)) << 9) |
+        (mat.alphaHud ? 4096 : 0);
     const float effIbl = (ambientIbl_ && hasRm && (isLit || menuPreviewPbr)) ? 1.0f : 0.0f;
     const std::int32_t skinFlag =
         mat.bareSkinMatte

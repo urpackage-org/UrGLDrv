@@ -182,8 +182,11 @@ void ParseConfigIni(std::string_view text, Config& config, std::set<std::string>
         if (!inSection || eq == std::string_view::npos) continue;
         const std::string key = Lower(Trim(line.substr(0, eq)));
         const std::string_view value = Trim(line.substr(eq + 1));
-        const auto parseBool = [&](bool& setting) {
-            if (!ParseIniBool(value, setting) && warned.insert(key).second) {
+        const auto parseBool = [&](auto& setting) {
+            bool parsed = false;
+            if (ParseIniBool(value, parsed)) {
+                setting = parsed;
+            } else if (warned.insert(key).second) {
                 const std::string message =
                     "UrGLDrv: invalid INI boolean for " + key + "; keeping previous value";
                 if (log) log(message.c_str());
@@ -248,6 +251,8 @@ void ParseConfigIni(std::string_view text, Config& config, std::set<std::string>
             parseBool(config.oneXBlending);
         } else if (key == "detailmax") {
             if (ParseInt(value, n)) config.detailMax = std::clamp(n, 1, 3);
+        } else if (key == "shaderalphahud") {
+            parseBool(config.shaderAlphaHud);
         }
     }
 }
@@ -333,6 +338,8 @@ void ApplyConfigEnv(Config& config, EnvFn env) {
     }
     if (const auto v = get("URGL_ONE_X_BLENDING"); !v.empty())
         config.oneXBlending = EnvValueEnables(v);
+    if (const auto v = get("URGL_SHADER_ALPHA_HUD"); !v.empty())
+        config.shaderAlphaHud = EnvValueEnables(v);
     if (const auto v = get("URGL_DETAIL_MAX"); !v.empty()) {
         int n = 0;
         if (ParseInt(v, n)) config.detailMax = std::clamp(n, 1, 3);

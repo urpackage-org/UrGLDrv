@@ -528,7 +528,7 @@ vec3 applyDetail(vec3 rgb) {
         }
 #endif
     }
-    // The +0.5 cancels the samplers' -0.5 LOD bias: stock's DetailTexMipBias default is 0.
+    // The +0.5 cancels UT2004's -0.5 sampler LOD bias: stock's DetailTexMipBias default is 0.
     return rgb * texture(uDetailTex, detailUv, 0.5).rgb * 2.0;
 }
 
@@ -1217,6 +1217,13 @@ void main() {
         vec3 diffLit = applyDetail(base.rgb) * lighting;
         if (uViewFlags.w == 2) diffLit = clamp(diffLit, 0.0, 1.0);
         outColor = vec4(diffLit, alpha * vertAlpha);
+        if ((uCombineInfo.w & 4096) != 0) {
+            // UE1 ShaderAlphaHUD: more contrast, and bright parts cover what is behind them.
+            if (base.a < 0.01) discard;
+            outColor.rgb = pow(base.rgb, vec3(1.3)) * 1.3 * vColor.rgb;
+            outColor.a = min(max(max(base.r, base.g), base.b) * 1.25, 1.0) *
+                         max(max(vColor.r, vColor.g), vColor.b);
+        }
     } else if (mode == 1) {
         vec4 diff = (useConstantColor != 0) ? uConstantColor : shaderDiffuse();
         // UE1 uses Shader mode for emissive sidecars. Stage 2 is still the macro texture.

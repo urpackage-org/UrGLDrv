@@ -316,6 +316,7 @@ struct MaterialDesc {
     bool hasMacro = false; // UE1 MacroTexture in stages[2] (multiplied 1x over diffuse)
     bool hasFogMap = false; // UE1 FogMap in stages[3]
     bool useVertexFog = false; // UE1 per-vertex fog in aSpecular
+    bool alphaHud = false; // UE1 see-through tile with an opacity taken from its brightness
     bool detailUsesTexCoord = false; // sample uDetailTex from vStageUV[5].xy instead of diffuseUV*detailScale
     bool ue1BakedPbr = false; // UE1 CPU-lit surface/mesh with sidecar normal/ORM PBR
     bool unlit = false; // explicitly unlit surface (suppresses Ambient IBL)

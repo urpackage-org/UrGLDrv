@@ -94,6 +94,9 @@ public:
     void SetSharpen(float amount);
     // Clamped to 1..16 and the driver limit; takes effect at the next Init().
     void SetAnisotropy(int level);
+    // Mip bias of the mipmapped samplers. Stock UT2004 uses -0.5 (the default), stock UT99 uses 0.
+    // Takes effect at the next Init().
+    void SetLodBias(float bias) { lodBias_ = bias; }
     void SetSidecarPbr(bool enable) { sidecarPbr_ = enable; }
     bool SidecarPbrEnabled() const { return sidecarPbr_; }
     void SetSidecarDiffuse(bool enable) { sidecarDiffuse_ = enable; }
@@ -480,6 +483,7 @@ private:
     void TraceDraw(const char* kind, int count);
 
     int anisotropy_ = 8;
+    float lodBias_ = -0.5f;
     bool sidecarPbr_ = true;
     bool sidecarDiffuse_ = true;
     bool menuPreviewPbr_ = true;

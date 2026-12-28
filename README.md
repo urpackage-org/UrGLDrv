@@ -61,7 +61,7 @@ All shots below were captured live at native **4K (`3840x2160`)** on Linux x86_6
 - Full material translation for `UShader`, `UCombiner` (including nested combiner trees), `UFinalBlend`, `UTexModifier` (panners, rotators, oscillated/projected coords, envmaps), `UColorModifier`, `UOpacityModifier`, `UTexture`, `UCubemap`, `UTerrainMaterial`, `UParticleMaterial`, and `UProjectorMaterial`.
 - UT2004 parity for `CT_Color` vertex streams, sequential multi-stream static mesh UVs, `OB_Translucent`/`OB_Brighten` and `bMasked` blend state, and `LE_Sunlight`, `LE_QuadraticNonIncidence`, and `LE_Negative` dynamic lights.
 - `Detail` textures (`UTexture::Detail` and `UShader::Detail`; UT99 fades them out with distance like its stock renderers, UT2004 does not), distance fog, lightmaps, dynamic lights, stencil shadows and portals, UT99 WarpZone clip planes, and FBO-backed `ReadPixels` screenshots.
-- OpenGL 4.3+ Core pipeline with 3 `std140` uniform buffers, dirty-flagged state shadowing, double-buffered dynamic ring buffers, and configurable anisotropic filtering (8x default with `-0.5` LOD bias).
+- OpenGL 4.3+ Core pipeline with 3 `std140` uniform buffers, dirty-flagged state shadowing, double-buffered dynamic ring buffers, and configurable anisotropic filtering (8x default; LOD bias `-0.5` on UT2004 and `0` on UT99, like stock).
 
 ### Modern rendering and sidecar PBR (v0.3.0+)
 
@@ -249,6 +249,7 @@ Sharpen=0.25
 | `Sharpen` | `URGL_SHARPEN` | `0.0` | `0.0` to `1.0` (AMD FidelityFX CAS strength; `0.0` = off). |
 | `OneXBlending` | `URGL_ONE_X_BLENDING` | `False` | `True`/`False` (UT99 1X lightmap/Gouraud blending without 2X overbright). |
 | `DetailMax` | `URGL_DETAIL_MAX` | `2` | `1` to `3` (UT99 multi-octave `DetailTexture` cascade depth). |
+| `ShaderAlphaHUD` | `URGL_SHADER_ALPHA_HUD` | v469: `True`, v436: `False` | `True`/`False` (UT99: see-through HUD pictures cover the scenery behind them instead of washing out over bright places, like the v469 OpenGL renderer). |
 
 The games also read a few renderer options themselves. Those go under `[UrGLDrv.UrGLRenderDevice]` in the game's own INI (not `UrGLDrv.ini`) and are on unless you set them to `False`:
 

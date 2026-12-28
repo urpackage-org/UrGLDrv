@@ -32,24 +32,35 @@ namespace {
 
 constexpr DWORD kBlendMask = PF_Translucent | PF_Modulated | PF_Highlighted | PF_AlphaBlend;
 
+// Stock keeps one blend mode per draw. Translucent wins, and takes the others' rules along.
+constexpr DWORD OneBlendMode(DWORD flags) {
+    return (flags & PF_Translucent) ? (flags & ~(kBlendMask & ~DWORD(PF_Translucent))) : flags;
+}
+
+// Only the editor shows selected and flat shaded walls. Some maps were saved with one.
+constexpr DWORD SurfaceFlags(DWORD flags, bool editor) {
+    return OneBlendMode(editor ? flags : (flags & ~DWORD(PF_Selected | PF_FlatShaded)));
+}
+
+// Cut-out pictures: alpha test, and palette entry 0 is clear. Modulated ones are cut out too.
 constexpr bool UsesMask(DWORD flags) {
-    return (flags & PF_Masked) && !(flags & kBlendMask);
+    return (flags & PF_Masked) && !(flags & (PF_Translucent | PF_Highlighted | PF_AlphaBlend));
+}
+
+// Masked see-through pictures have no cut-out, but palette entry 0 is black, so it adds nothing.
+bool UsesBlackKey(const FTextureInfo& info, DWORD flags) {
+    if (info.Format != TEXF_P8 || !info.Palette) return false;
+    const FColor& first = info.Palette[0];
+    return (flags & PF_Masked) && (flags & PF_Translucent) && (first.R | first.G | first.B) != 0;
 }
 
 constexpr bool WritesDepth(DWORD flags) {
-    return !(flags & PF_NoOcclude) || UsesMask(flags) || (flags & PF_Occlude);
+    return !(flags & PF_NoOcclude) || (UsesMask(flags) && !(flags & PF_Modulated)) ||
+           (flags & PF_Occlude);
 }
 
 constexpr bool UsesPaletteAlpha(DWORD flags) {
     return (flags & (PF_Highlighted | PF_AlphaBlend)) && !(flags & (PF_Translucent | PF_Modulated));
-}
-
-constexpr bool UseMacro(const FSurfaceInfo& surface) {
-    return surface.MacroTexture && !(surface.PolyFlags & PF_Modulated);
-}
-
-constexpr bool UseDetail(const FSurfaceInfo& surface, bool enabled) {
-    return enabled && surface.DetailTexture && !(surface.PolyFlags & kBlendMask);
 }
 
 // Legacy palettes can have every alpha byte set to zero or every byte set to 255.
@@ -108,9 +119,9 @@ struct P8Palette {
     bool zeroIndex0;
     bool dilateMasked;
 
-    P8Palette(const FColor* palette, bool masked, bool preserveAlpha)
+    P8Palette(const FColor* palette, bool masked, bool preserveAlpha, bool blackKey = false)
         : colors(palette), hasAlpha(preserveAlpha && HasPaletteAlpha(palette)),
-          zeroIndex0(masked || (preserveAlpha && !hasAlpha)), dilateMasked(masked) {}
+          zeroIndex0(masked || blackKey || (preserveAlpha && !hasAlpha)), dilateMasked(masked) {}
 
     void Expand(const BYTE* src, BYTE* dst, std::size_t pixels) const {
         for (std::size_t i = 0; i < pixels; ++i, dst += 4) {
@@ -165,6 +176,40 @@ inline float NdcZToDepth(float ndcZ) {
     if (denom >= -1e-12) return static_cast<float>(zFar);
     return static_cast<float>(std::clamp(C / denom, zNear, zFar));
 }
+
+// A Draw3DLine in view space, while the engine projects it. The engine clips it at depth 1 and hands
+// 1/z to Draw2DLine. Retail v436 then trims it to the screen and may swap its ends, but leaves the
+// depths as they were.
+struct Line3D {
+    float end[2][3];
+
+    template <typename Point>
+    Line3D(const FSceneNode& frame, const Point& p1, const Point& p2) {
+        const FVector* axes[3] = {&frame.Coords.XAxis, &frame.Coords.YAxis, &frame.Coords.ZAxis};
+        const FVector& o = frame.Coords.Origin;
+        for (int i = 0; i < 3; ++i) {
+            const FVector& a = *axes[i];
+            end[0][i] = (p1.X - o.X) * a.X + (p1.Y - o.Y) * a.Y + (p1.Z - o.Z) * a.Z;
+            end[1][i] = (p2.X - o.X) * a.X + (p2.Y - o.Y) * a.Y + (p2.Z - o.Z) * a.Z;
+        }
+    }
+
+    // Depth where the line crosses screen point p, which came with p.Z.
+    template <typename Point>
+    float Depth(const FSceneNode& frame, const Point& p) const {
+        const auto passed = [&p](float z) { return std::fabs(p.Z * std::max(z, 1.0f) - 1) < 0.01f; };
+        // The editor's flat views hand over something else. Stock draws those lines at depth 1.
+        if (!passed(end[0][2]) && !passed(end[1][2])) return 1.0f;
+        const float ray[2] = {(p.X - frame.FX2) / frame.Proj.Z, (p.Y - frame.FY2) / frame.Proj.Z};
+        const float dz = end[1][2] - end[0][2];
+        const float run[2] = {end[1][0] - end[0][0] - ray[0] * dz,
+                              end[1][1] - end[0][1] - ray[1] * dz};
+        const int i = std::fabs(run[0]) > std::fabs(run[1]) ? 0 : 1;
+        if (run[i] == 0) return 1 / p.Z; // seen end-on
+        const float t = std::clamp((ray[i] * end[0][2] - end[0][i]) / run[i], 0.0f, 1.0f);
+        return std::max(end[0][2] + t * dz, 1.0f);
+    }
+};
 
 bool ClipSegmentToBox(float x0, float y0, float x1, float y1, float bx0, float by0, float bx1,
                       float by1, float& outT0, float& outT1) {
@@ -570,6 +615,7 @@ inline std::uint32_t PackFlatDiffuse(FColor color, DWORD polyFlags) {
 
 constexpr std::uint64_t kMaskedP8Salt = 0x9e3779b97f4a7c15ULL;
 constexpr std::uint64_t kAlphaP8Salt = 0x517cc1b727220a95ULL;
+constexpr std::uint64_t kBlackKeyP8Salt = 0x6a09e667f3bcc909ULL;  // hash salt, sqrt(2) bits, not a secret (gitleaks:allow)
 constexpr std::uint64_t kClampTileSalt = 0x2545f4914f6cdd1dULL;
 
 std::uint64_t MakeTextureKey(const FTextureInfo& info, DWORD polyFlags, bool clampTile) {
@@ -577,6 +623,7 @@ std::uint64_t MakeTextureKey(const FTextureInfo& info, DWORD polyFlags, bool cla
     if (info.Format == TEXF_P8) {
         if (UsesMask(polyFlags)) key ^= kMaskedP8Salt;
         if (UsesPaletteAlpha(polyFlags)) key ^= kAlphaP8Salt;
+        if (UsesBlackKey(info, polyFlags)) key ^= kBlackKeyP8Salt;
     }
     if (clampTile) key ^= kClampTileSalt;
     return key;
@@ -591,7 +638,8 @@ void ConfigureBlendFromPolyFlags(DWORD polyFlags, urgl::MaterialDesc& mat) {
         mat.blendMode = urgl::BlendMode::Premultiplied;
     } else if (polyFlags & PF_AlphaBlend) {
         mat.blendMode = urgl::BlendMode::AlphaBlend;
-    } else if (polyFlags & PF_Masked) {
+    }
+    if (UsesMask(polyFlags)) {
         mat.alphaTest = true;
         mat.alphaRef = 127;
     }
@@ -715,6 +763,7 @@ struct TexMeta {
     std::int32_t height = 0;
     bool masked = false;
     bool preserveAlpha = false;
+    bool blackKey = false;
     bool isLightmap = false;
     bool isFogMap = false;
     bool clamped = false;
@@ -917,10 +966,12 @@ struct DeviceState {
         const fs::path cwd = fs::current_path(ec);
         config = LoadUt99Config(libDir, ec ? fs::path{} : cwd);
         backend.ApplyConfig(config);
+        backend.SetLodBias(0.0f); // stock UT99 ships LODBias=0
         ConfigureUt99Sidecars(sidecars, libDir, ec ? fs::path{} : cwd);
         sidecars.SetPbrEnabled(config.sidecarPbr);
         sidecars.SetDiffuseEnabled(config.sidecarDiffuse);
         sidecars.SetHeightEnabled(config.pom);
+        shaderAlphaHud = config.shaderAlphaHud.value_or(true);
     }
 
     urgl::Config config{};
@@ -931,6 +982,8 @@ struct DeviceState {
     bool glLibraryLoaded = false;
     bool frameActive = false;
     bool flashPending = false;
+    bool shaderAlphaHud = true; // ShaderAlphaHUD
+    bool alphaHudTiles = false; // ShaderAlphaHUD, from EndFlash until the next Lock
     urgl_win32::ContextRecovery recovery;
     unsigned lockContextFailures = 0;
     unsigned lockExceptions = 0;
@@ -946,6 +999,7 @@ struct DeviceState {
     std::unordered_set<std::uint64_t> warnedAspectIds;
     std::unordered_set<std::uint64_t> realtimeChangedKeys;
     HitTester hit;
+    const Line3D* line3D = nullptr; // set during a Draw3DLine
     std::vector<UrGLVertex> vertScratch;
     std::vector<std::uint8_t> rectScratch;
     std::vector<std::vector<std::uint8_t>> mipScratch;
@@ -1072,15 +1126,14 @@ bool NeedsRealtimeUpdate(const FTextureInfo& info, const TexMeta* existing) {
     return false;
 }
 
-int CollectSiblingKeys(const FTextureInfo& info, std::uint64_t (&out)[6]) {
+int CollectSiblingKeys(const FTextureInfo& info, std::uint64_t (&out)[8]) {
     const std::uint64_t baseKey = static_cast<std::uint64_t>(info.CacheID);
-    // Masking and palette alpha are mutually exclusive.
-    const int variants = (info.Format == TEXF_P8) ? 3 : 1;
+    // MakeTextureKey uses at most one of the palette variants at a time.
+    constexpr std::uint64_t kSalts[] = {0, kMaskedP8Salt, kAlphaP8Salt, kBlackKeyP8Salt};
+    const int variants = (info.Format == TEXF_P8) ? 4 : 1;
     int n = 0;
     for (int v = 0; v < variants; ++v) {
-        std::uint64_t k = baseKey;
-        if (v & 1) k ^= kMaskedP8Salt;
-        if (v & 2) k ^= kAlphaP8Salt;
+        const std::uint64_t k = baseKey ^ kSalts[v];
         out[n++] = k;
         out[n++] = k ^ kClampTileSalt;
     }
@@ -1099,6 +1152,7 @@ std::uint64_t EnsureTexture(DeviceState& s, const FTextureInfo& infoConst, DWORD
     const bool paletteTexture = info.Format == TEXF_P8 && !isLightmap && !isFogMap;
     const bool masked = paletteTexture && UsesMask(polyFlags);
     const bool preserveAlpha = paletteTexture && UsesPaletteAlpha(polyFlags);
+    const bool blackKey = paletteTexture && UsesBlackKey(info, polyFlags);
     const bool clamp = isLightmap || isFogMap || clampTile;
     const bool saltClamp = !isLightmap && !isFogMap && clampTile;
     const std::uint64_t glKey =
@@ -1120,7 +1174,8 @@ std::uint64_t EnsureTexture(DeviceState& s, const FTextureInfo& infoConst, DWORD
         (existing->format != info.Format || existing->width != mip0Width ||
          existing->height != mip0Height || existing->isFogMap != isFogMap ||
          existing->isLightmap != isLightmap || existing->masked != masked ||
-         existing->preserveAlpha != preserveAlpha || existing->clamped != clamp);
+         existing->preserveAlpha != preserveAlpha || existing->blackKey != blackKey ||
+         existing->clamped != clamp);
 
     if (existing && !realtimeDirty && !paletteDirty && !roleDirty && !existing->stale &&
         prevRevision > 0 && s.backend.IsTextureCached(glKey, prevRevision)) {
@@ -1153,7 +1208,8 @@ std::uint64_t EnsureTexture(DeviceState& s, const FTextureInfo& infoConst, DWORD
         s.mipScratch.resize(static_cast<std::size_t>(maxMips));
     }
 
-    const P8Palette palette(info.Format == TEXF_P8 ? info.Palette : nullptr, masked, preserveAlpha);
+    const P8Palette palette(info.Format == TEXF_P8 ? info.Palette : nullptr, masked, preserveAlpha,
+                            blackKey);
     int uploadedMips = 0;
     for (int m = 0; m < maxMips; ++m) {
         const FMipmapBase* mip = info.Mips[m];
@@ -1262,13 +1318,14 @@ std::uint64_t EnsureTexture(DeviceState& s, const FTextureInfo& infoConst, DWORD
     meta.height = desc.height;
     meta.masked = masked;
     meta.preserveAlpha = preserveAlpha;
+    meta.blackKey = blackKey;
     meta.isLightmap = isLightmap;
     meta.isFogMap = isFogMap;
     meta.clamped = clamp;
     meta.stale = false;
     s.texMeta[glKey] = meta;
     if (realtimeDirty) {
-        std::uint64_t sibKeys[6];
+        std::uint64_t sibKeys[8];
         const int numSibs = CollectSiblingKeys(info, sibKeys);
         for (int i = 0; i < numSibs; ++i) {
             s.realtimeChangedKeys.insert(sibKeys[i]);
@@ -2015,6 +2072,7 @@ void DeviceLock(UUrGLRenderDevice* self, FPlane flashScale, FPlane flashFog, FPl
         if (self->Device) {
             self->Device->frameActive = false;
             self->Device->flashPending = false;
+            self->Device->alphaHudTiles = false;
             self->Device->hit.Reset();
             DiscardBatch(*self->Device);
         }
@@ -2079,6 +2137,7 @@ void DeviceEndFlash(UUrGLRenderDevice* self) {
         if (!s.frameActive || !s.flashPending || !MakeDeviceCurrent(s)) return;
         FlushBatch(s);
         s.flashPending = false;
+        s.alphaHudTiles = s.shaderAlphaHud;
         s.backend.TraceNote("UT99 EndFlash");
         s.backend.BeginUiPhase();
 
@@ -2199,7 +2258,7 @@ void DeviceDrawComplexSurface(UUrGLRenderDevice* self, FSceneNode* frame, FSurfa
     try {
         if (!self || !self->Device || !frame || !facet.Polys) return;
         DeviceState& s = *self->Device;
-        const DWORD polyFlags = surface.PolyFlags;
+        const DWORD polyFlags = SurfaceFlags(surface.PolyFlags, GIsEditor != 0);
         if (polyFlags & PF_Invisible) return;
         if (s.hit.active) {
             for (FSavedPoly* poly = facet.Polys; poly; poly = poly->Next) {
@@ -2225,12 +2284,10 @@ void DeviceDrawComplexSurface(UUrGLRenderDevice* self, FSceneNode* frame, FSurfa
             if (!texKey) return;
         }
 
-        const bool useLightmap =
-            surface.LightMap && !(polyFlags & (PF_Unlit | PF_Modulated));
         const std::uint64_t lmKey =
-            useLightmap ? EnsureTexture(s, *surface.LightMap, 0u, true, false) : 0u;
+            surface.LightMap ? EnsureTexture(s, *surface.LightMap, 0u, true, false) : 0u;
         const std::uint64_t macroKey =
-            (!flatShaded && UseMacro(surface))
+            (!flatShaded && surface.MacroTexture)
                 ? EnsureTexture(s, *surface.MacroTexture, 0u, false, false)
                 : 0u;
         // Allow FogMap on PF_Modulated so applyLayeredFog fades modulated surfaces toward 0.5.
@@ -2238,7 +2295,7 @@ void DeviceDrawComplexSurface(UUrGLRenderDevice* self, FSceneNode* frame, FSurfa
         const std::uint64_t fogKey =
             useFogMap ? EnsureTexture(s, *surface.FogMap, 0u, false, true) : 0u;
         const std::uint64_t detKey =
-            (!flatShaded && UseDetail(surface, self->DetailTextures != 0))
+            (!flatShaded && surface.DetailTexture && self->DetailTextures)
                 ? EnsureTexture(s, *surface.DetailTexture, 0u, false, false)
                 : 0u;
 
@@ -2360,6 +2417,7 @@ void DeviceDrawComplexSurface(UUrGLRenderDevice* self, FSceneNode* frame, FSurfa
             mat.zTest = true;
             mat.zWrite = WritesDepth(polyFlags);
             ConfigureBlendFromPolyFlags(polyFlags, mat);
+            if (lmKey) mat.unlit = false;
 
             if (!flatShaded) {
                 mat.stages[0].texCacheId = texKey;
@@ -2472,6 +2530,7 @@ void DeviceDrawGouraudPolygon(UUrGLRenderDevice* self, FSceneNode* frame, FTextu
             return;
         }
         if (!s.frameActive || !s.backend.Ready()) return;
+        polyFlags = OneBlendMode(polyFlags);
 
         bool realtimeChanged = false;
         const std::uint64_t texKey =
@@ -2488,7 +2547,8 @@ void DeviceDrawGouraudPolygon(UUrGLRenderDevice* self, FSceneNode* frame, FTextu
             ((polyFlags & PF_AlphaBlend) != 0) &&
             !(polyFlags & (PF_Translucent | PF_Modulated | PF_Highlighted));
         // Allow VertexFog on PF_Modulated so applyLayeredFog fades modulated surfaces toward 0.5.
-        const bool hasFog = (polyFlags & PF_RenderFog) != 0;
+        // Stock leaves see-through polygons out of the fog.
+        const bool hasFog = (polyFlags & PF_RenderFog) && !(polyFlags & PF_Translucent);
 
         const bool useOverbright = !modulated && !unlit && !s.backend.OneXBlending();
         const bool zWrite = WritesDepth(polyFlags);
@@ -2644,6 +2704,10 @@ void EmitTileRun(DeviceState& s, const FSceneNode* frame, const FTextureInfo& in
         mat.zWrite = mat.zTest && !(polyFlags & kBlendMask);
         mat.softParticle = mat.zTest && !mat.zWrite;
         ConfigureBlendFromPolyFlags(polyFlags, mat);
+        if (s.alphaHudTiles && (polyFlags & PF_Translucent)) {
+            mat.blendMode = urgl::BlendMode::Premultiplied;
+            mat.alphaHud = true;
+        }
         mat.stages[0].texCacheId = texKey;
         mat.stages[0].isValid = true;
         mat.stages[0].coordSource = 0;
@@ -2731,6 +2795,7 @@ void EmitTileList(DeviceState& s, const FSceneNode* frame, const FTextureInfo& i
         return;
     }
     if (!s.frameActive || !s.backend.Ready()) return;
+    polyFlags = OneBlendMode(polyFlags);
     // Fallback UI transition when EndFlash is missing or late; coronas use PF_Translucent and
     // world sprites use Z > 1.01f.
     if (Z <= 1.01f && !(polyFlags & PF_Translucent) && !s.backend.InUiPhase()) {
@@ -2785,36 +2850,38 @@ void DeviceDraw2DLine(UUrGLRenderDevice* self, FSceneNode* frame, FPlane color, 
         if (!self || !self->Device || !frame) return;
         DeviceState& s = *self->Device;
         const bool depthCued = (lineFlags & LINE_DepthCued) != 0;
+        const float z1 = s.line3D ? s.line3D->Depth(*frame, p1) : p1.Z;
+        const float z2 = s.line3D ? s.line3D->Depth(*frame, p2) : p2.Z;
         if (s.hit.active) {
             const float xb = static_cast<float>(frame->XB);
             const float yb = static_cast<float>(frame->YB);
-            s.hit.TestSegment(*frame, xb + p1.X, yb + p1.Y, xb + p2.X, yb + p2.Y, p1.Z, p2.Z,
+            s.hit.TestSegment(*frame, xb + p1.X, yb + p1.Y, xb + p2.X, yb + p2.Y, z1, z2,
                               depthCued);
             return;
         }
         if (!s.frameActive || !s.backend.Ready()) return;
         FlushBatch(s);
+        const float center = s.line3D ? 0.0f : 0.5f; // 2D callers count whole pixels
         s.vertScratch.resize(2);
         auto& v0 = s.vertScratch[0] = {};
-        v0.pos[0] = p1.X + 0.5f;
-        v0.pos[1] = p1.Y + 0.5f;
-        v0.pos[2] = depthCued ? DepthToNdcZ(p1.Z) : 0.0f;
+        v0.pos[0] = p1.X + center;
+        v0.pos[1] = p1.Y + center;
+        v0.pos[2] = depthCued ? DepthToNdcZ(z1) : 0.0f;
         v0.diffuse = 0xffffffffu;
         auto& v1 = s.vertScratch[1] = {};
-        v1.pos[0] = p2.X + 0.5f;
-        v1.pos[1] = p2.Y + 0.5f;
-        v1.pos[2] = depthCued ? DepthToNdcZ(p2.Z) : 0.0f;
+        v1.pos[0] = p2.X + center;
+        v1.pos[1] = p2.Y + center;
+        v1.pos[2] = depthCued ? DepthToNdcZ(z2) : 0.0f;
         v1.diffuse = 0xffffffffu;
 
         urgl::MaterialDesc mat{};
         mat.mode = urgl::MaterialMode::Simple;
-        mat.blendMode = (lineFlags & LINE_Transparent) ? urgl::BlendMode::Translucent
-                                                       : urgl::BlendMode::Overwrite;
+        mat.blendMode = urgl::BlendMode::Overwrite; // stock ignores LINE_Transparent
         mat.useConstantColor = true;
         mat.constantColor = {Clamp01(color.X), Clamp01(color.Y), Clamp01(color.Z), 1.0f};
         mat.useVertexColor = false;
         mat.zTest = depthCued;
-        mat.zWrite = false;
+        mat.zWrite = depthCued;
         mat.twoSided = true;
 
         ScopedDrawState saved(s.backend);
@@ -2825,6 +2892,18 @@ void DeviceDraw2DLine(UUrGLRenderDevice* self, FSceneNode* frame, FPlane color, 
         EmitDynamicAndDraw(s, urgl::PrimitiveType::LineList, 1);
     } catch (...) {
     }
+}
+
+using Draw3DLineFn = void (*)(UUrGLRenderDevice*, FSceneNode*, FPlane, DWORD, FVector, FVector);
+Draw3DLineFn gBaseDraw3DLine = nullptr;
+
+void DeviceDraw3DLine(UUrGLRenderDevice* self, FSceneNode* frame, FPlane color, DWORD lineFlags,
+                      FVector p1, FVector p2) {
+    if (!self || !self->Device || !frame || !gBaseDraw3DLine) return;
+    const Line3D line(*frame, p1, p2);
+    self->Device->line3D = &line;
+    gBaseDraw3DLine(self, frame, color, lineFlags, p1, p2);
+    self->Device->line3D = nullptr;
 }
 
 void DeviceDraw2DPoint(UUrGLRenderDevice* self, FSceneNode* frame, FPlane color,
@@ -2863,13 +2942,12 @@ void DeviceDraw2DPoint(UUrGLRenderDevice* self, FSceneNode* frame, FPlane color,
 
         urgl::MaterialDesc mat{};
         mat.mode = urgl::MaterialMode::Simple;
-        mat.blendMode = (lineFlags & LINE_Transparent) ? urgl::BlendMode::Translucent
-                                                       : urgl::BlendMode::Overwrite;
+        mat.blendMode = urgl::BlendMode::Overwrite; // stock ignores LINE_Transparent
         mat.useConstantColor = true;
         mat.constantColor = {Clamp01(color.X), Clamp01(color.Y), Clamp01(color.Z), 1.0f};
         mat.useVertexColor = false;
         mat.zTest = depthCued;
-        mat.zWrite = false;
+        mat.zWrite = depthCued;
         mat.twoSided = true;
 
         ScopedDrawState saved(s.backend);
@@ -2998,7 +3076,7 @@ bool UpdateOneTextureKey(DeviceState& s, const FTextureInfo& info, std::uint64_t
     if (rowPixels > (std::numeric_limits<std::size_t>::max() / 4u) / numRows) return false;
     s.rectScratch.resize(rowPixels * numRows * 4u);
     const P8Palette palette(info.Format == TEXF_P8 ? info.Palette : nullptr, meta.masked,
-                            meta.preserveAlpha);
+                            meta.preserveAlpha, meta.blackKey);
 
     for (INT y = 0; y < vl; ++y) {
         const std::size_t srcRowOffset =
@@ -3086,7 +3164,7 @@ void DeviceUpdateTextureRect(UUrGLRenderDevice* self, FTextureInfo& info, INT u,
         if (!MakeDeviceCurrent(s)) return;
         FlushBatch(s);
 
-        std::uint64_t keys[6];
+        std::uint64_t keys[8];
         const int numKeys = CollectSiblingKeys(info, keys);
         bool anyFound = false;
         for (int i = 0; i < numKeys; ++i) {
@@ -3187,6 +3265,7 @@ void** DeviceVTable() {
         };
         gBaseDestroy = reinterpret_cast<DestroyFn>(table[SLOT_Destroy]);
         gBaseShutdownAfterError = reinterpret_cast<DestroyFn>(table[SLOT_ShutdownAfterError]);
+        gBaseDraw3DLine = reinterpret_cast<Draw3DLineFn>(table[SLOT_Draw3DLine]);
         set(SLOT_D1, &DeviceD1);
         set(SLOT_D0, &DeviceD0);
         set(SLOT_Destroy, &DeviceDestroy);
@@ -3201,7 +3280,8 @@ void** DeviceVTable() {
         set(SLOT_DrawComplexSurface, &DeviceDrawComplexSurface);
         set(SLOT_DrawGouraudPolygon, &DeviceDrawGouraudPolygon);
         set(SLOT_DrawTile, &DeviceDrawTile);
-        // Draw3DLine and Draw2DClippedLine have verified slots only. Keep the engine implementations.
+        // Keep the engine's Draw2DClippedLine: it only calls Draw2DLine.
+        set(SLOT_Draw3DLine, &DeviceDraw3DLine);
         set(SLOT_Draw2DLine, &DeviceDraw2DLine);
         set(SLOT_Draw2DPoint, &DeviceDraw2DPoint);
         set(SLOT_ClearZ, &DeviceClearZ);

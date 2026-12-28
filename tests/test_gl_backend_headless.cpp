@@ -5,6 +5,7 @@
 
 #include <dlfcn.h>
 
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -5477,6 +5478,53 @@ void TestDetailTextureDistance(UrGLBackend& b) {
 }
 
 // A detail texture with its own coordinates ignores those of the surface.
+// v469 HUD tiles: the picture gets more contrast, and its brightness hides what is behind it.
+void TestUe1AlphaHud(UrGLBackend& b) {
+    const auto put = [&](std::uint64_t id, std::uint8_t blue, std::uint8_t green, std::uint8_t red,
+                         std::uint8_t alpha) {
+        const std::uint8_t texel[4] = {blue, green, red, alpha};
+        Upload(b, id, 1, 1, TexFormat::RGBA8, texel, 4);
+    };
+    put(19850, 32, 64, 128, 255);
+    put(19851, 40, 100, 250, 3); // above the 0.01 alpha limit
+    put(19852, 40, 100, 250, 2); // below it: not drawn at all
+    const float back[3] = {0.2f, 0.4f, 0.6f};
+    const auto draw = [&](std::uint64_t id, std::uint32_t color, bool hud) {
+        Begin(b, 51, 102, 153);
+        MaterialDesc m = Textured(id);
+        m.blendMode = hud ? BlendMode::Premultiplied : BlendMode::Translucent;
+        m.zWrite = false;
+        m.alphaHud = hud;
+        b.State().material = m;
+        DrawQuad(b, QuadDesc{-1.0f, -1.0f, 1.0f, 1.0f, 0.5f, color});
+        return Read(b);
+    };
+    const auto expect = [&](const float (&tex)[3], const float (&tint)[3], int (&out)[3]) {
+        const float hide = std::min(std::max({tex[0], tex[1], tex[2]}) * 1.25f, 1.0f) *
+                           std::max({tint[0], tint[1], tint[2]});
+        for (int i = 0; i < 3; ++i) {
+            const float lit = std::pow(tex[i], 1.3f) * 1.3f * tint[i];
+            out[i] = static_cast<int>(std::lround(
+                std::min(lit + back[i] * (1.0f - hide), 1.0f) * 255.0f));
+        }
+    };
+    const float dim[3] = {128 / 255.0f, 64 / 255.0f, 32 / 255.0f};
+    const float bright[3] = {250 / 255.0f, 100 / 255.0f, 40 / 255.0f};
+    const float white[3] = {1.0f, 1.0f, 1.0f};
+    const float tint[3] = {128 / 255.0f, 64 / 255.0f, 26 / 255.0f};
+    int want[3]{};
+    expect(dim, white, want);
+    EXPECT_PIXEL(draw(19850, 0xffffffffu, true), 32, 32, want[0], want[1], want[2], __LINE__);
+    expect(dim, tint, want);
+    EXPECT_PIXEL(draw(19850, 0xff80401au, true), 32, 32, want[0], want[1], want[2], __LINE__);
+    expect(bright, white, want);
+    EXPECT_PIXEL(draw(19851, 0xffffffffu, true), 32, 32, want[0], want[1], want[2], __LINE__);
+    EXPECT_PIXEL(draw(19852, 0xffffffffu, true), 32, 32, 51, 102, 153, __LINE__);
+    // The next draw without it is a plain see-through picture again.
+    EXPECT_PIXEL(draw(19850, 0xffffffffu, false), 32, 32, 128 + 51 * 127 / 255,
+                 64 + 102 * 191 / 255, 32 + 153 * 223 / 255, __LINE__);
+}
+
 void TestDetailOwnCoordinates(UrGLBackend& b) {
     ResetPostEffects(b);
     constexpr std::uint64_t kBase = 19705, kDetail = 19706;
@@ -6956,7 +7004,7 @@ int main() {
                              "URGL_SOFT_PARTICLES", "URGL_SOFT_PARTICLE_DEPTH",
                              "URGL_GTAO", "URGL_GTAO_STRENGTH", "URGL_GTAO_RADIUS",
                              "URGL_SSR", "URGL_SSR_STRENGTH", "URGL_FXAA", "URGL_SHARPEN",
-                             "URGL_ONE_X_BLENDING", "URGL_DETAIL_MAX",
+                             "URGL_ONE_X_BLENDING", "URGL_DETAIL_MAX", "URGL_SHADER_ALPHA_HUD",
                              "URGL_TRACE_DRAWS", "URGL_FPS_LOG"}) {
         unsetenv(name);
     }
@@ -7025,6 +7073,7 @@ int main() {
                           {"combiner lights first picture", TestCombinerLightsFirstPicture},
                           {"generated coordinates", TestGeneratedCoordinates},
                           {"detail texture distance", TestDetailTextureDistance},
+                          {"UE1 alpha HUD", TestUe1AlphaHud},
                           {"detail own coordinates", TestDetailOwnCoordinates},
                           {"specular modulate 2X", TestSpecularModulate2X},
                           {"glow and shine passes", TestOverlayPasses},
