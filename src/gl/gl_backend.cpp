@@ -482,25 +482,13 @@ bool UrGLBackend::InitPipelineObjects() {
     gl_.GenBuffers(1, &uboMaterial_);
 
     // Triple-buffered streaming dynamic ring buffers (rotate on wrap so saved slices stay valid).
+    // They start out full, so each slot gets its storage from RotateDynamicRing, which checks it.
     dynVboIndex_ = 0;
-    dynVboCapacity_ = kDynVboInitialCapacity;
-    dynVboSlotSizes_.assign(kRingSlots, dynVboCapacity_);
-    dynVboOffset_ = 0;
-    for (GLuint vbo : dynVbo_) {
-        gl_.BindBuffer(GL_ARRAY_BUFFER, vbo);
-        gl_.BufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(dynVboCapacity_), nullptr,
-                       GL_DYNAMIC_DRAW);
-    }
-
+    dynVboSlotSizes_.assign(kRingSlots, 0);
+    dynVboOffset_ = dynVboCapacity_ = kDynVboInitialCapacity;
     dynIboIndex_ = 0;
-    dynIboCapacity_ = kDynIboInitialCapacity;
-    dynIboSlotSizes_.assign(kRingSlots, dynIboCapacity_);
-    dynIboOffset_ = 0;
-    for (GLuint ibo : dynIbo_) {
-        gl_.BindBuffer(GL_ARRAY_BUFFER, ibo);
-        gl_.BufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(dynIboCapacity_), nullptr,
-                       GL_DYNAMIC_DRAW);
-    }
+    dynIboSlotSizes_.assign(kRingSlots, 0);
+    dynIboOffset_ = dynIboCapacity_ = kDynIboInitialCapacity;
 
     // Prebuild quad index buffer for up to kMaxQuads quads (uint32 indices).
     std::vector<std::uint32_t> quadIndices;
@@ -2930,8 +2918,8 @@ bool UrGLBackend::RotateDynamicRing(std::vector<GLuint>& ring, std::vector<std::
     const bool newStorage = added || wanted != slotSizes[next];
     if (newStorage) CheckGLErrors("an earlier call");
     if (added) {
+        slotSizes.push_back(0); // first: if the other one runs out of memory, a size too many is fine
         ring.push_back(0);
-        slotSizes.push_back(0);
         gl_.GenBuffers(1, &ring[next]);
     }
     gl_.BindBuffer(GL_ARRAY_BUFFER, ring[next]);
@@ -4368,8 +4356,10 @@ bool UrGLBackend::BindTexturesAndUniforms(bool hasColor, bool hasUV1, bool hasUV
             ubo.extraConstColors[i][3] = mat.extraConstColors[i].a;
         }
         ubo.exprRefs[0] = mat.diffuseExprRef;
-        ubo.exprRefs[1] = mat.specularExprRef;
-        ubo.exprRefs[2] = mat.selfIllumExprRef;
+        // A picture that is not there reads as white, which must not shine or glow.
+        ubo.exprRefs[1] = HasPictures(mat, mat.specularExprRef) ? mat.specularExprRef : kExprUnused;
+        ubo.exprRefs[2] =
+            HasPictures(mat, mat.selfIllumExprRef) ? mat.selfIllumExprRef : kExprUnused;
         ubo.exprRefs[3] = mat.combinerExprRef;
         ubo.exprRefs2[0] = mat.specMaskExpr;
         ubo.exprRefs2[1] = mat.selfIllumMaskExpr;
@@ -4406,6 +4396,19 @@ bool UrGLBackend::BindTexturesAndUniforms(bool hasColor, bool hasUV1, bool hasUV
     return writeGbuf;
 }
 
+// Whether the driver has every picture that an input of the material reads. `ref` is a kExpr
+// reference; the steps of a mix only read earlier ones.
+bool UrGLBackend::HasPictures(const MaterialDesc& mat, std::int32_t ref) const {
+    if (ref >= kExprNodeBase && ref < kExprNodeBase + static_cast<int>(kMaxCombineNodes)) {
+        const CombineNode& node = mat.combineNodes[ref - kExprNodeBase];
+        const auto has = [&](std::int32_t arg) { return arg >= ref || HasPictures(mat, arg); };
+        return has(node.arg1) && has(node.arg2) && has(node.mask);
+    }
+    if (ref < kExprStageBase || ref >= static_cast<int>(kMaxTexStages)) return true;
+    const TexStageDesc& stage = mat.stages[ref];
+    return stage.hasConstColor || LookupTexture(stage.texCacheId) != 0;
+}
+
 // One draw for most materials. A Shader with an Opacity puts its masked self-illumination and then
 // its specular over the finished surface, as OpenGLDrv SetShaderMaterial does (0x2c5ba, 0x2c898).
 // One difference: stock fogs a ModulateSpecular2X pass to black, which would turn far glass dark.
@@ -4427,9 +4430,8 @@ void UrGLBackend::DrawPasses(const char* kind, int count, bool hasColor, bool ha
     }
     const MaterialDesc surface = mat;
     // A picture that could not be uploaded would paint the surface black, so skip its pass.
-    const auto hasInput = [&](std::int32_t exprRef, std::size_t slot) {
-        const TexStageDesc& stage = surface.stages[slot];
-        return exprRef >= 0 || stage.hasConstColor || LookupTexture(stage.texCacheId) != 0;
+    const auto hasInput = [&](std::int32_t exprRef, std::int32_t slot) {
+        return HasPictures(surface, exprRef >= 0 ? exprRef : slot);
     };
     mat.zTest = true;
     mat.zWrite = false;

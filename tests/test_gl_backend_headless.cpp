@@ -6254,18 +6254,39 @@ void TestOverlayPasses(UrGLBackend& b) {
     glow.emissiveScale = 0.0f; // sidecar INI can switch the glow off
     EXPECT_PIXEL(render(glow), 32, 32, 150, 160, 140, __LINE__);
 
-    // A shine or glow picture that could not be uploaded leaves the surface as it is.
+    // A shine or glow picture that could not be uploaded leaves the surface as it is, also when it
+    // is only a part of a mix.
     constexpr std::uint64_t kMissing = 19778;
     stage(times, 2, kMissing);
-    EXPECT_PIXEL(render(times), 32, 32, 180, 140, 220, __LINE__);
     glow.emissiveScale = 1.0f;
     stage(glow, 4, kMissing);
     glow.selfIllumMaskExpr = kExprStageBase + 5;
-    EXPECT_PIXEL(render(glow), 32, 32, 150, 160, 140, __LINE__);
-    glow.selfIllumPass = glow.specularPass = false; // one pass: no Opacity
-    glow.stages[1] = glow.stages[2] = TexStageDesc{};
-    glow.blendMode = BlendMode::Overwrite;
-    EXPECT_PIXEL(render(glow), 32, 32, 80, 40, 120, __LINE__);
+    MaterialDesc onePass = glow; // no Opacity
+    onePass.selfIllumPass = onePass.specularPass = false;
+    onePass.stages[1] = onePass.stages[2] = TexStageDesc{};
+    onePass.blendMode = BlendMode::Overwrite;
+    const auto redTimes = [](MaterialDesc& m, std::int32_t picture) {
+        m.extraConstColors[0] = Color4f{1.0f, 0.0f, 0.0f, 1.0f};
+        m.numCombineNodes = 2;
+        m.combineNodes[0].op = CombineOp::Multiply;
+        m.combineNodes[0].arg1 = kExprConstBase;
+        m.combineNodes[0].arg2 = picture;
+        m.combineNodes[1].arg1 = kExprNodeBase;
+        return kExprNodeBase + 1;
+    };
+    for (const bool mixed : {false, true}) {
+        if (mixed) {
+            times.specularExprRef = redTimes(times, kExprStageBase + 2);
+            glow.selfIllumExprRef = redTimes(glow, kExprStageBase + 4);
+            onePass.selfIllumExprRef = redTimes(onePass, kExprStageBase + 4);
+            onePass.specularExprRef = onePass.selfIllumExprRef;
+        }
+        EXPECT_PIXEL(render(times), 32, 32, 180, 140, 220, __LINE__);
+        EXPECT_PIXEL(render(glow), 32, 32, 150, 160, 140, __LINE__);
+        EXPECT_PIXEL(render(onePass), 32, 32, 80, 40, 120, __LINE__);
+    }
+    CHECK(UploadSolid(b, kMissing, 200, 0, 40) != 0);
+    EXPECT_PIXEL(render(glow), 32, 32, 178, 142, 112, __LINE__);
 
     // Fog: far away the surface takes the fog color and the shine is gone.
     begin(500.0f);
@@ -6736,6 +6757,7 @@ void TestNoSmoothKeepsMipmaps(UrGLBackend& b) {
 }
 
 bool g_failUploads = false;
+GLsizeiptr g_failFrom = 0; // only buffers of this many bytes and up
 GLenum g_injectedError = 0;
 void (*g_realTexImage2D)(GLenum, GLint, GLint, GLsizei, GLsizei, GLint, GLenum, GLenum,
                          const void*) = nullptr;
@@ -6747,7 +6769,7 @@ void FailingTexImage2D(GLenum target, GLint level, GLint internalFormat, GLsizei
     else g_realTexImage2D(target, level, internalFormat, w, h, border, format, type, data);
 }
 void FailingBufferData(GLenum target, GLsizeiptr size, const void* data, GLenum usage) {
-    if (g_failUploads) g_injectedError = 0x0505;
+    if (g_failUploads && size >= g_failFrom) g_injectedError = 0x0505;
     else g_realBufferData(target, size, data, usage);
 }
 GLenum InjectedGetError() {
@@ -6835,6 +6857,19 @@ void TestFailedUploadIsRetried(UrGLBackend&) {
             CHECK(c.UploadDynamicIndexBuffer(big.data(), big.size(), 2, &offset) != 0 &&
                   offset == 0);
         }
+        CHECK(gl.GetError() == 0);
+        c.Shutdown();
+
+        // There may be no room for the ring right from the start.
+        g_failUploads = true;
+        g_failFrom = 1 << 20;
+        CHECK(c.Init(&FaultyProc));
+        CHECK(c.UploadDynamicVertexBuffer(bytes.data(), bytes.size(), &offset) == 0);
+        CHECK(c.UploadDynamicIndexBuffer(bytes.data(), bytes.size(), 2, &offset) == 0);
+        g_failUploads = false;
+        g_failFrom = 0;
+        CHECK(c.UploadDynamicVertexBuffer(bytes.data(), bytes.size(), &offset) != 0 && !offset);
+        CHECK(c.UploadDynamicIndexBuffer(bytes.data(), bytes.size(), 2, &offset) != 0 && !offset);
         CHECK(gl.GetError() == 0);
         c.Shutdown();
     }

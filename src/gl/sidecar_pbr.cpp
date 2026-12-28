@@ -2525,8 +2525,8 @@ const SidecarLookupResult& SidecarStore::Resolve(std::uint64_t engineCacheId,
                     }
                 }
             }
-            // Other engine ids can still hold the failed result. Refresh only on recovery.
-            if (named != byName_.end() && state == UploadState::Complete) {
+            // Other engine ids can still hold the failed result.
+            if (named != byName_.end()) {
                 for (auto& cached : byCacheId_) {
                     if (cached.second.nameKey == key) cached.second.result = result;
                 }

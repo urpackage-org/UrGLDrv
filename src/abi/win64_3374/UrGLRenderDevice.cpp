@@ -426,12 +426,11 @@ bool EnsureContext(DeviceState& s, void* window) {
         ClearPendingFlushes(s);
         s.gl.Destroy();
     }
-    if (!s.gl.Create(window, &Log)) return false;
     bool ok = false;
     try {
-        ok = s.backend.Init(&urgl_win32::GetGLProc);
+        ok = s.gl.Create(window, &Log) && s.backend.Init(&urgl_win32::GetGLProc);
     } catch (...) { // most likely out of memory
-        Log("UrGLDrv: exception during OpenGL backend Init");
+        Log("UrGLDrv: exception while setting up OpenGL");
     }
     if (!ok) {
         s.gl.Destroy(); // or the next Lock would take it for a working one

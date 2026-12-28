@@ -448,6 +448,20 @@ void TestRetryAfterForget(const fs::path& dir) {
         store.Resolve(2, "Pkg", "All", upload);
         CHECK(calls == 5);
     }
+
+    // When a retry brings back only some of the maps, every user of the texture gets those.
+    store.Clear();
+    calls = 0;
+    const auto partly = [&](std::uint64_t, const SidecarTextureData&) {
+        ++calls;
+        return calls != 1 && calls != 2 && calls != 6; // _D and _N, later _N once more
+    };
+    CHECK(!store.Resolve(2, "Pkg", "All", partly).diffuseId);
+    CHECK(!store.Resolve(3, "Pkg", "All", partly).diffuseId);
+    store.Forget(2);
+    const auto partial = store.Resolve(2, "Pkg", "All", partly);
+    CHECK(partial.diffuseId && !partial.normalId && calls == 6);
+    CHECK(store.Resolve(3, "Pkg", "All", partly).diffuseId == partial.diffuseId);
 }
 
 // _S is inverted into roughness, and only when there is no _R.

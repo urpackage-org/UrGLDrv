@@ -1638,13 +1638,12 @@ bool EnsureContext(DeviceState& s, void* hwnd) {
     }
     // UT99 does not use default-framebuffer stencil, so allow stencil-less existing pixel formats
     // (such as a window previously configured by stock OpenGLDrv) while still preferring stencil=8.
-    if (!s.gl.Create(hwnd, &Log, /*requireStencil=*/false)) return false;
     bool ok = false;
     try {
-        ok = s.backend.Init(&urgl_win32::GetGLProc);
-    } catch (...) {
-        Log("UrGLDrv: exception during OpenGL backend Init");
-        ok = false;
+        ok = s.gl.Create(hwnd, &Log, /*requireStencil=*/false) &&
+             s.backend.Init(&urgl_win32::GetGLProc);
+    } catch (...) { // most likely out of memory
+        Log("UrGLDrv: exception while setting up OpenGL");
     }
     if (!ok) {
         DestroyContext(s);
