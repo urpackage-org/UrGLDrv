@@ -1351,6 +1351,89 @@ void TestCompressedAndPackedOrm(const fs::path& dir) {
     CHECK(oldSplit.ormId && cxUps[oldSplit.ormId].format == SidecarPixelFormat::BC7);
 }
 
+void TestCharacterOverrides() {
+    MaterialsIni ini;
+    ini.Parse(
+        "[Low]\nEyeProfile=0\nEyeAmbientLift=-1\nHairProfile=no\nHairShift=-2\n"
+        "Sheen=-1\nSheenColor=-1,0.5,5\nSheenRoughness=-1\nClearcoat=-1\nClearcoatRoughness=0\n"
+        "[High]\nEyeProfile=yes\nEyeAmbientLift=3\nHairProfile=1\nHairShift=2\n"
+        "Sheen=4\nSheenColor=3,-2,1\nSheenRoughness=2\nClearcoat=2\nClearcoatRoughness=2\n"
+        "[Eye]\nEyeProfile=1\n[Hair]\nHairProfile=1\n[Cloth]\nSheen=0.1\n[Coat]\nClearcoat=0.1\n"
+        "[Lift]\nEyeAmbientLift=0.2\n[Shift]\nHairShift=0.4\n[Tint]\nSheenColor=1,1,1\n"
+        "[ClothWidth]\nSheenRoughness=0.5\n[CoatWidth]\nClearcoatRoughness=0.2\n");
+
+    MaterialOverrides merged;
+    merged.Merge(ini.Find("Pkg", "High"));
+    CHECK(merged.eyeProfile == true && merged.eyeAmbientLift == 1.0f);
+    CHECK(merged.hairProfile == true && merged.hairShift == 1.0f);
+    CHECK(merged.sheen == 2.0f && merged.sheenRoughness == 1.0f);
+    CHECK(merged.sheenColor && (*merged.sheenColor)[0] == 2.0f &&
+          (*merged.sheenColor)[1] == 0.0f && (*merged.sheenColor)[2] == 1.0f);
+    CHECK(merged.clearcoat == 1.0f && merged.clearcoatRoughness == 1.0f);
+    CHECK(merged.RequestsPbr() && merged.HasPbrRmOverride());
+
+    // Explicit zero and false must replace active layers, even across INI files.
+    merged.Merge(ini.Find("Pkg", "Low"));
+    CHECK(merged.eyeProfile == false && merged.eyeAmbientLift == 0.0f);
+    CHECK(merged.hairProfile == false && merged.hairShift == -1.0f);
+    CHECK(merged.sheen == 0.0f && merged.sheenRoughness == 0.05f);
+    CHECK(merged.sheenColor && (*merged.sheenColor)[0] == 0.0f &&
+          (*merged.sheenColor)[1] == 0.5f && (*merged.sheenColor)[2] == 2.0f);
+    CHECK(merged.clearcoat == 0.0f && merged.clearcoatRoughness == 0.045f);
+    CHECK(!merged.RequestsPbr() && !merged.HasPbrRmOverride());
+
+    for (const char* name : {"Eye", "Hair", "Cloth", "Coat"}) {
+        const auto layer = ini.Find("Pkg", name);
+        CHECK(layer.RequestsPbr() && layer.HasPbrRmOverride());
+    }
+    const auto lift = ini.Find("Pkg", "Lift");
+    CHECK(lift.RequestsPbr() && !lift.HasPbrRmOverride());
+    for (const char* name : {"Shift", "Tint", "ClothWidth", "CoatWidth"}) {
+        const auto tuning = ini.Find("Pkg", name);
+        CHECK(!tuning.RequestsPbr() && !tuning.HasPbrRmOverride());
+    }
+}
+
+void TestCutoutMips() {
+    Image img{32, 32, std::vector<std::uint8_t>(32 * 32 * 4, 255)};
+    for (int alpha : {255, 0}) {
+        for (std::size_t i = 3; i < img.bgra.size(); i += 4)
+            img.bgra[i] = static_cast<std::uint8_t>(alpha);
+        const auto chain = BuildMipChain(img, true);
+        CHECK(chain.size() == 6);
+        for (const auto& mip : chain) {
+            for (std::size_t i = 3; i < mip.bgra.size(); i += 4) CHECK(mip.bgra[i] == alpha);
+        }
+    }
+
+    // Dense strands on the left (3/4), single-pixel strands at top right (1/2),
+    // empty at bottom right. Box filtering rounds half-covered texels up to 128.
+    for (int y = 0; y < 32; ++y) {
+        for (int x = 0; x < 32; ++x) {
+            const bool strand = x < 16 ? (x % 2 == 0 || y % 2 == 0) : (y < 16 && x % 2 == 0);
+            img.bgra[(y * 32 + x) * 4 + 3] = strand ? 255 : 0;
+        }
+    }
+    const auto coverage = [](const Image& mip) {
+        int count = 0;
+        for (std::size_t i = 3; i < mip.bgra.size(); i += 4)
+            if (mip.bgra[i] >= 128) ++count;
+        return static_cast<float>(count) / static_cast<float>(mip.width * mip.height);
+    };
+    const auto kept = BuildMipChain(img, true);
+    const auto box = BuildMipChain(img, false);
+    CHECK(kept.size() == 6 && box.size() == 6);
+    if (kept.size() != 6 || box.size() != 6) return;
+    CHECK(kept.front().bgra == img.bgra && box.front().bgra == img.bgra);
+    const float target = coverage(img);
+    CHECK(target == 0.5f);
+    for (std::size_t i = 1; i <= 4; ++i) {
+        CHECK(kept[i].width == (32 >> i) && kept[i].height == (32 >> i));
+        const float error = std::abs(coverage(kept[i]) - target);
+        CHECK(error <= 0.05f && error < std::abs(coverage(box[i]) - target));
+    }
+}
+
 void TestV032SidecarFeatures(const fs::path& dir) {
     // 1. INI parsing, clamping, validation, and RequestsPbr() for all 5 v0.3.2 keys.
     MaterialsIni ini;
@@ -1720,6 +1803,8 @@ int main() {
     TestMalformed();
     TestOrm();
     TestIni();
+    TestCharacterOverrides();
+    TestCutoutMips();
 
     const auto dir = MakeTestDir("urgl-sidecar-");
     TestMaterialBooleans(dir);

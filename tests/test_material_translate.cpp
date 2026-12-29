@@ -1196,7 +1196,11 @@ void TestV032MaterialFeatures(UrGLBackend& backend) {
         "RimColor=0.2, 0.5, 1.0\n"
         "RimStrength=1.25\n"
         "RimPower=4.0\n"
+        "EyeProfile=1\nHairProfile=True\nHairShift=-0.4\nSheen=1.5\nSheenColor=0.2,0.5,1.8\n"
+        "SheenRoughness=0.3\nClearcoat=0.8\nClearcoatRoughness=0.06\n"
+        "EyeAmbientLift=0.0\n"
         "[Pkg.Body_D_0]\n"
+        "EyeProfile=1\n"
         "NormalFrom=Body_D\n"
         "OrmFrom=Body_D\n"
         "SkinMaskInOrmAlpha=true\n"
@@ -1289,6 +1293,12 @@ void TestV032MaterialFeatures(UrGLBackend& backend) {
     CHECK(desc.rimColor.x == 0.2f && desc.rimColor.y == 0.5f && desc.rimColor.z == 1.0f);
     CHECK(desc.rimStrength == 1.25f && desc.rimPower == 4.0f);
 
+    CHECK(desc.eyeProfile && desc.eyeAmbientLift == 0.0f);
+    CHECK(desc.hairProfile && desc.hairShift == -0.4f);
+    CHECK(desc.sheen == 1.5f && desc.sheenRoughness == 0.3f);
+    CHECK(desc.sheenColor.x == 0.2f && desc.sheenColor.y == 0.5f && desc.sheenColor.z == 1.8f);
+    CHECK(desc.clearcoat == 0.8f && desc.clearcoatRoughness == 0.06f);
+
     // 2. PbrReplaceCombiner=true WITHOUT sidecar PBR/diffuse keeps the combiner intact.
     StubMat noPbrComb = MakeCombiner(3 /* Add */, 3, spec.Ptr(), noPbr.Ptr());
     StubMat noPbrSh = MakeShader(noPbrComb.Ptr());
@@ -1315,6 +1325,7 @@ void TestV032MaterialFeatures(UrGLBackend& backend) {
     CHECK(varDesc.hasNormalMap && varDesc.normalMapCacheId == desc.normalMapCacheId);
     CHECK(varDesc.hasPbrOrm && varDesc.pbrOrmCacheId == desc.pbrOrmCacheId);
     CHECK(varDesc.hasPbrRm);
+    CHECK(varDesc.eyeProfile && varDesc.eyeAmbientLift < 0.0f);
     CHECK(desc.ormHasSkinMask && varDesc.ormHasSkinMask);
     CHECK(varDesc.skinMaskInOrmAlpha && (varDesc.ormChannels & kOrmHasHeight) == 0);
 

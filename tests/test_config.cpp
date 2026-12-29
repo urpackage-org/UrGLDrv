@@ -35,6 +35,7 @@ void Keep(const char* line) { gLogged.append(line).push_back('\n'); }
 
 void TestParse() {
     Config c;
+    CHECK(!c.alphaToCoverage);
     CHECK(c.msaa == 0 && !c.bloom && !c.vsync && c.anisotropy == 8 && c.sidecarPbr &&
           c.sidecarDiffuse && c.menuPreviewPbr && !c.pom && c.pomScale > 0.034f &&
           c.pomScale < 0.036f &&
@@ -268,6 +269,23 @@ void TestLoad(const fs::path& dir) {
     gEnv = {{"URGL_MSAA", "4"}};
     c = LoadConfig({dir / "UT2004.ini", dir / "UrGLDrv.ini"}, &FakeEnv);
     CHECK(c.msaa == 4 && c.bloom);
+
+    const auto coverageIni = dir / "Coverage.ini";
+    for (const char* value : {"True", "False", "Yes", "No"}) {
+        const bool enabled = value[0] == 'T' || value[0] == 'Y';
+        std::ofstream(coverageIni) << "[UrGLDrv.UrGLRenderDevice]\nAlphaToCoverage="
+                                   << (enabled ? "False" : "True") << "\nAlphaToCoverage=" << value;
+        gEnv.clear();
+        CHECK(LoadConfig({coverageIni}, &FakeEnv).alphaToCoverage == enabled);
+        gEnv = {{"URGL_ALPHA_TO_COVERAGE", enabled ? "0" : "1"}};
+        CHECK(LoadConfig({coverageIni}, &FakeEnv).alphaToCoverage != enabled);
+    }
+    std::ofstream(coverageIni) << "[UrGLDrv.UrGLRenderDevice]\nAlphaToCoverage=True\n"
+                                 "AlphaToCoverage=maybe\nAlphaToCoverage=bad\n";
+    gEnv.clear();
+    gLogged.clear();
+    CHECK(LoadConfig({coverageIni}, &FakeEnv, &Keep).alphaToCoverage);
+    CHECK(gLogged == "UrGLDrv: invalid INI boolean for alphatocoverage; keeping previous value\n");
 
     // Explicit MenuPreviewPBR INI-vs-env precedence in both directions.
     std::ofstream(dir / "MenuOff.ini") << "[UrGLDrv.UrGLRenderDevice]\nMenuPreviewPBR=False\n";

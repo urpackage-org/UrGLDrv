@@ -4588,6 +4588,175 @@ void TestUe1ParityAndRg8(UrGLBackend& b) {
     b.SetTransform(TransformType::CameraToScreen, Mat4::Identity());
 }
 
+void TestCharacterVisuals(UrGLBackend& b) {
+    constexpr std::uint64_t gray = 9811, black = 9812, red = 9813, gradient = 9814;
+    CHECK(UploadSolid(b, gray, 128, 128, 128) != 0);
+    CHECK(UploadSolid(b, black, 0, 0, 0) != 0);
+    CHECK(UploadSolid(b, red, 80, 8, 8) != 0);
+    b.SetMsaaSamples(0);
+    b.SetToneMap(0, 1.0f);
+    b.SetAmbientIbl(false);
+    b.SetSidecarPbr(true);
+    b.SetMenuPreviewPbr(true);
+
+    MaterialDesc base = Textured(gray);
+    base.hasPbrOrm = base.hasPbrRm = true;
+    base.ormChannels = 0; // scalar overrides only
+    base.roughness = 0.9f;
+    const auto lit = [&](const MaterialDesc& m, Vec3 direction, bool enabled = true) {
+        Begin(b, 0, 0, 0);
+        b.SetLighting(true, false, false, 0, false);
+        b.SetAmbientLight({0.0f, 0.0f, 0.0f, 1.0f});
+        b.SetUpVector({1.0f, 0.0f, 0.0f}); // strand direction without a normal map
+        LightDesc light;
+        light.enabled = enabled;
+        light.directional = true;
+        light.direction = direction;
+        light.color = {1.0f, 1.0f, 1.0f};
+        b.SetLight(0, light);
+        b.SetMaterial(m);
+        DrawLit(b, kWhite);
+        return Read(b);
+    };
+
+    // DrawLit puts the eye half a unit from the quad. Aim the reflected key at
+    // the center column or at x=56 (world x=49/64), respectively.
+    const Vec3 key{-1.0f / 32.0f, 0.0f, 1.0f};
+    const Vec3 grazing{-49.0f / 32.0f, 0.0f, 1.0f};
+    const Vec3 terminator{0.988f, 0.0f, -0.15f};
+    MaterialDesc skin = base;
+    skin.bareSkinMatte = true;
+    b.SetSkinScatter(false);
+    EXPECT_PIXEL(lit(skin, terminator), 32, 32, 0, 0, 0, __LINE__);
+    b.SetSkinScatter(true);
+    const Rgb wrap = lit(skin, terminator).At(32, 32);
+    CHECK(wrap.r > wrap.g && wrap.g > wrap.b && wrap.b > 0);
+
+    // Black removes the wrapped diffuse contribution from the oil comparison.
+    skin.stages[0].texCacheId = black;
+    skin.roughness = 0.1f;
+    b.SetSkinScatter(false);
+    const int dry = lit(skin, grazing).At(56, 32).r;
+    b.SetSkinScatter(true);
+    const int oil = lit(skin, grazing).At(56, 32).r;
+    skin.bareSkinMatte = false;
+    const int glossy = lit(skin, grazing).At(56, 32).r;
+    CHECK(oil > dry + 3 && oil < 48 && glossy > 5 * oil);
+
+    EXPECT_PIXEL(lit(base, key, false), 32, 32, 0, 0, 0, __LINE__);
+    MaterialDesc eye = base;
+    eye.hasPbrOrm = eye.hasPbrRm = false; // the profile alone selects PBR
+    eye.eyeProfile = true;
+    EXPECT_PIXEL(lit(eye, key, false), 32, 32, 28, 28, 28, __LINE__); // 128 * 0.22
+    const Image wet = lit(eye, key);
+    CHECK(wet.At(32, 32).g > 220 && wet.At(36, 32).g < 150);
+    eye.eyeAmbientLift = 0.0f;
+    EXPECT_PIXEL(lit(eye, key, false), 32, 32, 0, 0, 0, __LINE__);
+    CHECK(lit(eye, key).At(32, 32).g > 220);
+
+    MaterialDesc hair = base;
+    hair.hairProfile = true;
+    hair.hairShift = 0.4f;
+    const int isotropic = lit(base, key).At(47, 32).g;
+    const int forward = lit(hair, key).At(47, 32).g;
+    hair.hairShift = -0.4f;
+    const int backward = lit(hair, key).At(47, 32).g;
+    CHECK(forward > isotropic + 30 && forward > backward + 30);
+
+    // Light and view on the same side give a grazing half-vector for Charlie sheen.
+    const Vec3 side{1.5f, 0.0f, 1.0f};
+    MaterialDesc cloth = base;
+    cloth.sheenColor = {0.0f, 0.25f, 1.0f};
+    cloth.sheenRoughness = 0.7f;
+    const Rgb plain = lit(cloth, side).At(56, 32);
+    cloth.sheen = 2.0f;
+    const Rgb blue = lit(cloth, side).At(56, 32);
+    CHECK(Near(blue.r, plain.r, 1) && blue.g > plain.g && blue.b > plain.b + 15);
+    CHECK(blue.b > blue.g + 10);
+    const Rgb front = lit(cloth, key).At(32, 32);
+    CHECK(Near(front.b, lit(base, key).At(32, 32).b, 2) && front.b < 150);
+    cloth.sheenRoughness = 0.05f;
+    CHECK(lit(cloth, side).At(56, 32).b + 5 < blue.b);
+
+    MaterialDesc lacquer = base;
+    lacquer.stages[0].texCacheId = red;
+    lacquer.clearcoatRoughness = 0.06f;
+    const Rgb matte = lit(lacquer, key).At(32, 32);
+    CHECK(matte.r > 65 && matte.r < 100 && matte.g < 20 && matte.b < 20);
+    lacquer.clearcoat = 1.0f;
+    const Image coated = lit(lacquer, key);
+    EXPECT_PIXEL(coated, 32, 32, 255, 255, 255, __LINE__);
+    CHECK(coated.At(36, 32).g < 25);
+    lacquer.clearcoatRoughness = 0.8f;
+    CHECK(lit(lacquer, key).At(32, 32).g < 30);
+
+    const auto preview = [&](bool baked, bool inset, std::uint32_t color) {
+        Begin(b, 0, 0, 0);
+        if (baked && inset) {
+            // A 2D menu followed by the UT99 mesh must enter the UI phase automatically.
+            DrawQuad(b, {-1.0f, -1.0f, 1.0f, 1.0f, 0.0f, 0xff000000u});
+            CHECK(!b.InUiPhase());
+        } else {
+            b.BeginUiPhase();
+        }
+        if (inset) b.SetViewport(8, 8, 48, 48);
+        b.SetTransform(TransformType::CameraToScreen, MakePerspectiveZ(true, 1.0f, 100.0f));
+        b.SetLighting(false, false, false, 0, false);
+        MaterialDesc m = base;
+        m.zWrite = true;
+        m.ue1BakedPbr = baked;
+        m.eyeProfile = !baked;
+        b.SetMaterial(m);
+        DrawQuad(b, {-1.5f, -1.5f, 1.5f, 1.5f, 2.0f, color});
+        CHECK(b.InUiPhase());
+        return Read(b);
+    };
+    CHECK(preview(false, true, kWhite).At(32, 32).g > 100);
+    EXPECT_PIXEL(preview(false, true, 0xff000000u), 32, 32, 0, 0, 0, __LINE__, 0);
+    constexpr std::uint32_t dim = 0xff333333u;
+    const Rgb baked = preview(true, false, dim).At(32, 32);
+    const Rgb studio = preview(true, true, dim).At(32, 32);
+    CHECK(Near(baked.g, 26, 3) && studio.g > baked.g + 75);
+    CHECK(Near(studio.g, preview(true, true, kWhite).At(32, 32).g, 1));
+
+    // At x=32 alpha is 128 and fwidth is 4 in byte units. A threshold just above
+    // 128 rejects that column in hard mode and gives partial coverage with MSAA.
+    std::array<std::uint8_t, 64 * 4> ramp{};
+    ramp.fill(255);
+    for (int x = 0; x < 64; ++x) ramp[4 * x + 3] = static_cast<std::uint8_t>(4 * x);
+    CHECK(Upload(b, gradient, 64, 1, TexFormat::RGBA8, ramp.data(), ramp.size()) != 0);
+    const auto edge = [&](int samples, bool enabled) {
+        b.SetMsaaSamples(samples);
+        b.SetAlphaToCoverage(enabled);
+        Begin(b, 0, 0, 0);
+        MaterialDesc m = Textured(gradient);
+        m.noSmooth = true;
+        m.alphaCutout = 128.25f / 255.0f;
+        b.SetMaterial(m);
+        DrawQuad(b);
+        GLint active = 0;
+        gl.GetIntegerv(GL_SAMPLE_ALPHA_TO_COVERAGE, &active);
+        CHECK((active != 0) == (enabled && samples == 4));
+
+        // Overwrite must cover every sample even with zero source alpha.
+        b.SetMaterial(Flat());
+        DrawQuad(b, {-1.0f, -1.0f, 1.0f, -0.5f, 0.0f, 0x0000ff00u});
+        gl.GetIntegerv(GL_SAMPLE_ALPHA_TO_COVERAGE, &active);
+        CHECK(active == 0);
+        const Image img = Read(b);
+        EXPECT_PIXEL(img, 32, 56, 0, 255, 0, __LINE__);
+        for (int x = 1; x < 63; ++x) {
+            const int value = img.At(x, 32).r;
+            if (x == 32 && enabled && samples == 4) CHECK(value > 30 && value < 225);
+            else CHECK(value == (x <= 32 ? 0 : 255));
+        }
+    };
+    edge(4, false);
+    edge(4, true);
+    edge(0, true);
+    b.SetAlphaToCoverage(false);
+}
+
 void TestMenuPreviewPbr(UrGLBackend& b) {
     const auto makePersp = [] {
         Mat4 p{};
@@ -8277,7 +8446,7 @@ void TestGlobalColorNeedsColorModifier(UrGLBackend& b) {
 int main() {
     setenv("URGL_GL_DEBUG", "1", 1);
     // Keep the caller's player settings from changing golden pixels.
-    for (const char* name : {"URGL_MSAA", "URGL_BLOOM", "URGL_BLOOM_THRESHOLD",
+    for (const char* name : {"URGL_MSAA", "URGL_ALPHA_TO_COVERAGE", "URGL_BLOOM", "URGL_BLOOM_THRESHOLD",
                              "URGL_BLOOM_INTENSITY", "URGL_ANISOTROPY", "URGL_SIDECAR_PBR",
                              "URGL_SIDECAR_DIFFUSE", "URGL_MENU_PREVIEW_PBR", "URGL_POM", "URGL_POM_SCALE",
                              "URGL_SPECULAR_AA", "URGL_SKIN_SCATTER", "URGL_AMBIENT_IBL",
@@ -8344,6 +8513,7 @@ int main() {
                           {"compressed sidecars and BC5 normal", TestCompressedSidecars},
                           {"v0.3.2 PBR upgrades", TestV032PbrUpgrades},
                           {"menu preview PBR", TestMenuPreviewPbr},
+                          {"character visuals", TestCharacterVisuals},
                           {"neutral HDR and perf passes", TestNeutralHdrAndPerfPasses},
                           {"projector and overlay parity", TestProjectorAndOverlayParity},
                           {"metallic IBL, SSR, overlay, and projector parity",

@@ -163,7 +163,8 @@ bool IsDefault(const Config& c) {
            c.sidecarDiffuse == d.sidecarDiffuse && c.menuPreviewPbr == d.menuPreviewPbr &&
            c.pom == d.pom && c.pomScale == d.pomScale &&
            c.specularAA == d.specularAA && c.skinScatter == d.skinScatter &&
-           c.ambientIbl == d.ambientIbl && c.bicubicLightmaps == d.bicubicLightmaps;
+           c.ambientIbl == d.ambientIbl && c.bicubicLightmaps == d.bicubicLightmaps &&
+           c.alphaToCoverage == d.alphaToCoverage;
 }
 
 bool InRange(const std::optional<float>& v, float hi) {
@@ -445,6 +446,7 @@ MaterialOverrides ParseMaterial(std::string_view text) {
 void TestConfigIniMalformed() {
     const std::string section(kSection);
     CHECK(IsDefault(ParseConfig("")));
+    CHECK(ParseConfig(section + "\nAlphaToCoverage=Yes\n").alphaToCoverage);
     CHECK(ParseConfig("\xEF\xBB\xBF" + section + "\nmsaa=4\n").msaa == 4);
     CHECK(IsDefault(ParseConfig("\xEF\xBB\xBF")));
     CHECK(IsDefault(ParseConfig("\xEF\xBB")));
@@ -527,6 +529,14 @@ void TestMaterialsIniMalformed() {
     nul += "\nmetallic=1\n";
     const MaterialOverrides afterNul = ParseMaterial(nul);
     CHECK(!afterNul.roughness && afterNul.metallic);
+
+    const auto layers = ParseMaterial(
+        "[Skin]\nEyeProfile=1\nEyeAmbientLift=0\nHairProfile=yes\nHairShift=-0.4\n"
+        "Sheen=2\nSheenColor=0,0.5,2\nSheenRoughness=0.3\nClearcoat=1\nClearcoatRoughness=0.06\n");
+    CHECK(layers.eyeProfile == true && layers.eyeAmbientLift == 0.0f &&
+          layers.hairProfile == true && layers.hairShift == -0.4f && layers.sheen == 2.0f &&
+          layers.sheenColor && layers.sheenRoughness == 0.3f && layers.clearcoat == 1.0f &&
+          layers.clearcoatRoughness == 0.06f);
 
     const MaterialOverrides longLine = ParseMaterial(
         "[Skin]\nroughness=" + std::string(100 * 1024, 'a') + "\nmetallic=1\n");

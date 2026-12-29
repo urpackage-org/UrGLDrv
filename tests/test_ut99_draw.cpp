@@ -380,6 +380,27 @@ void TestHighlightedDiffuse() {
     CHECK(f.gouraud(PF_Highlighted).stages[0].texCacheId == f.info.CacheID);
 }
 
+void TestCharacterSidecar() {
+    SidecarFixture f({});
+    const auto ini = f.root / "UrGLDrv_Materials.ini";
+    std::ofstream(ini)
+        << "[Test]\nEyeAmbientLift=0.35\n"
+        "EyeProfile=1\nHairProfile=True\nHairShift=-0.4\nSheen=1.5\nSheenColor=0.2,0.5,1.8\n"
+        "SheenRoughness=0.3\nClearcoat=0.8\nClearcoatRoughness=0.06\n";
+    f.s.sidecars.Configure(f.root, {ini});
+    const auto key = EnsureTexture(f.s, f.info, 0, false, false);
+    MaterialDesc desc{};
+    desc.stages[0].isValid = true;
+    desc.stages[0].texCacheId = key;
+    ApplySidecar(f.s, f.info, key, 0, desc, false);
+    CHECK(desc.hasPbrOrm && desc.hasPbrRm);
+    CHECK(desc.eyeProfile && desc.eyeAmbientLift == 0.35f);
+    CHECK(desc.hairProfile && desc.hairShift == -0.4f);
+    CHECK(desc.sheen == 1.5f && desc.sheenRoughness == 0.3f);
+    CHECK(desc.sheenColor.x == 0.2f && desc.sheenColor.y == 0.5f && desc.sheenColor.z == 1.8f);
+    CHECK(desc.clearcoat == 0.8f && desc.clearcoatRoughness == 0.06f);
+}
+
 void TestMacroEmissive() {
     SidecarFixture f({"Test_E.tga", "Test_D.tga"});
     const auto key = EnsureTexture(f.s, f.info, 0, false, false);
@@ -1035,6 +1056,7 @@ int main() {
     TestLodBias();
     TestTextureVariants();
     TestHighlightedDiffuse();
+    TestCharacterSidecar();
     TestMacroEmissive();
     TestPrecacheSidecars();
     TestLostContext();
