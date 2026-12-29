@@ -39,6 +39,7 @@
   - Verified: `glslangValidator` (19 stages / 17 programs), Release 7/7 + ASan/UBSan/LSan 7/7 CTests, `clang-tidy`, `llvmpipe` 35/35, `libFuzzer` 1M runs (0 crashes/leaks), 5/5 Windows MSVC builds (0 warnings) + 11/11 Windows tests; Linux 5/5 smoke, 21/21 deterministic A/B (UT99 UWindow `0.9999` SSIM / `0.04` mean delta; 3D scenes `0.9836`–`0.9927` SSIM), UT2004 22-map soak + 12 quantile benches, UT99 27-map soak + 30 quantile benches + RMode/`OneXBlending`/`DetailMax`/aspects/DemoRec (0 GL errors, 0 crashes); Windows AMD Radeon live verification across all 5 targets (0 GL errors, 0 engine `.lib` deps, `.upbr` PASS, `exit 0`).
 
 ## Rules & Testing
+- Read `_config/principles.md` (design, visual bar, and risk posture) and `_config/verify.md` (automated CTest/GLSL/ASan gates and numeric targets) before editing.
 - Never modify live UT2004 installs. Always test in isolated `/tmp/ut2004-urgldrv-sb` sandboxes with `-nohomedir`.
 - Run live Linux UT2004 visual tests offscreen (`gamescope --backend headless` with `WAYLAND_DISPLAY` unset).
 - Reference binaries (read-only): `<ut2004-3374-install>/System/{Core.so,Engine.so,AntiDrv.so,OpenGLDrv.so,libSDL3.so.0}`.
