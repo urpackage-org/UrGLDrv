@@ -91,6 +91,7 @@ AMD Radeon 610M, the small graphics part inside a desktop Ryzen processor, at 12
 | UT99 `DM-Gothic` | 1.58 | 1.50 | 1.49 | 6.39 |
 
 - On a weak card the stock renderer of UT2004 is still much quicker. v0.3.7 needs 5 to 12 % less time than v0.3.6 there, and up to 6 % more with all effects.
+- In matches with 16 bots on that card, the normal picture needs 2 to 13 % less time than in v0.3.6. All effects together take as long as before on `ONS-Torlan`, 8 to 13 % more on `DM-Antalus` and `DM-Rankin`, and 21 % more on `DM-Deck17`. Smoke and glass between moving players split the contact shadows into up to four rounds per picture there.
 - In UT99, UrGLDrv is about 6 % quicker than stock on two of the three maps and about a third slower on `DM-Deck16][`.
 - On a Radeon RX 9070 XT at 4K, the three UT2004 maps take the same time as in v0.3.6 or up to 6 % less. With all effects they run at 260 to 280 pictures per second. That is 12 to 13 % slower than v0.3.6 on two maps and 3 % quicker on the third: contact shadows and reflections no longer darken or cover smoke and glass, and that takes extra work.
 - Per picture, the game's main thread has 6 to 22 % less work than with the stock renderer in UT2004, and 21 to 45 % more in UT99.
