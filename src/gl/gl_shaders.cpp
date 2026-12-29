@@ -566,22 +566,21 @@ vec3 applyDetail(vec3 rgb) {
 #ifdef URGL_PBR
         detailUv += gPomDelta * vec2(uMatParams.y, uFxParams.y);
 #endif
-        if (uMatFlags3.x > 1) {
-            int octaves = clamp(uMatFlags3.x, 1, 3);
-            float scale = 1.0;
-            float maxDist = 380.0;
-            for (int i = 0; i < octaves; ++i) {
-                float fade = clamp(1.0 - viewDepth / maxDist, 0.0, 1.0);
-                // Sample outside any branch: implicit mip selection is undefined inside one.
-                vec3 detail = texture(uDetailTex, detailUv * scale).rgb;
-                rgb *= mix(vec3(1.0), detail * 2.0039, fade);
-                scale *= 4.223;
-                maxDist /= 4.223;
-            }
-            return rgb;
+        // Far surfaces skip the fetch. A branch has no implicit mip selection, so the gradients are
+        // taken before it. Each octave ends nearer than the one before.
+        vec2 dx = dFdx(detailUv);
+        vec2 dy = dFdy(detailUv);
+        int octaves = min(uMatFlags3.x, 3);
+        float gain = octaves > 1 ? 2.0039 : 2.0;
+        float scale = 1.0;
+        float maxDist = 380.0;
+        for (int i = 0; i < octaves && viewDepth < maxDist; ++i) {
+            vec3 detail = textureGrad(uDetailTex, detailUv * scale, dx * scale, dy * scale).rgb;
+            rgb *= mix(vec3(1.0), detail * gain, 1.0 - viewDepth / maxDist);
+            scale *= 4.223;
+            maxDist /= 4.223;
         }
-        vec3 detail = texture(uDetailTex, detailUv).rgb;
-        return rgb * mix(vec3(1.0), detail * 2.0, clamp(1.0 - viewDepth / 380.0, 0.0, 1.0));
+        return rgb;
     } else {
         int own = (uCombineInfo.w >> 9) & 7;
         int idx = max(own - 1, 0);

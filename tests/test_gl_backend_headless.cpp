@@ -5683,6 +5683,62 @@ void TestDetailTextureDistance(UrGLBackend& b) {
     CHECK(Near(render(true, 3, 1000.0f), 80, 2));
 }
 
+// Each further UT99 detail octave is 4.223 times finer and ends 4.223 times nearer. The fetches are
+// skipped beyond that, so they bring their own gradients: every octave must still pick its own mip.
+void TestDetailOctaves(UrGLBackend& b) {
+    ResetPostEffects(b);
+    constexpr std::uint64_t kBase = 19701, kDetail = 19703;
+    CHECK(UploadSolid(b, kBase, 80, 80, 80) != 0);
+    // One gray per mip of a 64 texel picture, drawn 1:1. With this sampler's bias of -0.5 octave 1
+    // reads mip 0, octave 2 lies between mips 1 and 2, octave 3 between 3 and 4.
+    const std::uint8_t grays[] = {128, 64, 64, 192, 192, 0, 0};
+    const float octaveGray[] = {128.0f, 64.0f, 192.0f};
+    std::vector<std::vector<std::uint8_t>> levels;
+    for (int m = 0; m < 7; ++m) levels.emplace_back((64 >> m) * (64 >> m) * 4, grays[m]);
+    TextureUploadDesc desc;
+    desc.cacheId = kDetail;
+    desc.width = desc.height = 64;
+    desc.numMips = 7;
+    desc.format = TexFormat::RGBA8;
+    for (int m = 0; m < 7; ++m) {
+        desc.mips[0][m].data = levels[m].data();
+        desc.mips[0][m].size = levels[m].size();
+    }
+    CHECK(b.UploadTexture2D(desc) != 0);
+    // The floor runs away from the viewer, from 0 at the left edge to `far` at the right one. An
+    // octave ends in the middle of a 2x2 pixel block at 175 (the second) and at 41 (the third).
+    for (const float far : {41.0f, 175.0f, 800.0f}) {
+        for (int octaves = 1; octaves <= 3; ++octaves) {
+            Begin(b, 0, 0, 0);
+            SetFlatViewAtDepth(b, 0.0f);
+            b.SetLighting(false, false, false, 0, false);
+            MaterialDesc m = Textured(kBase);
+            m.useVertexColor = false;
+            m.hasDetail = true;
+            m.detailCacheId = kDetail;
+            m.detailUsesTexCoord = true;
+            m.detailOctaves = octaves;
+            b.SetMaterial(m);
+            const Vertex tl = MakeVertex(-1.0f, 1.0f, 0.0f, kWhite, 0.0f, 0.0f);
+            const Vertex tr = MakeVertex(1.0f, 1.0f, far, kWhite, 1.0f, 0.0f);
+            const Vertex br = MakeVertex(1.0f, -1.0f, far, kWhite, 1.0f, 1.0f);
+            const Vertex bl = MakeVertex(-1.0f, -1.0f, 0.0f, kWhite, 0.0f, 1.0f);
+            DrawTriangles(b, {tl, tr, br, tl, br, bl});
+            b.EndFrame();
+            const Image img = Read(b);
+            for (int x = 0; x < 64; ++x) {
+                const float depth = far * (static_cast<float>(x) + 0.5f) / 64.0f;
+                float want = 80.0f, end = 380.0f;
+                for (int i = 0; i < octaves; ++i, end /= 4.223f)
+                    want *= 1.0f + (octaveGray[i] * 2.0f / 255.0f - 1.0f) *
+                                       std::max(1.0f - depth / end, 0.0f);
+                CHECK(Near(img.At(x, 20).r, static_cast<int>(std::lround(want)), 2));
+                CHECK(Near(img.At(x, 45).r, static_cast<int>(std::lround(want)), 2));
+            }
+        }
+    }
+}
+
 // UT99 packs the light of many surfaces into one page, so the smooth lightmap filter must stay
 // inside each surface's own part. Neighbours in one plane share their edge dot and must meet without
 // a step, and a surface cut by the screen or a BSP plane must look the same as the whole one.
@@ -8128,6 +8184,7 @@ int main() {
                           {"combiner lights first picture", TestCombinerLightsFirstPicture},
                           {"generated coordinates", TestGeneratedCoordinates},
                           {"detail texture distance", TestDetailTextureDistance},
+                          {"detail octaves", TestDetailOctaves},
                           {"UE1 alpha HUD", TestUe1AlphaHud},
                           {"lightmap filter at surface edges", TestLightmapFilterEdges},
                           {"detail own coordinates", TestDetailOwnCoordinates},
