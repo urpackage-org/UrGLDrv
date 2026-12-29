@@ -882,23 +882,18 @@ fs::path ModuleDir() {
     return fs::path(info.dli_fname).parent_path();
 }
 
+// From lowest to highest priority.
 urgl::Config LoadUt99Config(const fs::path& libDir, const fs::path& cwd) {
     std::vector<fs::path> inis;
-    if (!libDir.empty()) {
-        inis.push_back(libDir / "UnrealTournament.ini");
-        inis.push_back(libDir / "UrGLDrv.ini");
-    }
-    if (!cwd.empty() && cwd != libDir) {
-        inis.push_back(cwd / "UnrealTournament.ini");
-        inis.push_back(cwd / "UrGLDrv.ini");
-    }
-    if (const fs::path home = urgl::HomeDir(); !home.empty()) {
-        const fs::path userSys = home / ".utpg" / "System";
-        if (userSys != libDir && userSys != cwd) {
-            inis.push_back(userSys / "UnrealTournament.ini");
-            inis.push_back(userSys / "UrGLDrv.ini");
-        }
-    }
+    const auto add = [&inis](const fs::path& dir) {
+        if (dir.empty()) return;
+        inis.push_back(dir / "UnrealTournament.ini");
+        inis.push_back(dir / "UrGLDrv.ini");
+    };
+    add(libDir);
+    if (cwd != libDir) add(cwd);
+    // The player's own folder has the last word, also when the driver or the game is in there.
+    if (const fs::path home = urgl::HomeDir(); !home.empty()) add(home / ".utpg" / "System");
     return urgl::LoadConfig(inis, nullptr, &Log);
 }
 

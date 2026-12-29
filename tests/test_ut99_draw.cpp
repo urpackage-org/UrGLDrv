@@ -293,22 +293,37 @@ void TestDeviceSettings() {
     CHECK(defaults.HighDetailActors && defaults.DetailTextures);
 }
 
-// The player's own settings in ~/.utpg/System, also through a link to the home folder.
+// The player's own settings in ~/.utpg/System, also through a link to the home folder. They have
+// the last word, wherever the driver and the game are.
 void TestHomeSettings() {
-    const auto dir = MakeTestDir("urgl-ut99-home-");
-    const auto system = dir / "real/.utpg/System";
+    const auto dir = fs::canonical(MakeTestDir("urgl-ut99-home-"));
+    const auto system = dir / "real/.utpg/System", game = dir / "game/System";
     fs::create_directories(system);
+    fs::create_directories(game);
     std::ofstream(system / "UnrealTournament.ini")
         << "[UrGLDrv.UrGLRenderDevice]\nMSAA=2\nBloom=True\n";
     std::ofstream(system / "UrGLDrv.ini") << "[UrGLDrv.UrGLRenderDevice]\nMSAA=8\n";
+    std::ofstream(game / "UnrealTournament.ini")
+        << "[UrGLDrv.UrGLRenderDevice]\nMSAA=4\nBloom=False\nGTAO=True\n";
     fs::create_directory_symlink(dir / "real", dir / "link");
+    const auto linked = dir / "link/.utpg/System";
     for (const char* home : {"real", "link"}) {
         setenv("HOME", (dir / home).c_str(), 1);
         const urgl::Config config = LoadUt99Config({}, {});
-        CHECK(config.msaa == 8 && config.bloom);
+        CHECK(config.msaa == 8 && config.bloom && !config.gtao);
+        for (const fs::path& driver : {fs::path(), game, system, linked}) {
+            for (const fs::path& cwd : {game, system, linked}) {
+                const urgl::Config both = LoadUt99Config(driver, cwd);
+                CHECK(both.msaa == 8 && both.bloom);
+                CHECK(both.gtao == (driver == game || cwd == game));
+            }
+        }
     }
     setenv("HOME", (dir / "missing").c_str(), 1);
     CHECK(LoadUt99Config({}, {}).msaa == 0);
+    CHECK(LoadUt99Config(system, game).msaa == 4); // else the folder the game runs in
+    CHECK(LoadUt99Config(game, system).msaa == 8);
+    CHECK(LoadUt99Config(game, game).msaa == 4);
     unsetenv("HOME");
     fs::remove_all(dir);
 }
