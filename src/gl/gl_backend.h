@@ -104,6 +104,8 @@ public:
     bool SidecarDiffuseEnabled() const { return sidecarDiffuse_; }
     void SetMenuPreviewPbr(bool enable);
     bool MenuPreviewPbrEnabled() const { return menuPreviewPbr_; }
+    // Alpha-tested and cutout surfaces get MSAA coverage edges instead of a hard discard.
+    void SetAlphaToCoverage(bool enable);
     bool SupportsS3tc() const { return hasS3tc_; }
     void SetPom(bool enable, float scale);
     void SetSpecularAA(bool enable);
@@ -279,6 +281,7 @@ private:
         bool stencilEnabled = false;
         StencilDesc stencil{};
         bool clipPlaneEnabled = false;
+        bool alphaToCoverage = false;
         std::uint32_t activeTexUnit = 0;
         std::array<GLuint, kTexUnitCount> boundTex2D{}; // indexed by unit
         std::array<GLuint, kMaxTexStages> boundTexCube{}; // indexed by stage
@@ -466,6 +469,9 @@ private:
     void ApplyActiveFramebuffer();
     void ApplyViewport();
     void ApplyRenderState(bool writeGbuf = false);
+    bool UseAlphaToCoverage(const MaterialDesc& mat) const;
+    // For passes that draw without ApplyRenderState(): coverage must never reach them.
+    void DisableAlphaToCoverage();
     bool BindVertexLayout(const StreamLayout& layout, bool* outHasColor, bool* outHasUV1,
                           bool* outHasUV0Z = nullptr);
     bool BindTexturesAndUniforms(bool hasColor, bool hasUV1, bool hasUV0Z = false);
@@ -512,6 +518,7 @@ private:
     bool sidecarPbr_ = true;
     bool sidecarDiffuse_ = true;
     bool menuPreviewPbr_ = true;
+    bool alphaToCoverage_ = false;
     bool pomEnabled_ = false;
     float pomScale_ = 0.035f;
     bool specularAA_ = true;

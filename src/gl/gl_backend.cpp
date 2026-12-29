@@ -222,6 +222,12 @@ Overlays UsableOverlays(const MaterialDesc& mat, std::uint32_t readable) {
     return out;
 }
 
+// Eye, hair, cloth and clear coat layers need the PBR program even without any PBR map.
+bool HasCharacterLayers(const MaterialDesc& mat) {
+    return mat.eyeProfile || mat.eyeAmbientLift > 0.0f || mat.hairProfile || mat.sheen > 0.0f ||
+           mat.clearcoat > 0.0f;
+}
+
 bool IsIdentityView(const Mat4& view) {
     const Mat4 identity = Mat4::Identity();
     return std::equal(std::begin(view.m), std::end(view.m), std::begin(identity.m));
@@ -359,6 +365,22 @@ void UrGLBackend::SetMenuPreviewPbr(bool enable) {
     materialDirty_ = true;
 }
 
+void UrGLBackend::SetAlphaToCoverage(bool enable) {
+    alphaToCoverage_ = enable;
+    materialDirty_ = true;
+}
+
+bool UrGLBackend::UseAlphaToCoverage(const MaterialDesc& mat) const {
+    return alphaToCoverage_ && scene_.multisampled && scene_.active.samples > 1 &&
+           !state_.offscreenTarget && !uiPhase_ && mat.blendMode == BlendMode::Overwrite &&
+           !mat.alphaHud && (mat.alphaTest || mat.alphaCutout > 0.0f);
+}
+
+void UrGLBackend::DisableAlphaToCoverage() {
+    gl_.Disable(GL_SAMPLE_ALPHA_TO_COVERAGE);
+    glState_.alphaToCoverage = false;
+}
+
 void UrGLBackend::SetPom(bool enable, float scale) {
     pomEnabled_ = enable;
     if (std::isfinite(scale)) pomScale_ = std::clamp(scale, 0.0f, 0.1f);
@@ -433,6 +455,7 @@ void UrGLBackend::ApplyConfig(const Config& config) {
     SetSidecarPbr(config.sidecarPbr);
     SetSidecarDiffuse(config.sidecarDiffuse);
     SetMenuPreviewPbr(config.menuPreviewPbr);
+    SetAlphaToCoverage(config.alphaToCoverage);
     SetPom(config.pom, config.pomScale);
     SetSpecularAA(config.specularAA);
     SetSkinScatter(config.skinScatter);
@@ -858,6 +881,7 @@ bool UrGLBackend::Init(GetProcFn getProc) {
         envCfg.sidecarPbr = sidecarPbr_;
         envCfg.sidecarDiffuse = sidecarDiffuse_;
         envCfg.menuPreviewPbr = menuPreviewPbr_;
+        envCfg.alphaToCoverage = alphaToCoverage_;
         envCfg.pom = pomEnabled_;
         envCfg.pomScale = pomScale_;
         envCfg.specularAA = specularAA_;
@@ -879,6 +903,7 @@ bool UrGLBackend::Init(GetProcFn getProc) {
         SetSidecarPbr(envCfg.sidecarPbr);
         SetSidecarDiffuse(envCfg.sidecarDiffuse);
         SetMenuPreviewPbr(envCfg.menuPreviewPbr);
+        SetAlphaToCoverage(envCfg.alphaToCoverage);
         SetPom(envCfg.pom, envCfg.pomScale);
         SetSpecularAA(envCfg.specularAA);
         SetSkinScatter(envCfg.skinScatter);
@@ -1391,6 +1416,7 @@ void UrGLBackend::RestoreDrawState() {
     glState_.blendFuncValid = false;
     glState_.blend1Disabled = false;
     glState_.fboValid = false; // blits and post passes bound framebuffers directly
+    DisableAlphaToCoverage();
     gl_.Enable(GL_SCISSOR_TEST);
     ApplyActiveFramebuffer();
     ApplyViewport();
@@ -1429,6 +1455,7 @@ void UrGLBackend::ResolveSceneDepth() {
         glState_.boundTex2D[kSoftDepthTexUnit] = whiteTex2D_;
     }
     if (scene_.multisampled && scene_.depthTexMs && post_.depthResolve) {
+        DisableAlphaToCoverage();
         gl_.Disable(GL_SCISSOR_TEST);
         gl_.Disable(GL_STENCIL_TEST);
         gl_.Disable(GL_BLEND);
@@ -1537,6 +1564,7 @@ bool UrGLBackend::EnsureReadbackLdrTarget() {
 void UrGLBackend::RunSegmentPostPasses(GLuint applyFbo, GLuint traceColorTex,
                                        bool resolveColorBeforeSsr, const SegmentPasses& passes,
                                        const Mat4& proj, bool depthAlreadyResolved) {
+    DisableAlphaToCoverage();
     gl_.Disable(GL_SCISSOR_TEST);
     gl_.Disable(GL_DEPTH_TEST);
     gl_.Disable(GL_STENCIL_TEST);
@@ -1854,6 +1882,7 @@ void UrGLBackend::FlushSegmentEffects(bool endingInDepthClear) {
 }
 
 void UrGLBackend::RunFxaa(GLuint dstFbo, GLuint srcTex) {
+    DisableAlphaToCoverage();
     gl_.Disable(GL_SCISSOR_TEST);
     gl_.Disable(GL_DEPTH_TEST);
     gl_.Disable(GL_STENCIL_TEST);
@@ -1882,6 +1911,7 @@ void UrGLBackend::RunFxaa(GLuint dstFbo, GLuint srcTex) {
 }
 
 void UrGLBackend::RunCas(GLuint dstFbo, GLuint srcTex) {
+    DisableAlphaToCoverage();
     gl_.Disable(GL_SCISSOR_TEST);
     gl_.Disable(GL_DEPTH_TEST);
     gl_.Disable(GL_STENCIL_TEST);
@@ -1906,6 +1936,7 @@ void UrGLBackend::RunCas(GLuint dstFbo, GLuint srcTex) {
 
 void UrGLBackend::CompositeFromScene(GLuint dstFbo, bool applyGrade, GLuint srcColorTex,
                                      bool resolveMsaa) {
+    DisableAlphaToCoverage();
     gl_.Disable(GL_SCISSOR_TEST); // also affects blits
     gl_.Disable(GL_DEPTH_TEST);
     gl_.Disable(GL_STENCIL_TEST);
@@ -2009,6 +2040,7 @@ void UrGLBackend::CompositeFromScene(GLuint dstFbo, bool applyGrade, GLuint srcC
 }
 
 void UrGLBackend::GradeTexture(GLuint dstFbo, GLuint srcTex) {
+    DisableAlphaToCoverage();
     gl_.Disable(GL_SCISSOR_TEST);
     gl_.Disable(GL_DEPTH_TEST);
     gl_.Disable(GL_STENCIL_TEST);
@@ -2115,18 +2147,22 @@ void UrGLBackend::CheckUiPhaseTransition() {
         const bool subViewport =
             state_.viewport.x > 0 || state_.viewport.y > 0 ||
             state_.viewport.w < width_ || state_.viewport.h < height_;
+        // UT99 menu meshes are lit by the CPU (ue1BakedPbr) with no engine lights or lightmap.
+        const bool ut99MenuPreview = subViewport && mat.ue1BakedPbr &&
+            !state_.useDynamicLighting && !state_.useStaticLighting && !hasLm;
         if (hasPreSceneUiDraw_ && !hasMainWorldPerspective_) {
             const bool previewSurface = mat.zWrite &&
                 (mat.blendMode == BlendMode::Overwrite ||
                  (mat.blendMode == BlendMode::AlphaBlend &&
                   (mat.alphaTest || mat.alphaCutout > 0.0f)));
-            if (menuPreviewPbr_ && sidecarPbr_ && subViewport && !isLit && !mat.unlit &&
-                previewSurface && WillUsePbr()) {
+            if (menuPreviewPbr_ && sidecarPbr_ && subViewport && (!isLit || ut99MenuPreview) &&
+                !mat.unlit && previewSurface && WillUsePbr()) {
                 BeginUiPhase();
                 return;
             }
         }
-        if (!subViewport || isLit) {
+        // A see-through UT99 preview section must not block the opaque body that follows it.
+        if (!subViewport || (isLit && !ut99MenuPreview)) {
             hasMainWorldPerspective_ = true;
         }
         hasPerspectiveDraw_ = true;
@@ -2230,7 +2266,7 @@ bool UrGLBackend::WillUsePbr() {
         ? static_cast<std::int32_t>(MaterialMode::LightingOnly)
         : static_cast<std::int32_t>(mat.mode);
     if (!(effMode <= 2 || effMode == static_cast<std::int32_t>(MaterialMode::Terrain))) return false;
-    bool hasPbr = mat.hasPbrOrm;
+    bool hasPbr = mat.hasPbrOrm || HasCharacterLayers(mat);
     if (!hasPbr && mat.hasNormalMap && mat.normalMapCacheId) {
         bool isCube = false;
         const GLuint tex = LookupTextureInfo(mat.normalMapCacheId, &isCube, nullptr);
@@ -3777,6 +3813,13 @@ void UrGLBackend::ApplyRenderState(bool writeGbuf) {
         glState_.zBias = state_.zBias;
     }
 
+    const bool alphaToCoverage = UseAlphaToCoverage(mat);
+    if (!valid || glState_.alphaToCoverage != alphaToCoverage) {
+        if (alphaToCoverage) gl_.Enable(GL_SAMPLE_ALPHA_TO_COVERAGE);
+        else gl_.Disable(GL_SAMPLE_ALPHA_TO_COVERAGE);
+        glState_.alphaToCoverage = alphaToCoverage;
+    }
+
     // Blending & color mask (plus MRT attachment 1 gbuf mask when SSR is active).
     const bool colorMask = (mat.blendMode != BlendMode::Invisible);
     if (colorMask && !state_.offscreenTarget && (!uiPhase_ || !ui_.fbo)) {
@@ -4138,9 +4181,9 @@ bool UrGLBackend::BindTexturesAndUniforms(bool hasColor, bool hasUV1, bool hasUV
         hasNormalMap = 2; // 2-channel RG normal map: reconstruct Z in shader
     }
     std::int32_t pbrBits = 0;
-    if (mat.hasPbrOrm) {
+    if (mat.hasPbrOrm || HasCharacterLayers(mat)) {
         pbrBits = 8;
-        if (bindExtra(true, mat.pbrOrmCacheId, kPbrOrmTexUnit)) {
+        if (mat.hasPbrOrm && bindExtra(true, mat.pbrOrmCacheId, kPbrOrmTexUnit)) {
             pbrBits |= mat.ormChannels & 7;
             if ((mat.ormChannels & 8) && !mat.skinMaskInOrmAlpha) pbrBits |= 16;
         }
@@ -4149,7 +4192,8 @@ bool UrGLBackend::BindTexturesAndUniforms(bool hasColor, bool hasUV1, bool hasUV
     const std::int32_t effMode = state_.lightingOnly
         ? static_cast<std::int32_t>(MaterialMode::LightingOnly)
         : static_cast<std::int32_t>(mat.mode);
-    const bool hasRm = ((pbrBits & 6) != 0) || mat.hasPbrRm;
+    const bool hasRm = ((pbrBits & 6) != 0) || mat.hasPbrRm || mat.eyeProfile ||
+                       mat.hairProfile || mat.sheen > 0.0f || mat.clearcoat > 0.0f;
     const bool ssrScene = scene_.active.ssr && !state_.offscreenTarget && !uiPhase_;
     const bool wantPbr = (hasNormalMap || pbrBits) &&
                          (effMode <= 2 || effMode == static_cast<std::int32_t>(MaterialMode::Terrain));
@@ -4314,9 +4358,15 @@ bool UrGLBackend::BindTexturesAndUniforms(bool hasColor, bool hasUV1, bool hasUV
     // UBO 2: MaterialBlock
     const bool isLit = !mat.unlit &&
         (state_.useDynamicLighting || state_.useStaticLighting || lmTex != 0 || mat.ue1BakedPbr);
+    const bool subViewport =
+        state_.viewport.x > 0 || state_.viewport.y > 0 ||
+        state_.viewport.w < width_ || state_.viewport.h < height_;
+    // UT99 menu meshes count as lit (ue1BakedPbr) but get the studio rig all the same.
+    const bool ut99MenuPreview = subViewport && mat.ue1BakedPbr && !state_.useDynamicLighting &&
+                                 !state_.useStaticLighting && lmTex == 0;
     const bool menuPreviewPbr =
         menuPreviewPbr_ && sidecarPbr_ && uiPhase_ && !state_.offscreenTarget &&
-        !affineMvp_ && wantPbr && !isLit && !mat.unlit && mat.zWrite &&
+        !affineMvp_ && wantPbr && (!isLit || ut99MenuPreview) && !mat.unlit && mat.zWrite &&
         (mat.blendMode == BlendMode::Overwrite ||
          (mat.blendMode == BlendMode::AlphaBlend && (mat.alphaTest || mat.alphaCutout > 0.0f)));
     const std::int32_t effCombineW =
@@ -4330,7 +4380,8 @@ bool UrGLBackend::BindTexturesAndUniforms(bool hasColor, bool hasUV1, bool hasUV
         (mat.preserveSpecularOverlay ? 128 : 0) |
         (menuPreviewPbr ? 256 : 0) |
         (std::clamp(mat.detailCoordStage + 1, 0, static_cast<std::int32_t>(kMaxTexStages)) << 9) |
-        (mat.alphaHud ? 4096 : 0);
+        (mat.alphaHud ? 4096 : 0) |
+        (UseAlphaToCoverage(mat) ? 8192 : 0);
     const float effIbl = (ambientIbl_ && hasRm && (isLit || menuPreviewPbr)) ? 1.0f : 0.0f;
     const std::int32_t skinFlag =
         mat.bareSkinMatte
@@ -4479,6 +4530,18 @@ bool UrGLBackend::BindTexturesAndUniforms(bool hasColor, bool hasUV1, bool hasUV
         ubo.rimParams[1] = clampFinite(mat.rimColor.y, 0.0f, 4.0f, 0.0f) * rimStrength;
         ubo.rimParams[2] = clampFinite(mat.rimColor.z, 0.0f, 4.0f, 0.0f) * rimStrength;
         ubo.rimParams[3] = clampFinite(mat.rimPower, 0.5f, 16.0f, 3.0f);
+        ubo.charParams0[0] = clampFinite(mat.clearcoat, 0.0f, 1.0f, 0.0f);
+        ubo.charParams0[1] = clampFinite(mat.clearcoatRoughness, 0.045f, 1.0f, 0.12f);
+        ubo.charParams0[2] = (mat.eyeAmbientLift >= 0.0f)
+            ? clampFinite(mat.eyeAmbientLift, 0.0f, 1.0f, 0.0f)
+            : (mat.eyeProfile ? 0.22f : 0.0f);
+        ubo.charParams0[3] = clampFinite(mat.hairShift, -1.0f, 1.0f, 0.15f);
+        const float sheen = clampFinite(mat.sheen, 0.0f, 2.0f, 0.0f);
+        ubo.charParams1[0] = clampFinite(mat.sheenColor.x, 0.0f, 2.0f, 1.0f) * sheen;
+        ubo.charParams1[1] = clampFinite(mat.sheenColor.y, 0.0f, 2.0f, 1.0f) * sheen;
+        ubo.charParams1[2] = clampFinite(mat.sheenColor.z, 0.0f, 2.0f, 1.0f) * sheen;
+        ubo.charParams1[3] = clampFinite(mat.sheenRoughness, 0.05f, 1.0f, 0.5f);
+        ubo.charFlags[0] = (mat.eyeProfile ? 1 : 0) | (mat.hairProfile ? 2 : 0);
         if (!materialUploaded_ || std::memcmp(&ubo, &lastMaterial_, sizeof(ubo)) != 0) {
             gl_.BindBuffer(GL_UNIFORM_BUFFER, uboMaterial_);
             gl_.BufferSubData(GL_UNIFORM_BUFFER, 0, static_cast<GLsizeiptr>(sizeof(ubo)), &ubo);

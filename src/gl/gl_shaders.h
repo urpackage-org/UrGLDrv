@@ -69,6 +69,9 @@ struct alignas(16) MaterialUBO {
     float fxParams[4]{};           // x = POM scale, y = detailScaleV (UT99 POM), z = skin wrap, w = IBL strength
     float fxParams2[4]{0.0f, 1.0f, 0.0f, 0.0f}; // x = softParticleDepth (0 = off), y = emissiveScale, zw = reserved
     float rimParams[4]{0.0f, 0.0f, 0.0f, 3.0f}; // xyz = rimColor * rimStrength, w = rimPower
+    float charParams0[4]{0.0f, 0.12f, 0.0f, 0.15f}; // x = clearcoat (0..1), y = clearcoatRoughness (0.045..1), z = eyeAmbientLift (0..1), w = hairShift (-1..1)
+    float charParams1[4]{0.0f, 0.0f, 0.0f, 0.5f};   // xyz = sheenColor * sheenStrength, w = sheenRoughness (0.05..1)
+    std::int32_t charFlags[4]{0, 0, 0, 0};          // x = profileFlags (1 = EyeProfile, 2 = HairProfile), yzw = 0
 };
 static_assert(offsetof(MaterialUBO, exprRefs2) == 640);
 static_assert(offsetof(MaterialUBO, matFlags3) == 736);
@@ -76,7 +79,8 @@ static_assert(offsetof(MaterialUBO, combineInfo) == 1104);
 static_assert(offsetof(MaterialUBO, fxParams) == 1120);
 static_assert(offsetof(MaterialUBO, fxParams2) == 1136);
 static_assert(offsetof(MaterialUBO, rimParams) == 1152);
-static_assert(sizeof(MaterialUBO) == 73 * 16);
+static_assert(offsetof(MaterialUBO, charParams0) == 1168);
+static_assert(sizeof(MaterialUBO) == 76 * 16);
 
 struct UberUniforms {
     GLint tex2D[kMaxTexStages]{};

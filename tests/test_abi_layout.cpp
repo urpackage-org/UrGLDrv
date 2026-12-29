@@ -533,7 +533,7 @@ static_assert(offsetof(MaterialUBO, combineInfo) == 1104);
 static_assert(offsetof(MaterialUBO, fxParams) == 1120);
 static_assert(offsetof(MaterialUBO, fxParams2) == 1136);
 static_assert(offsetof(MaterialUBO, rimParams) == 1152);
-static_assert(sizeof(MaterialUBO) == 1168);
+static_assert(sizeof(MaterialUBO) == 1216);
 static_assert(kSoftDepthTexUnit == kNormalMapTexUnit);
 static_assert(kMaxCombineNodes == 8 && kMaxExtraConstColors == 4);
 // Operand ranges must not overlap.

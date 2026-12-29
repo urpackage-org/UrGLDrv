@@ -89,6 +89,9 @@ layout(std140, binding = 2) uniform MaterialBlock {
     vec4 uFxParams;
     vec4 uFxParams2;
     vec4 uRimParams;
+    vec4 uCharParams0;
+    vec4 uCharParams1;
+    ivec4 uCharFlags;
 };
 
 out float gl_ClipDistance[1];
@@ -316,6 +319,9 @@ layout(std140, binding = 2) uniform MaterialBlock {
     vec4 uFxParams;     // x = POM scale, y = detailScaleV (UT99 POM), z = skin wrap, w = IBL strength
     vec4 uFxParams2;    // x = softParticleDepth (0 = off), y = emissiveScale, zw = reserved
     vec4 uRimParams;    // xyz = rimColor * rimStrength, w = rimPower
+    vec4 uCharParams0;  // clearcoat, clearcoatRoughness, eyeAmbientLift, hairShift
+    vec4 uCharParams1;  // xyz = sheenColor * sheen, w = sheenRoughness
+    ivec4 uCharFlags;   // x = 1 eye profile, 2 hair profile
 };
 
 #define uLegacySlotMask uCombineInfo.y
@@ -452,6 +458,7 @@ vec4 stageCoord(int idx, vec4 interpolated) {
 vec4 gFirstLight = vec4(1.0);
 vec4 gCombineMax = vec4(1.0);
 
+)GLSL" R"GLSL(
 // UT2004 UCombiner math (OpenGLDrv HandleCombinedMaterial), shared by Combiner mode and the node
 // list. flags: 1 invert mask, 2 Modulate2X, 4 Modulate4X, then the CombineMark bits from 8 up.
 vec4 combineMaterials(int op, int aop, int flags, vec4 m1, vec4 m2, vec4 msk) {
@@ -808,6 +815,76 @@ float lampFade(int i, int lightType, float dist, vec3 ldir) {
     return fade;
 }
 
+// Character layers, set by main() before computePbrLighting().
+float gCoat = 0.0;       // clear coat strength
+float gCoatRough = 0.12;
+float gOilRough = 0.42;  // second, oily highlight of bare skin
+bool gHair = false;
+vec3 gHairT = vec3(0.0, 0.0, 1.0); // direction of the strands
+
+// Warm light scattered under the skin, seen where the light wraps past the terminator.
+const vec3 kSkinScatter = vec3(1.0, 0.52, 0.36);
+
+// GGX distribution (times pi) and height-correlated Smith visibility.
+float ggxDV(float nh, float nv, float nl, float rough) {
+    float a2 = rough * rough * rough * rough;
+    float d = nh * nh * (a2 - 1.0) + 1.0;
+    float dTimesPi = a2 / max(d * d, 1e-12);
+    float vis = 0.5 / max(nl * sqrt(max(nv * nv * (1.0 - a2) + a2, 0.0))
+                          + nv * sqrt(max(nl * nl * (1.0 - a2) + a2, 0.0)), 1e-5);
+    return dTimesPi * vis;
+}
+
+// Charlie distribution of cloth fibers.
+float charlieD(float nh, float rough) {
+    float invR = 1.0 / clamp(rough, 0.05, 1.0);
+    float sin2 = max(1.0 - nh * nh, 0.0);
+    return (2.0 + invR) * pow(max(sin2, 1e-6), 0.5 * invR) * 0.15915494;
+}
+
+// Everything one light reflects off the surface, shared by the three light paths. radiance already
+// holds the cosine. coatKeep is what the clear coat leaves for the layers under it.
+vec3 lightSpecular(vec3 n, vec3 v, vec3 l, vec3 radiance, vec3 albedo, vec3 f0, float rough,
+                   float skin, out float coatKeep) {
+    vec3 h = safeNormalize(l + v, n);
+    float nl = max(dot(n, l), 0.0);
+    float nv = max(dot(n, v), 1e-4);
+    float nh = clamp(dot(n, h), 0.0, 1.0);
+    float vh = max(dot(v, h), 0.0);
+    float grazing = pow(clamp(1.0 - vh, 0.0, 1.0), 5.0);
+    vec3 spec;
+    if (gHair) {
+        // Kajiya-Kay: a white highlight and a wider one in the hair color, shifted along n.
+        float shift = uCharParams0.w;
+        vec3 t1 = safeNormalize(gHairT + n * shift, gHairT);
+        vec3 t2 = safeNormalize(gHairT + n * (shift - 0.25), gHairT);
+        float th1 = dot(t1, h);
+        float th2 = dot(t2, h);
+        float sin1 = sqrt(max(1.0 - th1 * th1, 0.0));
+        float sin2 = sqrt(max(1.0 - th2 * th2, 0.0));
+        spec = vec3(pow(max(sin1, 1e-5), 48.0) * 0.28)
+             + albedo * (pow(max(sin2, 1e-5), 16.0) * 0.35);
+    } else {
+        spec = (f0 + (vec3(1.0) - f0) * grazing) * ggxDV(nh, nv, nl, rough);
+    }
+    if (skin > 0.0) {
+        float oilF = 0.028 + 0.972 * grazing;
+        spec += vec3(min(oilF * ggxDV(nh, nv, nl, gOilRough), 1.0) * 0.55 * skin);
+    }
+    if (dot(uCharParams1.xyz, vec3(1.0)) > 0.0) {
+        spec += uCharParams1.xyz * charlieD(nh, uCharParams1.w)
+              * clamp(0.25 / max(nl + nv - nl * nv, 0.15), 0.0, 2.0);
+    }
+    coatKeep = 1.0;
+    if (gCoat > 0.0) {
+        float coatF = 0.04 + 0.96 * grazing;
+        coatKeep = 1.0 - gCoat * coatF;
+        spec = spec * coatKeep + vec3(gCoat * coatF * ggxDV(nh, nv, nl, gCoatRough));
+    }
+    return spec * max(radiance, vec3(0.0));
+}
+
+)GLSL" R"GLSL(
 // Same light model as computeLighting(), plus GGX specular, skin wrap, and energy conservation.
 vec3 computePbrLighting(vec3 n, vec3 nGeo, vec3 albedo, float roughness, float metallic,
                         float skinMask, out vec3 specular) {
@@ -819,6 +896,7 @@ vec3 computePbrLighting(vec3 n, vec3 nGeo, vec3 albedo, float roughness, float m
     int modulateLighting2X = uLightFlags.z;
     int hasLightmap = uLightFlags.w;
     float wrap = (skinMask > 0.0) ? uFxParams.z : 0.0;
+    float oilSkin = (wrap > 0.0) ? skinMask : 0.0;
 
     bool useLights = (useStaticLighting != 0 || useDynamicLighting != 0 || hasLightmap != 0 || mode == 3);
     vec3 lighting = vec3(0.0);
@@ -840,61 +918,15 @@ vec3 computePbrLighting(vec3 n, vec3 nGeo, vec3 albedo, float roughness, float m
                                          : ((useStaticLighting != 0) ? vColor.rgb : vec3(0.0));
     }
 
-    // UE1 CPU-lit surfaces/meshes with TexturesPBR/ sidecars: derive normal relief and
-    // Cook-Torrance GGX specular from baked lightmap/Gouraud irradiance.
-    int blendMode = uMatFlags0.y;
-    bool blendSupportsBakedPbr = (blendMode != 1 && blendMode != 5 && blendMode != 7);
-    if (blendSupportsBakedPbr && useDynamicLighting == 0 && (uCombineInfo.w & 16) != 0) {
-        vec3 baseLight = useLights
-            ? min(lighting, vec3(1.0))
-            : ((useVertexColor != 0 && (uCombineInfo.z & 1) == 0) ? vColor.rgb : vec3(1.0));
-        if (useLights && modulateLighting2X != 0) baseLight *= 2.0;
-        vec3 v = safeNormalize(uCamWorldPos.xyz - vWorldPos, n);
-        // UE1 camera space has +Y down and +Z forward; overhead key sits slightly above and right.
-        vec3 keyOffsetWorld = transpose(mat3(uView)) * vec3(0.2, -0.35, 0.0);
-        vec3 ldir = safeNormalize(v + keyOffsetWorld, n);
-        float nv = max(dot(n, v), 1e-4);
-        float nl = max(dot(n, ldir), 0.0);
-        float relief = 1.0;
-        if (uMatFlags3.y != 0) {
-            float nlGeo = max(dot(nGeo, ldir), 0.2);
-            float reliefStd = clamp(0.6 + 0.4 * (nl / nlGeo), 0.5, 1.35);
-            if (wrap > 0.0) {
-                float reliefWrap = clamp(0.6 + 0.4 * ((nl + wrap) / (nlGeo + wrap)), 0.5, 1.35);
-                relief = mix(reliefStd, reliefWrap, skinMask);
-            } else {
-                relief = reliefStd;
-            }
-        }
-        float rough = clamp(roughness, 0.045, 1.0);
-        float a2 = rough * rough * rough * rough;
-        vec3 f0 = mix(vec3(0.04), albedo, metallic);
-        vec3 h = safeNormalize(ldir + v, n);
-        float nh = clamp(dot(n, h), 0.0, 1.0);
-        float vh = max(dot(v, h), 0.0);
-        vec3 f = f0 + (vec3(1.0) - f0) * pow(clamp(1.0 - vh, 0.0, 1.0), 5.0);
-        float d = nh * nh * (a2 - 1.0) + 1.0;
-        float dTimesPi = a2 / max(d * d, 1e-12);
-        float vis = 0.5 / max(nl * sqrt(nv * nv * (1.0 - a2) + a2)
-                              + nv * sqrt(nl * nl * (1.0 - a2) + a2), 1e-5);
-        float diffuseScale = mix(1.0, 0.55, metallic);
-        specular = baseLight * (0.45 * nl) * f * (dTimesPi * vis);
-        vec3 outBaked = baseLight * relief * diffuseScale;
-        if (wrap > 0.0) {
-            outBaked *= mix(vec3(1.0), vec3(1.06, 0.97, 0.93), (1.0 - nl) * skinMask);
-        }
-        return outBaked;
-    }
-
-    if (!useLights && (uCombineInfo.w & 256) != 0) {
+    // Menu previews come first: UT99 meshes also carry the baked PBR bit (16).
+    if ((uCombineInfo.w & 256) != 0 && (!useLights || (uCombineInfo.w & 16) != 0)) {
         // Camera-relative 3-point studio rig for 3D UI/menu preview PBR meshes
-        // (e.g. UT2004 SpinnyDude/SpinnyWeap). Derive screen right/up from uView
-        // and projection axis signs so orientation holds for any camera basis.
-        vec3 baseTint = (useVertexColor != 0 && (uCombineInfo.z & 1) == 0) ? vColor.rgb : vec3(1.0);
+        // (e.g. UT2004 SpinnyDude/SpinnyWeap and UT99 Player Setup). On UT99 (bit 16), vColor holds
+        // old CPU Gouraud light rather than a fade tint, so the studio rig replaces it cleanly.
+        vec3 baseTint = ((uCombineInfo.w & 16) == 0 && useVertexColor != 0 && (uCombineInfo.z & 1) == 0)
+            ? vColor.rgb : vec3(1.0);
         vec3 v = safeNormalize(uCamWorldPos.xyz - vWorldPos, n);
-        float nv = max(dot(n, v), 1e-4);
         float rough = clamp(roughness, 0.045, 1.0);
-        float a2 = rough * rough * rough * rough;
         vec3 f0 = mix(vec3(0.04), albedo, metallic);
 
         mat3 invViewRot = transpose(mat3(uView));
@@ -926,23 +958,59 @@ vec3 computePbrLighting(vec3 n, vec3 nGeo, vec3 albedo, float roughness, float m
             float wl = mix(nl, wlRaw, skinMask);
             if (wl <= 0.0) continue;
             vec3 h = safeNormalize(ldir + v, n);
-            float nh = clamp(dot(n, h), 0.0, 1.0);
             float vh = max(dot(v, h), 0.0);
             vec3 f = f0 + (vec3(1.0) - f0) * pow(clamp(1.0 - vh, 0.0, 1.0), 5.0);
-            vec3 diffNlWrap = vec3(nl) + (wlRaw - nl) * vec3(1.0, 0.6, 0.45);
+            vec3 diffNlWrap = vec3(nl) + (wlRaw - nl) * kSkinScatter;
             vec3 diffNl = mix(vec3(nl), diffNlWrap, skinMask);
             float fLuma = clamp(dot(f, vec3(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
-            studioDiff += lightCols[i] * diffNl * (1.0 - fLuma) * (1.0 - metallic);
+            float coatKeep = 1.0;
             if (nl > 0.0) {
-                float d = nh * nh * (a2 - 1.0) + 1.0;
-                float dTimesPi = a2 / max(d * d, 1e-12);
-                float vis = 0.5 / max(nl * sqrt(nv * nv * (1.0 - a2) + a2)
-                                      + nv * sqrt(nl * nl * (1.0 - a2) + a2), 1e-5);
-                studioSpec += lightCols[i] * nl * f * (dTimesPi * vis);
+                studioSpec += lightSpecular(n, v, ldir, lightCols[i] * nl, albedo, f0, rough,
+                                            oilSkin, coatKeep);
             }
+            studioDiff += lightCols[i] * diffNl * (1.0 - fLuma) * (1.0 - metallic) * coatKeep;
         }
         specular = studioSpec * baseTint;
         return studioDiff * baseTint;
+    }
+
+    // UE1 CPU-lit surfaces/meshes with TexturesPBR/ sidecars: derive normal relief and
+    // Cook-Torrance GGX specular from baked lightmap/Gouraud irradiance.
+    int blendMode = uMatFlags0.y;
+    bool blendSupportsBakedPbr = (blendMode != 1 && blendMode != 5 && blendMode != 7);
+    if (blendSupportsBakedPbr && useDynamicLighting == 0 && (uCombineInfo.w & 16) != 0) {
+        vec3 baseLight = useLights
+            ? min(lighting, vec3(1.0))
+            : ((useVertexColor != 0 && (uCombineInfo.z & 1) == 0) ? vColor.rgb : vec3(1.0));
+        if (useLights && modulateLighting2X != 0) baseLight *= 2.0;
+        vec3 v = safeNormalize(uCamWorldPos.xyz - vWorldPos, n);
+        // UE1 camera space has +Y down and +Z forward; overhead key sits slightly above and right.
+        vec3 keyOffsetWorld = transpose(mat3(uView)) * vec3(0.2, -0.35, 0.0);
+        vec3 ldir = safeNormalize(v + keyOffsetWorld, n);
+        float nl = max(dot(n, ldir), 0.0);
+        float relief = 1.0;
+        if (uMatFlags3.y != 0) {
+            float nlGeo = max(dot(nGeo, ldir), 0.2);
+            float reliefStd = clamp(0.6 + 0.4 * (nl / nlGeo), 0.5, 1.35);
+            if (wrap > 0.0) {
+                float reliefWrap = clamp(0.6 + 0.4 * ((nl + wrap) / (nlGeo + wrap)), 0.5, 1.35);
+                relief = mix(reliefStd, reliefWrap, skinMask);
+            } else {
+                relief = reliefStd;
+            }
+        }
+        float rough = clamp(roughness, 0.045, 1.0);
+        vec3 f0 = mix(vec3(0.04), albedo, metallic);
+        float diffuseScale = mix(1.0, 0.55, metallic);
+        float coatKeep = 1.0;
+        specular = lightSpecular(n, v, ldir, baseLight * (0.45 * nl), albedo, f0, rough, oilSkin,
+                                 coatKeep);
+        vec3 outBaked = baseLight * relief * diffuseScale * coatKeep;
+        if (wrap > 0.0) {
+            vec3 warm = mix(vec3(1.0), kSkinScatter, 0.2) * 1.06;
+            outBaked *= mix(vec3(1.0), warm, (1.0 - nl) * skinMask);
+        }
+        return outBaked;
     }
 
     if (!useLights) {
@@ -951,9 +1019,7 @@ vec3 computePbrLighting(vec3 n, vec3 nGeo, vec3 albedo, float roughness, float m
 
     if (useDynamicLighting != 0) {
         vec3 v = safeNormalize(uCamWorldPos.xyz - vWorldPos, n);
-        float nv = max(dot(n, v), 1e-4);
         float rough = clamp(roughness, 0.045, 1.0);
-        float a2 = rough * rough * rough * rough;
         vec3 f0 = mix(vec3(0.04), albedo, metallic);
         for (int i = 0; i < 8; ++i) {
             if (getPackedInt(uLightEnabled[0], uLightEnabled[1], i) == 0) continue;
@@ -975,21 +1041,18 @@ vec3 computePbrLighting(vec3 n, vec3 nGeo, vec3 albedo, float roughness, float m
             float wl = mix(nl, wlRaw, skinMask);
             if (wl <= 0.0) continue;
             vec3 h = safeNormalize(ldir + v, n);
-            float nh = clamp(dot(n, h), 0.0, 1.0);
             float vh = max(dot(v, h), 0.0);
             vec3 f = f0 + (vec3(1.0) - f0) * pow(clamp(1.0 - vh, 0.0, 1.0), 5.0);
-            vec3 diffNlWrap = vec3(nl) + (wlRaw - nl) * vec3(1.0, 0.6, 0.45);
+            vec3 diffNlWrap = vec3(nl) + (wlRaw - nl) * kSkinScatter;
             vec3 diffNl = mix(vec3(nl), diffNlWrap, skinMask);
             float fLuma = clamp(dot(f, vec3(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
-            lighting += uLightColor[i].rgb * atten * diffNl * (1.0 - fLuma) * (1.0 - metallic);
+            float coatKeep = 1.0;
             if (nl > 0.0) {
-                float d = nh * nh * (a2 - 1.0) + 1.0;
-                float dTimesPi = a2 / max(d * d, 1e-12);
-                float vis = 0.5 / max(nl * sqrt(nv * nv * (1.0 - a2) + a2)
-                                      + nv * sqrt(nl * nl * (1.0 - a2) + a2), 1e-5);
-                vec3 radiance = uLightColor[i].rgb * (nl * atten);
-                specular += max(radiance, vec3(0.0)) * f * (dTimesPi * vis);
+                specular += lightSpecular(n, v, ldir, uLightColor[i].rgb * (nl * atten), albedo,
+                                          f0, rough, oilSkin, coatKeep);
             }
+            lighting += uLightColor[i].rgb * atten * diffNl * (1.0 - fLuma) * (1.0 - metallic)
+                      * coatKeep;
         }
     }
 
@@ -1170,6 +1233,27 @@ void main() {
             ssrGbuf = vec4(octEncode(viewN), clamp(roughness, 0.0, 1.0), maskA);
         }
 #endif
+)GLSL" R"GLSL(
+        // Character layers. Blends that drop highlights further down get no clear coat.
+        bool layered = blendMode != 1 && blendMode != 4 && blendMode != 5 && blendMode != 7 &&
+                       blendMode != 9;
+        bool eye = (uCharFlags.x & 1) != 0;
+        float coat = eye ? max(uCharParams0.x, 0.85) : uCharParams0.x; // wet cornea
+        float coatRough = clamp(eye ? min(uCharParams0.y, 0.06) : uCharParams0.y, 0.045, 1.0);
+        gCoat = layered ? coat : 0.0;
+        gCoatRough = coatRough;
+        if ((uCombineInfo.w & 32) != 0) {
+            gCoatRough = specAA(coatRough, normalVar);
+            gOilRough = specAA(0.42, normalVar);
+        }
+        gHair = (uCharFlags.x & 2) != 0;
+        if (gHair) {
+            // Strands run along the texture's V axis, or else toward world up across the surface.
+            vec3 across = uUpDir.xyz - n * dot(uUpDir.xyz, n);
+            if (dot(across, across) < 1e-6) across = cross(n, vec3(1.0, 0.0, 0.0));
+            gHairT = hasFrame ? safeNormalize(bUnit, uUpDir.xyz)
+                              : safeNormalize(across, vec3(0.0, 1.0, 0.0));
+        }
         vec3 albedo;
         if (useConstantColor != 0 && mode != 2) albedo = uConstantColor.rgb;
         else if (mode == 1) albedo = shaderDiffuse().rgb;
@@ -1188,10 +1272,14 @@ void main() {
         // On menu previews, do not crush conductor reflections with a low dielectric SpecularScale
         // (e.g. SpecularScale=0.35), because diffuse vanishes as metallic -> 1.0.
         float effSpecScale = menuPreview ? mix(specScale, max(specScale, 1.0), metallic) : specScale;
-        vec3 menuBaseTint = menuPreview
+        vec3 menuBaseTint = (menuPreview && (uCombineInfo.w & 16) == 0)
             ? ((useVertexColor != 0 && (uCombineInfo.z & 1) == 0) ? vColor.rgb : vec3(1.0))
             : vec3(1.0);
         pbrSpec *= effSpecScale * ao;
+        // EyeAmbientLift: recessed eye sockets keep a minimum of light.
+        if (studioOrLit && !isOverlay && uCharParams0.z > 0.0) {
+            lighting = max(lighting, vec3(uCharParams0.z * max(ao, 0.65)) * menuBaseTint);
+        }
         if (studioOrLit && !isOverlay && uFxParams.w > 0.0 && !hasCube && (blendMode == 0 || blendMode == 2)) {
             vec3 V = safeNormalize(-vRelWorldPos, n);
             vec3 F = envBrdf(mix(vec3(0.04), albedo, metallic), roughness, max(dot(n, V), 1e-4),
@@ -1233,6 +1321,28 @@ void main() {
             softbox += vec3(1.0, 0.97, 0.93) * keyLobe;
             vec3 fEnv = envBrdf(f0, rough, nv, albedo, metallic);
             pbrSpecExtra += softbox * fEnv * metallic * menuBaseTint * effSpecScale * ao;
+        }
+        if (gCoat > 0.0 && !isOverlay && !hasCube && (blendMode == 0 || blendMode == 2) &&
+            ((studioOrLit && uFxParams.w > 0.0) || menuPreview)) {
+            // The clear coat mirrors the surroundings over whatever lies under it.
+            vec3 V = safeNormalize(-vRelWorldPos, n);
+            float nv = max(dot(n, V), 1e-4);
+            float band = mix(0.05, 0.5, gCoatRough);
+            float sky = smoothstep(-band, band, dot(reflect(-V, n), uUpDir.xyz));
+            float level = max(dot(lighting, vec3(0.2126, 0.7152, 0.0722)), menuPreview ? 0.25 : 0.12);
+            pbrSpecExtra += mix(vec3(0.45), vec3(1.05), sky) * level * gCoat
+                          * envBrdf(vec3(0.04), gCoatRough, nv, vec3(1.0), 0.0)
+                          * effSpecScale * ao * menuBaseTint;
+        }
+        if (studioOrLit && (uFxParams.w > 0.0 || menuPreview) && !isOverlay &&
+            (blendMode == 0 || blendMode == 2) && dot(uCharParams1.xyz, vec3(1.0)) > 0.0) {
+            // Gentle cloth sheen at grazing angles from the ambient light.
+            vec3 V = safeNormalize(-vRelWorldPos, n);
+            float nv = max(dot(n, V), 1e-4);
+            float luma = dot(lighting, vec3(0.2126, 0.7152, 0.0722));
+            float sheenFloor = 0.05 * ao * dot(menuBaseTint, vec3(0.2126, 0.7152, 0.0722));
+            pbrSpecExtra += uCharParams1.xyz * pow(clamp(1.0 - nv, 0.0, 1.0), 3.0) * 0.25
+                          * max(luma, sheenFloor);
         }
         if (studioOrLit && !isOverlay && (blendMode == 0 || blendMode == 2) && dot(uRimParams.xyz, vec3(1.0)) > 0.0) {
             vec3 V = safeNormalize(-vRelWorldPos, n);
@@ -1455,6 +1565,7 @@ void main() {
         outColor = vec4(lighting, 1.0);
     }
 
+)GLSL" R"GLSL(
 #ifdef URGL_PBR
     if ((leaveOut & 1) != 0 || blendMode == 1 || blendMode == 4 || blendMode == 5 ||
         blendMode == 7 || blendMode == 9) {
@@ -1483,12 +1594,33 @@ void main() {
     outColor.rgb += (pbrSpec + pbrSpecExtra) * colorMod.rgb;
 #endif
 
-    if (alphaTest != 0 && (isnan(outColor.a) || outColor.a <= alphaRef)) { // stock: glAlphaFunc(GL_GREATER)
-        hole = true;
-    }
     float alphaCutout = uMatParams.z;
-    if (alphaCutout > 0.0 && (isnan(cutAlpha) || cutAlpha <= alphaCutout)) {
-        hole = true;
+    // Derivatives are taken for every pixel, outside any branch that could diverge.
+    float cutFw = max(fwidth(cutAlpha), 1e-4);
+    float outFw = max(fwidth(outColor.a), 1e-4);
+    if ((uCombineInfo.w & 8192) != 0) {
+        // AlphaToCoverage: the edge becomes about one pixel of partial MSAA coverage.
+        float cov = 1.0;
+        if (alphaTest != 0) {
+            // Half an 8-bit step above the reference keeps flat texels at it fully cut (GL_GREATER).
+            float cut = alphaRef + 0.5 / 255.0;
+            cov = isnan(outColor.a) ? 0.0 : clamp((outColor.a - cut) / outFw + 0.5, 0.0, 1.0);
+        }
+        if (alphaCutout > 0.0) {
+            cov = isnan(cutAlpha)
+                ? 0.0
+                : min(cov, clamp((cutAlpha - alphaCutout) / cutFw + 0.5, 0.0, 1.0));
+        }
+        outColor.a = cov;
+        hole = (cov <= 0.001);
+    } else {
+        // stock: glAlphaFunc(GL_GREATER)
+        if (alphaTest != 0 && (isnan(outColor.a) || outColor.a <= alphaRef)) {
+            hole = true;
+        }
+        if (alphaCutout > 0.0 && (isnan(cutAlpha) || cutAlpha <= alphaCutout)) {
+            hole = true;
+        }
     }
 
 #ifdef URGL_PBR
