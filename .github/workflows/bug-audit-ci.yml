@@ -50,19 +50,9 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Install Mesa llvmpipe EGL runtime
-        id: mesa
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libegl1 libgl1 libgl1-mesa-dri
-          echo "version=$(dpkg-query -W -f='${Version}' libgl1-mesa-dri)" >> "$GITHUB_OUTPUT"
-
-      - name: Cache Mesa shader disk cache
-        uses: actions/cache@v4
-        with:
-          path: ${{ runner.temp }}/mesa-shader-cache
-          key: mesa-llvmpipe-${{ runner.os }}-${{ steps.mesa.outputs.version }}-${{ hashFiles('src/gl/gl_shaders.cpp', 'src/gl/gl_shaders.h', 'src/gl/gl_backend.cpp', 'tests/test_gl_backend_headless.cpp') }}
-          restore-keys: |
-            mesa-llvmpipe-${{ runner.os }}-${{ steps.mesa.outputs.version }}-
 
       - name: Configure Release + UBSan build for headless GL test
         run: |
@@ -78,12 +68,12 @@ jobs:
         env:
           LIBGL_ALWAYS_SOFTWARE: "1"
           URGL_REQUIRE_GL_TEST: "1"
-          MESA_SHADER_CACHE_DISABLE: "false"
-          MESA_SHADER_CACHE_DIR: ${{ runner.temp }}/mesa-shader-cache
+          # llvmpipe caches machine code. A runner with another CPU dies of it (SIGILL), so nothing
+          # is kept, and "nopt" compiles the many small test draws in a minute instead of an hour.
+          MESA_SHADER_CACHE_DISABLE: "true"
+          GALLIVM_PERF: nopt
           UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
-        run: |
-          mkdir -p "$MESA_SHADER_CACHE_DIR"
-          ctest --test-dir build-gl --no-tests=error -R "^gl_backend_headless$" --output-on-failure --verbose
+        run: ctest --test-dir build-gl --no-tests=error -R "^gl_backend_headless$" --output-on-failure --verbose
 
   linux-clang-tidy:
     name: Linux Static Analysis (clang-tidy)
