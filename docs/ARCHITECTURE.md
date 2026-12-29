@@ -35,7 +35,10 @@ When any offscreen stage is active, `CreateSceneTargets()` allocates only the ta
 | `scene_.colorOnlyFbo` | `COLOR_ATTACHMENT0` only (`colorRbo` or `colorTex`) | Target for GTAO and SSR apply passes so `gbufTex` can be sampled with zero framebuffer feedback loops. |
 | `scene_.resolveFbo`, `scene_.gbufResolveFbo` | Single-sample `colorTex`, single-sample `gbufTex` (`GL_RGB10_A2`) | MSAA resolve targets (color via `BlitFramebuffer`, gbuf exact sample 0 via `post_.ssrResolve`). |
 | `depthResolve_` | Single-sample `GL_DEPTH24_STENCIL8` texture (`GL_NONE` color) | Resolved scene depth read by soft particles, GTAO, and SSR (`post_.depthResolve` exact sample 0 on MSAA; `BlitFramebuffer` when single-sampled). |
+| `appliedDepth_` | Same as `depthResolve_`, only with GTAO | Scene depth at the previous GTAO pass of the segment. A later pass shades only the pixels whose depth changed since. |
 | `gtao_[2]` | Half-res `GL_RG16F` ping-pong (AO + linear depth, nearest) | GTAO horizon trace and 2-pass separable bilateral blur. |
+| `gtao_.blockFbo` | `GL_R8`, one pixel per 8x8 screen block | Blocks with a changed depth. A later GTAO pass applies its result only there. |
+| `gtao_.markFbo` | `GL_R8`, one pixel per 32x32 screen tile | The same for tiles. A later GTAO pass traces and blurs only in and around them. |
 | `ssr_` | Half-res `GL_RGBA16F` | Screen-space reflection ray-march hit buffer. |
 | `bloomTargets_[2]` | Half-res `GL_RGBA16F` ping-pong | Bright-pass extraction and separable H/V Gaussian blur (linear HDR when `ToneMap` > 0). |
 | `ldr_` | Full-res `GL_RGBA8` | Scratch LDR buffer used between `composite`, `FXAA`, and `CAS`. |
@@ -43,20 +46,22 @@ When any offscreen stage is active, `CreateSceneTargets()` allocates only the ta
 | `readback_` (`hdrFbo`, `ldrFbo`) | Lazily allocated full-res `GL_RGBA16F`/`GL_RGBA8` | Non-destructive mid-frame `ReadPixels()` compositing without mutating live scene or segment state. |
 | `copyFbo_` | Full-res color RBO | Saved post-composite copy so `ReadPixels()` works reliably after `SwapBuffers`. |
 
-### Shader stages and linked programs (19 stages, 17 programs)
+### Shader stages and linked programs (26 stages, 24 programs)
 
 All shaders compile as strict `#version 430 core` with zero `#extension` directives and are verified offline by `scripts/validate_shaders.py` via Khronos `glslangValidator`.
 
-5 scene programs built from `kVertexShaderSrc` + `kFragmentShaderSrc` with compile-time preprocessor variants:
+5 kinds of scene program built from `kVertexShaderSrc` + `kFragmentShaderSrc` with compile-time preprocessor variants:
 1. Stock (no defines): lean stock UE1/UE2 shading, combiners, fog, lightmaps, detail maps.
 2. Stock + `URGL_SSR`: stock shading with `COLOR_ATTACHMENT1` gbuf zero/mask output for SSR.
 3. `URGL_PBR`: screen-space cotangent normals, Cook-Torrance GGX specular, steep POM (`_H`), Kaplanyan-Hill Specular AA, Skin Scatter wrap lighting, Ambient Hemisphere IBL, and normal-perturbed cubemaps.
 4. `URGL_PBR` + `URGL_SSR`: PBR shading plus view-space normal/roughness packing into `RGB10_A2` gbuf.
 5. `URGL_SOFT`: depth-faded soft particles sampling `depthResolve_.tex`.
 
-12 fullscreen-triangle post-process programs sharing `kPostVertexShaderSrc`:
+Each kind is linked twice (`ShaderPair`). The twin with `URGL_MIX` also evaluates a material's combiner nodes and expression references, and `NeedsMixing()` picks it per draw. That code needs so many registers that one program for everything cost weak GPUs about a quarter of their speed, although only a few materials use it.
+
+14 fullscreen-triangle post-process programs sharing `kPostVertexShaderSrc`:
 - `composite`, `bright`, `blur`
-- `gtao`, `gtaoBlur`, `gtaoApply`
+- `gtao`, `gtaoBlur`, `gtaoApply`, `gtaoBlock`, `gtaoMark`
 - `depthResolve`
 - `ssrResolve`, `ssrTrace`, `ssrApply`
 - `fxaa`, `cas`
@@ -82,7 +87,7 @@ All three UBOs are checked with `static_assert` at compile time and uploaded onl
 ### Per-frame pass order and fallback cascade
 
 1. `BeginFrame()`: runs `PrepareSceneTargets()`. On neutral fast-path frames, binds FBO 0 and skips steps 3 to 5.
-2. 3D scene rendering: perspective draws run into `scene_.fbo` using the stock, PBR, SSR MRT, or soft-particle shader. Before a soft-particle draw, `PrepareSoftDepth()` lazily calls `ResolveSceneDepth()`.
+2. 3D scene rendering: perspective draws run into `scene_.fbo` using the stock, PBR, SSR MRT, or soft-particle shader. Before a soft-particle draw, `PrepareSoftDepth()` lazily calls `ResolveSceneDepth()`. Before a see-through draw that follows solid geometry, `ApplyEffectsBeforeForeground()` runs the GTAO and SSR passes of step 3 early, so that smoke, glass and coronas are neither darkened nor covered by reflections. Solid geometry after that gets a pass of its own that touches only the pixels it changed (at most three early passes per segment).
 3. Segment boundary (`Clear` with depth clear, or `BeginUiPhase()`): `FlushSegmentEffects()` checks viewport/projection eligibility (skipping skyboxes, child portals, and partial viewports) and runs `RunSegmentPostPasses()`:
    - `ResolveSceneDepth()` -> single-sample `depthResolve_.tex`.
    - Half-res GTAO trace -> horizontal and vertical bilateral blur in `gtao_[2]` -> full-res multiplicative apply into `scene_.colorOnlyFbo`.

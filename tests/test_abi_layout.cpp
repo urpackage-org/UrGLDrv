@@ -973,16 +973,16 @@ void TestPostProcess() {
     const int progs = gFake.deleteProgramCalls;
     const int vaos = gFake.deleteVaoCalls;
     p.Shutdown();
-    // FBOs: scene, colorOnly, resolve, gbufResolve, 2 bloom, 2 gtao, ssr, ldr, ui, depthResolve,
-    // appliedDepth, copy, 2 RTs = 16
-    CHECK(gFake.deleteFboCalls == fbos + 16);
+    // FBOs: scene, colorOnly, resolve, gbufResolve, 2 bloom, 2 gtao, gtaoBlock,
+    // gtaoMark, ssr, ldr, ui, depthResolve, appliedDepth, copy, 2 RTs = 18
+    CHECK(gFake.deleteFboCalls == fbos + 18);
     // RBOs: MS color, ui depth, copy, 2 RT depths = 5 (MS depth uses depthTexMs)
     CHECK(gFake.deleteRboCalls == rbos + 5);
-    // Texs: color, msaaGbuf, gbuf, depthTexMs, 2 bloom, 2 gtao, ssr, ldr, ui, depthResolve,
-    // appliedDepth, 2 RTs, white, black cube = 17
-    CHECK(gFake.deleteTexturesCalls == texs + 17);
-    // Programs: 5 scene (stock, stockSsr, pbr, pbrSsr, soft) + 12 post = 17
-    CHECK(gFake.deleteProgramCalls == progs + 17 && gFake.deleteVaoCalls == vaos + 2);
+    // Texs: color, msaaGbuf, gbuf, depthTexMs, 2 bloom, 2 gtao, gtaoBlock,
+    // gtaoMark, ssr, ldr, ui, depthResolve, appliedDepth, 2 RTs, white, black cube = 19
+    CHECK(gFake.deleteTexturesCalls == texs + 19);
+    // Programs: 5 scene (stock, stockSsr, pbr, pbrSsr, soft), each with a twin, + 14 post = 24
+    CHECK(gFake.deleteProgramCalls == progs + 24 && gFake.deleteVaoCalls == vaos + 2);
 
     // Environment variables (including Phase 3.3 & 3.4), fallback to FBO 0 when buffers fail, and
     // re-evaluation of failedConfig_ when color-grading requirement changes.

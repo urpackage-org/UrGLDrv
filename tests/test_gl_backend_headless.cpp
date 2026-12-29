@@ -7685,6 +7685,188 @@ void TestEffectsStayBehindForeground(UrGLBackend& b) {
     ResetPostEffects(b);
 }
 
+// Solid things that appear after the first see-through draw get a GTAO pass that skips the parts of
+// the screen without a change. What they look like must not depend on that: compare every pixel of
+// theirs with a frame that has nothing see-through and so just one pass over everything.
+void TestLateGtaoMatchesOnePass(UrGLBackend& b) {
+    const auto solid = [] {
+        MaterialDesc m = Flat(BlendMode::Overwrite);
+        m.zTest = m.zWrite = true;
+        return m;
+    };
+    const auto frame = [&](int w, int h, bool seeThrough, bool things) {
+        ResetPostEffects(b);
+        b.SetGtao(true, 1.25f, 24.0f);
+        b.BeginFrame(w, h);
+        b.Clear(true, 0.0f, 0.0f, 1.0f, 1.0f, true, 1.0f, true, 0);
+        b.SetLighting(false, false, false, 0, false);
+        b.SetTransform(TransformType::CameraToScreen, MakePerspectiveZ(true, 1.0f, 10000.0f));
+        b.SetMaterial(solid());
+        DrawQuad(b, QuadDesc{-96.0f, -96.0f, 96.0f, 96.0f, 80.0f, 0xffc06060u});
+        for (int i = -4; i < 4; ++i) { // steps, so that the wall has contact shadows too
+            const float x = 20.0f * static_cast<float>(i);
+            DrawQuad(b, QuadDesc{x, -96.0f, x + 9.0f, 96.0f, 72.0f, 0xffc06060u});
+        }
+        if (seeThrough) {
+            MaterialDesc nothing = Flat(BlendMode::Additive);
+            nothing.zTest = true;
+            b.SetMaterial(nothing);
+            DrawQuad(b, QuadDesc{-9.0f, -9.0f, 9.0f, 9.0f, 30.0f, 0xff000000u});
+        }
+        if (things) {
+            b.SetMaterial(solid());
+            std::uint32_t seed = 7;
+            const auto random = [&seed](float from, float to) {
+                seed = seed * 1664525u + 1013904223u;
+                return from + (to - from) * static_cast<float>(seed >> 16) / 65535.0f;
+            };
+            for (int i = 0; i < 60; ++i) {
+                const float z = random(40.0f, 60.0f);
+                const float x = random(-z, z), y = random(-z, z);
+                const float size = random(0.2f, 9.0f);
+                DrawQuad(b, QuadDesc{x, y, x + size, y + size, z, 0xff60c060u});
+                DrawQuad(b, QuadDesc{x + size * 0.6f, y - 1.0f, x + size + 1.0f, y + size, z - 5.0f,
+                                     0xff60c060u});
+            }
+        }
+        b.EndFrame();
+        std::vector<std::uint8_t> bgra(static_cast<std::size_t>(w) * static_cast<std::size_t>(h) *
+                                       4);
+        b.ReadPixels(w, h, bgra.data(), false);
+        return bgra;
+    };
+    const struct {
+        int w, h;
+    } sizes[] = {{321, 203}, {640, 361}, {97, 33}};
+    for (const auto& size : sizes) {
+        const auto wall = frame(size.w, size.h, false, false);
+        const auto onePass = frame(size.w, size.h, false, true);
+        const auto twoPasses = frame(size.w, size.h, true, true);
+        int things = 0, shaded = 0, wrongThings = 0, wrongWall = 0;
+        for (std::size_t i = 0; i < wall.size(); i += 4) {
+            const bool thing = twoPasses[i + 1] > twoPasses[i + 2]; // green, the wall is red
+            const auto& expected = thing ? onePass : wall;
+            const bool same = std::equal(&twoPasses[i], &twoPasses[i] + 3, &expected[i]);
+            if (thing) {
+                ++things;
+                shaded += twoPasses[i + 1] < 0xb0;
+                wrongThings += !same;
+            } else {
+                wrongWall += !same; // keeps the shadows it had
+            }
+        }
+        CHECK(things > size.w * size.h / 12 && shaded > things / 12);
+        CHECK(wrongThings == 0);
+        CHECK(wrongWall == 0);
+        if (wrongThings || wrongWall) {
+            std::fprintf(stderr, "  %dx%d: %d things (%d shaded), wrong %d, wall wrong %d\n",
+                         size.w, size.h, things, shaded, wrongThings, wrongWall);
+        }
+    }
+    ResetPostEffects(b);
+}
+
+// The surface program that can mix pictures is too big to draw everything with. Only materials with
+// a list of steps or a reference to a picture use it, in every kind of the program, and a list
+// that changes nothing draws the same as none.
+void TestMixedMaterialsHaveTheirOwnProgram(UrGLBackend& b) {
+    ResetPostEffects(b);
+    UploadPbrTextures(b);
+    constexpr std::uint64_t kPicture = 19790, kShine = 19791, kGlow = 19792;
+    CHECK(UploadSolid(b, kPicture, 100, 60, 30) != 0);
+    CHECK(UploadSolid(b, kShine, 20, 40, 60) != 0);
+    CHECK(UploadSolid(b, kGlow, 10, 50, 20) != 0);
+    enum Kind { kStock, kStockSsr, kPbr, kPbrSsr, kSoft };
+    GLuint used = 0;
+    const auto render = [&](Kind kind, MaterialDesc mat, bool lightingOnly = false) {
+        const bool ssr = kind == kStockSsr || kind == kPbrSsr;
+        b.SetSsr(ssr, 0.0f);
+        b.SetSsr(ssr, 1.0f);
+        b.SetSoftParticles(kind == kSoft, 24.0f);
+        Begin(b, 0, 0, 90);
+        b.SetTransform(TransformType::CameraToScreen, MakePerspectiveZ(true, 1.0f, 1000.0f));
+        b.SetLighting(false, false, false, 0, lightingOnly);
+        MaterialDesc far = Flat(BlendMode::Overwrite);
+        if (ssr) { // the first glossy thing of a frame makes the others write reflections too
+            far = Pbr(kAlbedo, kFlatN, kOrmSmooth);
+            far.hasPbrRm = true;
+        }
+        far.zTest = far.zWrite = true;
+        b.SetMaterial(far);
+        DrawQuad(b, QuadDesc{-400.0f, -400.0f, 400.0f, 400.0f, 300.0f, 0xff305070u});
+        mat.zTest = true;
+        mat.zWrite = kind != kSoft;
+        mat.softParticle = kind == kSoft;
+        if (kind == kSoft) mat.blendMode = BlendMode::AlphaBlend;
+        b.SetMaterial(mat);
+        DrawQuad(b, QuadDesc{-60.0f, -60.0f, 60.0f, 60.0f, 100.0f, 0xffffffffu});
+        used = b.ActiveProgramHandle();
+        b.EndFrame();
+        return Read(b);
+    };
+    const auto handle = [&](Kind kind, bool mixing) {
+        switch (kind) {
+        case kStock: return b.ShaderHandle(mixing);
+        case kStockSsr: return b.StockSsrShaderHandle(mixing);
+        case kPbr: return b.PbrShaderHandle(mixing);
+        case kPbrSsr: return b.PbrSsrShaderHandle(mixing);
+        default: return b.SoftShaderHandle(mixing);
+        }
+    };
+    for (const Kind kind : {kStock, kStockSsr, kPbr, kPbrSsr, kSoft}) {
+        for (const MaterialMode mode : {MaterialMode::Simple, MaterialMode::Shader}) {
+            const bool pbr = kind == kPbr || kind == kPbrSsr;
+            MaterialDesc m = pbr ? Pbr(kPicture, kFlatN, kOrmSmooth) : Textured(kPicture);
+            m.hasPbrRm = pbr && kind == kPbrSsr;
+            m.mode = mode;
+            if (mode == MaterialMode::Shader) {
+                m.stages[2].texCacheId = kShine;
+                m.stages[4].texCacheId = kGlow;
+                m.stages[2].isValid = m.stages[4].isValid = true;
+            }
+            const Image plain = render(kind, m);
+            CHECK(handle(kind, false) != 0 && used == handle(kind, false));
+            CHECK(plain.At(32, 32).r > 60);
+
+            MaterialDesc listed = m;
+            listed.numCombineNodes = 1;
+            listed.combineNodes[0].arg1 = kExprStageBase;
+            const Image mixed = render(kind, listed);
+            CHECK(handle(kind, true) != handle(kind, false) && used == handle(kind, true));
+            CHECK(mixed.bgra == plain.bgra);
+
+            if (mode == MaterialMode::Shader) {
+                MaterialDesc named = m; // the same pictures, by reference
+                named.diffuseExprRef = kExprStageBase;
+                named.specularExprRef = kExprStageBase + 2;
+                named.selfIllumExprRef = kExprStageBase + 4;
+                const Image same = render(kind, named);
+                CHECK(used == handle(kind, true));
+                CHECK(same.bgra == plain.bgra);
+            }
+            render(kind, m);
+            CHECK(used == handle(kind, false));
+        }
+    }
+
+    // Any reference will do, except for a pass that shows only the light.
+    std::int32_t MaterialDesc::*const refs[] = {
+        &MaterialDesc::diffuseExprRef,   &MaterialDesc::specularExprRef,
+        &MaterialDesc::selfIllumExprRef, &MaterialDesc::combinerExprRef,
+        &MaterialDesc::specMaskExpr,     &MaterialDesc::selfIllumMaskExpr,
+        &MaterialDesc::alphaExpr};
+    for (const auto ref : refs) {
+        MaterialDesc m = Textured(kPicture);
+        m.mode = MaterialMode::Shader;
+        m.*ref = kExprStageBase;
+        render(kStock, m);
+        CHECK(used == b.ShaderHandle(true));
+        render(kStock, m, true);
+        CHECK(used == b.ShaderHandle());
+    }
+    ResetPostEffects(b);
+}
+
 // UParticleMaterial, checked against OpenGLDrv SetParticleMaterial: sprite sheets blend two frames
 // by vertex alpha, Modulated fades toward gray, and no particle is ever lit.
 void TestParticleMaterial(UrGLBackend& b) {
@@ -7964,6 +8146,9 @@ int main() {
                           {"dynamic ring keeps pushed state", TestDynamicRingKeepsPushedState},
                           {"tone mapped menus blend like stock", TestToneMappedMenusKeepStockBlending},
                           {"effects stay behind see-through draws", TestEffectsStayBehindForeground},
+                          {"late GTAO matches one pass", TestLateGtaoMatchesOnePass},
+                          {"mixed materials have their own program",
+                           TestMixedMaterialsHaveTheirOwnProgram},
                           {"no-smooth keeps mipmaps", TestNoSmoothKeepsMipmaps},
                           {"diagnostics log", TestDiagnosticsLog},
                           {"anisotropy from environment", TestAnisotropyFromEnvironment},

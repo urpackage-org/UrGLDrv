@@ -208,14 +208,27 @@ public:
     int Width() const { return width_; }
     int Height() const { return height_; }
     bool BicubicLightmaps() const { return bicubicLightmaps_; }
-    GLuint ShaderHandle() const { return shader_.Handle(); }
-    GLuint StockSsrShaderHandle() const { return stockSsrShader_.Handle(); }
-    GLuint PbrShaderHandle() const { return pbrShader_.Handle(); }
-    GLuint PbrSsrShaderHandle() const { return pbrSsrShader_.Handle(); }
-    GLuint SoftShaderHandle() const { return softShader_.Handle(); }
+    GLuint ShaderHandle(bool mixing = false) const { return stockShader_.For(mixing); }
+    GLuint StockSsrShaderHandle(bool mixing = false) const { return stockSsrShader_.For(mixing); }
+    GLuint PbrShaderHandle(bool mixing = false) const { return pbrShader_.For(mixing); }
+    GLuint PbrSsrShaderHandle(bool mixing = false) const { return pbrSsrShader_.For(mixing); }
+    GLuint SoftShaderHandle(bool mixing = false) const { return softShader_.For(mixing); }
     GLuint ActiveProgramHandle() const { return glState_.program; }
 
 private:
+    // The surface program comes in five kinds. Each has a twin for materials that mix pictures
+    // (NeedsMixing), which is too big to draw everything with. Twins are built together, so that
+    // the first mixed material never holds up a running game.
+    struct ShaderPair {
+        ShaderProgram plain;
+        ShaderProgram mixing;
+        bool attempted = false;
+
+        GLuint For(bool mixed) const {
+            return (mixed && mixing.Handle()) ? mixing.Handle() : plain.Handle();
+        }
+    };
+
     struct BufferEntry {
         GLuint handle = 0;
         std::int32_t revision = -1;
@@ -328,12 +341,21 @@ private:
         int height = 0;
     };
 
-    // Half-res RG16F ping-pong targets (AO + linear depth) for GTAO + bilateral blur.
+    // Half-res RG16F ping-pong targets (AO + linear depth) for GTAO + bilateral blur, and two maps
+    // of the screen, by blocks and by tiles, that say where a later pass has work to do.
     struct GtaoTargets {
         GLuint fbo[2]{};
         GLuint tex[2]{};
         int width = 0;
         int height = 0;
+        GLuint blockFbo = 0;
+        GLuint blockTex = 0;
+        int blockWidth = 0;
+        int blockHeight = 0;
+        GLuint markFbo = 0;
+        GLuint markTex = 0;
+        int markWidth = 0;
+        int markHeight = 0;
     };
 
     // Half-res RGBA16F reflection hit target for SSR.
@@ -417,6 +439,7 @@ private:
     void GradeTexture(GLuint dstFbo, GLuint srcTex);
     void CheckUiPhaseTransition();
     bool HasValidVertexLayout(const StreamLayout& layout) const;
+    bool EnsureShaderPair(ShaderPair& pair, bool pbr, bool soft, bool ssr, const char* failure);
     bool EnsureStockSsrShader();
     bool EnsurePbrShader();
     bool EnsurePbrSsrShader();
@@ -573,15 +596,11 @@ private:
     bool sceneFailed_ = false;
     SceneTargetConfig failedConfig_{};
 
-    ShaderProgram shader_;
-    ShaderProgram stockSsrShader_;
-    ShaderProgram pbrShader_;
-    ShaderProgram pbrSsrShader_;
-    ShaderProgram softShader_;
-    bool stockSsrShaderAttempted_ = false;
-    bool pbrShaderAttempted_ = false;
-    bool pbrSsrShaderAttempted_ = false;
-    bool softShaderAttempted_ = false;
+    ShaderPair stockShader_;
+    ShaderPair stockSsrShader_;
+    ShaderPair pbrShader_;
+    ShaderPair pbrSsrShader_;
+    ShaderPair softShader_;
     GLuint vao_ = 0;
     // Dynamic ring slots: kRingSlots to start with, plus one whenever saved states pin them all.
     // SlotSizes is the storage behind each one, 0 after a failed upload.

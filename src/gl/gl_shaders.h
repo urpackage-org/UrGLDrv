@@ -95,7 +95,8 @@ public:
     static GLuint BuildProgram(const GLApi& gl, const char* vsSource, const char* fsSource,
                                LogFn log);
 
-    bool Init(const GLApi& gl, LogFn log, bool pbr = false, bool soft = false, bool ssr = false);
+    // mixing: also reads combineNodes and the *Expr fields of a material (NeedsMixing).
+    bool Init(const GLApi& gl, LogFn log, bool pbr, bool soft, bool ssr, bool mixing);
     void Destroy(const GLApi& gl);
     void Reset();
 
@@ -116,9 +117,12 @@ private:
 //              uParams[1] = (toneMapMode, exposure, 0, 0)
 //   bright:    uParams = (threshold, linearize, 0, 0)
 //   blur:      uParams = (texelStep.x, texelStep.y, 0, 0)
-//   gtao:      uP (loc 0) = proj, uParams (loc 4) = (radius, fullW, fullH, 0)
-//   gtaoBlur:  uParams (loc 0) = (texelStep.x, texelStep.y, 0, 0)
-//   gtaoApply: uP (loc 0) = proj, uParams (loc 4) = (strength, 0, 0, 0)
+//   gtao:      uP (loc 0) = proj, uParams (loc 4) = (radius, fullW, fullH, 0),
+//              uMarkUv (loc 5) = (scale.x, scale.y, 0, 0)
+//   gtaoBlur:  uParams (loc 0) = (texelStep.x, texelStep.y, 0, 0), uMarkUv (loc 1)
+//   gtaoApply: uP (loc 0) = proj, uParams (loc 4) = (strength, lateOnly, haveBlocks, 0)
+//   gtaoBlock: no uniforms (reads uDepth, uAppliedDepth)
+//   gtaoMark:  no uniforms (reads uBlocks)
 //   depthResolve: no uniforms (reads uMsaaDepth sample 0)
 //   ssrResolve: no uniforms (reads uMsaaGbuf sample 0)
 //   ssrTrace:  uP (loc 0) = proj, uParams (loc 4) = (maxDist, maxRoughness, strength, 0)
@@ -132,6 +136,8 @@ struct PostPrograms {
     GLuint gtao = 0;
     GLuint gtaoBlur = 0;
     GLuint gtaoApply = 0;
+    GLuint gtaoBlock = 0;
+    GLuint gtaoMark = 0;
     GLuint depthResolve = 0;
     GLuint ssrResolve = 0;
     GLuint ssrTrace = 0;

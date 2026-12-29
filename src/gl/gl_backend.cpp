@@ -158,6 +158,10 @@ Vec3 ComputeCamWorldPos(const Mat4& view) {
 // A camera that moved further than this since the last frame belongs to the sky zone.
 constexpr float kMaxWorldEyeStep = 2000.0f;
 
+// Edges in pixels of a block in kGtaoBlockFragmentShaderSrc and a tile in kGtaoMarkFragmentShaderSrc.
+constexpr int kGtaoBlock = 8;
+constexpr int kGtaoMarkTile = 32;
+
 bool EyesWithin(const Vec3& a, const Vec3& b, float distance) {
     const float dx = a.x - b.x;
     const float dy = a.y - b.y;
@@ -185,6 +189,14 @@ bool CanRead(const MaterialDesc& mat, std::uint32_t readable, std::int32_t ref,
     }
     if (ref < kExprStageBase || ref >= static_cast<int>(kMaxTexStages)) return true;
     return ((readable >> ref) & 1u) != 0;
+}
+
+// Whether the pictures of a material are mixed by its list of steps, or picked by reference. Only
+// the mixing twin of a surface program reads those fields.
+bool NeedsMixing(const MaterialDesc& mat) {
+    return mat.numCombineNodes > 0 || mat.diffuseExprRef >= 0 || mat.specularExprRef >= 0 ||
+           mat.selfIllumExprRef >= 0 || mat.combinerExprRef >= 0 || mat.specMaskExpr >= 0 ||
+           mat.selfIllumMaskExpr >= 0 || mat.alphaExpr >= 0;
 }
 
 struct Overlays {
@@ -325,7 +337,7 @@ void UrGLBackend::TraceDraw(const char* kind, int count) {
     const MaterialDesc& m = state_.material;
     Log("UrGLDrv: trace: #%u %s n=%d off=%d sd=%zu aff=%d persp=%d blend=%d zT=%d zW=%d mode=%d "
         "vp=%d,%d,%dx%d proj=[%.3f,%.3f,%.3f,%.3f|%.3f,%.3f] eye=(%.0f,%.0f,%.0f) detail=%d/%d "
-        "color=%d/%d dyn=%d stat=%d 2x=%d lm=%d only=%d ambient=%.2f,%.2f,%.2f",
+        "color=%d/%d dyn=%d stat=%d 2x=%d lm=%d only=%d mix=%d ambient=%.2f,%.2f,%.2f",
         traceDrawIndex_++, kind, count, state_.offscreenTarget ? 1 : 0, StateDepth(),
         affineMvp ? 1 : 0, perspProj ? 1 : 0, static_cast<int>(m.blendMode), m.zTest ? 1 : 0,
         m.zWrite ? 1 : 0, static_cast<int>(m.mode), state_.viewport.x, state_.viewport.y,
@@ -334,8 +346,8 @@ void UrGLBackend::TraceDraw(const char* kind, int count) {
         m.hasDetail ? 1 : 0, m.detailCoordStage, glState_.hasColor ? 1 : 0,
         m.useVertexColor ? 1 : 0, state_.useDynamicLighting ? 1 : 0,
         state_.useStaticLighting ? 1 : 0, state_.modulateLighting2X ? 1 : 0,
-        state_.lightmapCacheId != 0 ? 1 : 0, state_.lightingOnly ? 1 : 0, state_.ambientLight.r,
-        state_.ambientLight.g, state_.ambientLight.b);
+        state_.lightmapCacheId != 0 ? 1 : 0, state_.lightingOnly ? 1 : 0, NeedsMixing(m) ? 1 : 0,
+        state_.ambientLight.r, state_.ambientLight.g, state_.ambientLight.b);
 }
 
 void UrGLBackend::SetAnisotropy(int level) {
@@ -443,48 +455,40 @@ bool UrGLBackend::HasGLExtension(const char* name) const {
     return false;
 }
 
-bool UrGLBackend::EnsureStockSsrShader() {
-    if (stockSsrShader_.Handle()) return true;
-    if (stockSsrShaderAttempted_) return false;
-    stockSsrShaderAttempted_ = true;
-    const bool ok = stockSsrShader_.Init(gl_, log_, false, false, true);
+bool UrGLBackend::EnsureShaderPair(ShaderPair& pair, bool pbr, bool soft, bool ssr,
+                                   const char* failure) {
+    if (pair.plain.Handle()) return true;
+    if (pair.attempted) return false;
+    pair.attempted = true;
+    const bool ok = pair.plain.Init(gl_, log_, pbr, soft, ssr, false);
+    if (!ok) {
+        Log("UrGLDrv: %s", failure);
+    } else if (!pair.mixing.Init(gl_, log_, pbr, soft, ssr, true)) {
+        Log("UrGLDrv: shader init for mixed materials failed; drawing them simplified");
+    }
     glState_.programBound = false;
     glState_.program = 0;
-    if (!ok) Log("UrGLDrv: stock SSR shader init failed; SSR disabled");
     return ok;
+}
+
+bool UrGLBackend::EnsureStockSsrShader() {
+    return EnsureShaderPair(stockSsrShader_, false, false, true,
+                            "stock SSR shader init failed; SSR disabled");
 }
 
 bool UrGLBackend::EnsurePbrShader() {
-    if (pbrShader_.Handle()) return true;
-    if (pbrShaderAttempted_) return false;
-    pbrShaderAttempted_ = true;
-    const bool ok = pbrShader_.Init(gl_, log_, true, false, false);
-    glState_.programBound = false;
-    glState_.program = 0;
-    if (!ok) Log("UrGLDrv: PBR shader init failed; falling back to stock shader");
-    return ok;
+    return EnsureShaderPair(pbrShader_, true, false, false,
+                            "PBR shader init failed; falling back to stock shader");
 }
 
 bool UrGLBackend::EnsurePbrSsrShader() {
-    if (pbrSsrShader_.Handle()) return true;
-    if (pbrSsrShaderAttempted_) return false;
-    pbrSsrShaderAttempted_ = true;
-    const bool ok = pbrSsrShader_.Init(gl_, log_, true, false, true);
-    glState_.programBound = false;
-    glState_.program = 0;
-    if (!ok) Log("UrGLDrv: PBR SSR shader init failed; falling back to stock SSR shader");
-    return ok;
+    return EnsureShaderPair(pbrSsrShader_, true, false, true,
+                            "PBR SSR shader init failed; falling back to stock SSR shader");
 }
 
 bool UrGLBackend::EnsureSoftShader() {
-    if (softShader_.Handle()) return true;
-    if (softShaderAttempted_) return false;
-    softShaderAttempted_ = true;
-    const bool ok = softShader_.Init(gl_, log_, false, true, false);
-    glState_.programBound = false;
-    glState_.program = 0;
-    if (!ok) Log("UrGLDrv: soft-particle shader init failed; soft particles disabled");
-    return ok;
+    return EnsureShaderPair(softShader_, false, true, false,
+                            "soft-particle shader init failed; soft particles disabled");
 }
 
 bool UrGLBackend::CheckGLErrors(const char* stage) {
@@ -508,11 +512,7 @@ bool UrGLBackend::CheckGLErrors(const char* stage) {
 bool UrGLBackend::InitPipelineObjects() {
     // Compile only the lean stock shader during Init() so cold first-run startup never stalls
     // the UI thread compiling unused PBR/SSR/soft-particle variants.
-    stockSsrShaderAttempted_ = false;
-    pbrShaderAttempted_ = false;
-    pbrSsrShaderAttempted_ = false;
-    softShaderAttempted_ = false;
-    if (!shader_.Init(gl_, log_, false, false, false)) return false;
+    if (!EnsureShaderPair(stockShader_, false, false, false, "shader init failed")) return false;
 
     gl_.GenVertexArrays(1, &vao_);
     gl_.BindVertexArray(vao_);
@@ -663,15 +663,12 @@ bool UrGLBackend::InitPipelineObjects() {
 }
 
 void UrGLBackend::DestroyPipelineObjects() {
-    shader_.Destroy(gl_);
-    stockSsrShader_.Destroy(gl_);
-    pbrShader_.Destroy(gl_);
-    pbrSsrShader_.Destroy(gl_);
-    softShader_.Destroy(gl_);
-    stockSsrShaderAttempted_ = false;
-    pbrShaderAttempted_ = false;
-    pbrSsrShaderAttempted_ = false;
-    softShaderAttempted_ = false;
+    for (ShaderPair* pair :
+         {&stockShader_, &stockSsrShader_, &pbrShader_, &pbrSsrShader_, &softShader_}) {
+        pair->plain.Destroy(gl_);
+        pair->mixing.Destroy(gl_);
+        pair->attempted = false;
+    }
     bool anySampler = false;
     for (GLuint s : samplers_) anySampler = anySampler || (s != 0);
     if (anySampler) {
@@ -774,15 +771,7 @@ bool UrGLBackend::Init(GetProcFn getProc) {
     iboCache_.clear();
     texCache_.clear();
     rtCache_.clear();
-    shader_.Reset();
-    stockSsrShader_.Reset();
-    pbrShader_.Reset();
-    pbrSsrShader_.Reset();
-    softShader_.Reset();
-    stockSsrShaderAttempted_ = false;
-    pbrShaderAttempted_ = false;
-    pbrSsrShaderAttempted_ = false;
-    softShaderAttempted_ = false;
+    stockShader_ = stockSsrShader_ = pbrShader_ = pbrSsrShader_ = softShader_ = ShaderPair{};
     vao_ = 0;
     dynVbo_.clear();
     dynVboIndex_ = 0;
@@ -1106,6 +1095,21 @@ bool UrGLBackend::CreateSceneTargets(const SceneTargetConfig& cfg) {
             if (ok) gl_.Clear(GL_COLOR_BUFFER_BIT);
         }
         gl_.ClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+        if (ok) {
+            gtao_.blockWidth = (width_ + kGtaoBlock - 1) / kGtaoBlock;
+            gtao_.blockHeight = (height_ + kGtaoBlock - 1) / kGtaoBlock;
+            gtao_.blockTex = CreateColorTexture(gtao_.blockWidth, gtao_.blockHeight, GL_R8,
+                                                /*nearest=*/true);
+            gtao_.blockFbo = makeTextureFbo(gtao_.blockTex);
+            ok = complete();
+        }
+        if (ok) {
+            gtao_.markWidth = (width_ + kGtaoMarkTile - 1) / kGtaoMarkTile;
+            gtao_.markHeight = (height_ + kGtaoMarkTile - 1) / kGtaoMarkTile;
+            gtao_.markTex = CreateColorTexture(gtao_.markWidth, gtao_.markHeight, GL_R8);
+            gtao_.markFbo = makeTextureFbo(gtao_.markTex);
+            ok = complete();
+        }
     }
 
     if (ok && cfg.ssr) {
@@ -1332,6 +1336,10 @@ void UrGLBackend::DestroySceneTargets() {
         delFbo(gtao_.fbo[i]);
         delTex(gtao_.tex[i]);
     }
+    delFbo(gtao_.blockFbo);
+    delTex(gtao_.blockTex);
+    delFbo(gtao_.markFbo);
+    delTex(gtao_.markTex);
     delFbo(ssr_.fbo);
     delTex(ssr_.tex);
     delFbo(ldr_.fbo);
@@ -1365,15 +1373,16 @@ void UrGLBackend::DestroySceneTargets() {
 }
 
 void UrGLBackend::RestoreDrawState() {
-    // Unbind post-pass textures (units 0..2, avoids feedback loops) and force draw state reapply.
-    for (GLuint u = 0; u < 3; ++u) {
+    // Unbind post-pass textures (units 0..3, avoids feedback loops) and force draw state reapply.
+    constexpr GLuint kPostUnits = 4;
+    for (GLuint u = 0; u < kPostUnits; ++u) {
         gl_.ActiveTexture(GL_TEXTURE0 + u);
         gl_.BindTexture(GL_TEXTURE_2D, whiteTex2D_);
         gl_.BindSampler(u, samplers_[4]);
         glState_.boundTex2D[u] = whiteTex2D_;
         glState_.boundSampler[u] = samplers_[4];
     }
-    glState_.activeTexUnit = 2;
+    glState_.activeTexUnit = kPostUnits - 1;
     gl_.UseProgram(0);
     gl_.BindVertexArray(vao_);
     glState_.vaoBound = true; // vao_ keeps its own attribute and element bindings
@@ -1548,17 +1557,47 @@ void UrGLBackend::RunSegmentPostPasses(GLuint applyFbo, GLuint traceColorTex,
 
     // 2. GTAO trace -> 2-pass separable bilateral blur -> full-res bilateral upsample apply.
     if (passes.gtao) {
-        gl_.BindFramebuffer(GL_FRAMEBUFFER, gtao_.fbo[0]);
-        gl_.Viewport(0, 0, gtao_.width, gtao_.height);
+        const bool marked = passes.lateOnly && post_.gtaoMark;
+        GLfloat markUv[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         gl_.ActiveTexture(GL_TEXTURE0);
         gl_.BindTexture(GL_TEXTURE_2D, depthResolve_.tex);
         gl_.BindSampler(0, samplers_[9]); // nearest clamp
+        gl_.ActiveTexture(GL_TEXTURE0 + 1);
+        if (marked) {
+            // Often only a few small things were drawn since the pass before. Find out where, so
+            // that the rest of the screen costs next to nothing.
+            gl_.BindFramebuffer(GL_FRAMEBUFFER, gtao_.blockFbo);
+            gl_.Viewport(0, 0, gtao_.blockWidth, gtao_.blockHeight);
+            gl_.BindTexture(GL_TEXTURE_2D, appliedDepth_.tex);
+            gl_.BindSampler(1, samplers_[9]);
+            gl_.UseProgram(post_.gtaoBlock);
+            gl_.DrawArrays(GL_TRIANGLES, 0, 3);
+            gl_.BindFramebuffer(GL_FRAMEBUFFER, gtao_.markFbo);
+            gl_.Viewport(0, 0, gtao_.markWidth, gtao_.markHeight);
+            gl_.ActiveTexture(GL_TEXTURE0);
+            gl_.BindTexture(GL_TEXTURE_2D, gtao_.blockTex);
+            gl_.UseProgram(post_.gtaoMark);
+            gl_.DrawArrays(GL_TRIANGLES, 0, 3);
+            gl_.BindTexture(GL_TEXTURE_2D, depthResolve_.tex);
+            gl_.ActiveTexture(GL_TEXTURE0 + 1);
+            markUv[0] = static_cast<GLfloat>(width_) /
+                        static_cast<GLfloat>(gtao_.markWidth * kGtaoMarkTile);
+            markUv[1] = static_cast<GLfloat>(height_) /
+                        static_cast<GLfloat>(gtao_.markHeight * kGtaoMarkTile);
+        }
+        gl_.BindTexture(GL_TEXTURE_2D, marked ? gtao_.markTex : whiteTex2D_);
+        gl_.BindSampler(1, samplers_[4]);
+        gl_.ActiveTexture(GL_TEXTURE0);
+
+        gl_.BindFramebuffer(GL_FRAMEBUFFER, gtao_.fbo[0]);
+        gl_.Viewport(0, 0, gtao_.width, gtao_.height);
         gl_.UseProgram(post_.gtao);
         gl_.UniformMatrix4fv(0, 1, GL_FALSE, proj.m);
         const GLfloat gtaoParams[4] = {
             gtaoRadius_, static_cast<GLfloat>(width_), static_cast<GLfloat>(height_), 0.0f,
         };
         gl_.Uniform4fv(4, 1, gtaoParams);
+        gl_.Uniform4fv(5, 1, markUv);
         gl_.DrawArrays(GL_TRIANGLES, 0, 3);
 
         // Horizontal bilateral blur: gtao_.tex[0] -> gtao_.fbo[1] (nearest / texelFetch)
@@ -1566,6 +1605,7 @@ void UrGLBackend::RunSegmentPostPasses(GLuint applyFbo, GLuint traceColorTex,
         gl_.BindTexture(GL_TEXTURE_2D, gtao_.tex[0]);
         gl_.BindSampler(0, samplers_[9]); // nearest clamp
         gl_.UseProgram(post_.gtaoBlur);
+        gl_.Uniform4fv(1, 1, markUv);
         const GLfloat stepX[4] = {1.0f / static_cast<GLfloat>(gtao_.width), 0.0f, 0.0f, 0.0f};
         gl_.Uniform4fv(0, 1, stepX);
         gl_.DrawArrays(GL_TRIANGLES, 0, 3);
@@ -1592,9 +1632,13 @@ void UrGLBackend::RunSegmentPostPasses(GLuint applyFbo, GLuint traceColorTex,
         gl_.ActiveTexture(GL_TEXTURE0 + 2);
         gl_.BindTexture(GL_TEXTURE_2D, passes.lateOnly ? appliedDepth_.tex : whiteTex2D_);
         gl_.BindSampler(2, samplers_[9]);
+        gl_.ActiveTexture(GL_TEXTURE0 + 3);
+        gl_.BindTexture(GL_TEXTURE_2D, marked ? gtao_.blockTex : whiteTex2D_);
+        gl_.BindSampler(3, samplers_[9]);
         gl_.UseProgram(post_.gtaoApply);
         gl_.UniformMatrix4fv(0, 1, GL_FALSE, proj.m);
-        const GLfloat applyParams[4] = {gtaoStrength_, passes.lateOnly ? 1.0f : 0.0f, 0.0f, 0.0f};
+        const GLfloat applyParams[4] = {gtaoStrength_, passes.lateOnly ? 1.0f : 0.0f,
+                                        marked ? 1.0f : 0.0f, 0.0f};
         gl_.Uniform4fv(4, 1, applyParams);
         gl_.DrawArrays(GL_TRIANGLES, 0, 3);
         gl_.Disable(GL_BLEND);
@@ -2196,7 +2240,7 @@ bool UrGLBackend::WillUsePbr() {
 }
 
 bool UrGLBackend::IsSoftParticleEligible(bool wantPbr) const {
-    if (!softParticles_ || !depthResolve_.tex || !softShader_.Handle()) return false;
+    if (!softParticles_ || !depthResolve_.tex || !SoftShaderHandle()) return false;
     if (state_.offscreenTarget || uiPhase_ || !aoEligible_) return false;
     if (wantPbr) return false;
     const MaterialDesc& m = state_.material;
@@ -4116,19 +4160,19 @@ bool UrGLBackend::BindTexturesAndUniforms(bool hasColor, bool hasUV1, bool hasUV
     const bool usePbrSsr = wantPbr && needGbufWrite && EnsurePbrSsrShader();
     const bool usePbr = usePbrSsr || (wantPbr && EnsurePbrShader());
     const bool writeGbuf =
-        usePbr ? usePbrSsr : (needGbufWrite && stockSsrShader_.Handle() != 0);
+        usePbr ? usePbrSsr : (needGbufWrite && StockSsrShaderHandle() != 0);
     const bool useSoft = IsSoftParticleEligible(usePbr);
-    GLuint targetProg = (writeGbuf && stockSsrShader_.Handle() != 0)
-        ? stockSsrShader_.Handle()
-        : shader_.Handle();
+    const bool mixing = NeedsMixing(mat) && !state_.lightingOnly;
+    GLuint targetProg = (writeGbuf && StockSsrShaderHandle() != 0) ? StockSsrShaderHandle(mixing)
+                                                                   : ShaderHandle(mixing);
     if (usePbr) {
-        targetProg = usePbrSsr ? pbrSsrShader_.Handle() : pbrShader_.Handle();
+        targetProg = usePbrSsr ? PbrSsrShaderHandle(mixing) : PbrShaderHandle(mixing);
         if (ssrScene && isGlossyPbr && usePbrSsr) {
             gbufDirty_ = true;
             if (segmentHasPerspective_) segmentHasSsrCandidate_ = true;
         }
     } else if (useSoft) {
-        targetProg = softShader_.Handle();
+        targetProg = SoftShaderHandle(mixing);
         if (glState_.boundTex2D[kSoftDepthTexUnit] != depthResolve_.tex) {
             setActiveUnit(kSoftDepthTexUnit);
             gl_.BindTexture(GL_TEXTURE_2D, depthResolve_.tex);
@@ -4509,7 +4553,7 @@ void UrGLBackend::DrawPasses(const char* kind, int count, bool hasColor, bool ha
 void UrGLBackend::DrawPrimitive(PrimitiveType type, std::int32_t firstIndex,
                                 std::int32_t numPrimitives, std::int32_t /*minIndex*/,
                                 std::int32_t /*maxIndex*/) {
-    if (!ready_ || !shader_.Handle()) return;
+    if (!ready_ || !ShaderHandle()) return;
     if (state_.offscreenTarget && state_.renderTargetCacheId == 0) return;
     if (state_.indexBufferInvalid) return;
 
@@ -4546,7 +4590,7 @@ void UrGLBackend::DrawPrimitive(PrimitiveType type, std::int32_t firstIndex,
 
 void UrGLBackend::DrawDynQuads(std::int32_t numQuads, std::int32_t vertexStride,
                                std::uint32_t componentFlags, bool rgbaColor) {
-    if (!ready_ || !shader_.Handle() || !quadIbo_ || numQuads <= 0 || vertexStride <= 0 ||
+    if (!ready_ || !ShaderHandle() || !quadIbo_ || numQuads <= 0 || vertexStride <= 0 ||
         componentFlags == 0 || scratch_.empty()) {
         return;
     }
@@ -4609,7 +4653,7 @@ void UrGLBackend::DrawDynQuads(std::int32_t numQuads, std::int32_t vertexStride,
 }
 
 void UrGLBackend::DrawQuads(std::int32_t firstVertex, std::int32_t numQuads) {
-    if (!ready_ || !shader_.Handle() || !quadIbo_ || numQuads <= 0) return;
+    if (!ready_ || !ShaderHandle() || !quadIbo_ || numQuads <= 0) return;
     if (state_.offscreenTarget && state_.renderTargetCacheId == 0) return;
 
     const std::int32_t clampedQuads =
