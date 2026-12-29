@@ -10,7 +10,7 @@ Implements all 5 guardrails & 5 stages from PBR Upgrade Roadmap.md:
            Reoriented Normal Mapping (RNM) fusion + unit-normal invariant (| ||n|| - 1 | <= 1e-5).
   Stage 4: Physically calibrated _ORM (R=AO [0.38..1.0], G=Roughness, B=Metallic) enforcing strict
            material-class bounds (zero wet plastic!) + selective _E + proportional mild-delighted _D.
-  Stage 5: Automated mathematical QA gate (qa_report.json + provenance.json) and dual output:
+  Stage 5: Automated mathematical QA gate (qa_report.json) and dual output:
            TexturesPBR_PBR_Only/ (_N/_ORM/_E) and TexturesPBR/ (+ optional color-locked _D).
 """
 from __future__ import annotations
@@ -173,6 +173,14 @@ def classify_material(pkg: str, tex: str) -> str:
     return "Concrete"
 
 
+problems: list[str] = []  # What could not be read or taken out. One entry fails the run.
+
+
+def problem(text: str):
+    problems.append(text)
+    print(f"[Warning] {text}", flush=True)
+
+
 # ---------------------------------------------------------------------------
 # Package import parsing (reused cleanly from build_pbr_4k)
 # ---------------------------------------------------------------------------
@@ -201,16 +209,14 @@ def parse_package_imports(path: Path):
     try:
         return parse_import_table(path.read_bytes())
     except (IndexError, ValueError, struct.error):
-        print(f"[Warning] {path} is damaged and is left out", flush=True)
+        problem(f"{path} is damaged and is left out")
         return set(), set()
 
 
 def parse_import_table(data: bytes):
-    if len(data) < 36:
-        return set(), set()
     magic, ver, lic, flags, ncnt, noff, ecnt, eoff, icnt, ioff = struct.unpack_from("<IHHIIIIIII", data, 0)
     if magic != 0x9E2A83C1:
-        return set(), set()
+        raise ValueError("not an Unreal package")
     names = []
     pos = noff
     for _ in range(ncnt):
@@ -310,9 +316,13 @@ def collect_map_textures(game_dir: Path, map_paths: list[Path], follow_usx: bool
 
     for utx_name in extra_utx:
         utx_path = find_file_ci(tex_dir, utx_name, (".utx",))
-        if utx_path:
-            out = subprocess.run(["unrealizer", "list", str(utx_path)], capture_output=True, text=True).stdout
-            for ln in out.splitlines():
+        if not utx_path:
+            problem(f"--extra-utx {utx_name}: there is no {utx_name}.utx in {tex_dir}")
+        else:
+            res = subprocess.run(["unrealizer", "list", str(utx_path)], capture_output=True, text=True)
+            if res.returncode != 0:
+                problem(f"Unrealizer cannot list {utx_path}")
+            for ln in res.stdout.splitlines():
                 if "Texture" in ln:
                     tok = ln.strip().split()[-1]
                     if skip_texture(tok):
@@ -907,6 +917,7 @@ def forge_texture(
     unit_err_float = float(np.max(np.abs(np.sqrt(nx * nx + ny * ny + nz * nz) - 1.0)))
     min_nz = float(np.min(nz))
     has_nan = bool(np.isnan(normal_f).any() or np.isnan(orm_f).any() or np.isnan(d_rgb).any())
+    # Guards the edge step above. A seam that the upscaler put into the colors does not show here.
     seam_n = toroidal_seam_error(normal_f) if not is_char else 0.0
     wet_plastic = bool(family in ("SkinHair", "ClothLeather", "StoneBrick", "Concrete", "Wood") and float(np.max(metallic)) > 0.01)
 
@@ -941,6 +952,7 @@ def main():
     ap.add_argument("--max-textures", type=int, default=500)
     ap.add_argument("--limit", type=int, default=0, help="Optional calibration limit (0 = all)")
     args = ap.parse_args()
+    problems.clear()
 
     game_dir = Path(args.game_dir)
     work_dir = Path(args.work_dir)
@@ -960,6 +972,7 @@ def main():
     pairs = collect_map_textures(game_dir, map_paths, follow_usx=args.follow_usx, extra_utx=args.extra_utx)
     print(f"[Stage 1] Collected {len(pairs)} candidate textures across {len(map_paths)} map(s)", flush=True)
     if len(pairs) > args.max_textures:
+        print(f"[Stage 1] Only the first {args.max_textures} of them are made (--max-textures)", flush=True)
         pairs = pairs[: args.max_textures]
     if args.limit > 0:
         pairs = pairs[: args.limit]
@@ -978,6 +991,11 @@ def main():
         out_png = raw_dir / f"{pkg}__{tex}.png"
         if refresh_cached_image(utx, out_png, export_texture, tex=tex):
             exported.append((pkg, tex, out_png))
+        else:
+            problem(f"Unrealizer cannot export {pkg}.{tex}")
+    no_utx = sorted(pkg for pkg, utx in pkg_files.items() if not utx)
+    if no_utx:  # Pictures inside script packages, for example.
+        print(f"[Stage 1] No .utx file, left out: {', '.join(no_utx)}", flush=True)
     print(f"[Stage 1] Exported {len(exported)} textures via Unrealizer", flush=True)
 
     # Stage 2: Toroidal / UV-pad ComfyUI Upscaling (keep upscale models hot in VRAM!)
@@ -1020,7 +1038,7 @@ def main():
     for d in (pbr_only_dir, full_pbr_dir):
         (d / "UrGLDrv_Materials.ini").write_text(ini_hdr, encoding="utf-8")
 
-    # Stage 5: Aggregate Math QA Report + Provenance Receipt
+    # Stage 5: Math QA report
     # Delta-E and SSIM judge the diffuse maps. Without one, the game shows its own picture.
     diffuse = [r for r in records if r["diffuse"]]
     qa = {
@@ -1044,8 +1062,10 @@ def main():
         "max_seam_err_normal": round(float(np.max([r["seam_err_normal"] for r in records])), 5) if records else 0.0,
         "nan_count": sum(1 for r in records if r["has_nan"]),
         "wet_plastic_violations": sum(1 for r in records if r["wet_plastic_violation"]),
+        "problems": list(problems),
         "gates_passed": (
             bool(records)
+            and not problems
             and all(r["delta_e"] <= 3.5 and r["ssim"] >= 0.88 for r in diffuse)
             and all(r["seam_err_normal"] <= 4 / 255 for r in records)
             and all(r["unit_normal_err"] <= 1e-4 and r["min_nz"] > 0 and not r["has_nan"] for r in records)
@@ -1059,7 +1079,8 @@ def main():
         f"mean_dE={qa['mean_delta_e']} (max {qa['max_delta_e']}) | "
         f"mean_SSIM={qa['mean_ssim']} (min {qa['min_ssim']}) | "
         f"max_unit_err={qa['max_unit_normal_err']} | max_seam={qa['max_seam_err_normal']} | "
-        f"wet_plastic={qa['wet_plastic_violations']} | PASS={qa['gates_passed']}",
+        f"wet_plastic={qa['wet_plastic_violations']} | problems={len(problems)} | "
+        f"PASS={qa['gates_passed']}",
         flush=True,
     )
     return 0 if qa["gates_passed"] else 1

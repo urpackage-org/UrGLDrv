@@ -1,5 +1,6 @@
 import contextlib
 import io
+import json
 import os
 import runpy
 import shutil
@@ -26,6 +27,26 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 import pack_upbr
 import urgl_pbr_forge as forge
+
+
+def package(names, imports, name_count=None):
+    """An Unreal package with nothing but a name table and an import table."""
+    def length(n):
+        return bytes([n]) if n < 64 else bytes([0x40 | n & 0x3F, n >> 6])
+
+    table = b"".join(length(len(n) + 1) + n + b"\0" + bytes(4) for n in names)
+    entries = b"".join(bytes([cpkg, cname]) + struct.pack("<i", outer) + bytes([obj])
+                       for cpkg, cname, outer, obj in imports)
+    header = struct.pack("<IHHIIIIIII", 0x9E2A83C1, 128, 29, 0,
+                         len(names) if name_count is None else name_count, 36,
+                         0, 0, len(imports), 36 + len(table))
+    return header + table + entries
+
+
+# What the forge measures on a texture without a fault.
+RECORD = {"family": "Concrete", "diffuse": True, "emissive": False,
+          "delta_e": 1.0, "ssim": 0.99, "unit_normal_err": 0.0, "min_nz": 0.5,
+          "seam_err_normal": 0.0, "has_nan": False, "wet_plastic_violation": False}
 
 
 class TextureTests(unittest.TestCase):
@@ -135,6 +156,20 @@ class TextureTests(unittest.TestCase):
             self.pack()
         self.assertEqual(output.read_bytes(), b"old archive")
         self.assertEqual(sorted(p.name for p in self.root.iterdir()), ["TexturesPBR", "test.upbr"])
+
+    def test_a_folder_without_textures_keeps_the_old_archive(self):
+        (self.source / "readme.txt").write_text("no pictures", encoding="utf-8")
+        output = self.root / "test.upbr"
+        output.write_bytes(b"old archive")
+        with patch.object(pack_upbr.shutil, "which", return_value="magick"):
+            with self.assertRaisesRegex(SystemExit, "no textures"):
+                self.pack()
+            self.assertEqual(output.read_bytes(), b"old archive")
+            self.assertEqual(sorted(p.name for p in self.root.iterdir()),
+                             ["TexturesPBR", "test.upbr"])
+            # Settings for the game's own pictures are a pack, too.
+            (self.source / "UrGLDrv_Materials.ini").write_text("[Wall]\n", encoding="utf-8")
+            self.assertEqual(self.pack(), {"UrGLDrv_Materials.ini": b"[Wall]\n"})
 
     def test_two_packers_do_not_share_a_file(self):
         Image.new("RGB", (4, 4), 64).save(self.source / "Wall_D.png")
@@ -270,7 +305,8 @@ class TextureTests(unittest.TestCase):
         with patch.object(forge, "parse_package_imports", return_value=(imported, set())), \
              patch.object(forge, "find_file_ci", return_value=self.root / "World.utx"), \
              patch.object(forge.subprocess, "run") as command:
-            command.return_value.stdout = "Texture ExtraWoodFlooring02\nTexture HudCursor\n"
+            command.return_value = forge.subprocess.CompletedProcess(
+                [], 0, "Texture ExtraWoodFlooring02\nTexture HudCursor\n")
             pairs = forge.collect_map_textures(self.root, [self.root / "Test.ut2"], False, ["World"])
         self.assertEqual({name for _, name in pairs}, world_names | {"ExtraWoodFlooring02"})
 
@@ -325,9 +361,6 @@ class TextureTests(unittest.TestCase):
     def test_forge_fails_when_a_gate_fails(self):
         (self.root / "Textures").mkdir()
         (self.root / "Textures/World.utx").touch()
-        record = {"family": "Concrete", "diffuse": True, "emissive": False,
-                  "delta_e": 1.0, "ssim": 0.99, "unit_normal_err": 0.0, "min_nz": 0.5,
-                  "seam_err_normal": 0.0, "has_nan": False, "wet_plastic_violation": False}
         argv = ["forge", "--game-dir", str(self.root), "--maps", "Test.ut2",
                 "--work-dir", str(self.root / "work"), "--out-root", str(self.root / "out")]
         for change, status in (
@@ -342,32 +375,77 @@ class TextureTests(unittest.TestCase):
                  patch.object(forge.urllib.request, "urlopen"), \
                  patch.object(forge, "collect_map_textures", return_value=[("World", "Brick")]), \
                  patch.object(forge, "refresh_cached_image", return_value=True), \
-                 patch.object(forge, "forge_texture", return_value={**record, **change}):
+                 patch.object(forge, "forge_texture", return_value={**RECORD, **change}):
                 self.assertEqual(forge.main(), status)
 
     def test_forge_fails_without_a_texture(self):
-        broken = self.root / "Broken.ut2"
-        broken.write_bytes(struct.pack("<IHHIIIIIII", 0x9E2A83C1, 128, 29, 0, 9, 36, 0, 0, 1, 36))
-        argv = ["forge", "--game-dir", str(self.root), "--maps", str(broken),
+        path = self.root / "Test.ut2"
+        argv = ["forge", "--game-dir", str(self.root), "--maps", str(path),
                 "--work-dir", str(self.root / "work"), "--out-root", str(self.root / "out")]
-        with patch.object(sys, "argv", argv), patch("urllib.request.urlopen"), \
-             self.assertRaises(SystemExit) as stop:
-            runpy.run_path(forge.__file__, run_name="__main__")
-        self.assertEqual(stop.exception.code, 1)
+        for case, data, problems in (("no textures", package([b"Core"], []), 0),
+                                     ("damaged", package([], [], name_count=9), 1)):
+            with self.subTest(case=case):
+                path.write_bytes(data)
+                with patch.object(sys, "argv", argv), patch("urllib.request.urlopen"), \
+                     self.assertRaises(SystemExit) as stop:
+                    runpy.run_path(forge.__file__, run_name="__main__")
+                self.assertEqual(stop.exception.code, 1)
+                report = json.loads((self.root / "out/qa_report.json").read_text(encoding="utf-8"))
+                self.assertEqual(len(report["problems"]), problems)
+
+    def test_forge_fails_when_something_is_left_out(self):
+        (self.root / "Textures").mkdir()
+        for name in ("World", "Extra"):
+            (self.root / f"Textures/{name}.utx").touch()
+        names = [b"Core", b"Package", b"Engine", b"Texture", b"World", b"Brick", b"Door",
+                 b"Script", b"Wall"]
+        map_file = self.root / "Test.ut2"
+        map_file.write_bytes(package(names, [
+            (0, 1, 0, 4), (2, 3, -1, 5), (2, 3, -1, 6), (0, 1, 0, 7), (2, 3, -4, 8)]))
+        damaged = self.root / "Damaged.ut2"
+        damaged.write_bytes(map_file.read_bytes()[:50])
+        made = {"Brick", "Door", "Floor"}
+        for case, options, fails, left_out in (
+                ("nothing", ["--extra-utx", "Extra"], (), None),
+                ("a texture", [], ("Door",), "World.Door"),
+                ("a map", ["--maps", str(map_file), str(damaged)], (), "Damaged.ut2"),
+                ("a list", ["--extra-utx", "Extra"], ("list",), "Extra.utx"),
+                ("a package", ["--extra-utx", "Extar"], (), "Extar")):
+            def unrealizer(command, **kwargs):
+                if command[1] == "list":
+                    return forge.subprocess.CompletedProcess(
+                        command, int("list" in fails), "" if "list" in fails else "Texture Floor\n")
+                if command[-1] in fails:
+                    return forge.subprocess.CompletedProcess(command, 1)
+                Image.new("RGB", (32, 32)).save(command[3])
+                return forge.subprocess.CompletedProcess(command, 0)
+
+            out = self.root / case
+            argv = ["forge", "--game-dir", str(self.root), "--maps", str(map_file),
+                    "--work-dir", str(out / "work"), "--out-root", str(out), *options]
+            with self.subTest(left_out=case), \
+                 patch.object(sys, "argv", argv), \
+                 patch.object(forge.urllib.request, "urlopen"), \
+                 patch.object(forge.subprocess, "run", side_effect=unrealizer), \
+                 patch.object(forge, "comfy_toroidal_upscale"), \
+                 patch.object(forge, "comfy_toroidal_moge_normal"), \
+                 patch.object(forge, "forge_texture", return_value=RECORD) as texture, \
+                 contextlib.redirect_stdout(io.StringIO()) as output:
+                status = forge.main()
+                report = json.loads((out / "qa_report.json").read_text(encoding="utf-8"))
+                self.assertEqual(status, 0 if left_out is None else 1)
+                self.assertEqual(report["gates_passed"], left_out is None)
+                self.assertEqual(len(report["problems"]), 0 if left_out is None else 1)
+                if left_out:
+                    self.assertIn(left_out, report["problems"][0])
+                    self.assertIn(left_out, output.getvalue())
+                # The rest is made all the same.
+                want = made - set(fails) - (set() if case == "nothing" else {"Floor"})
+                self.assertEqual({call.args[1] for call in texture.call_args_list}, want)
+                # A texture inside a script package is no fault, but it is named.
+                self.assertRegex(output.getvalue(), r"No \.utx file.*Script")
 
     def test_forge_skips_damaged_packages(self):
-        def length(n):
-            return bytes([n]) if n < 64 else bytes([0x40 | n & 0x3F, n >> 6])
-
-        def package(names, imports, name_count=None):
-            table = b"".join(length(len(n) + 1) + n + b"\0" + bytes(4) for n in names)
-            entries = b"".join(bytes([cpkg, cname]) + struct.pack("<i", outer) + bytes([obj])
-                               for cpkg, cname, outer, obj in imports)
-            header = struct.pack("<IHHIIIIIII", 0x9E2A83C1, 128, 29, 0,
-                                 len(names) if name_count is None else name_count, 36,
-                                 0, 0, len(imports), 36 + len(table))
-            return header + table + entries
-
         names = [b"Core", b"Package", b"Engine", b"Texture", b"World", b"Brick"]
         good = package(names, [(0, 1, 0, 4), (2, 3, -1, 5)])
         path = self.root / "Test.ut2"
@@ -381,6 +459,8 @@ class TextureTests(unittest.TestCase):
                 path.write_bytes(package(names + [bad], imports))
                 self.assertEqual(forge.parse_package_imports(path), ({("World", "Brick")}, set()))
         for case, data in {
+            "empty": b"",
+            "no package": b"PK" + good[2:],
             "cut in the names": good[:50],
             "cut in the imports": good[:-3],
             "too many names": package(names, [], name_count=5000),

@@ -343,6 +343,8 @@ def main():
             maps[suf] = p
             input_bytes += p.stat().st_size
 
+    if not groups and not ini_files:
+        raise SystemExit(f"ERROR: no textures in {src_root}")
     if len(ini_files) > 1:
         names = ", ".join(p.name for p in ini_files)
         raise SystemExit(f"ERROR: more than one UrGLDrv_Materials.ini: {names}")
