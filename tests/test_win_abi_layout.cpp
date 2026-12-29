@@ -55,6 +55,8 @@ static_assert(kViewportHitTestingOffset == (win64 ? 0x114 : 0xc0) &&
 #endif
 #else
 static_assert(sizeof(FMatrix) == 64 && sizeof(FRenderCaps) == 16);
+// Terrain layers are drawn one by one with their alpha maps, never as summed weights.
+static_assert(offsetof(FRenderCaps, TerrainWeightMaps) == 0xc && kRenderCaps.TerrainWeightMaps == 0);
 static_assert(sizeof(FArray) == (win64 ? 16 : 12));
 static_assert(sizeof(UObject) == (win64 ? 0x50 : 0x2c));
 static_assert(offsetof(URenderDevice, ExecVTable) == sizeof(UObject));
@@ -65,6 +67,9 @@ static_assert(SLOT_Present == (win64 ? 36 : 39) && SLOT_Count == (win64 ? 40 : 4
 static_assert(kViewportResizeSlot == (win64 ? 31 : 34));
 static_assert(kViewportGetWindowSlot == (win64 ? 37 : 40));
 static_assert(kUMaterialPreSetMaterialSlot == (win64 ? 28 : 31));
+static_assert(kRenderDeviceHighDetailActorsOffset == (win64 ? 0x64 : 0x3c));
+static_assert(kRenderDeviceSuperHighDetailActorsOffset == (win64 ? 0x68 : 0x40));
+static_assert(kRenderDeviceDetailTexturesOffset == (win64 ? 0x70 : 0x44));
 static_assert(kRenderDeviceSupportsCubemapsOffset == (win64 ? 0x78 : 0x4c));
 static_assert(kRenderDeviceSupportsZTrickOffset == (win64 ? 0x7c : 0x50));
 static_assert(kRenderDeviceSupportsRenderTargetsOffset == (win64 ? 0x80 : 0x54));

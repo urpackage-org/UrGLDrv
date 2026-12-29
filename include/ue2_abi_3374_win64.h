@@ -36,8 +36,15 @@ struct FRenderCaps {
     INT MaxSimultaneousTerrainLayers;
     INT PixelShaderVersion;
     INT Reserved0;
-    INT Reserved1;
+    INT TerrainWeightMaps;
 };
+
+// What we tell the engine we can do. With TerrainWeightMaps the terrain layers come as
+// weights that add up to one and must be summed. Without it (stock OpenGLDrv) each layer
+// comes with its own alpha map and is blended over the ones below, which is how
+// MaterialMode::Terrain draws. No pixel shaders, so UHardwareShader uses its
+// FallbackMaterial instead of drawing vertex color.
+inline constexpr FRenderCaps kRenderCaps{1, 0, 1, 0};
 
 struct FOutputDevice;
 struct UClass;
@@ -101,7 +108,13 @@ enum EMaterialType : DWORD {
     MT_TexModifier = 0x1000,
     MT_Texture = 0x2000,
 };
-enum ELightEffect : BYTE { LE_Negative = 19, LE_Sunlight = 20, LE_QuadraticNonIncidence = 21 };
+enum ELightEffect : BYTE {
+    LE_StaticSpot = 8,
+    LE_Spotlight = 12,
+    LE_Negative = 19,
+    LE_Sunlight = 20,
+    LE_QuadraticNonIncidence = 21,
+};
 enum EPrecacheMode : INT {};
 enum EVertexShader : INT {};
 enum EHardwareEmulationMode : INT {};
@@ -157,6 +170,11 @@ struct FTexture : FBaseTexture { // 19 slots: v3374 has IsValidMip at [18]
     virtual UBOOL IsValidMip(INT MipIndex) = 0;   // [18]
 };
 
+struct FCompositeTexture : FBaseTexture {
+    virtual INT GetNumChildren() = 0; // [14]
+    virtual FTexture* GetChild(INT index, INT* x, INT* y) = 0; // [15]
+};
+
 struct FCubemap : FBaseTexture { // 15 slots
     virtual FTexture* GetFace(INT FaceIndex) = 0; // [14]
 };
@@ -183,6 +201,9 @@ constexpr std::size_t kUClassSize = 0x9c0;
 constexpr std::size_t kUClassStorage = 0xa00; // a little slack; Core owns the layout
 
 // URenderDevice capability flags (same 64-bit v3374 layout as Linux).
+constexpr std::size_t kRenderDeviceHighDetailActorsOffset = 0x64;       // UBOOL, config
+constexpr std::size_t kRenderDeviceSuperHighDetailActorsOffset = 0x68;  // UBOOL, config
+constexpr std::size_t kRenderDeviceDetailTexturesOffset = 0x70;         // UBOOL, config
 constexpr std::size_t kRenderDeviceSupportsCubemapsOffset = 0x78;       // UBOOL
 constexpr std::size_t kRenderDeviceSupportsZTrickOffset = 0x7c;         // UBOOL
 constexpr std::size_t kRenderDeviceSupportsRenderTargetsOffset = 0x80;  // UBOOL
@@ -252,6 +273,8 @@ constexpr std::size_t kUTextureDetailOffset = 0x98;
 constexpr std::size_t kUTextureDetailScaleOffset = 0xa0;
 constexpr std::size_t kUTextureFlagsOffset = 0xd0; // bit 0 bMasked, 1 bAlphaTexture, 2 bTwoSided
 constexpr std::size_t kUTextureMipsOffset = 0x108;
+constexpr std::size_t kMipmapStride = 0x40;
+constexpr std::size_t kMipmapDataOffset = 0x30; // FArray in the lazy byte array
 
 constexpr std::size_t kUMaterialFallbackMaterialOffset = 0x50; // UMaterial*
 constexpr std::size_t kUMaterialTypeOffset = 0x68;
@@ -310,7 +333,9 @@ constexpr std::size_t kUTerrainMaterialRenderMethodOffset = 0x88;
 constexpr std::size_t kUTerrainMaterialFlagsOffset = 0x8c;
 
 constexpr std::size_t kUParticleMaterialBlendingOffset = 0x78;
+constexpr std::size_t kUParticleMaterialBlendFramesOffset = 0x7c;
 constexpr std::size_t kUParticleMaterialRenderTwoSidedOffset = 0x80;
+constexpr std::size_t kUParticleMaterialUseTFactorOffset = 0x84;
 constexpr std::size_t kUParticleMaterialBitmapMaterialOffset = 0x88;
 constexpr std::size_t kUParticleMaterialAlphaTestOffset = 0x90;
 constexpr std::size_t kUParticleMaterialAlphaRefOffset = 0x94;
@@ -324,6 +349,13 @@ constexpr std::size_t kUProjectorMaterialMaterialBlendingOffset = 0x90;
 constexpr std::size_t kUProjectorMaterialFrameBufferBlendingOffset = 0x91;
 constexpr std::size_t kUProjectorMaterialMatrixOffset = 0x94;
 constexpr std::size_t kUProjectorMaterialGradientMatrixOffset = 0xd4;
+// Flag names: see ue2_abi_3374_linux.h.
+constexpr DWORD kProjectorFlagProjected = 0x01;
+constexpr DWORD kProjectorFlagGradient = 0x04;
+constexpr DWORD kProjectorFlagOnAlpha = 0x08;
+constexpr DWORD kProjectorFlagOnBackfaces = 0x10;
+constexpr DWORD kProjectorFlagStatic = 0x20;
+constexpr DWORD kProjectorFlagTwoSided = 0x40;
 constexpr std::size_t kUProjectorMaterialFlagsOffset = 0x114;
 
 // --- Runtime imports ---------------------------------------------------------

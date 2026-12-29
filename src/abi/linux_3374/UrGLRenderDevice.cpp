@@ -23,6 +23,7 @@
 
 #include "../../../include/ue2_abi_3374_linux.h"
 #include "../../gl/gl_backend.h"
+#include "../win32_3369/win32_mode_select.h"
 #include "material_translate.h"
 
 // --- SDL3 (the copy shipped with the game) ----------------------------------
@@ -187,6 +188,7 @@ public:
         : B(backend), Sidecars(sidecars) {}
 
     void SetCurrentViewport(UViewport* viewport) { currentViewport = viewport; }
+    void SetDetailTextures(bool on) { detailTextures = on; }
 
     void PushState() override { B.PushState(); }
     void PopState() override { B.PopState(); }
@@ -210,7 +212,8 @@ public:
     void SetCullMode(ECullMode Mode) override { B.State().cullMode = Mode; }
     void SetAmbientLight(FColor C) override { B.SetAmbientLight(ToColor4f(C)); }
     void EnableLighting(UBOOL UseDynamic, UBOOL UseStatic, UBOOL Modulate2X,
-                        FBaseTexture* LightmapTexture, UBOOL LightingOnly, FSphere) override {
+                        FBaseTexture* LightmapTexture, UBOOL LightingOnly,
+                        const FSphere& LitSphere) override {
         std::uint64_t lmCacheId = 0;
         if (LightmapTexture) {
             const urgl_linux::CachedTexRef ref =
@@ -221,50 +224,10 @@ public:
         // UV bounds, so disable 4-tap bicubic filtering on UT2004 lightmaps to avoid atlas bleed.
         B.SetLighting(UseDynamic != 0, UseStatic != 0, Modulate2X != 0, lmCacheId,
                       LightingOnly != 0, false);
+        B.State().litSphere = {{LitSphere.X, LitSphere.Y, LitSphere.Z}, LitSphere.W};
     }
     void SetLight(INT LightIndex, FDynamicLight* Light, FLOAT Scale) override {
-        urgl::LightDesc desc{};
-        if (Light && Scale != 0.0f) {
-            // Verified against OpenGLDrv.so SetLight (0x43140..0x43696):
-            // LE_Sunlight scales color by 2.25; normal point lights scale by 1.25 (with
-            // UE2 Hermite attenuation 2*(1-3t^2+2t^3)); LE_QuadraticNonIncidence uses 1.0
-            // and 1/(1+8t^2); LE_Negative negates color.
-            const BYTE effect = LightEffectOf(Light);
-            float k = Light->Alpha * Scale;
-            desc.enabled = true;
-            if (effect == LE_Sunlight) {
-                k *= 2.25f;
-                desc.directional = true;
-                // gl_shaders.cpp negates uLightDir[i] to form the surface-to-light vector.
-                desc.direction = {Light->Direction.X, Light->Direction.Y, Light->Direction.Z};
-            } else if (effect == LE_QuadraticNonIncidence) {
-                desc.directional = false;
-                desc.quadratic = true;
-                desc.position = {Light->Position.X, Light->Position.Y, Light->Position.Z};
-                desc.radius = Light->Radius;
-            } else {
-                k *= 1.25f;
-                desc.directional = false;
-                desc.position = {Light->Position.X, Light->Position.Y, Light->Position.Z};
-                desc.radius = Light->Radius;
-            }
-            // Stock OpenGLDrv.so LE_StaticSpot (8) / LE_Spotlight (12): point light plus cone.
-            if (effect == 8 || effect == 12) {
-                const BYTE lightCone = ReadOffset<BYTE>(Light->Actor, kActorLightConeOffset);
-                const float cutoffDeg =
-                    std::clamp(static_cast<float>(lightCone) * (90.0f / 256.0f), 0.0f, 90.0f);
-                desc.spotCosCutoff =
-                    std::cos(cutoffDeg * (3.14159265358979323846f / 180.0f));
-                const float x = Light->Direction.X;
-                const float y = Light->Direction.Y;
-                const float z = Light->Direction.Z;
-                const float length = std::sqrt(x * x + y * y + z * z);
-                if (length > 0.0f) desc.direction = {x / length, y / length, z / length};
-            }
-            if (effect == LE_Negative) k = -k;
-            desc.color = {Light->ColorR * k, Light->ColorG * k, Light->ColorB * k};
-        }
-        B.SetLight(LightIndex, desc);
+        B.SetLight(LightIndex, urgl_linux::TranslateLight(Light, Scale, B.State().litSphere));
     }
     void SetNPatchTesselation(FLOAT) override {}
     void SetDistanceFog(UBOOL Enable, FLOAT FogStart, FLOAT FogEnd, FColor C) override {
@@ -280,7 +243,8 @@ public:
     void SetMaterial(UMaterial* Material, FString*, UMaterial**, INT* NumPasses) override {
         const float timeSeconds = ViewportTimeSeconds(currentViewport);
         const urgl::MaterialDesc desc = urgl_linux::TranslateMaterial(
-            B, Sidecars, Material, currentViewport, timeSeconds, B.State().lightingOnly);
+            B, Sidecars, Material, currentViewport, timeSeconds, B.State().lightingOnly,
+            detailTextures);
         B.SetMaterial(desc);
         if (NumPasses) *NumPasses = 1;
     }
@@ -443,6 +407,7 @@ private:
     urgl::UrGLBackend& B;
     urgl::SidecarStore& Sidecars;
     UViewport* currentViewport = nullptr;
+    bool detailTextures = true;
     INT dynStride = 0;
     DWORD dynFlags = 0;
     std::vector<std::uint8_t> streamScratch_;
@@ -457,7 +422,7 @@ struct DeviceState {
         sidecars.SetHeightEnabled(config.pom);
     }
 
-    urgl::Config config = urgl::LoadConfig();
+    urgl::Config config = urgl::LoadConfig(&Log);
     urgl::UrGLBackend backend{&Log};
     urgl::SidecarStore sidecars{&Log};
     FUrGLRenderInterface renderInterface{backend, sidecars};
@@ -466,13 +431,12 @@ struct DeviceState {
     bool glLibraryLoaded = false;
     // Last successful SetRes, for rollback.
     bool hasMode = false;
+    urgl_win32::ContextRecovery recovery;
     UBOOL fullscreen = 0;
     // Invalidations that arrived while the context could not be bound.
     bool pendingFlushAll = false;
     std::vector<std::uint64_t> pendingFlushIds;
-    // One terrain layer per pass (matches MaterialMode::Terrain and OpenGLDrv.so). No pixel
-    // shaders, so UHardwareShader uses its FallbackMaterial instead of drawing vertex color.
-    FRenderCaps caps{1, 0, 1, 1};
+    FRenderCaps caps = kRenderCaps;
 };
 
 constexpr std::size_t kMaxPendingFlushIds = 256;
@@ -604,10 +568,22 @@ void DeviceDtorDeleting(UUrGLRenderDevice* self) {
 }
 
 // --- URenderDevice slots ----------------------------------------------------
+// Options the engine itself reads from this device; they come from the game's own INI.
+void LogEngineOptions(UUrGLRenderDevice* self) {
+    char line[128];
+    std::snprintf(line, sizeof(line),
+                  "UrGLDrv: HighDetailActors=%d SuperHighDetailActors=%d DetailTextures=%d",
+                  ReadOffset<UBOOL>(self, kRenderDeviceHighDetailActorsOffset) != 0,
+                  ReadOffset<UBOOL>(self, kRenderDeviceSuperHighDetailActorsOffset) != 0,
+                  ReadOffset<UBOOL>(self, kRenderDeviceDetailTexturesOffset) != 0);
+    Log(line);
+}
+
 UBOOL DeviceInit(UUrGLRenderDevice* self) {
     if (!StateOf(self)) return 0;
     SetRenderDeviceCaps(self, false);
     Log("UrGLDrv: Init (UT2004 v3374 Linux: OpenGL 4.3+ Core draw pipeline)");
+    LogEngineOptions(self);
     return 1;
 }
 
@@ -627,20 +603,7 @@ void RollbackResize(const DeviceState& s, UViewport* viewport, INT prevX, INT pr
     }
 }
 
-UBOOL DeviceSetRes(UUrGLRenderDevice* self, UViewport* viewport, INT newX, INT newY,
-                   UBOOL fullscreen, INT /*colorBytes*/, UBOOL saveSize) {
-    if (!viewport) return 0;
-    DeviceState* state = StateOf(self);
-    if (!state) return 0;
-    DeviceState& s = *state;
-
-    if (!s.glLibraryLoaded) {
-        if (!SDL_GL_LoadLibrary(nullptr)) {
-            Log(SDL_GetError());
-            return 0;
-        }
-        s.glLibraryLoaded = true;
-    }
+void ConfigureContext() {
     SDL_GL_ResetAttributes();
     SDL_GL_SetAttribute(kSdlMajorVersion, 4);
     SDL_GL_SetAttribute(kSdlMinorVersion, 3);
@@ -655,6 +618,53 @@ UBOOL DeviceSetRes(UUrGLRenderDevice* self, UViewport* viewport, INT newX, INT n
     SDL_GL_SetAttribute(kSdlDepthSize, 24);
     SDL_GL_SetAttribute(kSdlStencilSize, 8);
     SDL_GL_SetAttribute(kSdlDoubleBuffer, 1);
+}
+
+bool EnsureContext(DeviceState& s, SDL_Window* window, bool settingMode) {
+    if (s.context) {
+        s.window = window;
+        if (SDL_GL_MakeCurrent(window, s.context)) {
+            if (settingMode) SDL_GL_SetSwapInterval(s.config.vsync ? 1 : 0);
+            return true;
+        }
+        DestroyContext(s);
+    }
+    if (!settingMode) ConfigureContext();
+    s.context = SDL_GL_CreateContext(window);
+    if (!s.context) {
+        Log(SDL_GetError());
+        return false;
+    }
+    s.window = window;
+    bool ok = false;
+    try {
+        ok = SDL_GL_MakeCurrent(window, s.context) && s.backend.Init(&GetProc);
+    } catch (...) { // most likely out of memory
+        Log("UrGLDrv: exception during OpenGL backend Init");
+    }
+    if (!ok) {
+        DestroyContext(s); // or the next Lock would take it for a working one
+        return false;
+    }
+    SDL_GL_SetSwapInterval(s.config.vsync ? 1 : 0);
+    return true;
+}
+
+UBOOL DeviceSetRes(UUrGLRenderDevice* self, UViewport* viewport, INT newX, INT newY,
+                   UBOOL fullscreen, INT /*colorBytes*/, UBOOL saveSize) {
+    if (!viewport) return 0;
+    DeviceState* state = StateOf(self);
+    if (!state) return 0;
+    DeviceState& s = *state;
+
+    if (!s.glLibraryLoaded) {
+        if (!SDL_GL_LoadLibrary(nullptr)) {
+            Log(SDL_GetError());
+            return 0;
+        }
+        s.glLibraryLoaded = true;
+    }
+    ConfigureContext();
 
     const INT prevX = ViewportInt(viewport, kViewportSizeXOffset);
     const INT prevY = ViewportInt(viewport, kViewportSizeYOffset);
@@ -669,34 +679,15 @@ UBOOL DeviceSetRes(UUrGLRenderDevice* self, UViewport* viewport, INT newX, INT n
         RollbackResize(s, viewport, prevX, prevY, saveSize);
         return 0;
     }
-    // Keep the context across resizes unless SDL can no longer bind it.
-    if (s.context) {
-        s.window = window;
-        if (!SDL_GL_MakeCurrent(window, s.context)) {
-            DestroyContext(s);
-            SetRenderDeviceCaps(self, false);
-        }
+    if (!EnsureContext(s, window, true)) {
+        SetRenderDeviceCaps(self, false);
+        RollbackResize(s, viewport, prevX, prevY, saveSize);
+        return 0;
     }
-    if (!s.context) {
-        s.context = SDL_GL_CreateContext(window);
-        if (!s.context) {
-            Log(SDL_GetError());
-            SetRenderDeviceCaps(self, false);
-            RollbackResize(s, viewport, prevX, prevY, saveSize);
-            return 0;
-        }
-        s.window = window;
-        if (!SDL_GL_MakeCurrent(window, s.context) || !s.backend.Init(&GetProc)) {
-            DestroyContext(s);
-            SetRenderDeviceCaps(self, false);
-            RollbackResize(s, viewport, prevX, prevY, saveSize);
-            return 0;
-        }
-    }
-    SDL_GL_SetSwapInterval(s.config.vsync ? 1 : 0);
     s.backend.Resize(ViewportInt(viewport, kViewportSizeXOffset),
                      ViewportInt(viewport, kViewportSizeYOffset));
     s.hasMode = true;
+    s.recovery = {};
     s.fullscreen = fullscreen;
     SetRenderDeviceCaps(self, true);
     GIsOpenGL = 1;
@@ -825,20 +816,26 @@ UBOOL DeviceExec(UUrGLRenderDevice*, const TCHAR* cmd, FOutputDevice* ar) {
 
 FRenderInterface* DeviceLock(UUrGLRenderDevice* self, UViewport* viewport, BYTE*, INT* hitSize) {
     if (hitSize) *hitSize = 0;
-    DeviceState* state = StateOf(self);
-    if (!state) return nullptr;
-    DeviceState& s = *state;
+    if (!self || !self->Device) return nullptr;
+    DeviceState& s = *self->Device;
     s.renderInterface.SetCurrentViewport(nullptr);
-    if (!viewport || !s.context) return nullptr;
+    if (!viewport || !s.hasMode) return nullptr;
+    auto* window = ViewportWindow(viewport);
+    if (!window) return nullptr;
+    if (!s.recovery.TryLock(s.hasMode, s.context != nullptr, urgl_win32::ContextRecovery::Clock::now(),
+                            [&] { return EnsureContext(s, window, false) && s.backend.Ready(); },
+                            [&](bool ready) { SetRenderDeviceCaps(self, ready); })) {
+        return nullptr;
+    }
     // Before BeginFrame(), which decides whether the post-processing pass is needed.
     SyncViewportGamma(viewport, s.backend);
-    SDL_Window* window = ViewportWindow(viewport);
-    if (!window || !SDL_GL_MakeCurrent(window, s.context) || !s.backend.Ready()) return nullptr;
-    s.window = window;
     ReplayPendingFlushes(s);
     s.backend.BeginFrame(ViewportInt(viewport, kViewportSizeXOffset),
                          ViewportInt(viewport, kViewportSizeYOffset));
     s.renderInterface.SetCurrentViewport(viewport);
+    // Read every frame: the options menu changes it while the game runs.
+    s.renderInterface.SetDetailTextures(
+        ReadOffset<UBOOL>(self, kRenderDeviceDetailTexturesOffset) != 0);
     return &s.renderInterface;
 }
 
@@ -906,7 +903,7 @@ void DeviceReadPixels(UUrGLRenderDevice* self, UViewport* viewport, FColor* pixe
 void DeviceSetEmulationMode(UUrGLRenderDevice*, EHardwareEmulationMode) {}
 FRenderCaps* DeviceGetRenderCaps(UUrGLRenderDevice* self) {
     if (DeviceState* s = StateOf(self)) return &s->caps;
-    static FRenderCaps destroyedCaps{1, 0, 1, 1}; // the engine dereferences the result
+    static FRenderCaps destroyedCaps = kRenderCaps; // the engine dereferences the result
     return &destroyedCaps;
 }
 
@@ -999,7 +996,13 @@ void UUrGLRenderDevice::InternalConstructor(void* X) {
     self->Destroyed = 0;
 }
 
-void UUrGLRenderDevice::StaticConstructor() {}
+void UUrGLRenderDevice::StaticConstructor() {
+    // The engine's own defaults are off. These are the values of the stock renderer's section in
+    // the game's INI, so they hold until the INI says otherwise.
+    WriteOffset<UBOOL>(this, kRenderDeviceHighDetailActorsOffset, 1);
+    WriteOffset<UBOOL>(this, kRenderDeviceSuperHighDetailActorsOffset, 1);
+    WriteOffset<UBOOL>(this, kRenderDeviceDetailTexturesOffset, 1);
+}
 
 extern "C" {
 const TCHAR* GPackageUrGLDrv = L"UrGLDrv";
@@ -1009,7 +1012,7 @@ BYTE GLoadedUrGLDrv = 0;
 UClass UUrGLRenderDevice::PrivateStaticClass(
     EC_NativeConstructor, CheckedInstanceSize(), 0x4u /* CLASS_Config */,
     &URenderDevice::PrivateStaticClass, &UObject::PrivateStaticClass, FGuid{0, 0, 0, 0},
-    L"UrGLRenderDevice", GPackageUrGLDrv, L"UrGLDrv",
+    L"UrGLRenderDevice", GPackageUrGLDrv, L"System" /* the game's own INI, like stock */,
     0x04084004u /* Public | Standalone | Transient | Native | Marked */,
     &UUrGLRenderDevice::InternalConstructor,
     static_cast<void (UObject::*)()>(&UUrGLRenderDevice::StaticConstructor));

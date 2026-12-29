@@ -18,6 +18,7 @@
 #include "../../../include/ue2_abi_3374_win64.h"
 #include "../../gl/gl_backend.h"
 #include "../linux_3374/material_translate.h"
+#include "../win32_3369/win32_mode_select.h"
 #include "../win32_3369/win32_platform.h"
 
 extern "C" {
@@ -112,6 +113,7 @@ public:
         : B(backend), Sidecars(sidecars) {}
 
     void SetCurrentViewport(UViewport* viewport) { currentViewport = viewport; }
+    void SetDetailTextures(bool on) { detailTextures = on; }
 
     void PushState() override { B.PushState(); }
     void PopState() override { B.PopState(); }
@@ -135,7 +137,8 @@ public:
     void SetCullMode(ECullMode Mode) override { B.State().cullMode = Mode; }
     void SetAmbientLight(FColor C) override { B.SetAmbientLight(ToColor4f(C)); }
     void EnableLighting(UBOOL UseDynamic, UBOOL UseStatic, UBOOL Modulate2X,
-                        FBaseTexture* LightmapTexture, UBOOL LightingOnly, FSphere) override {
+                        FBaseTexture* LightmapTexture, UBOOL LightingOnly,
+                        FSphere LitSphere) override {
         std::uint64_t lmCacheId = 0;
         if (LightmapTexture) {
             const urgl_linux::CachedTexRef ref =
@@ -146,46 +149,10 @@ public:
         // UV bounds, so disable 4-tap bicubic filtering on UT2004 lightmaps to avoid atlas bleed.
         B.SetLighting(UseDynamic != 0, UseStatic != 0, Modulate2X != 0, lmCacheId,
                       LightingOnly != 0, false);
+        B.State().litSphere = {{LitSphere.X, LitSphere.Y, LitSphere.Z}, LitSphere.W};
     }
     void SetLight(INT LightIndex, FDynamicLight* Light, FLOAT Scale) override {
-        urgl::LightDesc desc{};
-        if (Light && Scale != 0.0f) {
-            const BYTE effect = LightEffectOf(Light);
-            float k = Light->Alpha * Scale;
-            desc.enabled = true;
-            if (effect == LE_Sunlight) {
-                k *= 2.25f;
-                desc.directional = true;
-                // gl_shaders.cpp negates uLightDir[i] to form the surface-to-light vector.
-                desc.direction = {Light->Direction.X, Light->Direction.Y, Light->Direction.Z};
-            } else if (effect == LE_QuadraticNonIncidence) {
-                desc.directional = false;
-                desc.quadratic = true;
-                desc.position = {Light->Position.X, Light->Position.Y, Light->Position.Z};
-                desc.radius = Light->Radius;
-            } else {
-                k *= 1.25f;
-                desc.directional = false;
-                desc.position = {Light->Position.X, Light->Position.Y, Light->Position.Z};
-                desc.radius = Light->Radius;
-            }
-            // Stock OpenGLDrv LE_StaticSpot (8) / LE_Spotlight (12): point light plus cone.
-            if (effect == 8 || effect == 12) {
-                const BYTE lightCone = ReadOffset<BYTE>(Light->Actor, kActorLightConeOffset);
-                const float cutoffDeg =
-                    std::clamp(static_cast<float>(lightCone) * (90.0f / 256.0f), 0.0f, 90.0f);
-                desc.spotCosCutoff =
-                    std::cos(cutoffDeg * (3.14159265358979323846f / 180.0f));
-                const float x = Light->Direction.X;
-                const float y = Light->Direction.Y;
-                const float z = Light->Direction.Z;
-                const float length = std::sqrt(x * x + y * y + z * z);
-                if (length > 0.0f) desc.direction = {x / length, y / length, z / length};
-            }
-            if (effect == LE_Negative) k = -k;
-            desc.color = {Light->ColorR * k, Light->ColorG * k, Light->ColorB * k};
-        }
-        B.SetLight(LightIndex, desc);
+        B.SetLight(LightIndex, urgl_linux::TranslateLight(Light, Scale, B.State().litSphere));
     }
     void SetNPatchTesselation(FLOAT) override {}
     void SetDistanceFog(UBOOL Enable, FLOAT FogStart, FLOAT FogEnd, FColor C) override {
@@ -201,7 +168,8 @@ public:
     void SetMaterial(UMaterial* Material, FString*, UMaterial**, INT* NumPasses) override {
         const float timeSeconds = ViewportTimeSeconds(currentViewport);
         const urgl::MaterialDesc desc = urgl_linux::TranslateMaterial(
-            B, Sidecars, Material, currentViewport, timeSeconds, B.State().lightingOnly);
+            B, Sidecars, Material, currentViewport, timeSeconds, B.State().lightingOnly,
+            detailTextures);
         B.SetMaterial(desc);
         if (NumPasses) *NumPasses = 1;
     }
@@ -361,6 +329,7 @@ private:
     urgl::UrGLBackend& B;
     urgl::SidecarStore& Sidecars;
     UViewport* currentViewport = nullptr;
+    bool detailTextures = true;
     INT dynStride = 0;
     DWORD dynFlags = 0;
     std::vector<std::uint8_t> streamScratch_;
@@ -376,17 +345,18 @@ struct DeviceState {
         sidecars.SetHeightEnabled(config.pom);
     }
 
-    urgl::Config config = urgl::LoadConfig();
+    urgl::Config config = urgl::LoadConfig(&Log);
     urgl::UrGLBackend backend{&Log};
     urgl::SidecarStore sidecars{&Log};
     FUrGLRenderInterface renderInterface{backend, sidecars};
     urgl_win32::WglContext gl;
+    bool hasMode = false;
+    urgl_win32::ContextRecovery recovery;
+    bool fullscreen = false;
     // Invalidations that arrived while the context could not be bound.
     bool pendingFlushAll = false;
     std::vector<std::uint64_t> pendingFlushIds;
-    // One terrain layer per pass (matches MaterialMode::Terrain). No pixel shaders, so
-    // UHardwareShader uses its FallbackMaterial instead of drawing vertex color.
-    FRenderCaps caps{1, 0, 1, 1};
+    FRenderCaps caps = kRenderCaps;
 };
 
 constexpr std::size_t kMaxPendingFlushIds = 256;
@@ -440,6 +410,15 @@ void* ViewportWindow(UViewport* viewport) {
     return reinterpret_cast<Fn>(VTableSlot(viewport, kViewportGetWindowSlot))(viewport);
 }
 
+// Only logs a failure: a shifted picture is better than a game that does not start.
+void CoverScreen(UViewport* viewport) {
+    if (!urgl_win32::CoverScreen(ViewportWindow(viewport),
+                                 ViewportInt(viewport, kViewportSizeXOffset),
+                                 ViewportInt(viewport, kViewportSizeYOffset))) {
+        Log("UrGLDrv: the fullscreen window does not cover the screen");
+    }
+}
+
 void ApplySwapInterval(DeviceState& s) { s.gl.SetSwapInterval(s.config.vsync ? 1 : 0); }
 
 // Keeps the context, moving it to a new window if needed; rebuilds only when that fails.
@@ -456,9 +435,14 @@ bool EnsureContext(DeviceState& s, void* window) {
         ClearPendingFlushes(s);
         s.gl.Destroy();
     }
-    if (!s.gl.Create(window, &Log)) return false;
-    if (!s.backend.Init(&urgl_win32::GetGLProc)) {
-        s.gl.Destroy();
+    bool ok = false;
+    try {
+        ok = s.gl.Create(window, &Log) && s.backend.Init(&urgl_win32::GetGLProc);
+    } catch (...) { // most likely out of memory
+        Log("UrGLDrv: exception while setting up OpenGL");
+    }
+    if (!ok) {
+        s.gl.Destroy(); // or the next Lock would take it for a working one
         return false;
     }
     ApplySwapInterval(s);
@@ -475,6 +459,7 @@ bool BindContext(DeviceState& s, UViewport* viewport) {
 void CleanupDevice(UUrGLRenderDevice* self) {
     if (!self || !self->Device) return;
     DeviceState* s = self->Device;
+    s->hasMode = false;
     s->renderInterface.SetCurrentViewport(nullptr);
     if (s->gl.HasContext()) {
         // The window may be gone already; then the handles die with the context.
@@ -506,22 +491,60 @@ void SetRenderDeviceCaps(UUrGLRenderDevice* self, bool hasGl) {
 }
 
 // --- URenderDevice slots ----------------------------------------------------
+// Options the engine itself reads from this device; they come from the game's own INI.
+void LogEngineOptions(UUrGLRenderDevice* self) {
+    char line[128];
+    std::snprintf(line, sizeof(line),
+                  "UrGLDrv: HighDetailActors=%d SuperHighDetailActors=%d DetailTextures=%d",
+                  ReadOffset<UBOOL>(self, kRenderDeviceHighDetailActorsOffset) != 0,
+                  ReadOffset<UBOOL>(self, kRenderDeviceSuperHighDetailActorsOffset) != 0,
+                  ReadOffset<UBOOL>(self, kRenderDeviceDetailTexturesOffset) != 0);
+    Log(line);
+}
+
 UBOOL DeviceInit(UUrGLRenderDevice* self) {
     StateOf(self);
     SetRenderDeviceCaps(self, false);
     Log("UrGLDrv: Init (v3374 Win64: OpenGL 4.3+ Core draw pipeline)");
+    LogEngineOptions(self);
     return 1;
 }
 
 UBOOL DeviceSetRes(UUrGLRenderDevice* self, UViewport* viewport, INT newX, INT newY,
                    UBOOL fullscreen, INT /*colorBytes*/, UBOOL saveSize) {
+    urgl_win32::OpenGLFlags engineFlags(gImports.isOpenGL, gImports.isPixomatic);
     urgl_win32::FullscreenSnapshot prevFullscreen{};
     DeviceState* devicePtr = nullptr;
     bool displayChanged = false;
+    urgl_win32::ViewportRollback previous{};
+    const auto resize = [viewport, &previous](bool full, int x, int y, int save) {
+        using ResizeFn = INT (*)(UViewport*, DWORD, INT, INT, INT);
+        if (!reinterpret_cast<ResizeFn>(VTableSlot(viewport, kViewportResizeSlot))(
+                viewport, kBlitOpenGL | (full ? kBlitFullscreen : 0u), x, y, save)) {
+            return false;
+        }
+        previous.resized = true;
+        if (full) CoverScreen(viewport);
+        return true;
+    };
+    const auto rollback = [&]() {
+        if (!devicePtr) return; // nothing was changed yet
+        try {
+            const bool restored = !displayChanged ||
+                urgl_win32::RollbackFullscreenState(devicePtr, prevFullscreen, &Log);
+            if (!previous.Restore(restored, resize, devicePtr->fullscreen)) {
+                Log("UrGLDrv: could not restore the previous viewport size");
+            }
+        } catch (...) {
+            Log("UrGLDrv: exception during SetRes rollback");
+        }
+    };
     try {
         if (!viewport) return 0;
         DeviceState& s = StateOf(self);
         devicePtr = &s;
+        previous = {ViewportInt(viewport, kViewportSizeXOffset),
+                    ViewportInt(viewport, kViewportSizeYOffset), s.hasMode, s.fullscreen, saveSize};
 
         // As the stock driver does, the display mode is ours to change, not WinDrv's.
         prevFullscreen = urgl_win32::SaveFullscreenState();
@@ -539,12 +562,9 @@ UBOOL DeviceSetRes(UUrGLRenderDevice* self, UViewport* viewport, INT newX, INT n
             displayChanged = (prevFullscreen.owner == &s);
         }
 
-        using ResizeFn = INT (*)(UViewport*, DWORD, INT, INT, INT);
-        if (!reinterpret_cast<ResizeFn>(VTableSlot(viewport, kViewportResizeSlot))(
-                viewport, kBlitOpenGL | (fullscreen ? kBlitFullscreen : 0u), newX, newY,
-                saveSize)) {
+        if (!resize(fullscreen != 0, newX, newY, saveSize)) {
             Log("UrGLDrv: ResizeViewport returned 0");
-            (void)urgl_win32::RollbackFullscreenState(&s, prevFullscreen, &Log);
+            rollback();
             return 0;
         }
 
@@ -552,25 +572,33 @@ UBOOL DeviceSetRes(UUrGLRenderDevice* self, UViewport* viewport, INT newX, INT n
         if (!window || !EnsureContext(s, window)) {
             Log(window ? "UrGLDrv: SetRes failed" : "UrGLDrv: viewport has no window");
             if (!s.gl.HasContext()) SetRenderDeviceCaps(self, false);
-            (void)urgl_win32::RollbackFullscreenState(&s, prevFullscreen, &Log);
+            rollback();
             return 0;
         }
         s.backend.Resize(ViewportInt(viewport, kViewportSizeXOffset),
                          ViewportInt(viewport, kViewportSizeYOffset));
+        s.hasMode = true;
+        s.recovery = {};
+        s.fullscreen = fullscreen != 0;
         SetRenderDeviceCaps(self, true);
-        if (gImports.isOpenGL) *gImports.isOpenGL = 1;
-        if (gImports.isPixomatic) *gImports.isPixomatic = 0;
+        engineFlags.Keep();
         return 1;
     } catch (...) {
         Log("UrGLDrv: exception during SetRes");
-        if (displayChanged && devicePtr) {
-            (void)urgl_win32::RollbackFullscreenState(devicePtr, prevFullscreen, &Log);
-        }
+        rollback();
         return 0;
     }
 }
 
 void DeviceExit(UUrGLRenderDevice* self, UViewport*) { CleanupDevice(self); }
+
+constexpr int kDeletingDtorSlot = 0;
+using DeletingDtorFn = void* (*)(UUrGLRenderDevice*, unsigned);
+DeletingDtorFn gBaseDeletingDtor = nullptr;
+
+void* DeviceDeletingDtor(UUrGLRenderDevice* self, unsigned flags) {
+    return urgl_win32::DeleteRenderDevice(self, flags, &CleanupDevice, gBaseDeletingDtor);
+}
 
 using DestroyFn = void (*)(UUrGLRenderDevice*);
 DestroyFn gBaseDestroy = nullptr;
@@ -643,17 +671,26 @@ void DeviceRestoreGamma(UUrGLRenderDevice* self) {
 
 FRenderInterface* DeviceLock(UUrGLRenderDevice* self, UViewport* viewport, BYTE*, INT* hitSize) {
     if (hitSize) *hitSize = 0;
-    DeviceState& s = StateOf(self);
+    if (!self || !self->Device) return nullptr;
+    DeviceState& s = *self->Device;
     s.renderInterface.SetCurrentViewport(nullptr);
-    if (!viewport || !s.gl.HasContext()) return nullptr;
+    if (!viewport || !s.hasMode) return nullptr;
+    auto* window = ViewportWindow(viewport);
+    if (!window) return nullptr;
+    if (!s.recovery.TryLock(s.hasMode, s.gl.HasContext(), urgl_win32::ContextRecovery::Clock::now(),
+                            [&] { return EnsureContext(s, window) && s.backend.Ready(); },
+                            [&](bool ready) { SetRenderDeviceCaps(self, ready); })) {
+        return nullptr;
+    }
     // Before BeginFrame(), which decides whether the post-processing pass is needed.
     SyncViewportGamma(viewport, s.backend);
-    void* window = ViewportWindow(viewport);
-    if (!window || !EnsureContext(s, window) || !s.backend.Ready()) return nullptr;
     ReplayPendingFlushes(s);
     s.backend.BeginFrame(ViewportInt(viewport, kViewportSizeXOffset),
                          ViewportInt(viewport, kViewportSizeYOffset));
     s.renderInterface.SetCurrentViewport(viewport);
+    // Read every frame: the options menu changes it while the game runs.
+    s.renderInterface.SetDetailTextures(
+        ReadOffset<UBOOL>(self, kRenderDeviceDetailTexturesOffset) != 0);
     return &s.renderInterface;
 }
 
@@ -781,6 +818,8 @@ void BuildVTables() {
     gExecVTable[0] = reinterpret_cast<void*>(&DeviceExec);
 
     const auto set = [](int slot, auto* fn) { gVTable[slot] = reinterpret_cast<void*>(fn); };
+    gBaseDeletingDtor = reinterpret_cast<DeletingDtorFn>(gVTable[kDeletingDtorSlot]);
+    set(kDeletingDtorSlot, &DeviceDeletingDtor);
     gBaseDestroy = reinterpret_cast<DestroyFn>(gVTable[SLOT_Destroy]);
     set(SLOT_Destroy, &DeviceDestroy);
     set(SLOT_Init, &DeviceInit);
@@ -811,15 +850,19 @@ void InternalConstructor(void* X) {
 }
 
 // Called as a UObject member function; there are no extra config properties.
-void StaticConstructor(void*) {}
+void StaticConstructor(void* self) {
+    if (!self) return;
+    // The engine's own defaults are off. These are the values of the stock renderer's section in
+    // the game's INI, so they hold until the INI says otherwise.
+    WriteOffset<UBOOL>(self, kRenderDeviceHighDetailActorsOffset, 1);
+    WriteOffset<UBOOL>(self, kRenderDeviceSuperHighDetailActorsOffset, 1);
+    WriteOffset<UBOOL>(self, kRenderDeviceDetailTexturesOffset, 1);
+}
 
 template <typename T>
 bool Resolve(T& out, const wchar_t* module, const char* name) {
     out = reinterpret_cast<T>(urgl_win32::FindExport(module, name));
-    if (!out) {
-        urgl_win32::DebugOut("UrGLDrv: missing engine export:");
-        urgl_win32::DebugOut(name);
-    }
+    if (!out) urgl_win32::ReportMissingExport(name);
     return out != nullptr;
 }
 
@@ -892,7 +935,10 @@ void RegisterClassWithCore() {
 
 void UrGLDrvProcessAttach() {
     // On any failure the class stays unregistered and the engine reports the load error.
-    if (!ResolveImports()) return;
+    if (!ResolveImports()) {
+        urgl_win32::ReportWrongGame("UT2004 v3374 (64-bit)", &Log);
+        return;
+    }
     BuildVTables();
     RegisterClassWithCore();
     autoclassUUrGLRenderDevice = &gClassStorage;

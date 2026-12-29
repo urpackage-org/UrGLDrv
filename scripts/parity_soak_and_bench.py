@@ -20,10 +20,7 @@ import json
 import os
 import re
 import shutil
-import signal
-import subprocess
 import sys
-import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -52,26 +49,25 @@ def run_interactive_ut2004(
     keep_demos: bool = False,
 ) -> dict[str, Any]:
     """Run UT2004 in an isolated headless gamescope sandbox and execute timed console steps."""
+    out_dir = out_dir.resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
-    sb = Path(tempfile.mkdtemp(prefix=f"urgl-suite-{name}-"))
-    try:
+    with ab.game_sandbox(f"urgl-suite-{name}-") as sb:
         ab.prepare_game_sandbox(ab.DEFAULT_UT2004_DIR, sb)
         sys_dir = sb / "game/System"
-        (sb / "game/Demos").mkdir(exist_ok=True)
         src_bin = ab.DEFAULT_UT2004_DIR / "System/UT2004"
         if not src_bin.is_file():
             src_bin = ab.DEFAULT_UT2004_DIR / "System/ut2004-bin-amd64"
         dst_bin = sys_dir / "ut2004-sandbox"
-        shutil.copy2(src_bin, dst_bin, follow_symlinks=True)
+        shutil.copy2(src_bin, ab.private_file(dst_bin), follow_symlinks=True)
         dst_bin.chmod(0o755)
-        shutil.copy2(build_dir / "UrGLDrv.so", sys_dir / "UrGLDrv.so")
-        shutil.copy2(ab.REPO_ROOT / "System/UrGLDrv.int", sys_dir / "UrGLDrv.int")
-        shutil.copy2(ab.DEFAULT_UT2004_DIR / "System/User.ini", sys_dir / "User.ini")
+        shutil.copy2(build_dir / "UrGLDrv.so", ab.private_file(sys_dir / "UrGLDrv.so"))
+        shutil.copy2(ab.REPO_ROOT / "System/UrGLDrv.int", ab.private_file(sys_dir / "UrGLDrv.int"))
+        shutil.copy2(ab.DEFAULT_UT2004_DIR / "System/User.ini", ab.private_file(sys_dir / "User.ini"))
         ini_src = ab.DEFAULT_UT2004_DIR / "System/UT2004.ini"
         if not ini_src.is_file():
             ini_src = ab.DEFAULT_UT2004_DIR / "System/Default.ini"
         ini_dst = sys_dir / "UT2004.ini"
-        shutil.copy2(ini_src, ini_dst)
+        shutil.copy2(ini_src, ab.private_file(ini_dst))
 
         txt = ini_dst.read_text(encoding="latin-1")
         rdev = "OpenGLDrv.OpenGLRenderDevice" if renderer == "stock" else "UrGLDrv.UrGLRenderDevice"
@@ -103,37 +99,48 @@ def run_interactive_ut2004(
         runlog = out_dir / f"{name}_run.log"
         driver_py = out_dir / f"{name}_driver.py"
         steps_json = out_dir / f"{name}_steps.json"
+        steps = [dict(step) for step in steps]
+        for step in steps:
+            if match := re.search(r"^open\s+([^?\s]+)", step.get("exec", ""), re.I | re.M):
+                step["map"] = match[1]
         steps_json.write_text(json.dumps(steps))
 
+        cmd = [
+            "env", f"LD_PRELOAD={ab.sandbox_shim(shim_so, sb)}",
+            f"AB_TIMING_CSV={timing_csv}", f"AB_MEM_CSV={mem_csv}", "AB_MEM_EVERY=30",
+            f"AB_DUMP_DIR={dump_dir}", "AB_DUMP_FRAMES=", "AB_EXIT_FRAME=0",
+            f"AB_WIDTH={width}", f"AB_HEIGHT={height}", "./ut2004-sandbox", url,
+            "-nohomedir", "-nosound", "-forcelogflush",
+            "-ini=UT2004.ini", "-userini=User.ini", f"-log={log_path}",
+        ]
         driver_code = f"""
-import json, os, signal, subprocess, time
+import json, os, signal, subprocess, sys, time
 from pathlib import Path
 
 sys_dir = Path({str(sys_dir)!r})
 steps = json.loads(Path({str(steps_json)!r}).read_text())
-cmd = [
-    "env",
-    "LD_PRELOAD={shim_so}",
-    "AB_TIMING_CSV={timing_csv}",
-    "AB_MEM_CSV={mem_csv}",
-    "AB_MEM_EVERY=30",
-    "AB_DUMP_DIR={dump_dir}",
-    "AB_DUMP_FRAMES=",
-    "AB_EXIT_FRAME=0",
-    "AB_WIDTH={width}",
-    "AB_HEIGHT={height}",
-    "./ut2004-sandbox",
-    {url!r},
-    "-nohomedir", "-nosound", "-forcelogflush",
-    "-ini=UT2004.ini", "-userini=User.ini", "-log={log_path}",
-]
+cmd = {cmd!r}
 p = subprocess.Popen(cmd, cwd=str(sys_dir))
+
+def stop_game():
+    if p.poll() is None:
+        p.terminate()
+        try:
+            p.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            p.wait()
+
 deadline = time.monotonic() + 15.0
 lp = Path({str(log_path)!r})
 while time.monotonic() < deadline and p.poll() is None:
     if lp.is_file() and "Startup time:" in lp.read_text(encoding="latin-1", errors="replace"):
         break
     time.sleep(0.1)
+else:
+    stop_game()
+    print("Game did not reach startup marker", file=sys.stderr)
+    sys.exit(1)
 time.sleep(0.8)
 
 def focus_win():
@@ -145,26 +152,59 @@ def focus_win():
     except Exception:
         pass
 
+def send_key(key):
+    if subprocess.run(["xdotool", "key", key], check=False).returncode:
+        stop_game()
+        print(f"Could not send scene key: {{key}}", file=sys.stderr)
+        sys.exit(1)
+
+def wait_for_map(name, offset):
+    marker = f"Bringing Level {{name}}.MyLevel up for play"
+    deadline = time.monotonic() + 12.0
+    while time.monotonic() < deadline and p.poll() is None:
+        with lp.open("rb") as log:
+            log.seek(offset)
+            if marker.encode("latin-1") in log.read():
+                return
+        time.sleep(0.1)
+    stop_game()
+    print(f"Map did not load: {{name}}", file=sys.stderr)
+    sys.exit(1)
+
+if any("map" in st for st in steps):
+    wait_for_map({url.split("?")[0]!r}, 0)
 focus_win()
 for st in steps:
     if p.poll() is not None:
-        break
+        print("Game exited before completing scene actions", file=sys.stderr)
+        sys.exit(1)
     if "exec" in st:
-        (sys_dir / "step_cmd.txt").write_text(st["exec"], encoding="latin-1")
+        command_file = sys_dir / "step_cmd.txt"
+        command_file.unlink(missing_ok=True)
+        command_file.write_text(st["exec"], encoding="latin-1")
         focus_win()
-        subprocess.run(["xdotool", "key", "F8"], check=False)
+        offset = lp.stat().st_size
+        send_key("F8")
+        if "map" in st:
+            wait_for_map(st["map"], offset)
     if "key" in st:
         focus_win()
-        subprocess.run(["xdotool", "key", st["key"]], check=False)
+        send_key(st["key"])
     time.sleep(float(st.get("wait", 1.0)))
 
-if p.poll() is None:
-    p.send_signal(signal.SIGINT)
-    try:
-        p.wait(timeout=8.0)
-    except subprocess.TimeoutExpired:
-        p.kill()
-        p.wait()
+if p.poll() is not None:
+    print("Game exited before harness shutdown", file=sys.stderr)
+    sys.exit(1)
+p.send_signal(signal.SIGINT)
+try:
+    rc = p.wait(timeout=8.0)
+except subprocess.TimeoutExpired:
+    p.kill()
+    p.wait()
+    sys.exit(137)
+if rc in (0, -signal.SIGINT, 130):
+    sys.exit(0)
+sys.exit(rc if rc > 0 else 128 - rc)
 """
         driver_py.write_text(driver_code)
 
@@ -186,20 +226,16 @@ if p.poll() is None:
             "bwrap", "--dev-bind", "/", "/",
             "--ro-bind", str(ab.DEFAULT_UT2004_DIR), str(ab.DEFAULT_UT2004_DIR),
             "--die-with-parent", "--",
-            "python3", str(driver_py),
-        ]
+        ] + ab.record_game_exit(["python3", str(driver_py)])
+        recordings = []
+        if keep_demos:
+            for step in steps:
+                for demo in re.findall(r"^demorec\s+([^\s/\\]+)", step.get("exec", ""), re.I | re.M):
+                    recording = ab.private_file(sb / "game/Demos" / f"{demo}.demo4")
+                    recording.unlink(missing_ok=True)
+                    recordings.append(recording)
         t0 = time.monotonic()
-        with open(runlog, "wb") as rl:
-            proc = subprocess.Popen(full_cmd, cwd=str(sys_dir), env=env, stdout=rl, stderr=subprocess.STDOUT)
-            try:
-                rc = proc.wait(timeout=timeout_s)
-            except subprocess.TimeoutExpired:
-                proc.send_signal(signal.SIGTERM)
-                try:
-                    rc = proc.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    rc = proc.wait()
+        rc = ab.launch_game(full_cmd, sys_dir, env, runlog, timeout_s, shutdown_timeout_s=5)
         elapsed = time.monotonic() - t0
 
         # Copy any screenshots taken inside the sandbox out to out_dir
@@ -212,47 +248,42 @@ if p.poll() is None:
                 shutil.copy2(s, dst)
                 copied_shots.append(str(dst))
         copied_demos: list[str] = []
-        if keep_demos:
-            demos_out = out_dir / f"{name}_demos"
-            demos_out.mkdir(exist_ok=True)
-            for d in sorted((sb / "game/Demos").glob("*")):
-                if d.is_file():
-                    dst = demos_out / d.name
-                    shutil.copy2(d, dst)
-                    copied_demos.append(str(dst))
-
         log_txt = log_path.read_text(encoding="latin-1", errors="replace") if log_path.is_file() else ""
         run_txt = runlog.read_text(encoding="latin-1", errors="replace") if runlog.is_file() else ""
-        gl_errors: list[str] = []
-        if renderer == "urgl":
-            err_re = re.compile(
-                r"UrGLDrv:.*(GL debug|GL error|failed|shader compile|shader link|error|incomplete|unavailable|unsupported|cannot|missing|required)",
-                re.I,
-            )
-            for line in log_txt.splitlines():
-                if err_re.search(line):
-                    gl_errors.append(line.strip())
-        crash_re = re.compile(r"(Segmentation fault|Assertion failed|Signal: SIGSEGV|Critical:|Developer Backtrace:)", re.I)
-        crashes = [l.strip() for l in (log_txt + "\n" + run_txt).splitlines() if crash_re.search(l)]
+        gl_errors, crashes = ab.collect_run_errors(log_txt, run_txt, renderer)
+        expected_shots = sum(len(re.findall(r"^shot\s*$", step.get("exec", ""), re.I | re.M))
+                             for step in steps)
 
-        return {
+        travel_error = re.search(r"^Map did not load: .+$", run_txt, re.M)
+        result = {
+            "travel_failure": travel_error[0] if travel_error else None,
             "name": name,
             "renderer": renderer,
+            "renderer_failure": ab.renderer_failure(log_txt, renderer),
             "preset": preset,
-            "rc": rc,
+            "rc": ab.game_exit_status(rc, run_txt),
             "elapsed_s": round(elapsed, 2),
             "shots": copied_shots,
+            "expected_shots": expected_shots,
             "demos": copied_demos,
             "gl_errors": gl_errors,
             "crashes": crashes,
             "timing": ab.summarize_timing(timing_csv),
             "mem": ab.summarize_mem(mem_csv),
             "log": str(log_path),
+            "run_log": str(runlog),
             "mem_csv": str(mem_csv),
             "timing_csv": str(timing_csv),
         }
-    finally:
-        shutil.rmtree(sb, ignore_errors=True)
+        if keep_demos and not ab.run_failures(result):
+            demos_out = out_dir / f"{name}_demos"
+            demos_out.mkdir(exist_ok=True)
+            for recording in recordings:
+                if ab.valid_demo(recording):
+                    dst = ab.private_file(demos_out / recording.name)
+                    shutil.copy2(recording, dst)
+                    copied_demos.append(str(dst))
+        return result
 
 
 def run_benchmarks(build_dir: Path, out_dir: Path, shim_so: Path) -> dict[str, Any]:
@@ -287,6 +318,12 @@ def run_benchmarks(build_dir: Path, out_dir: Path, shim_so: Path) -> dict[str, A
                 ab.DEFAULT_UT2004_DIR, ab.DEFAULT_UT99_DIR, cdir / label, timeout_s=45,
             )
             row[label] = {
+                "rc": r["rc"],
+                "ppm": r["ppm"],
+                "exit_frame": frames,
+                "frame_complete": r.get("frame_complete", False),
+                "renderer_failure": r.get("renderer_failure"),
+                "run_log": r["run_log"],
                 "timing": r["timing"],
                 "mem": r["mem"],
                 "gl_errors": len(r["gl_errors"]),
@@ -310,7 +347,7 @@ def run_endurance_soak(build_dir: Path, out_dir: Path, shim_so: Path) -> dict[st
         "AS-MotherShip", "DM-Curse4", "BR-Anubis", "DM-Gael", "DM-Goliath",
         "DM-HyperBlast2", "DM-Insidious", "DM-IronDeity", "DM-Metallurgy",
         "DM-Morpheus3", "DM-Oceanic", "DM-Plunge", "DM-Rrajigar", "DM-Rustatorium",
-        "DM-Sulfur", "ONS-RedPlanet", "DM-Rankin",
+        "DM-Sulphur", "ONS-RedPlanet", "DM-Rankin",
     ]
     steps: list[dict[str, Any]] = []
     for idx, m in enumerate(maps[1:], start=2):
@@ -356,7 +393,8 @@ def run_commands_and_modes(build_dir: Path, out_dir: Path, shim_so: Path) -> dic
         {"exec": "getres\nflush\nstat fps\nstat render\nshot\n", "wait": 0.6},      # Shot6: stat overlay
         {"exec": "demorec cat5_demo\n", "wait": 1.0},
         {"exec": "stopdemo\n", "wait": 0.5},
-        {"exec": "setres 1024x768\nshot\n", "wait": 0.8},    # Shot7: 4:3 resize
+        {"exec": "setres 1024x768\n", "wait": 0.5},
+        {"exec": "shot\n", "wait": 0.8},    # Shot7: 4:3 resize
         {"exec": "setres 1280x720\n", "wait": 0.5},
     ]
     print("=== [Category 5] Interactive commands, RMode, Gamma, DemoRec, SetRes ===", flush=True)
@@ -368,7 +406,11 @@ def run_commands_and_modes(build_dir: Path, out_dir: Path, shim_so: Path) -> dic
     # Check shot luminance differences to prove RModes & Gamma actually took effect!
     shot_lumas = []
     for sp in cmd_res["shots"]:
-        im = Image.open(sp).convert("RGB")
+        try:
+            with Image.open(sp) as image:
+                im = image.convert("RGB")
+        except (OSError, ValueError, Image.DecompressionBombError):
+            continue  # The suite reports unreadable captures alongside the other failures.
         arr = np.asarray(im, dtype=np.float64)
         shot_lumas.append({"file": Path(sp).name, "size": list(im.size), "mean_luma": round(float(np.mean(arr)), 2)})
     cmd_res["shot_stats"] = shot_lumas
@@ -390,11 +432,53 @@ def run_commands_and_modes(build_dir: Path, out_dir: Path, shim_so: Path) -> dic
         results[label] = {
             "rc": r["rc"], "ppm": r["ppm"], "timing": r["timing"],
             "gl_errors": r["gl_errors"], "crashes": r["crashes"],
+            "exit_frame": sc.exit_frame, "frame_complete": r.get("frame_complete", False),
+            "renderer_failure": r.get("renderer_failure"),
+            "run_log": r["run_log"],
         }
         print(f"  [{label}] rc={r['rc']} fps={r['timing'].get('avg_fps',0)} ppm={bool(r['ppm'])} "
               f"gl_errs={len(r['gl_errors'])} crashes={len(r['crashes'])}", flush=True)
 
     return results
+
+
+def suite_failures(results: dict[str, Any]) -> list[str]:
+    runs = []
+    failures = []
+    if "bench" in results:
+        for scene, runs_by_renderer in results["bench"].items():
+            for renderer, run in runs_by_renderer.items():
+                label = f"{scene}/{renderer}"
+                runs.append((label, run))
+                timing = run.get("timing", {})
+                target = run.get("exit_frame", 2)
+                if timing.get("frames", 0) < target - 1 or timing.get("consecutive_frame", 0) < target:
+                    failures.append(f"[{label}]: missing timing rows through frame {target}")
+    if "soak" in results:
+        runs.append(("soak", results["soak"]))
+    if "commands" in results:
+        runs.extend(results["commands"].items())
+
+    for label, run in runs:
+        if "shots" in run:
+            shots = tuple(run["shots"])
+            expected = run.get("expected_shots", 1)
+            if len(shots) < expected:
+                failures.append(f"[{label}]: missing screenshot(s): captured {len(shots)} of {expected}")
+            if label == "commands_and_rmodes" and len(shots) >= 8:
+                try:
+                    with Image.open(shots[7]) as resized:
+                        if resized.size != (1024, 768):
+                            failures.append(f"[{label}]: SETRES expected 1024x768, got {resized.width}x{resized.height}")
+                except (OSError, ValueError, Image.DecompressionBombError):
+                    pass  # run_failures reports unreadable captures.
+            if label == "commands_and_rmodes" and not any(
+                    Path(d).name == "cat5_demo.demo4" and ab.valid_demo(Path(d)) for d in run.get("demos", [])):
+                failures.append(f"[{label}]: demo recording missing or empty: cat5_demo.demo4")
+        else:
+            shots = (run["ppm"],)
+        failures.extend(f"[{label}]: {failure}" for failure in ab.run_failures(run, shots))
+    return failures
 
 
 def main() -> int:
@@ -403,6 +487,8 @@ def main() -> int:
     ap.add_argument("--out-dir", type=Path, required=True)
     ap.add_argument("--mode", choices=["all", "bench", "soak", "commands"], default="all")
     args = ap.parse_args()
+    args.out_dir = args.out_dir.resolve()
+    args.build_dir = args.build_dir.resolve()
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
     shim_so = args.out_dir / "ab_capture_shim.so"
@@ -418,7 +504,10 @@ def main() -> int:
 
     (args.out_dir / "suite_summary.json").write_text(json.dumps(out, indent=2))
     print(f"Saved suite summary to {args.out_dir / 'suite_summary.json'}")
-    return 0
+    failures = suite_failures(out)
+    for failure in failures:
+        print(f"FAIL {failure}", file=sys.stderr)
+    return int(bool(failures))
 
 
 if __name__ == "__main__":

@@ -1,19 +1,26 @@
 // Headless golden-pixel tests for UrGLBackend on an offscreen EGL OpenGL 4.5 Core context.
 // Needs no EGL/GL headers or link libraries: libEGL.so.1 (and libGL.so.1) are dlopen'ed.
 // Link with gl_loader.cpp, gl_shaders.cpp, gl_backend.cpp, urgl_config.cpp and -ldl.
-// Without a usable context the test prints SKIP and succeeds, unless URGL_REQUIRE_GL_TEST=1.
+// Without a usable context the test prints SKIP and returns 77, which CTest reports as skipped.
+// With URGL_REQUIRE_GL_TEST=1 it fails instead.
 
 #include <dlfcn.h>
 
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <algorithm>
+#include <array>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "../src/gl/gl_backend.h"
+#include "fake_gl.h"
 
 using namespace urgl;
 
@@ -65,9 +72,21 @@ bool Sym(Fn& out, const char* name) {
     return out != nullptr;
 }
 
+// Every full-screen pass is one glDrawArrays.
+void (*g_drawArrays)(GLenum, GLint, GLsizei) = nullptr;
+int g_drawArraysCalls = 0;
+
+void CountingDrawArrays(GLenum mode, GLint first, GLsizei count) {
+    ++g_drawArraysCalls;
+    g_drawArrays(mode, first, count);
+}
+
 void* GetGLProc(const char* name) {
-    if (const EglProc fn = egl.GetProcAddress(name)) return reinterpret_cast<void*>(fn);
-    return g_glLib ? dlsym(g_glLib, name) : nullptr;
+    void* fn = reinterpret_cast<void*>(egl.GetProcAddress(name));
+    if (!fn && g_glLib) fn = dlsym(g_glLib, name);
+    if (!fn || std::strcmp(name, "glDrawArrays") != 0) return fn;
+    g_drawArrays = reinterpret_cast<decltype(g_drawArrays)>(fn);
+    return reinterpret_cast<void*>(&CountingDrawArrays);
 }
 
 void DestroyContext() {
@@ -512,47 +531,97 @@ void TestFog(UrGLBackend& b) {
                  4);
 }
 
-void DrawLit(UrGLBackend& b, std::uint32_t color);
+void DrawLit(UrGLBackend& b, std::uint32_t color, int cells = 1);
 
 void TestDynamicLightFalloff(UrGLBackend& b) {
-    const auto renderLit = [&b](const LightDesc& l0, const LightDesc* l1 = nullptr) {
+    // Cut into small squares, so that a corner sits right in the middle.
+    const auto renderLit = [&b](const LightDesc& l0, const LightDesc* l1 = nullptr,
+                                int cells = 32) {
         Begin(b, 0, 0, 0);
         b.SetLighting(true, false, false, 0, false);
         b.SetLight(0, l0);
         if (l1) b.SetLight(1, *l1);
         b.SetMaterial(Flat());
-        DrawLit(b, kWhite);
+        DrawLit(b, kWhite, cells);
         return Read(b).At(32, 32).r;
     };
 
-    // Hermite point light: 2*(1 - 3t^2 + 2t^3). At dist=0.5, radius=1.0 -> t=0.5 -> atten=1.0.
-    LightDesc hermite{};
-    hermite.enabled = true;
-    hermite.position = Vec3{0.0f, 0.0f, -0.5f};
-    hermite.radius = 1.0f;
-    hermite.color = Vec3{0.5f, 0.5f, 0.5f};
-    const int hermiteHalf = renderLit(hermite);
-    CHECK(Near(hermiteHalf, 128, 4));
+    // 1 / (0.5 + distance), like a fixed-function GL light: it gets weaker but has no end.
+    LightDesc fading{};
+    fading.enabled = true;
+    fading.position = Vec3{0.0f, 0.0f, -0.5f};
+    fading.color = Vec3{0.5f, 0.5f, 0.5f};
+    fading.fadeConstant = 0.5f;
+    fading.fadeSlope = 1.0f;
+    CHECK(Near(renderLit(fading), 128, 2));
+    LightDesc fadingFar = fading;
+    fadingFar.position.z = -1.5f;
+    CHECK(Near(renderLit(fadingFar), 64, 2));
 
-    // Outside Hermite radius (dist=1.5 > radius=1.0) -> 0.
-    LightDesc hermiteFar = hermite;
-    hermiteFar.position = Vec3{0.0f, 0.0f, -1.5f};
-    CHECK(renderLit(hermiteFar) == 0);
-
-    // QuadraticNonIncidence: 1/(1 + 8t^2). At t=0.5 -> 1/3 (~85 for color=1.0);
-    // beyond radius (t=1.0 -> 1/9 ~28) it still illuminates.
+    // 1 / (1 + 8 * distance squared).
     LightDesc quad{};
     quad.enabled = true;
     quad.quadratic = true;
     quad.position = Vec3{0.0f, 0.0f, -0.5f};
-    quad.radius = 1.0f;
     quad.color = Vec3{1.0f, 1.0f, 1.0f};
-    const int quadHalf = renderLit(quad);
-    CHECK(Near(quadHalf, 85, 4));
-    LightDesc quadBeyond = quad;
-    quadBeyond.position = Vec3{0.0f, 0.0f, -1.0f};
-    const int quadAtRadius = renderLit(quadBeyond);
-    CHECK(Near(quadAtRadius, 28, 4));
+    quad.fadeSlope = 8.0f;
+    CHECK(Near(renderLit(quad), 85, 2));
+    LightDesc quadFar = quad;
+    quadFar.position.z = -1.0f;
+    CHECK(Near(renderLit(quadFar), 28, 2));
+
+    // Without a constant part it is as bright as can be right at the light, and nothing breaks.
+    LightDesc touching = quad;
+    touching.fadeConstant = 0.0f;
+    touching.position.z = -0.05f;
+    CHECK(renderLit(touching) == 255);
+    // A very dim one too, when it is close enough: 0.00002 / (0.0008 * 0.05 * 0.05) = 10.
+    touching.color = Vec3{2e-5f, 2e-5f, 2e-5f};
+    touching.fadeSlope = 8e-4f;
+    CHECK(renderLit(touching) == 255);
+
+    // Light is worked out at the corners and blended in between, as in fixed-function GL: a lamp
+    // over the middle of one big square lights its four corners alike, and the middle no better.
+    // Corners are 1.5 away at a slant of 1/3: 3 * 1/3 / (0.5 + 1.5).
+    LightDesc over = fading;
+    over.color = Vec3{3.0f, 3.0f, 3.0f};
+    CHECK(Near(renderLit(over, nullptr, 1), 128, 2));
+
+    // Each corner stops at full brightness before the blend: left 1 + 0.5, right 0 + 0.5.
+    LightDesc half{};
+    half.enabled = true;
+    half.directional = true;
+    half.direction = Vec3{0.0f, 0.0f, 1.0f};
+    half.color = Vec3{0.5f, 0.5f, 0.5f};
+    Begin(b, 0, 0, 0);
+    b.SetLighting(true, true, false, 0, false);
+    b.SetLight(0, half);
+    b.SetMaterial(Flat());
+    const Vertex topLeft = MakeVertex(-1, 1, 0, kWhite, 0, 0);
+    const Vertex lowLeft = MakeVertex(-1, -1, 0, kWhite, 0, 1);
+    const Vertex topRight = MakeVertex(1, 1, 0, 0xFF000000u, 1, 0);
+    const Vertex lowRight = MakeVertex(1, -1, 0, 0xFF000000u, 1, 1);
+    DrawTriangles(b, {topLeft, topRight, lowRight, topLeft, lowRight, lowLeft});
+    CHECK(Near(Read(b).At(32, 32).r, 191, 4));
+
+    // With a light picture too: twice full light on the left and none on the right is half in the
+    // middle, on top of what the picture gives.
+    constexpr std::uint64_t kDark = 259;
+    CHECK(UploadSolid(b, kDark, 51, 51, 51) != 0);
+    LightDesc strong = half;
+    strong.color = Vec3{2.0f, 2.0f, 2.0f};
+    std::vector<Vertex> turned{topLeft, topRight, lowRight, topLeft, lowRight, lowLeft};
+    for (Vertex& v : turned) {
+        v.color = kWhite;
+        if (v.pos[0] > 0.0f) v.normal[2] = -v.normal[2];
+    }
+    Begin(b, 0, 0, 0);
+    b.SetLighting(true, false, false, kDark, false);
+    b.SetLight(0, strong);
+    b.SetMaterial(Flat());
+    DrawTriangles(b, turned);
+    CHECK(Near(Read(b).At(32, 32).r, 179, 4));
+    b.SetLighting(false, false, false, 0, false);
 
     // Negative light subtracts from positive light and clamps cleanly at 0.
     LightDesc posDir{};
@@ -605,19 +674,18 @@ void TestSpotlightAndInvalidLight(UrGLBackend& b) {
     spot.enabled = true;
     spot.position = {0.0f, 0.0f, -0.5f};
     spot.direction = {0.0f, 0.0f, 1.0f};
-    spot.radius = 1.0f;
     spot.color = {0.5f, 0.25f, 0.75f};
     spot.spotCosCutoff = 0.9f;
     b.SetLight(0, spot);
-    DrawLit(b, kWhite);
+    DrawLit(b, kWhite, 32);
     const Image cone = Read(b);
     EXPECT_PIXEL(cone, 32, 32, 127, 64, 190, __LINE__);
     EXPECT_PIXEL(cone, 48, 32, 0, 0, 0, __LINE__);
 
-    // The outside sample is still within the point light's radius.
+    // Without the cone the light reaches the outer sample too.
     spot.spotCosCutoff = 0.0f;
     b.SetLight(0, spot);
-    DrawLit(b, kWhite);
+    DrawLit(b, kWhite, 32);
     const Image point = Read(b);
     CHECK(point.At(48, 32).r > 20);
     LightDesc invalid = spot;
@@ -628,9 +696,14 @@ void TestSpotlightAndInvalidLight(UrGLBackend& b) {
     b.SetAmbientLight({0.5f, 0.25f, 0.75f, 1.0f});
     DrawLit(b, kWhite);
     EXPECT_PIXEL(Read(b), 32, 32, 128, 64, 191, __LINE__);
-    b.SetLight(0, invalid);
-    DrawLit(b, kWhite);
-    EXPECT_PIXEL(Read(b), 32, 32, 128, 64, 191, __LINE__);
+    for (int bad = 0; bad < 3; ++bad) {
+        b.SetLight(0, invalid);
+        DrawLit(b, kWhite);
+        EXPECT_PIXEL(Read(b), 32, 32, 128, 64, 191, __LINE__);
+        invalid = spot;
+        if (bad == 0) invalid.color.y = std::numeric_limits<float>::infinity();
+        else invalid.fadeSlope = std::numeric_limits<float>::quiet_NaN();
+    }
 }
 
 void TestNonFiniteInputs(UrGLBackend& b) {
@@ -747,13 +820,28 @@ void TestTextures(UrGLBackend& b) {
 }
 
 // A camera-facing quad at world z = 0 with the eye at z = -0.5.
-void DrawLit(UrGLBackend& b, std::uint32_t color) {
+void DrawLit(UrGLBackend& b, std::uint32_t color, int cells) {
     Mat4 view = Mat4::Identity();
     view.m[14] = 0.5f;
     b.SetTransform(TransformType::WorldToCamera, view);
-    QuadDesc q;
-    q.color = color;
-    DrawQuad(b, q);
+    if (cells == 1) {
+        QuadDesc q;
+        q.color = color;
+        DrawQuad(b, q);
+        return;
+    }
+    std::vector<Vertex> triangles;
+    const auto corner = [&](int x, int y) {
+        const float u = static_cast<float>(x) / cells, v = static_cast<float>(y) / cells;
+        return MakeVertex(u * 2.0f - 1.0f, 1.0f - v * 2.0f, 0.0f, color, u, v);
+    };
+    for (int y = 0; y < cells; ++y) {
+        for (int x = 0; x < cells; ++x) {
+            for (const auto& [dx, dy] : {std::pair{0, 0}, {1, 0}, {1, 1}, {0, 0}, {1, 1}, {0, 1}})
+                triangles.push_back(corner(x + dx, y + dy));
+        }
+    }
+    DrawTriangles(b, triangles);
 }
 
 constexpr std::uint64_t kAlbedo = 30, kFlatN = 31, kTiltN = 32, kOrmSmooth = 33, kOrmRough = 34,
@@ -794,6 +882,26 @@ void TestDynamicPbr(UrGLBackend& b) {
     };
     MaterialDesc diffuseOnly = Pbr(kAlbedo, kFlatN, kOrmSmooth);
     diffuseOnly.specularScale = 0.0f;
+
+    // A light fades the same on a surface with a PBR pack as on one without.
+    const auto lumAt = [&](float distance, bool quadratic) {
+        Begin(b, 0, 0, 0);
+        b.SetLighting(true, false, false, 0, false);
+        LightDesc light;
+        light.enabled = true;
+        light.quadratic = quadratic;
+        light.position = Vec3{0.0f, 0.0f, -distance};
+        light.color = Vec3{1.0f, 1.0f, 1.0f};
+        light.fadeSlope = quadratic ? 8.0f : 1.0f;
+        b.SetLight(0, light);
+        b.SetMaterial(diffuseOnly);
+        DrawLit(b, kWhite);
+        return Read(b).At(32, 32).g;
+    };
+    const int fadeOne = lumAt(1.0f, false); // 1/2
+    CHECK(fadeOne > 45);
+    CHECK(Near(lumAt(3.0f, false) * 2, fadeOne, 3));              // 1/4
+    CHECK(Near(lumAt(0.5f, true) * 3, fadeOne * 2, 4));           // 1/3
     MaterialDesc tilted = diffuseOnly;
     tilted.normalMapCacheId = kTiltN;
     MaterialDesc skin = Pbr(kAlbedo, kFlatN, kOrmSmooth);
@@ -876,6 +984,93 @@ void TestProjector(UrGLBackend& b) {
     }
 }
 
+// The surface a projector lands on takes part too: its mask, its own picture and the way it faces.
+void TestProjectorSurface(UrGLBackend& b) {
+    constexpr std::uint64_t kDark = 9111, kMask = 9112, kWall = 9113, kHalf = 9114, kSplit = 9115;
+    const std::uint32_t dark = 0xff404040u, wall = 0xff804020u, half = 0x80808080u;
+    const std::uint32_t mask[] = {0xffffffffu, 0x00ffffffu}, split[] = {0xffffffffu, 0xff808080u};
+    CHECK(Upload(b, kDark, 1, 1, TexFormat::RGBA8, &dark, 4));
+    CHECK(Upload(b, kWall, 1, 1, TexFormat::RGBA8, &wall, 4));
+    CHECK(Upload(b, kHalf, 1, 1, TexFormat::RGBA8, &half, 4));
+    CHECK(Upload(b, kMask, 2, 1, TexFormat::RGBA8, mask, sizeof(mask)));
+    CHECK(Upload(b, kSplit, 2, 1, TexFormat::RGBA8, split, sizeof(split)));
+    const auto projector = [](std::uint64_t picture, BlendMode blend) {
+        MaterialDesc m = Textured(picture);
+        m.mode = MaterialMode::Projector;
+        m.blendMode = blend;
+        m.useVertexColor = false;
+        m.noSmooth = true;
+        TexStageDesc& s = m.stages[0];
+        s.coordSource = 12; // TCS_ProjectorCoords
+        s.projected = true;
+        s.texCoordCount = 3;
+        s.texMatrix.m[14] = 4.0f; // in front of the projector, which looks along +z
+        return m;
+    };
+    const auto draw = [&b](const MaterialDesc& m, float nx, float ny, float nz) {
+        Begin(b, 96, 96, 96);
+        b.SetMaterial(m);
+        std::vector<Vertex> quad = {MakeVertex(-1, 1, 0, kWhite, 0, 0), MakeVertex(1, 1, 0, kWhite, 1, 0),
+                                    MakeVertex(1, -1, 0, kWhite, 1, 1), MakeVertex(-1, 1, 0, kWhite, 0, 0),
+                                    MakeVertex(1, -1, 0, kWhite, 1, 1), MakeVertex(-1, -1, 0, kWhite, 0, 1)};
+        for (Vertex& v : quad) {
+            v.normal[0] = nx;
+            v.normal[1] = ny;
+            v.normal[2] = nz;
+        }
+        DrawTriangles(b, quad);
+        return Read(b);
+    };
+
+    // Mask: a shadow falls on the bars of a fence (left), not on the air between them (right).
+    MaterialDesc shadow = projector(kDark, BlendMode::Modulate);
+    MaterialDesc masked = shadow;
+    masked.stages[2].isValid = true;
+    masked.stages[2].texCacheId = kMask;
+    Image img = draw(masked, 0, 0, -1);
+    EXPECT_PIXEL(img, 16, 32, 48, 48, 48, __LINE__);
+    EXPECT_PIXEL(img, 48, 32, 96, 96, 96, __LINE__);
+
+    // Facing: full on a face that looks at the projector, half at 60 degrees, none from behind.
+    shadow.projectorFacingFade = true;
+    EXPECT_PIXEL(draw(shadow, 0, 0, -1), 32, 32, 48, 48, 48, __LINE__);
+    EXPECT_PIXEL(draw(shadow, 0.8660254f, 0, -0.5f), 32, 32, 72, 72, 72, __LINE__);
+    EXPECT_PIXEL(draw(shadow, 1, 0, 0), 32, 32, 96, 96, 96, __LINE__);
+    EXPECT_PIXEL(draw(shadow, 0, 0, 1), 32, 32, 96, 96, 96, __LINE__);
+    shadow.projectorFacingFade = false;
+    EXPECT_PIXEL(draw(shadow, 0, 0, 1), 32, 32, 48, 48, 48, __LINE__);
+
+    // Light spot that brings out the wall's own picture: background + 2 * wall * spot.
+    MaterialDesc spot = projector(kHalf, BlendMode::Additive);
+    spot.stages[3].isValid = true;
+    spot.stages[3].texCacheId = kWall;
+    spot.diffuseExprRef = kExprStageBase + 3;
+    spot.projectorBaseBlend = kProjectorBaseModulate2X;
+    EXPECT_PIXEL(draw(spot, 0, 0, -1), 32, 32, 224, 160, 128, __LINE__);
+
+    // Alpha blend: wall (128,64,32) to picture (128,128,128) by its alpha, then onto the screen.
+    spot.blendMode = BlendMode::AlphaBlend;
+    spot.projectorBaseBlend = kProjectorBaseAlphaBlend;
+    EXPECT_PIXEL(draw(spot, 0, 0, -1), 32, 32, 112, 96, 88, __LINE__);
+
+    // Water caustics: two pictures multiplied, the second one half dark on its right side.
+    MaterialDesc caustics = projector(kHalf, BlendMode::Additive);
+    caustics.stages[4] = caustics.stages[0];
+    caustics.stages[4].texCacheId = kSplit;
+    caustics.stages[4].texMatrix = caustics.stages[0].texMatrix;
+    caustics.stages[4].texMatrix.m[0] = 2.0f; // u = x / 2 + 0.5
+    caustics.stages[4].texMatrix.m[12] = 2.0f;
+    caustics.numCombineNodes = 1;
+    caustics.combineNodes[0].op = CombineOp::Multiply;
+    caustics.combineNodes[0].alphaOp = AlphaOp::UseAlphaMat1;
+    caustics.combineNodes[0].arg1 = kExprStageBase;
+    caustics.combineNodes[0].arg2 = kExprStageBase + 4;
+    caustics.combinerExprRef = kExprNodeBase;
+    img = draw(caustics, 0, 0, -1);
+    EXPECT_PIXEL(img, 16, 32, 224, 224, 224, __LINE__);
+    EXPECT_PIXEL(img, 48, 32, 160, 160, 160, __LINE__);
+}
+
 void TestShaderMaskExpressions(UrGLBackend& b) {
     Begin(b, 0, 0, 0);
     MaterialDesc m = Flat();
@@ -897,8 +1092,82 @@ void TestShaderMaskExpressions(UrGLBackend& b) {
     m.selfIllumMaskExpr = kExprNodeBase + 1;
     b.SetMaterial(m);
     DrawQuad(b);
-    // Mix quarter-strength red specular halfway toward green self-illumination.
-    EXPECT_PIXEL(Read(b), 32, 32, 32, 128, 0, __LINE__);
+    // Half of the green self-illumination and a quarter of the red specular on top of it.
+    EXPECT_PIXEL(Read(b), 32, 32, 64, 128, 0, __LINE__);
+}
+
+// The alpha of a Shader may be that of another of its pictures or mixes.
+void TestShaderAlphaExpression(UrGLBackend& b) {
+    MaterialDesc m = Flat(BlendMode::AlphaBlend);
+    m.mode = MaterialMode::Shader;
+    m.useConstantColor = true;
+    m.constantColor = {1, 0, 0, 0.8f};
+    m.stages[3].hasConstColor = true;
+    m.stages[3].constColor = {0, 1, 0, 0.5f};
+    m.extraConstColors[0] = {0, 1, 0, 0.5f};
+    m.numCombineNodes = 1;
+    m.combineNodes[0].alphaOp = AlphaOp::Multiply;
+    m.combineNodes[0].arg1 = m.combineNodes[0].arg2 = kExprConstBase;
+    const auto draw = [&](std::int32_t alphaExpr, int red, int line) {
+        Begin(b, 0, 0, 255);
+        m.alphaExpr = alphaExpr;
+        b.SetMaterial(m);
+        DrawQuad(b);
+        EXPECT_PIXEL(Read(b), 32, 32, red, 0, 255 - red, line);
+    };
+    draw(kExprUnused, 204, __LINE__);
+    draw(kExprStageBase + 3, 128, __LINE__);
+    draw(kExprNodeBase, 64, __LINE__);
+    m.alphaTest = true;
+    m.alphaRef = 77;
+    draw(kExprStageBase + 3, 128, __LINE__);
+    draw(kExprNodeBase, 0, __LINE__);
+    m.alphaTest = false;
+    // Like the result of a mix it stops at 1, before a tint makes it less.
+    m.extraConstColors[0].a = 2.0f;
+    m.hasColorMod = true;
+    m.colorModTint.a = 0.5f;
+    draw(kExprNodeBase, 128, __LINE__);
+    draw(kExprConstBase, 128, __LINE__);
+    m.extraConstColors[0].a = 0.5f;
+    m.colorModTint.a = 1.0f;
+    m.hasColorMod = false;
+
+    // A picture that is not there would read as white. The surface keeps its own alpha instead,
+    // also when a step of a mix needs that picture.
+    m.stages[3] = TexStageDesc{};
+    m.stages[3].isValid = true;
+    m.stages[3].texCacheId = 19946; // never uploaded
+    draw(kExprStageBase + 3, 204, __LINE__);
+    CombineNode& mix = m.combineNodes[0];
+    mix.arg1 = kExprStageBase + 3;
+    draw(kExprNodeBase, 204, __LINE__);
+    mix.alphaOp = AlphaOp::Add;
+    draw(kExprNodeBase, 204, __LINE__);
+    mix.alphaOp = AlphaOp::UseAlphaMat1;
+    draw(kExprNodeBase, 204, __LINE__);
+    // Only the pictures that the alpha comes from count.
+    mix.alphaOp = AlphaOp::UseAlphaMat2;
+    draw(kExprNodeBase, 128, __LINE__);
+    std::swap(mix.arg1, mix.arg2);
+    draw(kExprNodeBase, 204, __LINE__);
+    mix.alphaOp = AlphaOp::UseAlphaMat1;
+    draw(kExprNodeBase, 128, __LINE__);
+    mix.alphaOp = AlphaOp::Multiply;
+    draw(kExprNodeBase, 204, __LINE__);
+    mix.alphaOp = AlphaOp::UseMask;
+    mix.mask = kExprStageBase + 3;
+    draw(kExprNodeBase, 204, __LINE__);
+    mix.mask = kExprConstBase;
+    draw(kExprNodeBase, 128, __LINE__);
+    // The same one step further on.
+    m.numCombineNodes = 2;
+    m.combineNodes[1].alphaOp = AlphaOp::UseAlphaMat1;
+    m.combineNodes[1].arg1 = kExprNodeBase;
+    m.combineNodes[1].arg2 = kExprStageBase + 3;
+    draw(kExprNodeBase + 1, 128, __LINE__);
+    mix.mask = kExprStageBase + 3;
+    draw(kExprNodeBase + 1, 204, __LINE__);
 }
 
 void TestCombinerTree(UrGLBackend& b) {
@@ -940,7 +1209,7 @@ void TestCombinerTree(UrGLBackend& b) {
     DrawQuad(b);
     EXPECT_PIXEL(Read(b), 32, 32, 0, 153, 51, __LINE__);
 
-    // CO_Add_With_Mask_Modulation with non-zero mask alpha (node expression path) + InvertMask.
+    // CO_Add_With_Mask_Modulation with InvertMask and Material2 as the mask (node expression path).
     Begin(b, 0, 0, 0);
     MaterialDesc addMaskExpr = Flat();
     addMaskExpr.mode = MaterialMode::Combiner;
@@ -948,7 +1217,8 @@ void TestCombinerTree(UrGLBackend& b) {
     addMaskExpr.extraConstColors[1] = Color4f{0.1f, 0.2f, 0.0f, 0.25f};
     addMaskExpr.numCombineNodes = 1;
     addMaskExpr.combineNodes[0].op = CombineOp::AddWithMaskMod;
-    addMaskExpr.combineNodes[0].invertMask = true; // maskVal = 1 - 0.25 = 0.75
+    addMaskExpr.combineNodes[0].invertMask = true;
+    addMaskExpr.combineNodes[0].marks = kCombineInvertAlpha2; // 1 - 0.25 = 0.75
     addMaskExpr.combineNodes[0].arg1 = kExprConstBase;
     addMaskExpr.combineNodes[0].arg2 = kExprConstBase + 1;
     addMaskExpr.combineNodes[0].mask = kExprConstBase + 1;
@@ -1397,18 +1667,18 @@ void TestPhase32Shading(UrGLBackend& b) {
 
     // 7. 4-Tap Bicubic Lightmap Filtering: smooth C1 difference vs bilinear, zero ringing,
     //    strict chart-bounds clamping (zero atlas bleed), and allowBicubic=false fallback.
-    const std::uint8_t lmChecker[16] = {0, 0, 0, 255, 255, 255, 255, 255,
-                                        255, 255, 255, 255, 0, 0, 0, 255};
-    CHECK(Upload(b, 306, 2, 2, TexFormat::RGBA8, lmChecker, sizeof(lmChecker)) != 0);
+    std::uint8_t lmDot[4 * 4 * 4]; // one black dot at (1, 1), white around it
+    for (int i = 0; i < 64; ++i) lmDot[i] = (i / 4 == 5 && i % 4 != 3) ? 0 : 255;
+    CHECK(Upload(b, 306, 4, 4, TexFormat::RGBA8, lmDot, sizeof(lmDot)) != 0);
     const auto renderLm = [&](bool bicubic, bool allowBicubic = true, bool clampBounds = false) {
         b.SetBicubicLightmaps(bicubic);
         Begin(b, 0, 0, 0);
         b.SetLighting(false, true, false, 306, false, allowBicubic);
-        if (clampBounds) b.SetLightmapBounds(0.25f, 0.25f, 0.25f, 0.25f);
+        if (clampBounds) b.SetLightmapBounds(0.25f, 0.25f, 0.5f, 0.5f);
         b.SetMaterial(Flat());
         QuadDesc q;
-        q.u0 = q.u1 = 0.25f;
-        q.v0 = q.v1 = 0.25f; // exact center of top-left black texel: bilinear=0, B-spline blends neighbors!
+        q.u0 = q.u1 = 0.375f;
+        q.v0 = q.v1 = 0.375f; // exact center of the black texel: bilinear=0, B-spline blends neighbors!
         DrawQuad(b, q);
         return Read(b).At(32, 32).r;
     };
@@ -1488,7 +1758,7 @@ void TestPhase33HdrAndHud(UrGLBackend& b) {
         b.SetMaterial(m);
 
         b.SetAmbientLight({0.5f, 0.5f, 0.5f, 1.0f});
-        b.SetLighting(false, true, true, 0, false);
+        b.SetLighting(true, false, true, 0, false); // ambient counts only with dynamic lighting
         QuadDesc left{-100.0f, -100.0f, 0.0f, 100.0f, 50.0f, kWhite};
         DrawQuad(b, left);
 
@@ -1662,7 +1932,7 @@ void TestPhase33HdrAndHud(UrGLBackend& b) {
         MaterialDesc m = Flat(BlendMode::Overwrite);
         m.useVertexColor = false;
         b.SetMaterial(m);
-        b.SetLighting(false, true, false, 0, false);
+        b.SetLighting(true, false, false, 0, false);
 
         // Left strip: 0.02 (previously crushed to 0 by AgX's -0.00232 offset / minEv floor).
         b.SetAmbientLight({0.02f, 0.02f, 0.02f, 1.0f});
@@ -3070,7 +3340,7 @@ void TestV032PbrUpgrades(UrGLBackend& b) {
         Begin(b, 0, 0, 0);
         b.SetTransform(TransformType::WorldToCamera, Mat4::Identity());
         b.SetTransform(TransformType::CameraToScreen, Mat4::Identity());
-        b.SetLighting(false, lit, false, 0, false);
+        b.SetLighting(lit, lit, false, 0, false);
         b.SetAmbientLight({ambient, ambient, ambient, 1.0f});
         MaterialDesc m = Textured(kDiff);
         m.useVertexColor = useVertCol;
@@ -3162,7 +3432,7 @@ void TestNeutralHdrAndPerfPasses(UrGLBackend& b) {
         MaterialDesc m = Flat(BlendMode::Overwrite);
         m.useVertexColor = false;
         b.SetMaterial(m);
-        b.SetLighting(false, true, false, 0, false);
+        b.SetLighting(true, false, false, 0, false);
 
         b.SetAmbientLight({0.25f, 0.25f, 0.25f, 1.0f});
         DrawQuad(b, QuadDesc{-100.0f, -100.0f, -30.0f, 100.0f, 50.0f, kWhite});
@@ -4010,6 +4280,40 @@ void TestMetallicIblSsrOverlayProjectorParity(UrGLBackend& b) {
     b.SetTransform(TransformType::CameraToScreen, Mat4::Identity());
 }
 
+void TestUe1MacroEmissive(UrGLBackend& b) {
+    constexpr std::uint64_t diffuse = 19621, macro = 19622, emissive = 19623;
+    CHECK(UploadSolid(b, diffuse, 200, 120, 80));
+    CHECK(UploadSolid(b, macro, 128, 128, 128));
+    const std::uint8_t glow[] = {0, 100, 0, 0, 0, 100, 0, 255};
+    CHECK(Upload(b, emissive, 2, 1, TexFormat::RGBA8, glow, sizeof(glow)));
+    for (float scale : {0.0f, 1.0f, 2.0f}) {
+        Begin(b, 0, 0, 0);
+        b.SetTransform(TransformType::WorldToCamera, Mat4::Identity());
+        b.SetTransform(TransformType::CameraToScreen, Mat4::Identity());
+        b.SetLighting(false, false, false, 0, false);
+        MaterialDesc m = Textured(diffuse);
+        m.mode = MaterialMode::Shader;
+        m.useVertexColor = false;
+        m.hasMacro = true;
+        m.stages[2].isValid = m.stages[4].isValid = true;
+        m.stages[2].texCacheId = macro;
+        m.stages[4].texCacheId = emissive;
+        m.legacySlotMask &= ~(1u << 2);
+        m.selfIllumMaskExpr = kExprStageBase + 4;
+        m.emissiveScale = scale;
+        b.SetMaterial(m);
+        DrawQuad(b);
+        b.EndFrame();
+        const auto image = Read(b);
+        EXPECT_PIXEL(image, 8, 32, 100, 60, 40, __LINE__, 3);
+        if (scale == 0) {
+            EXPECT_PIXEL(image, 56, 32, 100, 60, 40, __LINE__, 3);
+        } else {
+            EXPECT_PIXEL(image, 56, 32, 0, static_cast<int>(100 * scale), 0, __LINE__, 3);
+        }
+    }
+}
+
 void TestUe1ParityAndRg8(UrGLBackend& b) {
     // 1. MacroTexture 1X parity: 0.5 gray macro darkens white diffuse to ~0.5x (not 1.0x).
     constexpr std::uint64_t kWhiteTex = 19601;
@@ -4550,6 +4854,46 @@ void TestMenuPreviewPbr(UrGLBackend& b) {
                                   BlendMode::Overwrite, false, kFlatN, kMatteOrm, false,
                                   {0.0f, 0.0f, 0.0f}, 0.0f, false, 1.0f, kDarkAlbedo);
     CHECK(Near(midOff.r, 100, 2));
+
+    // A surface twice as bright as white: the shoulder gets all of it (2.1 becomes 0.94), and only
+    // ModulateSpecular2X starts from a surface that stops at full brightness (100 / 255 * 2).
+    const auto strongLight = [&](bool modulateSpecular) {
+        b.SetMenuPreviewPbr(true);
+        b.SetSidecarPbr(true);
+        Begin(b, 0, 0, 0);
+        b.SetTransform(TransformType::LocalToWorld, Mat4::Identity());
+        b.SetTransform(TransformType::WorldToCamera, Mat4::Identity());
+        b.SetTransform(TransformType::CameraToScreen, persp);
+        b.BeginUiPhase();
+        b.SetLighting(false, false, false, 0, false);
+        MaterialDesc m = Textured(8810);
+        m.mode = MaterialMode::Shader;
+        m.zTest = false;
+        m.zWrite = true;
+        m.twoSided = true;
+        m.hasNormalMap = true;
+        m.normalMapCacheId = kFlatN;
+        m.specularScale = 0.0f;
+        m.hasDetail = true;
+        m.detailCacheId = 8810;
+        m.detailScale = 1.0f;
+        m.legacySlotMask = 1u << 0;
+        if (modulateSpecular) {
+            m.modulateSpecular2X = true;
+            m.stages[2].texCacheId = kDarkAlbedo;
+            m.stages[2].isValid = true;
+            m.legacySlotMask |= 1u << 2;
+        }
+        b.SetMaterial(m);
+        DrawQuad(b, {-1.5f, -1.5f, 1.5f, 1.5f, -2.0f});
+        return Read(b).At(32, 32);
+    };
+    const Rgb strong = strongLight(false), strongShine = strongLight(true);
+    std::printf("menuPreview strong light: (%d,%d,%d) with shine (%d,%d,%d)\n",
+                strong.r, strong.g, strong.b, strongShine.r, strongShine.g, strongShine.b);
+    CHECK(strong.r >= 234 && strong.g >= 234 && strong.b >= 234);
+    CHECK(Near(strongShine.r, 200, 3) && Near(strongShine.g, 200, 3) &&
+          Near(strongShine.b, 200, 3));
 
     // 7. Default UrGLDrv.ini path (scene_.fbo == 0: all FBO post/MSAA off, neutral grade):
     //    world !uiPhase_ bUnlit stays flat; 2D affine UI after a 3D draw opens uiPhase_
@@ -5300,6 +5644,2634 @@ void TestLazyOptionalShadersAndZeroResize(UrGLBackend& b) {
     b.SetSsr(false, 1.0f);
 }
 
+void ResetPostEffects(UrGLBackend& b) {
+    b.SetMsaaSamples(0);
+    b.SetToneMap(0, 1.0f);
+    b.SetBloom(false, 0.8f, 0.5f);
+    b.SetGtao(false, 0.75f, 24.0f);
+    b.SetSsr(false, 1.0f);
+    b.SetFxaa(false);
+    b.SetSharpen(0.0f);
+    b.SetSoftParticles(false, 24.0f);
+    b.SetColorCorrection(0.5f, 0.5f, 1.0f);
+}
+
+// Identity projection apart from Z, so a quad can sit at any view depth and still be on screen.
+void SetFlatViewAtDepth(UrGLBackend& b, float depth) {
+    Mat4 view = Mat4::Identity();
+    view.m[14] = depth;
+    Mat4 proj = Mat4::Identity();
+    proj.m[10] = 1e-4f;
+    b.SetTransform(TransformType::WorldToCamera, view);
+    b.SetTransform(TransformType::CameraToScreen, proj);
+}
+
+// Stock UT2004 draws the Modulate2X detail texture at every distance. Only UT99 fades it.
+void TestDetailTextureDistance(UrGLBackend& b) {
+    ResetPostEffects(b);
+    constexpr std::uint64_t kBase = 19701, kDetail = 19702;
+    CHECK(UploadSolid(b, kBase, 80, 80, 80) != 0);
+    CHECK(UploadSolid(b, kDetail, 192, 192, 192) != 0);
+    const auto render = [&b](bool ue1, int octaves, float depth) {
+        Begin(b, 0, 0, 0);
+        SetFlatViewAtDepth(b, depth);
+        b.SetLighting(false, false, false, 0, false);
+        MaterialDesc m = Textured(kBase);
+        m.useVertexColor = false;
+        m.hasDetail = true;
+        m.detailCacheId = kDetail;
+        m.detailUsesTexCoord = ue1;
+        m.detailOctaves = octaves;
+        b.SetMaterial(m);
+        DrawQuad(b);
+        b.EndFrame();
+        return Read(b).At(32, 32).r;
+    };
+    // 80 * 2 * 192/255 = 120 with full detail, 80 without.
+    CHECK(Near(render(false, 1, 0.0f), 120, 2));
+    CHECK(Near(render(false, 1, 190.0f), 120, 2));
+    CHECK(Near(render(false, 1, 5000.0f), 120, 2));
+    CHECK(Near(render(true, 1, 0.0f), 120, 2));
+    CHECK(Near(render(true, 1, 190.0f), 100, 2));
+    CHECK(Near(render(true, 1, 1000.0f), 80, 2));
+    CHECK(Near(render(true, 3, 1000.0f), 80, 2));
+}
+
+// Each further UT99 detail octave is 4.223 times finer and ends 4.223 times nearer. The fetches are
+// skipped beyond that, so they bring their own gradients: every octave must still pick its own mip.
+void TestDetailOctaves(UrGLBackend& b) {
+    ResetPostEffects(b);
+    // A 64 texel picture with one gray per mip.
+    const auto upload = [&](std::uint64_t id, const std::array<std::uint8_t, 7>& grays) {
+        std::vector<std::vector<std::uint8_t>> levels;
+        TextureUploadDesc desc;
+        desc.cacheId = id;
+        desc.width = desc.height = 64;
+        desc.numMips = 7;
+        desc.format = TexFormat::RGBA8;
+        for (int m = 0; m < 7; ++m) levels.emplace_back((64 >> m) * (64 >> m) * 4, grays[m]);
+        for (int m = 0; m < 7; ++m) {
+            desc.mips[0][m].data = levels[m].data();
+            desc.mips[0][m].size = levels[m].size();
+        }
+        CHECK(b.UploadTexture2D(desc) != 0);
+    };
+    // The floor runs away from the viewer, from 0 at the left edge to `far` at the right one.
+    const auto floor = [&](std::uint64_t base, std::uint64_t detail, int octaves, float far) {
+        Begin(b, 0, 0, 0);
+        SetFlatViewAtDepth(b, 0.0f);
+        b.SetLighting(false, false, false, 0, false);
+        MaterialDesc m = Textured(base);
+        m.useVertexColor = false;
+        m.hasDetail = true;
+        m.detailCacheId = detail;
+        m.detailUsesTexCoord = true;
+        m.detailOctaves = octaves;
+        b.SetMaterial(m);
+        // 1.347 texels per pixel. OpenGL lets a driver take up to one level more than the exact one.
+        // With the sampler's bias of -0.5 octave 1 stays in mips 0 and 1, octave 2 in 2 and 3, and
+        // octave 3 in 4 to 6.
+        constexpr float kEnd = 1.347f;
+        const Vertex tl = MakeVertex(-1.0f, 1.0f, 0.0f, kWhite, 0.0f, 0.0f);
+        const Vertex tr = MakeVertex(1.0f, 1.0f, far, kWhite, kEnd, 0.0f);
+        const Vertex br = MakeVertex(1.0f, -1.0f, far, kWhite, kEnd, kEnd);
+        const Vertex bl = MakeVertex(-1.0f, -1.0f, 0.0f, kWhite, 0.0f, kEnd);
+        DrawTriangles(b, {tl, tr, br, tl, br, bl});
+        b.EndFrame();
+        return Read(b);
+    };
+    constexpr std::uint64_t kBase = 19821, kDetail = 19822;
+    CHECK(UploadSolid(b, kBase, 80, 80, 80) != 0);
+    upload(kDetail, {128, 128, 64, 64, 192, 192, 192});
+    const float octaveGray[] = {128.0f, 64.0f, 192.0f};
+    // An octave ends in the middle of a 2x2 pixel block at 175 (the second) and at 41 (the third). At
+    // 1280 and 5120 the first pixel has more than half of an octave that its neighbour skips.
+    for (const float far : {41.0f, 175.0f, 800.0f, 1280.0f, 5120.0f}) {
+        for (int octaves = 1; octaves <= 3; ++octaves) {
+            const Image img = floor(kBase, kDetail, octaves, far);
+            for (int x = 0; x < 64; ++x) {
+                const float depth = far * (static_cast<float>(x) + 0.5f) / 64.0f;
+                const float gain = octaves > 1 ? 2.0039f : 2.0f;
+                float want = 80.0f, end = 380.0f;
+                for (int i = 0; i < octaves; ++i, end /= 4.223f)
+                    want *= 1.0f + (octaveGray[i] * gain / 255.0f - 1.0f) *
+                                       std::max(1.0f - depth / end, 0.0f);
+                CHECK(Near(img.At(x, 20).r, static_cast<int>(std::lround(want)), 2));
+                CHECK(Near(img.At(x, 45).r, static_cast<int>(std::lround(want)), 2));
+            }
+        }
+    }
+    // The gain is 2 for one octave and a little more for several. These grays tell the two apart:
+    // 251.25 against 251.74, and 227.66 against 228.99.
+    constexpr std::uint64_t kOne = 19823, kOneDetail = 19824, kThree = 19825, kThreeDetail = 19826;
+    CHECK(UploadSolid(b, kOne, 215, 215, 215) != 0);
+    CHECK(UploadSolid(b, kThree, 225, 225, 225) != 0);
+    upload(kOneDetail, {149, 149, 149, 149, 149, 149, 149});
+    upload(kThreeDetail, {128, 128, 128, 128, 128, 128, 128});
+    EXPECT_PIXEL(floor(kOne, kOneDetail, 1, 0.0f), 32, 32, 251, 251, 251, __LINE__, 0);
+    EXPECT_PIXEL(floor(kThree, kThreeDetail, 3, 0.0f), 32, 32, 229, 229, 229, __LINE__, 0);
+}
+
+// The fog picture of a UT99 surface is read after the holes of a cut-out picture are known. Every
+// pixel beside a hole must still pick the same mip as in the surface without holes.
+void TestFogMapBesideHoles(UrGLBackend& b) {
+    ResetPostEffects(b);
+    constexpr std::uint64_t kHoles = 19827, kFog = 19828;
+    const auto isHole = [](int x, int y) { return (x + y) % 2 == 0; }; // two in every 2x2 block
+    std::vector<std::uint8_t> board(64 * 64 * 4, 0);
+    for (int i = 0; i < 64 * 64; ++i) board[i * 4 + 3] = isHole(i % 64, i / 64) ? 0 : 255;
+    CHECK(Upload(b, kHoles, 64, 64, TexFormat::RGBA8, board.data(), board.size()) != 0);
+    std::vector<std::vector<std::uint8_t>> levels;
+    TextureUploadDesc desc;
+    desc.cacheId = kFog;
+    desc.width = desc.height = 64;
+    desc.numMips = 7;
+    desc.format = TexFormat::RGBA8;
+    for (int m = 0; m < 7; ++m) {
+        levels.emplace_back((64 >> m) * (64 >> m) * 4, 255);
+        for (std::size_t i = 0; i < levels[m].size(); i += 4) { // BGRA: red first, then green
+            levels[m][i] = 0;
+            levels[m][i + (m == 0 ? 1 : 2)] = 0;
+        }
+    }
+    for (int m = 0; m < 7; ++m) {
+        desc.mips[0][m].data = levels[m].data();
+        desc.mips[0][m].size = levels[m].size();
+    }
+    CHECK(b.UploadTexture2D(desc) != 0);
+    const auto draw = [&](bool holes) {
+        Begin(b, 0, 0, 255);
+        SetFlatViewAtDepth(b, 0.0f);
+        b.SetLighting(false, false, false, 0, false);
+        MaterialDesc m = Textured(kHoles);
+        m.useVertexColor = false;
+        m.alphaTest = holes;
+        m.alphaRef = 127;
+        m.hasFogMap = true;
+        m.stages[3].texCacheId = kFog;
+        m.stages[3].isValid = true;
+        m.stages[3].coordSource = 0;
+        b.SetMaterial(m);
+        DrawQuad(b);
+        b.EndFrame();
+        return Read(b);
+    };
+    const Image whole = draw(false), cut = draw(true);
+    int wrong = 0;
+    for (int y = 0; y < 64; ++y) {
+        for (int x = 0; x < 64; ++x) {
+            const Rgb want = isHole(x, y) ? Rgb{0, 0, 255} : whole.At(x, y);
+            const Rgb got = cut.At(x, y);
+            wrong += got.r != want.r || got.g != want.g || got.b != want.b;
+            CHECK(whole.At(x, y).r > 0); // the first mip has a part in it
+        }
+    }
+    CHECK(wrong == 0);
+    if (wrong != 0) std::fprintf(stderr, "  %d of 4096 pixels are wrong\n", wrong);
+}
+
+// UT99 packs the light of many surfaces into one page, so the smooth lightmap filter must stay
+// inside each surface's own part. Neighbours in one plane share their edge dot and must meet without
+// a step, and a surface cut by the screen or a BSP plane must look the same as the whole one.
+void TestLightmapFilterEdges(UrGLBackend& b) {
+    b.SetBicubicLightmaps(true);
+    const auto page = [&](std::uint64_t id, const std::uint8_t (&light)[16], bool vertical) {
+        std::uint8_t texels[32 * 4];
+        for (int i = 0; i < 32; ++i) {
+            const std::uint8_t v = light[vertical ? i / 2 : i % 16];
+            texels[i * 4] = texels[i * 4 + 1] = texels[i * 4 + 2] = v;
+            texels[i * 4 + 3] = 255;
+        }
+        CHECK(Upload(b, id, vertical ? 2 : 16, vertical ? 16 : 2, TexFormat::RGBA8, texels,
+                     sizeof(texels)) != 0);
+    };
+    // Draws the part of a surface between screen shares a and c (0 to 1), lit by dots first to last.
+    // Dots from own0 to own1 of the page belong to the surface.
+    const auto strip = [&](std::uint64_t id, bool vertical, float a, float c, float first, float last,
+                           float own0, float own1) {
+        b.SetLighting(false, true, false, id, false, true);
+        own0 /= 16.0f;
+        own1 = (own1 + 1.0f) / 16.0f;
+        const float lo = (first + 0.5f) / 16.0f;
+        const float hi = (last + 0.5f) / 16.0f;
+        QuadDesc q;
+        if (vertical) {
+            b.SetLightmapBounds(0.0f, own0, 1.0f, own1);
+            q.y1 = 1.0f - 2.0f * a;
+            q.y0 = 1.0f - 2.0f * c;
+            q.u0 = 0.25f, q.u1 = 0.75f, q.v0 = lo, q.v1 = hi;
+        } else {
+            b.SetLightmapBounds(own0, 0.0f, own1, 1.0f);
+            q.x0 = -1.0f + 2.0f * a;
+            q.x1 = -1.0f + 2.0f * c;
+            q.u0 = lo, q.u1 = hi, q.v0 = 0.25f, q.v1 = 0.75f;
+        }
+        b.SetMaterial(Flat());
+        DrawQuad(b, q);
+    };
+    for (const bool vertical : {false, true}) {
+        const auto at = [&](const Image& img, int i) {
+            return static_cast<int>((vertical ? img.At(32, i) : img.At(i, 32)).r);
+        };
+        // Two neighbours: the light rises evenly over both, dot 7 of the first is dot 8 of the page.
+        std::uint8_t ramp[16];
+        for (int i = 0; i < 16; ++i) ramp[i] = static_cast<std::uint8_t>(16 * (i < 8 ? i : i - 1));
+        const std::uint64_t rampId = vertical ? 19861 : 19860;
+        page(rampId, ramp, vertical);
+        Begin(b, 0, 0, 0);
+        strip(rampId, vertical, 0.0f, 0.5f, 0.0f, 7.0f, 0.0f, 7.0f);
+        strip(rampId, vertical, 0.5f, 1.0f, 8.0f, 15.0f, 8.0f, 15.0f);
+        const Image both = Read(b);
+        for (int i = 0; i < 64; ++i) {
+            const int want = static_cast<int>(3.5f * (static_cast<float>(i) + 0.5f) + 0.5f);
+            if (std::abs(at(both, i) - want) > 1) {
+                std::fprintf(stderr, "FAIL: light step at %s %d: got %d want %d\n",
+                             vertical ? "row" : "column", i, at(both, i), want);
+                ++g_failures;
+            }
+        }
+        // Whole surface on dots 2 to 13, between two white ones, against the same one cut at dot 7.4.
+        const std::uint8_t soft[16] = {255, 255, 20,  30,  45,  70,  110, 150,
+                                       180, 195, 200, 190, 170, 140, 255, 255};
+        const std::uint64_t softId = vertical ? 19863 : 19862;
+        page(softId, soft, vertical);
+        Begin(b, 0, 0, 0);
+        strip(softId, vertical, 0.0f, 1.0f, 2.0f, 13.0f, 2.0f, 13.0f);
+        const Image whole = Read(b);
+        CHECK(Near(at(whole, 0), 21, 1) && Near(at(whole, 63), 141, 2)); // no light from next door
+        const float cut = 5.4f / 11.0f;
+        Begin(b, 0, 0, 0);
+        strip(softId, vertical, 0.0f, cut, 2.0f, 7.4f, 2.0f, 13.0f);
+        strip(softId, vertical, cut, 1.0f, 7.4f, 13.0f, 2.0f, 13.0f);
+        const Image parts = Read(b);
+        for (int i = 0; i < 64; ++i) {
+            if (std::abs(at(parts, i) - at(whole, i)) > 1) {
+                std::fprintf(stderr, "FAIL: cut surface at %s %d: got %d want %d\n",
+                             vertical ? "row" : "column", i, at(parts, i), at(whole, i));
+                ++g_failures;
+            }
+        }
+    }
+    b.SetLighting(false, false, false, 0, false);
+}
+
+// v469 HUD tiles: the picture gets more contrast, and its brightness hides what is behind it.
+void TestUe1AlphaHud(UrGLBackend& b) {
+    const auto put = [&](std::uint64_t id, std::uint8_t blue, std::uint8_t green, std::uint8_t red,
+                         std::uint8_t alpha) {
+        const std::uint8_t texel[4] = {blue, green, red, alpha};
+        Upload(b, id, 1, 1, TexFormat::RGBA8, texel, 4);
+    };
+    put(19850, 32, 64, 128, 255);
+    put(19851, 40, 100, 250, 3); // above the 0.01 alpha limit
+    put(19852, 40, 100, 250, 2); // below it: not drawn at all
+    const float back[3] = {0.2f, 0.4f, 0.6f};
+    const auto draw = [&](std::uint64_t id, std::uint32_t color, bool hud) {
+        Begin(b, 51, 102, 153);
+        MaterialDesc m = Textured(id);
+        m.blendMode = hud ? BlendMode::Premultiplied : BlendMode::Translucent;
+        m.zWrite = false;
+        m.alphaHud = hud;
+        b.State().material = m;
+        DrawQuad(b, QuadDesc{-1.0f, -1.0f, 1.0f, 1.0f, 0.5f, color});
+        return Read(b);
+    };
+    const auto expect = [&](const float (&tex)[3], const float (&tint)[3], int (&out)[3]) {
+        const float hide = std::min(std::max({tex[0], tex[1], tex[2]}) * 1.25f, 1.0f) *
+                           std::max({tint[0], tint[1], tint[2]});
+        for (int i = 0; i < 3; ++i) {
+            const float lit = std::pow(tex[i], 1.3f) * 1.3f * tint[i];
+            out[i] = static_cast<int>(std::lround(
+                std::min(lit + back[i] * (1.0f - hide), 1.0f) * 255.0f));
+        }
+    };
+    const float dim[3] = {128 / 255.0f, 64 / 255.0f, 32 / 255.0f};
+    const float bright[3] = {250 / 255.0f, 100 / 255.0f, 40 / 255.0f};
+    const float white[3] = {1.0f, 1.0f, 1.0f};
+    const float tint[3] = {128 / 255.0f, 64 / 255.0f, 26 / 255.0f};
+    int want[3]{};
+    expect(dim, white, want);
+    EXPECT_PIXEL(draw(19850, 0xffffffffu, true), 32, 32, want[0], want[1], want[2], __LINE__);
+    expect(dim, tint, want);
+    EXPECT_PIXEL(draw(19850, 0xff80401au, true), 32, 32, want[0], want[1], want[2], __LINE__);
+    expect(bright, white, want);
+    EXPECT_PIXEL(draw(19851, 0xffffffffu, true), 32, 32, want[0], want[1], want[2], __LINE__);
+    EXPECT_PIXEL(draw(19852, 0xffffffffu, true), 32, 32, 51, 102, 153, __LINE__);
+    // The next draw without it is a plain see-through picture again.
+    EXPECT_PIXEL(draw(19850, 0xffffffffu, false), 32, 32, 128 + 51 * 127 / 255,
+                 64 + 102 * 191 / 255, 32 + 153 * 223 / 255, __LINE__);
+}
+
+// Stock UT2004 lights a surface, caps it at full brightness and lays the detail over the result, so
+// its grain still shows where the light is too strong for the picture.
+void TestDetailOverBrightSurface(UrGLBackend& b) {
+    ResetPostEffects(b);
+    constexpr std::uint64_t kBase = 19790, kDetail = 19791, kLight = 19792;
+    CHECK(UploadSolid(b, kBase, 160, 60, 20) != 0);
+    CHECK(UploadSolid(b, kDetail, 96, 96, 96) != 0);
+    CHECK(UploadSolid(b, kLight, 255, 255, 255) != 0);
+    const auto render = [&](MaterialMode mode, bool ue1, bool lightmap, int toneMap) {
+        b.SetToneMap(toneMap, 1.0f);
+        Begin(b, 0, 0, 0);
+        b.SetTransform(TransformType::WorldToCamera, Mat4::Identity());
+        b.SetTransform(TransformType::CameraToScreen, Mat4::Identity());
+        b.SetLighting(false, !lightmap, true, lightmap ? kLight : 0, false, false);
+        MaterialDesc m = Textured(kBase);
+        m.mode = mode;
+        m.zTest = m.zWrite = true;
+        m.useVertexColor = !lightmap;
+        m.vertexColorIsLight = !lightmap;
+        m.hasDetail = true;
+        m.detailCacheId = kDetail;
+        m.detailScale = 1.0f;
+        m.detailUsesTexCoord = ue1;
+        b.SetMaterial(m);
+        DrawQuad(b);
+        b.EndFrame();
+        return Read(b);
+    };
+    // Twice the light: 320, 120, 40, capped to 255, 120, 40. The detail takes that times 192/255.
+    for (const MaterialMode mode : {MaterialMode::Simple, MaterialMode::Shader}) {
+        for (const bool lightmap : {false, true}) {
+            EXPECT_PIXEL(render(mode, false, lightmap, 0), 32, 32, 192, 90, 30, __LINE__);
+            // UT99 multiplies everything and caps once.
+            EXPECT_PIXEL(render(mode, true, lightmap, 0), 32, 32, 241, 90, 30, __LINE__);
+        }
+    }
+    b.SetToneMap(0, 1.0f);
+    b.SetLighting(false, false, false, 0, false);
+}
+
+// The same cap comes before a tint, the glow and the shine of a surface.
+void TestLitColorStopsBeforeTint(UrGLBackend& b) {
+    ResetPostEffects(b);
+    constexpr std::uint64_t kBase = 19790, kDetail = 19791, kDark = 19793, kBright = 19794;
+    constexpr std::uint64_t kLightDetail = 19797;
+    CHECK(UploadSolid(b, kBase, 160, 60, 20) != 0);
+    CHECK(UploadSolid(b, kDetail, 96, 96, 96) != 0);
+    CHECK(UploadSolid(b, kLightDetail, 192, 192, 192) != 0);
+    CHECK(UploadSolid(b, kDark, 100, 30, 10) != 0);
+    CHECK(UploadSolid(b, kBright, 200, 200, 0) != 0);
+    const auto render = [&](const MaterialDesc& desc) {
+        Begin(b, 0, 0, 0);
+        b.SetTransform(TransformType::WorldToCamera, Mat4::Identity());
+        b.SetTransform(TransformType::CameraToScreen, Mat4::Identity());
+        b.SetLighting(false, true, true, 0, false, false);
+        b.SetMaterial(desc);
+        DrawQuad(b);
+        b.EndFrame();
+        return Read(b);
+    };
+    const auto lit = [](std::uint64_t id, MaterialMode mode) {
+        MaterialDesc m = Textured(id);
+        m.mode = mode;
+        m.zTest = m.zWrite = true;
+        m.useVertexColor = m.vertexColorIsLight = true;
+        return m;
+    };
+    const auto tint = [](MaterialDesc m, float value) {
+        m.hasColorMod = true; // doubled with the light
+        m.colorModTint = {value, value, value, 1.0f};
+        return m;
+    };
+    // 320, 120, 40 capped to 255, 120, 40, then a tint of twice a quarter.
+    for (const MaterialMode mode :
+         {MaterialMode::Simple, MaterialMode::Shader, MaterialMode::Combiner}) {
+        EXPECT_PIXEL(render(tint(lit(kBase, mode), 0.25f)), 32, 32, 128, 60, 20, __LINE__);
+    }
+    // A simple material gets its detail after the tint: 255, 120, 40 times 1/2 times 384/255.
+    MaterialDesc m = tint(lit(kBase, MaterialMode::Simple), 0.25f);
+    m.hasDetail = true;
+    m.detailCacheId = kLightDetail;
+    m.detailScale = 1.0f;
+    EXPECT_PIXEL(render(m), 32, 32, 192, 90, 30, __LINE__);
+    // Twice 100 and twice again stops at 255 before a detail of 192 / 255.
+    m = tint(lit(kDark, MaterialMode::Simple), 1.0f);
+    m.hasDetail = true;
+    m.detailCacheId = kDetail;
+    m.detailScale = 1.0f;
+    EXPECT_PIXEL(render(m), 32, 32, 192, 90, 30, __LINE__);
+    // A shader gets it before: 320 is capped to 255, the detail makes that 192, the tint 96.
+    m = tint(lit(kBase, MaterialMode::Shader), 0.25f);
+    m.hasDetail = true;
+    m.detailCacheId = kDetail;
+    m.detailScale = 1.0f;
+    EXPECT_PIXEL(render(m), 32, 32, 96, 45, 15, __LINE__);
+    // Shine on top of the light stops at 255 too, before the tint.
+    m = tint(lit(kDark, MaterialMode::Shader), 0.25f);
+    m.stages[2].texCacheId = kBright;
+    m.stages[2].isValid = true;
+    m.legacySlotMask = (1u << 0) | (1u << 2);
+    EXPECT_PIXEL(render(m), 32, 32, 128, 128, 10, __LINE__);
+    // So does the ground.
+    EXPECT_PIXEL(render(tint(lit(kBase, MaterialMode::Terrain), 0.25f)), 32, 32, 128, 60, 20,
+                 __LINE__);
+    // Black glow with a half mask leaves half of the capped light.
+    m = lit(kBase, MaterialMode::Shader);
+    const std::vector<std::uint8_t> black{0, 0, 0, 255};
+    const std::vector<std::uint8_t> half{0, 0, 0, 128};
+    CHECK(Upload(b, 19795, 1, 1, TexFormat::RGBA8, black.data(), black.size()) != 0);
+    CHECK(Upload(b, 19796, 1, 1, TexFormat::RGBA8, half.data(), half.size()) != 0);
+    m.stages[4].texCacheId = 19795;
+    m.stages[4].isValid = true;
+    m.stages[5].texCacheId = 19796;
+    m.stages[5].isValid = true;
+    m.legacySlotMask = (1u << 0) | (1u << 4) | (1u << 5);
+    EXPECT_PIXEL(render(m), 32, 32, 127, 60, 20, __LINE__);
+    b.SetLighting(false, false, false, 0, false);
+}
+
+// Stock UT2004 lays a shader's parts over each other: the lit surface, the glow, the detail and
+// then the shine. A glow that needs a pass of its own takes the detail along.
+void TestGlowDetailShineOrder(UrGLBackend& b) {
+    ResetPostEffects(b);
+    constexpr std::uint64_t kBase = 19790, kDetail = 19791, kDark = 19793, kHalf = 19796,
+                            kGlow = 19798;
+    const std::uint8_t half[4] = {0, 0, 0, 128};
+    CHECK(UploadSolid(b, kBase, 160, 60, 20) != 0);
+    CHECK(UploadSolid(b, kDetail, 96, 96, 96) != 0);
+    CHECK(UploadSolid(b, kDark, 100, 30, 10) != 0);
+    CHECK(UploadSolid(b, kGlow, 160, 160, 80) != 0);
+    CHECK(Upload(b, kHalf, 1, 1, TexFormat::RGBA8, half, sizeof(half)) != 0);
+    const auto render = [&](const MaterialDesc& desc) {
+        Begin(b, 0, 0, 0);
+        b.SetTransform(TransformType::WorldToCamera, Mat4::Identity());
+        b.SetTransform(TransformType::CameraToScreen, Mat4::Identity());
+        b.SetLighting(false, true, true, 0, false, false);
+        b.SetMaterial(desc);
+        DrawQuad(b);
+        b.EndFrame();
+        return Read(b);
+    };
+    // The lit surface is 320, 120, 40, capped to 255, 120, 40. The detail is times 192 / 255.
+    const auto shader = [](std::uint64_t mask, std::uint64_t shine, bool detail) {
+        MaterialDesc m = Textured(kBase);
+        m.mode = MaterialMode::Shader;
+        m.zTest = m.zWrite = true;
+        m.useVertexColor = m.vertexColorIsLight = true;
+        m.stages[4].texCacheId = kGlow;
+        m.stages[4].isValid = true;
+        m.legacySlotMask = (1u << 0) | (1u << 4);
+        const auto add = [&m](std::size_t slot, std::uint64_t id) {
+            if (!id) return;
+            m.stages[slot].texCacheId = id;
+            m.stages[slot].isValid = true;
+            m.legacySlotMask |= 1u << slot;
+        };
+        add(5, mask);
+        add(2, shine);
+        m.hasDetail = detail;
+        m.detailCacheId = kDetail;
+        m.detailScale = 1.0f;
+        return m;
+    };
+    // The detail lies over the glow, all of it or half of it.
+    EXPECT_PIXEL(render(shader(0, 0, true)), 32, 32, 120, 120, 60, __LINE__);
+    EXPECT_PIXEL(render(shader(kHalf, 0, true)), 32, 32, 156, 106, 45, __LINE__);
+    // The shine adds to both and is not hidden by the glow.
+    EXPECT_PIXEL(render(shader(0, kDark, false)), 32, 32, 255, 190, 90, __LINE__);
+    EXPECT_PIXEL(render(shader(0, kDark, true)), 32, 32, 220, 150, 70, __LINE__);
+    EXPECT_PIXEL(render(shader(kHalf, kDark, true)), 32, 32, 255, 136, 55, __LINE__);
+    // ModulateSpecular2X: times twice the shine.
+    MaterialDesc m = shader(0, kDark, true);
+    m.modulateSpecular2X = true;
+    EXPECT_PIXEL(render(m), 32, 32, 94, 28, 5, __LINE__);
+    // The tint comes last: twice a quarter of 220, 150, 70.
+    m = shader(0, kDark, true);
+    m.hasColorMod = true;
+    m.colorModTint = {0.25f, 0.25f, 0.25f, 1.0f};
+    EXPECT_PIXEL(render(m), 32, 32, 110, 75, 35, __LINE__);
+
+    // Only the glow has the detail when stock draws it in a pass of its own.
+    m = shader(kHalf, 0, true);
+    m.detailOnGlow = true;
+    EXPECT_PIXEL(render(m), 32, 32, 187, 120, 50, __LINE__);
+    m = shader(kHalf, kDark, true);
+    m.detailOnGlow = true;
+    EXPECT_PIXEL(render(m), 32, 32, 255, 150, 60, __LINE__);
+    m.detailOnGlow = false; // and the next material is not stuck with it
+    EXPECT_PIXEL(render(m), 32, 32, 255, 136, 55, __LINE__);
+
+    // UT99 has no such glow. The one of a texture pack covers the surface with its detail.
+    m = shader(kHalf, 0, true);
+    m.detailUsesTexCoord = true;
+    EXPECT_PIXEL(render(m), 32, 32, 200, 125, 55, __LINE__);
+
+    // A glow boosted by EmissiveScale may be brighter than the surface before the tint dims it.
+    m = shader(0, 0, false);
+    m.emissiveScale = 2.0f;
+    m.hasColorMod = true;
+    m.colorModTint = {0.25f, 0.25f, 0.25f, 1.0f};
+    EXPECT_PIXEL(render(m), 32, 32, 160, 160, 80, __LINE__);
+
+    b.SetLighting(false, false, false, 0, false);
+}
+
+// The Neutral tone map gets the colors stock shows: every step that stops at white there stops at
+// white here. Only a glow with an EmissiveScale and the specular of a PBR pack are brighter.
+void TestNeutralStopsLikeStock(UrGLBackend& b) {
+    ResetPostEffects(b);
+    constexpr std::uint64_t kBase = 19790, kDark = 19793, kDetail = 19797, kGlow = 19798,
+                            kWhite = 19799, kFlatNormal = 19801, kBlack = 19802, kQuarter = 19803,
+                            kFaint = 19804, kRed = 19805, kPink = 19806, kMost = 19807,
+                            kEmber = 19808, kFlame = 19809, kShine = 19810;
+    std::uint64_t nextId = 19900;
+    CHECK(UploadSolid(b, kBase, 160, 60, 20) != 0);
+    CHECK(UploadSolid(b, kDark, 100, 30, 10) != 0);
+    CHECK(UploadSolid(b, kDetail, 192, 192, 192) != 0);
+    CHECK(UploadSolid(b, kGlow, 160, 160, 80) != 0);
+    CHECK(UploadSolid(b, kWhite, 255, 255, 255) != 0);
+    CHECK(UploadSolid(b, kFlatNormal, 128, 128, 255) != 0);
+    const auto render = [&b](const MaterialDesc& m, int toneMap) {
+        b.SetToneMap(toneMap, 1.0f);
+        Begin(b, 0, 0, 0);
+        b.SetTransform(TransformType::CameraToScreen, MakePerspectiveZ(true, 1.0f, 100.0f));
+        b.SetLighting(false, m.vertexColorIsLight, m.vertexColorIsLight, 0, false, false);
+        b.SetMaterial(m);
+        DrawQuad(b, {-20.0f, -20.0f, 20.0f, 20.0f, 10.0f});
+        b.EndFrame();
+        return Read(b).At(32, 32);
+    };
+    const auto unlit = [](std::uint64_t id) {
+        MaterialDesc m = Textured(id);
+        m.useVertexColor = false;
+        return m;
+    };
+    const auto check = [&](const MaterialDesc& m, int line) {
+        const Rgb stock = render(m, 0);
+        CHECK(UploadSolid(b, nextId, stock.r, stock.g, stock.b) != 0);
+        const Rgb want = render(unlit(nextId++), 3), got = render(m, 3);
+        if (Near(got.r, want.r, 2) && Near(got.g, want.g, 2) && Near(got.b, want.b, 2)) return;
+        std::fprintf(stderr, "FAIL %s:%d: Neutral shows %d,%d,%d instead of %d,%d,%d\n", __FILE__,
+                     line, got.r, got.g, got.b, want.r, want.g, want.b);
+        ++g_failures;
+    };
+    // Twice the light, and a tint of twice its value.
+    const auto lit = [](std::uint64_t id, MaterialMode mode, float tint = 0.0f) {
+        MaterialDesc m = Textured(id);
+        m.mode = mode;
+        m.useVertexColor = m.vertexColorIsLight = true;
+        m.hasColorMod = tint > 0.0f;
+        if (m.hasColorMod) m.colorModTint = {tint, tint, tint, 1.0f};
+        m.legacySlotMask = 1u;
+        return m;
+    };
+    const auto add = [](MaterialDesc m, std::size_t slot, std::uint64_t id) {
+        m.stages[slot].texCacheId = id;
+        m.stages[slot].isValid = true;
+        m.legacySlotMask |= 1u << slot;
+        return m;
+    };
+    const auto detailed = [](MaterialDesc m, bool ue1 = false) {
+        m.hasDetail = true;
+        m.detailCacheId = kDetail;
+        m.detailScale = 1.0f;
+        m.detailUsesTexCoord = ue1;
+        return m;
+    };
+    for (const float tint : {0.0f, 0.25f, 1.0f}) {
+        check(lit(kBase, MaterialMode::Simple, tint), __LINE__);
+        check(detailed(lit(kBase, MaterialMode::Simple, tint)), __LINE__);
+        check(detailed(lit(kDark, MaterialMode::Simple, tint)), __LINE__);
+        check(lit(kBase, MaterialMode::Combiner, tint), __LINE__);
+        check(lit(kBase, MaterialMode::LightingOnly, tint), __LINE__);
+        check(lit(kBase, MaterialMode::Terrain, tint), __LINE__);
+        check(detailed(lit(kBase, MaterialMode::Shader, tint)), __LINE__);
+        MaterialDesc shiny = add(lit(kDark, MaterialMode::Shader, tint), 2, kBase);
+        check(shiny, __LINE__);
+        check(detailed(shiny), __LINE__);
+        check(detailed(add(shiny, 4, kGlow)), __LINE__);
+        check(detailed(add(shiny, 4, kWhite)), __LINE__);
+        shiny.modulateSpecular2X = true;
+        check(add(shiny, 2, kWhite), __LINE__);
+    }
+    for (const MaterialMode mode : {MaterialMode::Simple, MaterialMode::Shader}) {
+        check(detailed(lit(kBase, mode), true), __LINE__); // UT99
+    }
+    // Worked out by hand: full light, half the tint, 1.5 times the detail. Neutral leaves
+    // everything below 219 alone.
+    const Rgb dim = render(detailed(lit(kBase, MaterialMode::Simple, 0.25f)), 3);
+    CHECK(Near(dim.r, 192, 2) && Near(dim.g, 90, 2) && Near(dim.b, 30, 2));
+
+    // White itself is rolled off a little, so there is room above it.
+    const int white = render(unlit(kWhite), 3).r;
+    CHECK(white < 245);
+    for (const float tint : {0.0f, 0.25f}) {
+        MaterialDesc glow = add(lit(kDark, MaterialMode::Shader, tint), 4, kGlow);
+        glow.emissiveScale = 4.0f;
+        CHECK(render(glow, 3).r > white + 5);
+        glow.blendMode = BlendMode::AlphaBlend;
+        glow.selfIllumPass = glow.overlayPassTwoSided = true;
+        CHECK(render(glow, 3).r > white + 5);
+    }
+    // A faint mask does not dim a boosted glow of its own: a quarter of 1.5 over black.
+    CHECK(UploadSolid(b, kBlack, 0, 0, 0) != 0);
+    const std::uint8_t quarter[4] = {255, 255, 255, 64};
+    CHECK(Upload(b, kQuarter, 1, 1, TexFormat::RGBA8, quarter, sizeof(quarter)) != 0);
+    MaterialDesc faint = add(add(lit(kBlack, MaterialMode::Shader), 4, kWhite), 5, kQuarter);
+    faint.emissiveScale = 1.5f;
+    faint.blendMode = BlendMode::AlphaBlend;
+    faint.selfIllumPass = faint.overlayPassTwoSided = true;
+    CHECK(Near(render(faint, 3).r, 96, 2));
+
+    // The detail brightens a boosted glow before white stops it: 0.4 * 2 * 0.75 * 2 over black is
+    // 1.2, like twice the glow without a detail. Times twice a quarter of shine that is 0.6.
+    const std::uint8_t most[4] = {255, 255, 255, 191};
+    CHECK(Upload(b, kMost, 1, 1, TexFormat::RGBA8, most, sizeof(most)) != 0);
+    CHECK(UploadSolid(b, kEmber, 102, 102, 102) != 0);
+    CHECK(UploadSolid(b, kFlame, 204, 204, 204) != 0);
+    CHECK(UploadSolid(b, kShine, 64, 64, 64) != 0);
+    MaterialDesc ember = add(add(lit(kBlack, MaterialMode::Shader), 5, kMost), 4, kFlame);
+    ember.emissiveScale = 2.0f;
+    const int flame = render(ember, 3).r;
+    ember = detailed(add(ember, 4, kEmber));
+    ember.detailCacheId = kWhite;
+    CHECK(flame > white + 3 && Near(render(ember, 3).r, flame, 1));
+    ember = add(ember, 2, kShine);
+    ember.modulateSpecular2X = true;
+    CHECK(Near(render(ember, 0).r, 153, 2) && Near(render(ember, 3).r, 153, 2));
+    // A detail that takes the boost away leaves no room above white for the shine.
+    MaterialDesc dull = detailed(add(add(lit(kBlack, MaterialMode::Shader), 4, kWhite), 2, kWhite));
+    dull.emissiveScale = 2.0f;
+    dull.detailCacheId = kShine;
+    CHECK(Near(render(dull, 3).r, white, 1));
+    // A glow with a pass of its own has the detail in it already: 0.4 * 1.5 * 1.5 is below white.
+    dull = detailed(add(dull, 4, kEmber));
+    dull.emissiveScale = 1.5f;
+    dull.detailOnGlow = true;
+    CHECK(Near(render(dull, 3).r, white, 1));
+
+    // The glow of a terrain layer goes on top of the lit ground, which is white at most.
+    CHECK(UploadSolid(b, kFaint, 40, 40, 40) != 0);
+    const auto ground = [&](std::uint64_t id, std::uint64_t glow, float tint = 0.0f) {
+        return render(add(lit(id, MaterialMode::Terrain, tint), 4, glow), 3).r;
+    };
+    CHECK(ground(kBase, kGlow) > white + 5);
+    CHECK(Near(ground(kBase, kFaint), ground(kWhite, kFaint), 1));
+    CHECK(Near(ground(kBase, kFaint, 0.25f), ground(kWhite, kFaint, 0.25f), 1));
+
+    // Where a boosted glow is black, or has none of one color, a tint lifts nothing above white.
+    CHECK(UploadSolid(b, kRed, 255, 0, 0) != 0);
+    CHECK(UploadSolid(b, kPink, 255, 102, 102) != 0); // 2.5 times that: white, and more red
+    const auto boosted = [&](MaterialMode mode, std::uint64_t glow, float tint) {
+        MaterialDesc m = add(lit(kWhite, mode, tint), 4, glow);
+        if (mode == MaterialMode::Shader) m = add(m, 5, kQuarter);
+        m.emissiveScale = 2.5f;
+        return render(m, 3);
+    };
+    for (const MaterialMode mode : {MaterialMode::Shader, MaterialMode::Terrain}) {
+        const Rgb dark = boosted(mode, kBlack, 1.0f);
+        CHECK(Near(dark.r, white, 2) && Near(dark.g, white, 2) && Near(dark.b, white, 2));
+        const Rgb red = boosted(mode, kRed, 1.0f);
+        const Rgb want = boosted(mode, mode == MaterialMode::Shader ? kPink : kRed, 0.0f);
+        CHECK(red.r > white + 5);
+        CHECK(Near(red.r, want.r, 2) && Near(red.g, want.g, 2) && Near(red.b, want.b, 2));
+    }
+
+    const auto shine = [&](float tint) {
+        MaterialDesc metal = unlit(kWhite);
+        metal.hasNormalMap = metal.hasPbrOrm = metal.hasPbrRm = true;
+        metal.normalMapCacheId = kFlatNormal;
+        metal.roughness = 0.45f;
+        metal.metallic = 1.0f;
+        metal.hasColorMod = true;
+        metal.colorModTint = {tint, tint, tint, 1.0f};
+        LightDesc light;
+        light.enabled = light.directional = true;
+        light.direction = Vec3{0.0f, 0.0f, 1.0f};
+        light.color = Vec3{1.0f, 1.0f, 1.0f};
+        b.SetToneMap(3, 1.0f);
+        Begin(b, 0, 0, 0);
+        b.SetTransform(TransformType::CameraToScreen, MakePerspectiveZ(true, 1.0f, 100.0f));
+        b.SetLighting(true, false, false, 0, false);
+        b.SetLight(0, light);
+        b.SetMaterial(metal);
+        DrawQuad(b, {-20.0f, -20.0f, 20.0f, 20.0f, 10.0f});
+        b.EndFrame();
+        return Read(b).At(32, 32).r;
+    };
+    CHECK(shine(0.5f) > white + 5 && shine(0.05f) < white);
+    ResetPostEffects(b);
+    b.SetLighting(false, false, false, 0, false);
+}
+
+// A detail texture with its own coordinates ignores those of the surface.
+void TestDetailOwnCoordinates(UrGLBackend& b) {
+    ResetPostEffects(b);
+    constexpr std::uint64_t kBase = 19705, kDetail = 19706;
+    // Left half dark, right half bright; 100 * 2 * (64 or 128) / 255.
+    const std::uint8_t halves[8] = {64, 64, 64, 255, 128, 128, 128, 255};
+    CHECK(UploadSolid(b, kBase, 100, 100, 100) != 0);
+    CHECK(Upload(b, kDetail, 2, 1, TexFormat::RGBA8, halves, sizeof(halves)) != 0);
+    MaterialDesc m = Textured(kBase);
+    m.useVertexColor = false;
+    m.noSmooth = false;
+    m.hasDetail = true;
+    m.detailCacheId = kDetail;
+    m.detailScale = 1.0f;
+    const auto render = [&b](const MaterialDesc& mat) {
+        Begin(b, 0, 0, 0);
+        b.SetTransform(TransformType::WorldToCamera, Mat4::Identity());
+        b.SetTransform(TransformType::CameraToScreen, Mat4::Identity());
+        b.SetLighting(false, false, false, 0, false);
+        b.SetMaterial(mat);
+        DrawQuad(b);
+        b.EndFrame();
+        return Read(b);
+    };
+    EXPECT_PIXEL(render(m), 4, 32, 50, 50, 50, __LINE__);
+    EXPECT_PIXEL(render(m), 60, 32, 100, 100, 100, __LINE__);
+
+    // Flipped sideways: u' = 1 - u.
+    for (const int stage : {5, 2}) {
+        MaterialDesc own = m;
+        own.detailCoordStage = stage;
+        own.stages[stage].texMatrix.m[0] = -1.0f;
+        own.stages[stage].texMatrix.m[8] = 1.0f;
+        EXPECT_PIXEL(render(own), 4, 32, 100, 100, 100, __LINE__);
+        EXPECT_PIXEL(render(own), 60, 32, 50, 50, 50, __LINE__);
+        // The surface's own coordinates and DetailScale no longer matter.
+        own.stages[0].texMatrix.m[8] = 0.5f;
+        own.detailScale = 7.0f;
+        EXPECT_PIXEL(render(own), 4, 32, 100, 100, 100, __LINE__);
+    }
+}
+
+// The engine leaves the last mesh's ambient light set when it goes on to sprites and dynamic
+// lights on BSP. Stock switches GL lighting off for those and shows the vertex colour alone.
+void TestAmbientNeedsDynamicLighting(UrGLBackend& b) {
+    ResetPostEffects(b);
+    constexpr std::uint64_t kWhiteTex = 19707, kNormal = 19708;
+    const std::uint8_t flat[4] = {255, 128, 128, 255};
+    CHECK(UploadSolid(b, kWhiteTex, 255, 255, 255) != 0);
+    CHECK(Upload(b, kNormal, 1, 1, TexFormat::RGBA8, flat, sizeof(flat)) != 0);
+    const auto render = [&b](const MaterialDesc& mat, bool dynamic, bool isStatic, bool twice) {
+        Begin(b, 0, 0, 0);
+        b.SetTransform(TransformType::WorldToCamera, Mat4::Identity());
+        b.SetTransform(TransformType::CameraToScreen, Mat4::Identity());
+        b.SetAmbientLight({0.5f, 0.5f, 0.5f, 1.0f});
+        b.SetLighting(dynamic, isStatic, twice, 0, false);
+        b.SetMaterial(mat);
+        DrawQuad(b, {-1.0f, -1.0f, 1.0f, 1.0f, 0.5f, 0xFF404040u});
+        b.EndFrame();
+        b.SetAmbientLight({0.0f, 0.0f, 0.0f, 1.0f});
+        b.SetLighting(false, false, false, 0, false);
+        return Read(b);
+    };
+    MaterialDesc plain = Textured(kWhiteTex);
+    MaterialDesc bumpy = plain;
+    bumpy.hasNormalMap = true;
+    bumpy.normalMapCacheId = kNormal;
+    for (const MaterialDesc& m : {plain, bumpy}) {
+        EXPECT_PIXEL(render(m, false, true, false), 32, 32, 64, 64, 64, __LINE__);
+        EXPECT_PIXEL(render(m, false, true, true), 32, 32, 128, 128, 128, __LINE__);
+        EXPECT_PIXEL(render(m, true, true, false), 32, 32, 191, 191, 191, __LINE__, 3);
+        EXPECT_PIXEL(render(m, true, false, false), 32, 32, 128, 128, 128, __LINE__, 3);
+        // No stored colors: stock draws with plain white.
+        MaterialDesc bare = m;
+        bare.useVertexColor = false;
+        EXPECT_PIXEL(render(bare, false, true, false), 32, 32, 255, 255, 255, __LINE__);
+        EXPECT_PIXEL(render(bare, true, true, false), 32, 32, 128, 128, 128, __LINE__, 3);
+    }
+}
+
+// UT2004 stores baked light in the vertex colors. Drawn without static lighting they must not
+// darken the picture (water surfaces are black there). UT99 bakes its final colors instead.
+void TestStoredColorIsLight(UrGLBackend& b) {
+    ResetPostEffects(b);
+    constexpr std::uint64_t kPicture = 19716, kNormal = 19717;
+    const std::uint8_t flat[4] = {255, 128, 128, 255};
+    CHECK(UploadSolid(b, kPicture, 200, 100, 40) != 0);
+    CHECK(Upload(b, kNormal, 1, 1, TexFormat::RGBA8, flat, sizeof(flat)) != 0);
+    const auto render = [&b](MaterialDesc mat, bool stored, bool dynamic, bool isStatic,
+                             std::uint32_t color) {
+        Begin(b, 0, 0, 200);
+        b.SetTransform(TransformType::WorldToCamera, Mat4::Identity());
+        b.SetTransform(TransformType::CameraToScreen, Mat4::Identity());
+        b.SetAmbientLight({0.5f, 0.5f, 0.5f, 1.0f});
+        b.SetLighting(dynamic, isStatic, false, 0, false);
+        mat.blendMode = BlendMode::AlphaBlend;
+        mat.vertexColorIsLight = stored;
+        b.SetMaterial(mat);
+        DrawQuad(b, {-1.0f, -1.0f, 1.0f, 1.0f, 0.5f, color});
+        b.EndFrame();
+        b.SetAmbientLight({0.0f, 0.0f, 0.0f, 1.0f});
+        b.SetLighting(false, false, false, 0, false);
+        return Read(b);
+    };
+    MaterialDesc simple = Textured(kPicture);
+    MaterialDesc shader = simple;
+    shader.mode = MaterialMode::Shader;
+    MaterialDesc combiner = simple;
+    combiner.mode = MaterialMode::Combiner;
+    combiner.combineOp = CombineOp::UseMat1;
+    combiner.alphaOp = AlphaOp::UseAlphaMat1;
+    MaterialDesc bumpy = shader;
+    bumpy.hasNormalMap = true;
+    bumpy.normalMapCacheId = kNormal;
+    constexpr std::uint32_t kBlackHalf = 0x80000000u, kBlackClear = 0u, kGrayHalf = 0x80808080u;
+    for (const MaterialDesc& m : {simple, shader, combiner, bumpy}) {
+        EXPECT_PIXEL(render(m, true, false, false, kBlackHalf), 32, 32, 200, 100, 40, __LINE__);
+        EXPECT_PIXEL(render(m, true, false, false, kBlackClear), 32, 32, 200, 100, 40, __LINE__);
+        EXPECT_PIXEL(render(m, false, false, false, kBlackHalf), 32, 32, 0, 0, 100, __LINE__);
+        for (const bool stored : {true, false}) {
+            EXPECT_PIXEL(render(m, stored, false, true, kBlackHalf), 32, 32, 0, 0, 100, __LINE__);
+            EXPECT_PIXEL(render(m, stored, false, true, kGrayHalf), 32, 32, 50, 25, 110, __LINE__);
+        }
+        // Dynamic light: ambient (and the stored light, if on), always solid.
+        EXPECT_PIXEL(render(m, true, true, false, kBlackHalf), 32, 32, 100, 50, 20, __LINE__, 3);
+        EXPECT_PIXEL(render(m, true, true, true, kBlackHalf), 32, 32, 100, 50, 20, __LINE__, 3);
+        EXPECT_PIXEL(render(m, false, true, true, kBlackHalf), 32, 32, 50, 25, 110, __LINE__, 3);
+        // Two draws that differ only in the light flags.
+        Begin(b, 0, 0, 200);
+        b.SetTransform(TransformType::WorldToCamera, Mat4::Identity());
+        b.SetTransform(TransformType::CameraToScreen, Mat4::Identity());
+        MaterialDesc two = m;
+        two.vertexColorIsLight = true;
+        two.blendMode = BlendMode::AlphaBlend;
+        b.SetMaterial(two);
+        b.SetLighting(false, true, false, 0, false);
+        DrawQuad(b, {-1.0f, -1.0f, 0.0f, 1.0f, 0.5f, kBlackHalf});
+        b.SetLighting(false, false, false, 0, false);
+        DrawQuad(b, {0.0f, -1.0f, 1.0f, 1.0f, 0.5f, kBlackHalf});
+        b.EndFrame();
+        EXPECT_PIXEL(Read(b), 16, 32, 0, 0, 100, __LINE__);
+        EXPECT_PIXEL(Read(b), 48, 32, 200, 100, 40, __LINE__);
+        // Opacity from the pictures alone: the stored light still counts, its alpha does not.
+        MaterialDesc solid = m;
+        solid.ignoreVertexAlpha = true;
+        EXPECT_PIXEL(render(solid, true, false, true, kGrayHalf), 32, 32, 100, 50, 20, __LINE__);
+    }
+    // Terrain layers follow the same rule. Projectors and particles use the color as a fade.
+    MaterialDesc terrain = simple;
+    terrain.mode = MaterialMode::Terrain;
+    EXPECT_PIXEL(render(terrain, true, false, false, kBlackHalf), 32, 32, 200, 100, 40, __LINE__);
+    EXPECT_PIXEL(render(terrain, true, false, true, kGrayHalf), 32, 32, 100, 50, 20, __LINE__);
+    MaterialDesc particle = simple;
+    particle.mode = MaterialMode::Particle;
+    EXPECT_PIXEL(render(particle, true, false, false, kGrayHalf), 32, 32, 50, 25, 110, __LINE__);
+}
+
+// A Combiner without a Shader around it: OpenGLDrv SetSimpleMaterial multiplies only texture stage
+// 0 by the light and the vertex alpha, so just the picture it draws first gets them. The others go
+// in as they are, which is what makes stock waterfalls and lava glow.
+void TestCombinerLightsFirstPicture(UrGLBackend& b) {
+    ResetPostEffects(b);
+    constexpr std::uint64_t kFirst = 19760, kSecond = 19761, kMask = 19762, kNormal = 19763,
+                            kLightmap = 19764;
+    const std::uint8_t first[4] = {40, 100, 200, 255}, second[4] = {120, 80, 40, 64},
+                       mask[4] = {0, 0, 0, 191}, flat[4] = {255, 128, 128, 255};
+    CHECK(Upload(b, kFirst, 1, 1, TexFormat::RGBA8, first, sizeof(first)) != 0);
+    CHECK(Upload(b, kSecond, 1, 1, TexFormat::RGBA8, second, sizeof(second)) != 0);
+    CHECK(Upload(b, kMask, 1, 1, TexFormat::RGBA8, mask, sizeof(mask)) != 0);
+    CHECK(Upload(b, kNormal, 1, 1, TexFormat::RGBA8, flat, sizeof(flat)) != 0);
+    CHECK(UploadSolid(b, kLightmap, 128, 128, 128) != 0);
+
+    enum Route { kFixed, kNodes, kFixedBumpy, kNodesBumpy };
+    constexpr Route kRoutes[] = {kFixed, kNodes, kFixedBumpy, kNodesBumpy};
+    const auto material = [](Route route, CombineOp op, AlphaOp alphaOp, std::uint64_t maskId,
+                             bool invertMask, std::uint8_t marks) {
+        MaterialDesc m = Textured(kFirst);
+        m.mode = MaterialMode::Combiner;
+        m.vertexColorIsLight = true;
+        m.combinerLightsFirst = true;
+        m.stages[1].isValid = m.stages[2].isValid = true;
+        m.stages[1].texCacheId = kSecond;
+        m.stages[2].texCacheId = maskId;
+        m.hasNormalMap = route == kFixedBumpy || route == kNodesBumpy;
+        m.normalMapCacheId = m.hasNormalMap ? kNormal : 0;
+        if (route == kFixed || route == kFixedBumpy) {
+            m.combineOp = op;
+            m.alphaOp = alphaOp;
+            m.invertMask = invertMask;
+            m.combineMarks = marks;
+        } else {
+            CombineNode& n = m.combineNodes[0];
+            n.op = op;
+            n.alphaOp = alphaOp;
+            n.invertMask = invertMask;
+            n.marks = marks;
+            n.arg1 = kExprStageBase;
+            n.arg2 = kExprStageBase + 1;
+            n.mask = kExprStageBase + 2;
+            m.numCombineNodes = 1;
+            m.combinerExprRef = kExprNodeBase;
+        }
+        return m;
+    };
+    struct Light {
+        bool dynamic = false;
+        bool isStatic = true;
+        bool twice = false;
+        std::uint64_t lightmap = 0;
+        std::uint32_t color = 0x80808080u;
+    };
+    const auto render = [&b](const MaterialDesc& mat, const Light& light) {
+        Begin(b, 0, 0, 200);
+        b.SetTransform(TransformType::WorldToCamera, Mat4::Identity());
+        b.SetTransform(TransformType::CameraToScreen, Mat4::Identity());
+        b.SetAmbientLight({0.5f, 0.5f, 0.5f, 1.0f});
+        b.SetLighting(light.dynamic, light.isStatic, light.twice, light.lightmap, false);
+        b.SetMaterial(mat);
+        DrawQuad(b, {-1.0f, -1.0f, 1.0f, 1.0f, 0.5f, light.color});
+        b.EndFrame();
+        b.SetAmbientLight({0.0f, 0.0f, 0.0f, 1.0f});
+        b.SetLighting(false, false, false, 0, false);
+        return Read(b);
+    };
+
+    constexpr std::uint8_t kLit1 = kCombineLitArg1, kLit2 = kCombineLitArg2,
+                           kLitBoth = kCombineLitArg1 | kCombineLitMask,
+                           kInvert1 = kCombineInvertAlpha1, kInvert2 = kCombineInvertAlpha2;
+    using Op = CombineOp;
+    using Alpha = AlphaOp;
+    struct Case {
+        Op op;
+        Alpha alphaOp;
+        std::uint64_t maskId;
+        bool invertMask;
+        std::uint8_t marks;
+        bool blended;
+        Rgb want;
+    };
+    // Light 0.5. First picture (200,100,40) solid, second (40,80,120) alpha 1/4, own mask 3/4.
+    const Case cases[] = {
+        {Op::UseMat1, Alpha::UseAlphaMat1, kMask, false, kLit1, false, {100, 50, 20}},
+        {Op::UseMat2, Alpha::UseAlphaMat1, kMask, false, kLit1, false, {40, 80, 120}},
+        {Op::Multiply, Alpha::UseAlphaMat1, kMask, false, kLit1, false, {16, 16, 9}},
+        {Op::Add, Alpha::UseAlphaMat1, kMask, false, kLit1, false, {140, 130, 140}},
+        {Op::Subtract, Alpha::UseAlphaMat1, kMask, false, kLit1, false, {0, 30, 100}},
+        {Op::AlphaBlendWithMask, Alpha::UseMask, kMask, false, kLit1, false, {55, 73, 95}},
+        {Op::AlphaBlendWithMask, Alpha::UseMask, kMask, true, kLit1, false, {85, 58, 45}},
+        {Op::AlphaBlendWithMask, Alpha::UseMask, kSecond, false, kLit1, false, {85, 58, 45}},
+        // The first picture as its own mask: its alpha comes with the vertex alpha.
+        {Op::AlphaBlendWithMask, Alpha::UseMask, kFirst, false, kLitBoth, false, {70, 65, 70}},
+        {Op::AlphaBlendWithMask, Alpha::UseMask, kFirst, true, kLitBoth, false, {100, 50, 20}},
+        // Material2 drawn first.
+        {Op::Add, Alpha::UseAlphaMat1, kMask, false, kLit2, false, {220, 140, 100}},
+        // Alpha, over a blue (200) background.
+        {Op::UseMat2, Alpha::UseAlphaMat1, kMask, false, kLit1, true, {20, 40, 160}},
+        {Op::UseMat1, Alpha::UseAlphaMat2, kMask, false, kLit1, true, {25, 13, 155}},
+        {Op::UseMat1, Alpha::Multiply, kMask, false, kLit1, true, {13, 6, 177}},
+        {Op::UseMat1, Alpha::Add, kMask, false, kLit1, true, {76, 38, 65}},
+        {Op::UseMat1, Alpha::UseMask, kMask, false, kLit1, true, {75, 38, 65}},
+        // An inverted mask that is one of the two pictures turns that picture's alpha around.
+        {Op::UseMat1, Alpha::UseAlphaMat1, kFirst, true, kLit1 | kInvert1, true, {0, 0, 200}},
+        {Op::UseMat1, Alpha::UseAlphaMat2, kSecond, true, kLit1 | kInvert2, true, {75, 38, 65}},
+    };
+    for (const Route route : kRoutes) {
+        for (const Case& c : cases) {
+            MaterialDesc m = material(route, c.op, c.alphaOp, c.maskId, c.invertMask, c.marks);
+            if (c.blended) m.blendMode = BlendMode::AlphaBlend;
+            const int before = g_failures;
+            EXPECT_PIXEL(render(m, {}), 32, 32, c.want.r, c.want.g, c.want.b, __LINE__, 3);
+            if (g_failures != before) {
+                std::printf("  route %d, case %d\n", static_cast<int>(route),
+                            static_cast<int>(&c - cases));
+            }
+        }
+
+        const MaterialDesc add =
+            material(route, Op::Add, Alpha::UseAlphaMat1, kMask, false, kLit1);
+        EXPECT_PIXEL(render(add, {true, false}), 32, 32, 140, 130, 140, __LINE__, 3);
+        EXPECT_PIXEL(render(add, {false, false}), 32, 32, 240, 180, 160, __LINE__, 3);
+        // Walls: the lightmap comes last and lights the mix.
+        EXPECT_PIXEL(render(add, {false, false, false, kLightmap}), 32, 32, 120, 90, 80, __LINE__, 3);
+        // The lit picture saturates before it is mixed.
+        const Light bright{false, true, true, 0, 0xFFFFFFFFu};
+        EXPECT_PIXEL(render(add, bright), 32, 32, 255, 255, 200, __LINE__, 3);
+        const MaterialDesc sub =
+            material(route, Op::Subtract, Alpha::UseAlphaMat1, kMask, false, kLit1);
+        EXPECT_PIXEL(render(sub, bright), 32, 32, 0, 0, 40, __LINE__, 3);
+
+        // Add_With_Mask_Modulation reads Material2's alpha, never the mask, and keeps the light
+        // for the whole mix (HandleCombinedMaterial 0x33e1f).
+        MaterialDesc glow =
+            material(route, Op::AddWithMaskMod, Alpha::UseMask, kMask, false, 0);
+        glow.combinerLightsFirst = false;
+        glow.ignoreVertexAlpha = true;
+        EXPECT_PIXEL(render(glow, {}), 32, 32, 45, 53, 65, __LINE__, 3);
+        glow.blendMode = BlendMode::AlphaBlend;
+        EXPECT_PIXEL(render(glow, {}), 32, 32, 34, 40, 99, __LINE__, 3);
+        glow = material(route, Op::AddWithMaskMod, Alpha::UseAlphaMat1, kSecond, true, kInvert2);
+        glow.combinerLightsFirst = false;
+        EXPECT_PIXEL(render(glow, {}), 32, 32, 95, 78, 75, __LINE__, 3);
+    }
+
+    // Two levels: (second - first * light) + a constant.
+    for (const Route route : {kNodes, kNodesBumpy}) {
+        MaterialDesc nested =
+            material(route, Op::Subtract, Alpha::UseAlphaMat1, kMask, false, kLit1);
+        nested.extraConstColors[0] = {10.0f / 255.0f, 20.0f / 255.0f, 30.0f / 255.0f, 1.0f};
+        nested.combineNodes[1].op = Op::Add;
+        nested.combineNodes[1].arg1 = kExprNodeBase;
+        nested.combineNodes[1].arg2 = kExprConstBase;
+        nested.numCombineNodes = 2;
+        nested.combinerExprRef = kExprNodeBase + 1;
+        EXPECT_PIXEL(render(nested, {}), 32, 32, 10, 50, 130, __LINE__, 3);
+    }
+}
+
+// Generated coordinates on a flat picture, as OpenGLDrv SetMaterialBlending sets them up: the raw
+// reflection or position without scaling to 0..1. A shift sits in matrix row 2 and counts once;
+// 3D coordinates add their z on top of it. Projected ones divide by z.
+void TestGeneratedCoordinates(UrGLBackend& b) {
+    ResetPostEffects(b);
+    constexpr std::uint64_t kColumns = 19718, kNormal = 19719;
+    // Four columns: red, green, blue, white (BGRA).
+    const std::uint8_t columns[16] = {0,   0, 255, 255, 0,   255, 0,   255,
+                                      255, 0, 0,   255, 255, 255, 255, 255};
+    const std::uint8_t flat[4] = {255, 128, 128, 255};
+    TextureUploadDesc up{};
+    up.cacheId = kColumns;
+    up.width = 4;
+    up.height = 1;
+    up.numMips = 1;
+    up.mips[0][0] = {columns, sizeof(columns), 4, 1};
+    CHECK(b.UploadTexture2D(up) != 0);
+    CHECK(Upload(b, kNormal, 1, 1, TexFormat::RGBA8, flat, sizeof(flat)) != 0);
+
+    struct Case {
+        int source;
+        int count;
+        bool projected;
+        float shift;
+        Rgb perVertex; // reflection worked out per vertex, then interpolated
+        Rgb perPixel;  // same with a normal map, worked out per pixel
+    };
+    const Rgb red{255, 0, 0}, green{0, 255, 0}, blue{0, 0, 255}, white{255, 255, 255};
+    // Pixel 45 is x = 0.422 on a quad at z = 0.5 facing the camera at 0. The reflection there is
+    // (0.281, y, -0.333) interpolated and (0.645, y, -0.764) exact.
+    const Case cases[] = {
+        {10, 3, false, 0.0f, green, blue},   {11, 3, false, 0.0f, green, blue},
+        {10, 2, false, 0.0f, green, blue},   {11, 2, false, 0.0f, green, blue},
+        {10, 2, false, 0.55f, white, red},   {11, 2, false, 0.55f, white, red},
+        {10, 3, false, 0.55f, blue, white},  {11, 3, false, 0.55f, blue, white},
+        {10, 3, true, 0.0f, red, red},       {11, 3, true, 0.0f, red, red},
+        {8, 2, false, 0.0f, green, green},   {9, 2, false, 0.0f, green, green},
+        {8, 2, false, 0.5f, white, white},   {9, 2, false, 0.5f, white, white},
+        {8, 3, false, 0.5f, red, red},       {9, 3, false, 0.5f, red, red},
+        {8, 3, true, 0.0f, white, white},    {9, 3, true, 0.0f, white, white},
+    };
+    for (const Case& c : cases) {
+        for (const bool bumpy : {false, true}) {
+            MaterialDesc m = Textured(kColumns);
+            m.useVertexColor = false;
+            m.noSmooth = true;
+            m.hasNormalMap = bumpy;
+            m.normalMapCacheId = bumpy ? kNormal : 0;
+            TexStageDesc& stage = m.stages[0];
+            stage.coordSource = c.source;
+            stage.texCoordCount = static_cast<std::uint8_t>(c.count);
+            stage.projected = c.projected;
+            stage.texMatrix.m[8] = c.shift;
+            Begin(b, 0, 0, 0);
+            b.SetTransform(TransformType::WorldToCamera, Mat4::Identity());
+            b.SetTransform(TransformType::CameraToScreen, Mat4::Identity());
+            b.SetLighting(false, false, false, 0, false);
+            b.SetMaterial(m);
+            DrawQuad(b, {-1.0f, -1.0f, 1.0f, 1.0f, 0.5f, 0xFFFFFFFFu});
+            b.EndFrame();
+            const Rgb want = bumpy ? c.perPixel : c.perVertex;
+            const int before = g_failures;
+            EXPECT_PIXEL(Read(b), 45, 32, want.r, want.g, want.b, __LINE__);
+            if (g_failures != before) {
+                std::printf("  source %d, count %d, projected %d, shift %.2f, normal map %d\n",
+                            c.source, c.count, c.projected ? 1 : 0, c.shift, bumpy ? 1 : 0);
+            }
+        }
+    }
+
+    // A terrain layer has a full 3D matrix: cliffs are mapped from the side, along the height.
+    for (const bool bumpy : {false, true}) {
+        MaterialDesc layer = Textured(kColumns);
+        layer.mode = MaterialMode::Terrain;
+        layer.useVertexColor = false;
+        layer.noSmooth = true;
+        layer.hasNormalMap = bumpy;
+        layer.normalMapCacheId = bumpy ? kNormal : 0;
+        TexStageDesc& stage = layer.stages[0];
+        stage.coordSource = 8;
+        stage.texMatrix.m[0] = 0.0f;
+        stage.texMatrix.m[8] = 1.0f;
+        stage.texMatrix.m[12] = 0.1f;
+        Begin(b, 0, 0, 0);
+        b.SetTransform(TransformType::WorldToCamera, Mat4::Identity());
+        b.SetTransform(TransformType::CameraToScreen, Mat4::Identity());
+        b.SetLighting(false, false, false, 0, false);
+        b.SetMaterial(layer);
+        DrawQuad(b, {-1.0f, -1.0f, 1.0f, 1.0f, 0.5f, 0xFFFFFFFFu});
+        b.EndFrame();
+        EXPECT_PIXEL(Read(b), 45, 32, 0, 0, 255, __LINE__); // 0.5 + 0.1: third column
+    }
+}
+
+// Stock UShader.ModulateSpecular2X multiplies the lit surface by the specular input at 2X and
+// ignores the specular mask. Without the flag the masked specular is added.
+void TestSpecularModulate2X(UrGLBackend& b) {
+    ResetPostEffects(b);
+    constexpr std::uint64_t kBase = 19711, kSpec = 19712, kClearMask = 19713;
+    const std::uint8_t clear[4] = {255, 255, 255, 0};
+    CHECK(UploadSolid(b, kBase, 100, 100, 100) != 0);
+    CHECK(UploadSolid(b, kSpec, 64, 128, 192) != 0);
+    CHECK(Upload(b, kClearMask, 1, 1, TexFormat::RGBA8, clear, sizeof(clear)) != 0);
+
+    const auto render = [&b](const MaterialDesc& m) {
+        Begin(b, 0, 0, 0);
+        b.SetTransform(TransformType::WorldToCamera, Mat4::Identity());
+        b.SetTransform(TransformType::CameraToScreen, Mat4::Identity());
+        b.SetLighting(false, false, false, 0, false);
+        b.SetMaterial(m);
+        DrawQuad(b);
+        b.EndFrame();
+        return Read(b);
+    };
+    MaterialDesc m = Textured(kBase);
+    m.mode = MaterialMode::Shader;
+    m.useVertexColor = false;
+    m.stages[2].texCacheId = kSpec;
+    m.stages[2].isValid = true;
+    EXPECT_PIXEL(render(m), 32, 32, 164, 228, 255, __LINE__);
+
+    m.modulateSpecular2X = true;
+    EXPECT_PIXEL(render(m), 32, 32, 50, 100, 151, __LINE__);
+
+    MaterialDesc masked = m;
+    masked.stages[3].texCacheId = kClearMask;
+    masked.stages[3].isValid = true;
+    EXPECT_PIXEL(render(masked), 32, 32, 50, 100, 151, __LINE__);
+    masked.modulateSpecular2X = false;
+    EXPECT_PIXEL(render(masked), 32, 32, 100, 100, 100, __LINE__);
+
+    MaterialDesc expr = m;
+    expr.specularExprRef = kExprStageBase + 2;
+    EXPECT_PIXEL(render(expr), 32, 32, 50, 100, 151, __LINE__);
+
+    // Nothing to multiply by: the surface must not turn black.
+    MaterialDesc none = Textured(kBase);
+    none.mode = MaterialMode::Shader;
+    none.useVertexColor = false;
+    none.modulateSpecular2X = true;
+    EXPECT_PIXEL(render(none), 32, 32, 100, 100, 100, __LINE__);
+}
+
+// Stock SetShaderMaterial draws a Shader with an Opacity in up to three passes: the surface, the
+// masked self-illumination (SRC_ALPHA, ONE_MINUS_SRC_ALPHA) and the specular (ONE, ONE, or times
+// 2 * specular with ModulateSpecular2X). Only the first one gets light, tint, OutputBlending, alpha
+// test and a fade by vertex alpha.
+void TestOverlayPasses(UrGLBackend& b) {
+    ResetPostEffects(b);
+    constexpr std::uint64_t kBase = 19771, kShine = 19772, kHalf = 19773, kQuarter = 19774,
+                            kHole = 19775, kGlow = 19776, kNear = 19777;
+    const std::uint8_t half[4] = {255, 255, 255, 128}, quarter[4] = {255, 255, 255, 64};
+    const std::uint8_t hole[8] = {255, 255, 255, 255, 255, 255, 255, 0}; // right half is cut out
+    CHECK(UploadSolid(b, kBase, 80, 40, 120) != 0);
+    CHECK(UploadSolid(b, kShine, 60, 90, 30) != 0);
+    CHECK(UploadSolid(b, kGlow, 200, 0, 40) != 0);
+    CHECK(UploadSolid(b, kNear, 10, 20, 30) != 0);
+    CHECK(Upload(b, kHalf, 1, 1, TexFormat::RGBA8, half, sizeof(half)) != 0);
+    CHECK(Upload(b, kQuarter, 1, 1, TexFormat::RGBA8, quarter, sizeof(quarter)) != 0);
+    CHECK(Upload(b, kHole, 2, 1, TexFormat::RGBA8, hole, sizeof(hole)) != 0);
+
+    const auto stage = [](MaterialDesc& m, int i, std::uint64_t id) {
+        m.stages[i].texCacheId = id;
+        m.stages[i].isValid = true;
+    };
+    const auto shader = [&](BlendMode blend, std::uint64_t opacity) {
+        MaterialDesc m = Textured(kBase);
+        m.mode = MaterialMode::Shader;
+        m.blendMode = blend;
+        m.useVertexColor = false;
+        stage(m, 1, opacity);
+        stage(m, 2, kShine);
+        m.specularPass = true;
+        m.overlayPassTwoSided = true;
+        return m;
+    };
+    const auto begin = [&b](float z = 1.0f) {
+        Begin(b, 100, 100, 100);
+        SetFlatViewAtDepth(b, z);
+        b.SetLighting(false, false, false, 0, false);
+        b.SetFog(FogDesc{});
+    };
+    const auto render = [&](const MaterialDesc& m, std::uint32_t color = kWhite) {
+        begin();
+        b.SetMaterial(m);
+        QuadDesc q;
+        q.color = color;
+        DrawQuad(b, q);
+        b.EndFrame();
+        return Read(b);
+    };
+
+    // Glass: 25% of the surface, all of the shine, or as much as its own mask lets through.
+    const MaterialDesc glass = shader(BlendMode::AlphaBlend, kQuarter);
+    EXPECT_PIXEL(render(glass), 32, 32, 155, 175, 135, __LINE__);
+    MaterialDesc maskedGlass = glass;
+    stage(maskedGlass, 3, kHalf);
+    EXPECT_PIXEL(render(maskedGlass), 32, 32, 125, 130, 120, __LINE__);
+
+    // The surface may darken or modulate what is behind it. The shine still only adds (the oil rig
+    // lamps of DM-Sulphur).
+    EXPECT_PIXEL(render(shader(BlendMode::Darken, kQuarter)), 32, 32, 129, 174, 83, __LINE__);
+    EXPECT_PIXEL(render(shader(BlendMode::Modulate, kQuarter)), 32, 32, 123, 121, 124, __LINE__);
+    EXPECT_PIXEL(render(shader(BlendMode::Additive, kQuarter)), 32, 32, 240, 230, 250, __LINE__);
+
+    // ModulateSpecular2X multiplies everything on screen, the background too. No mask.
+    MaterialDesc times = shader(BlendMode::Additive, kQuarter);
+    times.modulateSpecular2X = true;
+    stage(times, 3, kHalf);
+    EXPECT_PIXEL(render(times), 32, 32, 85, 99, 52, __LINE__);
+
+    // Tint, vertex alpha, light and detail stop at the surface.
+    MaterialDesc tinted = glass;
+    tinted.hasColorMod = true;
+    tinted.colorModTint = {0.0f, 0.0f, 0.0f, 0.0f};
+    EXPECT_PIXEL(render(tinted), 32, 32, 160, 190, 130, __LINE__);
+    MaterialDesc faded = glass;
+    faded.useVertexColor = true;
+    EXPECT_PIXEL(render(faded, 0x00ffffffu), 32, 32, 160, 190, 130, __LINE__);
+    MaterialDesc litSpec = glass;
+    litSpec.useVertexColor = true;
+    litSpec.vertexColorIsLight = true;
+    begin();
+    b.SetLighting(false, true, false, 0, false);
+    b.SetMaterial(litSpec);
+    DrawQuad(b, QuadDesc{-1.0f, -1.0f, 1.0f, 1.0f, 0.0f, 0xff000000u});
+    EXPECT_PIXEL(Read(b), 32, 32, 135, 165, 105, __LINE__);
+    b.SetLighting(false, false, false, 0, false);
+
+    // Cut-out: the hole has no surface, but the shine goes by its own mask alone.
+    MaterialDesc cutout = shader(BlendMode::Overwrite, kHole);
+    cutout.noSmooth = true;
+    cutout.alphaTest = true;
+    cutout.alphaRef = 127;
+    cutout.zTest = cutout.zWrite = true;
+    const Image cut = render(cutout);
+    EXPECT_PIXEL(cut, 8, 32, 140, 130, 150, __LINE__);
+    EXPECT_PIXEL(cut, 56, 32, 160, 190, 130, __LINE__);
+    MaterialDesc sidecarCutout = cutout;
+    sidecarCutout.alphaTest = false;
+    sidecarCutout.alphaCutout = 0.5f;
+    EXPECT_PIXEL(render(sidecarCutout), 56, 32, 160, 190, 130, __LINE__);
+
+    // Glow with a mask: covers mask * opacity of what is there, then the shine goes on top.
+    MaterialDesc glow = shader(BlendMode::AlphaBlend, kHalf);
+    glow.specularPass = false;
+    glow.stages[2] = TexStageDesc{};
+    glow.selfIllumPass = true;
+    stage(glow, 4, kGlow);
+    stage(glow, 5, kHalf);
+    EXPECT_PIXEL(render(glow), 32, 32, 118, 52, 92, __LINE__);
+    glow.specularPass = true;
+    stage(glow, 2, kShine);
+    EXPECT_PIXEL(render(glow), 32, 32, 178, 142, 122, __LINE__);
+    glow.emissiveScale = 0.0f; // sidecar INI can switch the glow off
+    EXPECT_PIXEL(render(glow), 32, 32, 150, 160, 140, __LINE__);
+
+    // A shine or glow picture that could not be uploaded leaves the surface as it is, also when it
+    // is only a part of a mix.
+    constexpr std::uint64_t kMissing = 19778;
+    stage(times, 2, kMissing);
+    glow.emissiveScale = 1.0f;
+    stage(glow, 4, kMissing);
+    glow.selfIllumMaskExpr = kExprStageBase + 5;
+    MaterialDesc onePass = glow; // no Opacity
+    onePass.selfIllumPass = onePass.specularPass = false;
+    onePass.stages[1] = onePass.stages[2] = TexStageDesc{};
+    onePass.blendMode = BlendMode::Overwrite;
+    enum Place { kAlone, kAsMask, kFirst, kSecond };
+    const auto redMix = [](MaterialDesc& m, std::int32_t picture, Place place) {
+        m.extraConstColors[0] = Color4f{1.0f, 0.0f, 0.0f, 1.0f};
+        m.numCombineNodes = 2;
+        CombineNode& mix = m.combineNodes[0];
+        mix.op = place == kAsMask ? CombineOp::AlphaBlendWithMask : CombineOp::Multiply;
+        mix.mask = place == kAsMask ? picture : kExprUnused;
+        mix.arg1 = place == kFirst ? picture : kExprConstBase;
+        mix.arg2 = place == kSecond ? picture : kExprConstBase;
+        m.combineNodes[1].arg1 = kExprNodeBase;
+        return kExprNodeBase + 1;
+    };
+    for (const Place place : {kAlone, kAsMask, kFirst, kSecond}) {
+        if (place != kAlone) {
+            times.specularExprRef = redMix(times, kExprStageBase + 2, place);
+            glow.selfIllumExprRef = redMix(glow, kExprStageBase + 4, place);
+            onePass.selfIllumExprRef = redMix(onePass, kExprStageBase + 4, place);
+            onePass.specularExprRef = onePass.selfIllumExprRef;
+        }
+        EXPECT_PIXEL(render(times), 32, 32, 180, 140, 220, __LINE__);
+        EXPECT_PIXEL(render(glow), 32, 32, 150, 160, 140, __LINE__);
+        EXPECT_PIXEL(render(onePass), 32, 32, 80, 40, 120, __LINE__);
+    }
+    CHECK(UploadSolid(b, kMissing, 200, 0, 40) != 0);
+    EXPECT_PIXEL(render(glow), 32, 32, 178, 142, 112, __LINE__);
+
+    // The same goes for a mask of its own. ModulateSpecular2X has none.
+    constexpr std::uint64_t kNoMask = 19779;
+    maskedGlass = glass;
+    stage(maskedGlass, 3, kNoMask);
+    MaterialDesc maskedGlow = shader(BlendMode::AlphaBlend, kHalf);
+    maskedGlow.specularPass = false;
+    maskedGlow.stages[2] = TexStageDesc{};
+    maskedGlow.selfIllumPass = true;
+    stage(maskedGlow, 4, kGlow);
+    stage(maskedGlow, 5, kNoMask);
+    MaterialDesc onePassGlow = maskedGlow, onePassShine = maskedGlass; // no Opacity
+    for (MaterialDesc* m : {&onePassGlow, &onePassShine}) {
+        m->selfIllumPass = m->specularPass = false;
+        m->stages[1] = TexStageDesc{};
+        m->blendMode = BlendMode::Overwrite;
+    }
+    MaterialDesc timesMask = shader(BlendMode::Additive, kQuarter);
+    timesMask.modulateSpecular2X = true;
+    stage(timesMask, 3, kNoMask);
+    for (const bool expression : {false, true}) {
+        if (expression) {
+            maskedGlass.specMaskExpr = onePassShine.specMaskExpr = timesMask.specMaskExpr =
+                kExprStageBase + 3;
+            maskedGlow.selfIllumMaskExpr = onePassGlow.selfIllumMaskExpr = kExprStageBase + 5;
+        }
+        EXPECT_PIXEL(render(maskedGlass), 32, 32, 95, 85, 105, __LINE__);
+        EXPECT_PIXEL(render(maskedGlow), 32, 32, 90, 70, 110, __LINE__);
+        EXPECT_PIXEL(render(onePassShine), 32, 32, 80, 40, 120, __LINE__);
+        EXPECT_PIXEL(render(onePassGlow), 32, 32, 80, 40, 120, __LINE__);
+        EXPECT_PIXEL(render(timesMask), 32, 32, 85, 99, 52, __LINE__);
+    }
+
+    // The picture that is being drawn into cannot be read, so a mix with it is left out as well.
+    constexpr std::uint64_t kTarget = 19780;
+    MaterialDesc mirror = shader(BlendMode::Overwrite, 0);
+    mirror.stages[1] = TexStageDesc{};
+    mirror.specularPass = false;
+    stage(mirror, 2, kTarget);
+    mirror.specularExprRef = redMix(mirror, kExprStageBase + 2, kSecond);
+    begin();
+    CHECK(b.EnsureRenderTarget(kTarget, 64, 64) && b.SetRenderTarget(kTarget, 64, 64));
+    b.SetMaterial(mirror);
+    DrawQuad(b);
+    b.ResolveRenderTarget(kTarget);
+    CHECK(b.SetRenderTarget(0, 0, 0));
+    MaterialDesc copy = Textured(kTarget);
+    copy.useVertexColor = false;
+    b.SetMaterial(copy);
+    DrawQuad(b);
+    EXPECT_PIXEL(Read(b), 32, 32, 80, 40, 120, __LINE__);
+
+    // Fog: far away the surface takes the fog color and the shine is gone.
+    begin(500.0f);
+    b.SetFog(FogDesc{true, 10.0f, 100.0f, Color4f{0.0f, 1.0f, 0.0f, 1.0f}});
+    b.SetMaterial(glass);
+    DrawQuad(b);
+    EXPECT_PIXEL(Read(b), 32, 32, 75, 139, 75, __LINE__);
+    b.SetFog(FogDesc{});
+
+    // Depth: hidden behind something nearer, tested even when a FinalBlend turned the surface's
+    // own test off, and never written.
+    MaterialDesc solid = Textured(kNear);
+    solid.useVertexColor = false;
+    solid.zTest = solid.zWrite = true;
+    MaterialDesc onTop = glass;
+    onTop.zTest = false;
+    begin();
+    b.SetMaterial(solid);
+    DrawQuad(b, QuadDesc{-1.0f, -1.0f, 0.0f, 1.0f, -0.5f});
+    b.SetMaterial(onTop);
+    DrawQuad(b);
+    const Image hidden = Read(b);
+    EXPECT_PIXEL(hidden, 16, 32, 28, 25, 52, __LINE__);
+    EXPECT_PIXEL(hidden, 48, 32, 155, 175, 135, __LINE__);
+    begin();
+    b.SetMaterial(glass);
+    DrawQuad(b, QuadDesc{-1.0f, -1.0f, 1.0f, 1.0f, -0.5f});
+    b.SetMaterial(solid);
+    DrawQuad(b);
+    EXPECT_PIXEL(Read(b), 32, 32, 10, 20, 30, __LINE__);
+
+    // The surface may be two-sided through its FinalBlend while the Shader is not.
+    MaterialDesc oneSided = glass;
+    oneSided.overlayPassTwoSided = false;
+    for (const bool front : {true, false}) {
+        begin();
+        b.State().cullMode = static_cast<int>(front ? CullMode::CCW : CullMode::CW);
+        b.SetMaterial(oneSided);
+        DrawQuad(b);
+        const Image img = Read(b);
+        if (front) EXPECT_PIXEL(img, 32, 32, 155, 175, 135, __LINE__);
+        else EXPECT_PIXEL(img, 32, 32, 95, 85, 105, __LINE__);
+    }
+    b.State().cullMode = static_cast<int>(CullMode::CW);
+
+    // The material is itself again afterwards, for this and for other draws.
+    begin();
+    b.SetMaterial(glass);
+    DrawQuad(b, QuadDesc{-1.0f, -1.0f, 0.0f, 1.0f});
+    DrawQuad(b, QuadDesc{0.0f, -1.0f, 1.0f, 1.0f});
+    const Image twice = Read(b);
+    EXPECT_PIXEL(twice, 16, 32, 155, 175, 135, __LINE__);
+    EXPECT_PIXEL(twice, 48, 32, 155, 175, 135, __LINE__);
+    CHECK(b.State().material.blendMode == BlendMode::AlphaBlend && !b.State().material.zTest);
+
+    // Lighting-only draws have no pictures and so no shine.
+    begin();
+    b.SetMaterial(litSpec);
+    b.SetLighting(false, true, false, 0, true);
+    DrawQuad(b, QuadDesc{-1.0f, -1.0f, 1.0f, 1.0f, 0.0f, 0xff000000u});
+    EXPECT_PIXEL(Read(b), 32, 32, 0, 0, 0, __LINE__);
+    b.SetLighting(false, false, false, 0, false);
+
+    // Sprites and quads go through the same passes.
+    const Vertex verts[4] = {MakeVertex(-1.0f, 1.0f, 0.0f, kWhite, 0.0f, 0.0f),
+                             MakeVertex(1.0f, 1.0f, 0.0f, kWhite, 1.0f, 0.0f),
+                             MakeVertex(1.0f, -1.0f, 0.0f, kWhite, 1.0f, 1.0f),
+                             MakeVertex(-1.0f, -1.0f, 0.0f, kWhite, 0.0f, 1.0f)};
+    begin();
+    b.SetMaterial(glass);
+    std::int32_t offset = 0;
+    const GLuint vbo = b.UploadDynamicVertexBuffer(verts, sizeof(verts), &offset);
+    b.BindVertexStreams(VertexLayout(0, vbo, offset));
+    b.DrawQuads(0, 1);
+    EXPECT_PIXEL(Read(b), 32, 32, 155, 175, 135, __LINE__);
+    begin();
+    b.SetMaterial(glass);
+    std::uint8_t* scratch = nullptr;
+    CHECK(b.LockScratch(&scratch, 4, static_cast<int>(sizeof(Vertex))) == 4 && scratch);
+    if (scratch) std::memcpy(scratch, verts, sizeof(verts));
+    b.UnlockScratch();
+    b.DrawDynQuads(1, static_cast<std::int32_t>(sizeof(Vertex)), 0x01u | 0x02u | 0x04u | 0x10u);
+    EXPECT_PIXEL(Read(b), 32, 32, 155, 175, 135, __LINE__);
+    b.EndFrame();
+}
+
+// The MSAA depth resolve draws with GL_ALWAYS. A draw without depth testing right after it must
+// not make the backend believe the old depth function is still in place.
+void TestDepthFuncAfterMsaaResolve(UrGLBackend& b) {
+    for (const int samples : {0, 4}) {
+        for (const bool uiPhase : {false, true}) {
+            ResetPostEffects(b);
+            b.SetMsaaSamples(samples);
+            b.SetGtao(true, 0.75f, 24.0f);
+            Begin(b, 0, 0, 0);
+            b.SetTransform(TransformType::WorldToCamera, Mat4::Identity());
+            b.SetTransform(TransformType::CameraToScreen, MakePerspectiveZ(true, 1.0f, 1000.0f));
+            MaterialDesc solid = Flat();
+            solid.zTest = solid.zWrite = true;
+            b.SetMaterial(solid);
+            DrawQuad(b, QuadDesc{-100.0f, -100.0f, 100.0f, 100.0f, 90.0f, 0xff404040u});
+            if (uiPhase) {
+                b.BeginUiPhase();
+            } else {
+                b.Clear(false, 0.0f, 0.0f, 0.0f, 1.0f, true, 1.0f, false, 0);
+            }
+            b.SetMaterial(Flat()); // no depth test, no depth write
+            DrawQuad(b, QuadDesc{-90.0f, 80.0f, -80.0f, 90.0f, 90.0f, kWhite});
+            b.SetMaterial(solid);
+            DrawQuad(b, QuadDesc{-100.0f, -100.0f, 100.0f, 100.0f, 20.0f, kRed});
+            DrawQuad(b, QuadDesc{-100.0f, -100.0f, 100.0f, 100.0f, 40.0f, kGreen});
+            GLint func = 0;
+            gl.GetIntegerv(0x0B74 /* GL_DEPTH_FUNC */, &func);
+            CHECK(func == 0x0203 /* GL_LEQUAL */);
+            b.EndFrame();
+            EXPECT_PIXEL(Read(b), 32, 32, 255, 0, 0, __LINE__);
+        }
+    }
+    ResetPostEffects(b);
+}
+
+// A surface that passes behind the camera must be fogged by the depth of the visible part, the
+// same as if the engine had cut it at the near plane first.
+void TestFogAcrossCameraPlane(UrGLBackend& b) {
+    ResetPostEffects(b);
+    const auto render = [&b](float zStart) {
+        Begin(b, 0, 0, 0);
+        b.SetTransform(TransformType::WorldToCamera, Mat4::Identity());
+        b.SetTransform(TransformType::CameraToScreen, MakePerspectiveZ(true, 1.0f, 1000.0f));
+        b.SetFog(FogDesc{true, 0.0f, 100.0f, Color4f{1.0f, 0.0f, 0.0f, 1.0f}});
+        b.SetMaterial(Flat());
+        // y = z - 10, so the screen centre looks at depth 10.
+        const auto v = [](float x, float z) { return MakeVertex(x, z - 10.0f, z, 0xff000000u, 0, 0); };
+        DrawTriangles(b, {v(-200, zStart), v(200, zStart), v(200, 100), v(-200, zStart), v(200, 100),
+                          v(-200, 100)});
+        b.EndFrame();
+        return Read(b);
+    };
+    const Image clipped = render(1.0f);
+    const Image crossing = render(-100.0f);
+    CHECK(Near(clipped.At(32, 32).r, 25, 4));
+    for (const int y : {12, 20, 32, 40}) {
+        CHECK(Near(crossing.At(32, y).r, clipped.At(32, y).r, 2));
+    }
+    b.SetFog(FogDesc{});
+}
+
+// Bloom without tone mapping keeps the stock screen blend and the stock 0..1 range.
+void TestBloomKeepsStockBlending(UrGLBackend& b) {
+    const auto render = [&b](bool bloom, BlendMode blend) {
+        ResetPostEffects(b);
+        b.SetBloom(bloom, 1.0f, 0.5f); // threshold 1: nothing in this scene blooms
+        Begin(b, 128, 128, 128);
+        b.SetTransform(TransformType::WorldToCamera, Mat4::Identity());
+        b.SetTransform(TransformType::CameraToScreen, MakePerspectiveZ(true, 1.0f, 100.0f));
+        b.SetMaterial(Flat(blend));
+        QuadDesc q{-10.0f, -10.0f, 10.0f, 10.0f, 2.0f, 0xff808080u};
+        DrawQuad(b, q);
+        b.EndFrame();
+        return Read(b);
+    };
+    EXPECT_PIXEL(render(false, BlendMode::Translucent), 32, 32, 192, 192, 192, __LINE__);
+    EXPECT_PIXEL(render(true, BlendMode::Translucent), 32, 32, 192, 192, 192, __LINE__);
+
+    // Two overbright layers: stock clamps after each draw, so 2 * white * 0.5 is white, not 2x.
+    const auto overbright = [&b](bool bloom) {
+        ResetPostEffects(b);
+        b.SetBloom(bloom, 1.0f, 0.0f);
+        Begin(b, 0, 0, 0);
+        b.SetTransform(TransformType::WorldToCamera, Mat4::Identity());
+        b.SetTransform(TransformType::CameraToScreen, MakePerspectiveZ(true, 1.0f, 100.0f));
+        const QuadDesc full{-10.0f, -10.0f, 10.0f, 10.0f, 2.0f, kWhite};
+        MaterialDesc bright = Flat();
+        bright.hasColorMod = true;
+        bright.colorModTint = {2.0f, 2.0f, 2.0f, 1.0f};
+        b.SetMaterial(bright);
+        DrawQuad(b, full);
+        QuadDesc dark = full;
+        dark.color = 0xff404040u;
+        b.SetMaterial(Flat(BlendMode::Modulate));
+        DrawQuad(b, dark);
+        b.EndFrame();
+        return Read(b);
+    };
+    EXPECT_PIXEL(overbright(false), 32, 32, 128, 128, 128, __LINE__);
+    EXPECT_PIXEL(overbright(true), 32, 32, 128, 128, 128, __LINE__);
+    ResetPostEffects(b);
+}
+
+// A UT99 script can ask for any flash color. Stock's glColor4f stops it at 0 and 1.
+void TestScreenFlashLimits(UrGLBackend& b) {
+    for (const int toneMap : {0, 3}) {
+        ResetPostEffects(b);
+        b.SetToneMap(toneMap, 1.0f);
+        Begin(b, 0, 0, 0);
+        b.SetTransform(TransformType::WorldToCamera, Mat4::Identity());
+        b.SetTransform(TransformType::CameraToScreen, MakePerspectiveZ(true, 1.0f, 100.0f));
+        b.SetMaterial(Flat());
+        DrawQuad(b, {-10.0f, -10.0f, 10.0f, 10.0f, 2.0f, 0xff646464u});
+        b.BeginUiPhase();
+        b.SetTransform(TransformType::CameraToScreen, Mat4::Identity());
+        MaterialDesc flash = Flat(BlendMode::Premultiplied);
+        flash.useConstantColor = true;
+        flash.useVertexColor = flash.zTest = flash.zWrite = false;
+        const auto over = [&](Color4f color) {
+            flash.constantColor = color;
+            b.SetMaterial(flash);
+            DrawQuad(b);
+        };
+        over({2.0f, -1.0f, 0.25f, 0.5f}); // half of the grey 100 stays
+        EXPECT_PIXEL(Read(b), 32, 32, 255, 50, 114, __LINE__);
+        over({-1.0f, 0.0f, 0.0f, 0.5f}); // a flash above white would still show here
+        b.EndFrame();
+        EXPECT_PIXEL(Read(b), 32, 32, 128, 25, 57, __LINE__);
+    }
+    ResetPostEffects(b);
+}
+
+// Bloom works on its own and stays off the HUD, with and without MSAA.
+void TestBloomAloneGlows(UrGLBackend& b) {
+    for (const int samples : {0, 4}) {
+        ResetPostEffects(b);
+        b.SetMsaaSamples(samples);
+        b.SetBloom(true, 0.5f, 1.0f);
+        Begin(b, 0, 0, 0);
+        b.SetTransform(TransformType::WorldToCamera, Mat4::Identity());
+        b.SetTransform(TransformType::CameraToScreen, MakePerspectiveZ(true, 1.0f, 100.0f));
+        b.SetMaterial(Flat());
+        DrawQuad(b, {-2.0f, -2.0f, -1.0f, 2.0f, 2.0f, kWhite}); // columns 0 to 15
+        b.SetTransform(TransformType::CameraToScreen, Mat4::Identity());
+        DrawQuad(b, {0.5f, -1.0f, 1.0f, 1.0f, 0.0f, kWhite}); // HUD, columns 48 to 63
+        b.EndFrame();
+        const Image img = Read(b);
+        EXPECT_PIXEL(img, 8, 32, 255, 255, 255, __LINE__);
+        CHECK(img.At(17, 32).r > 40);
+        EXPECT_PIXEL(img, 46, 32, 0, 0, 0, __LINE__);
+        EXPECT_PIXEL(img, 56, 32, 255, 255, 255, __LINE__);
+    }
+    ResetPostEffects(b);
+}
+
+// AlphaModulate is premultiplied, so a fully transparent texel adds no PBR highlight.
+void TestAlphaModulatePbrHighlight(UrGLBackend& b) {
+    ResetPostEffects(b);
+    constexpr std::uint64_t kClear = 19721, kNormal = 19722, kOrm = 19723;
+    const std::uint8_t clear[4] = {0, 0, 0, 0};
+    CHECK(Upload(b, kClear, 1, 1, TexFormat::RGBA8, clear, sizeof(clear)) != 0);
+    CHECK(UploadSolid(b, kNormal, 128, 128, 255) != 0);
+    CHECK(UploadSolid(b, kOrm, 255, 89, 0) != 0);
+    for (const BlendMode blend : {BlendMode::Premultiplied, BlendMode::AlphaModulate}) {
+        Begin(b, 64, 64, 64);
+        b.SetTransform(TransformType::CameraToScreen, Mat4::Identity());
+        b.SetLighting(true, false, false, 0, false);
+        LightDesc l;
+        l.enabled = true;
+        l.directional = true;
+        l.direction = {0.0f, 0.0f, 1.0f};
+        l.color = {1.0f, 1.0f, 1.0f};
+        b.SetLight(0, l);
+        MaterialDesc m = Pbr(kClear, kNormal, kOrm);
+        m.blendMode = blend;
+        m.specularScale = 4.0f;
+        b.SetMaterial(m);
+        DrawLit(b, kWhite);
+        EXPECT_PIXEL(Read(b), 32, 32, 64, 64, 64, __LINE__);
+        b.SetLight(0, LightDesc{});
+    }
+    b.SetTransform(TransformType::WorldToCamera, Mat4::Identity());
+    b.SetLighting(false, false, false, 0, false);
+}
+
+// Saved states keep drawing from the ring slot they were bound to, however often the ring wraps.
+void TestDynamicRingKeepsPushedState(UrGLBackend& b) {
+    ResetPostEffects(b);
+    Begin(b, 0, 0, 0);
+    b.SetTransform(TransformType::WorldToCamera, Mat4::Identity());
+    b.SetTransform(TransformType::CameraToScreen, Mat4::Identity());
+    b.SetLighting(false, false, false, 0, false);
+    b.SetMaterial(Flat());
+
+    const auto quad = [](float x0, float x1, std::uint32_t color) {
+        return std::vector<Vertex>{
+            MakeVertex(x0, 1.0f, 0.5f, color, 0, 0), MakeVertex(x1, 1.0f, 0.5f, color, 1, 0),
+            MakeVertex(x1, -1.0f, 0.5f, color, 1, 1), MakeVertex(x0, -1.0f, 0.5f, color, 0, 1)};
+    };
+    const std::uint16_t order[6] = {0, 1, 2, 0, 2, 3};
+    const auto bind = [&](const std::vector<Vertex>& v) {
+        std::int32_t vOff = 0, iOff = 0;
+        const GLuint vbo = b.UploadDynamicVertexBuffer(v.data(), v.size() * sizeof(Vertex), &vOff);
+        const GLuint ibo = b.UploadDynamicIndexBuffer(order, sizeof(order), 2, &iOff);
+        CHECK(vbo != 0 && ibo != 0);
+        b.BindVertexStreams(VertexLayout(0, vbo, vOff));
+        b.BindIndexBuffer(0, ibo, 2, 0, iOff);
+    };
+    // Five nested scopes: more than the ring has slots, each followed by enough data to wrap it.
+    constexpr int kScopes = 5;
+    const std::uint32_t colors[kScopes] = {0xffff0000u, 0xff00ff00u, 0xff0000ffu, 0xffffff00u,
+                                           0xffff00ffu};
+    std::vector<Vertex> filler;
+    const std::vector<Vertex> white = quad(-1.0f, 1.0f, kWhite);
+    while (filler.size() * sizeof(Vertex) < 5u * 1024u * 1024u)
+        filler.insert(filler.end(), white.begin(), white.end());
+    const std::vector<std::uint16_t> fillerIndices(768u * 1024u, 0);
+    for (int i = 0; i < kScopes; ++i) {
+        const float x0 = -1.0f + 2.0f * static_cast<float>(i) / kScopes;
+        bind(quad(x0, x0 + 2.0f / kScopes, colors[i]));
+        b.PushState();
+        for (int wrap = 0; wrap < 3; ++wrap) {
+            std::int32_t off = 0;
+            CHECK(b.UploadDynamicVertexBuffer(filler.data(), filler.size() * sizeof(Vertex),
+                                              &off) != 0);
+            CHECK(b.UploadDynamicIndexBuffer(fillerIndices.data(), fillerIndices.size() * 2, 2,
+                                             &off) != 0);
+        }
+    }
+    for (int i = 0; i < kScopes; ++i) {
+        b.PopState();
+        b.DrawPrimitive(PrimitiveType::TriangleList, 0, 2, 0, 3);
+    }
+    b.EndFrame();
+    const Image img = Read(b);
+    for (int i = 0; i < kScopes; ++i) {
+        const int x = static_cast<int>(64.0f * (static_cast<float>(i) + 0.5f) / kScopes);
+        EXPECT_PIXEL(img, x, 32, static_cast<int>((colors[i] >> 16) & 255u),
+                     static_cast<int>((colors[i] >> 8) & 255u), static_cast<int>(colors[i] & 255u),
+                     __LINE__);
+    }
+}
+
+// A frame that is only 2D (menus, loading screens) is never tone mapped, so it must blend and
+// clamp the way stock does.
+void TestToneMappedMenusKeepStockBlending(UrGLBackend& b) {
+    for (const int toneMap : {0, 1, 2, 3}) {
+        ResetPostEffects(b);
+        b.SetToneMap(toneMap, 1.0f);
+        Begin(b, 0, 0, 0);
+        b.SetTransform(TransformType::WorldToCamera, Mat4::Identity());
+        b.SetTransform(TransformType::CameraToScreen, Mat4::Identity());
+        const QuadDesc grey{-1.0f, -1.0f, 1.0f, 1.0f, 0.5f, 0xff808080u};
+        b.SetMaterial(Flat());
+        DrawQuad(b, grey);
+        b.SetMaterial(Flat(BlendMode::Translucent));
+        DrawQuad(b, grey);
+        // Left half: an overbright tile under a 2X modulate stays clamped between the draws.
+        MaterialDesc bright = Flat();
+        bright.hasColorMod = true;
+        bright.colorModTint = {2.0f, 2.0f, 2.0f, 1.0f};
+        b.SetMaterial(bright);
+        DrawQuad(b, QuadDesc{-1.0f, -1.0f, 0.0f, 1.0f, 0.5f, kWhite});
+        b.SetMaterial(Flat(BlendMode::Modulate));
+        DrawQuad(b, QuadDesc{-1.0f, -1.0f, 0.0f, 1.0f, 0.5f, 0xff404040u});
+        b.EndFrame();
+        const Image img = Read(b);
+        EXPECT_PIXEL(img, 48, 32, 192, 192, 192, __LINE__);
+        EXPECT_PIXEL(img, 16, 32, 128, 128, 128, __LINE__);
+    }
+    ResetPostEffects(b);
+}
+
+std::vector<std::string> g_allLines;
+void CaptureAll(const char* line) { g_allLines.emplace_back(line); }
+std::size_t CountLines(const char* text) {
+    return static_cast<std::size_t>(
+        std::count_if(g_allLines.begin(), g_allLines.end(), [text](const std::string& line) {
+            return line.find(text) != std::string::npos;
+        }));
+}
+
+// A fake driver, for what the real one cannot be told to do.
+GLint g_fakeMinorVersion = 3;
+const char* g_fakeExtension = nullptr;
+GLfloat g_fakeMaxAnisotropy = 0.0f;
+std::unordered_map<GLuint, GLfloat> g_anisotropy; // by sampler
+GLuint g_fakeSampler = 0;                          // on texture unit 0
+
+void* FakeProc(const char* name) {
+    static const GLApi fake = [] {
+        GLApi api = FakeGL();
+        api.GetIntegerv = [](GLenum pname, GLint* out) {
+            *out = pname == GL_MAJOR_VERSION ? 4 : pname == GL_MINOR_VERSION ? g_fakeMinorVersion :
+                   pname == GL_NUM_EXTENSIONS && g_fakeExtension ? 1 : 0;
+        };
+        api.GetStringi = [](GLenum, GLuint) {
+            return reinterpret_cast<const GLubyte*>(g_fakeExtension);
+        };
+        api.GetFloatv = [](GLenum, GLfloat* out) { *out = g_fakeMaxAnisotropy; };
+        api.SamplerParameterf = [](GLuint sampler, GLenum pname, GLfloat value) {
+            if (pname == GL_TEXTURE_MAX_ANISOTROPY) g_anisotropy[sampler] = value;
+        };
+        api.BindSampler = [](GLuint unit, GLuint sampler) {
+            if (unit == 0) g_fakeSampler = sampler;
+        };
+        return api;
+    }();
+    return FindGLProc(fake, name);
+}
+
+// The FPS summary must survive adapters that flush diagnostics every frame. The handles of a lost
+// context are only forgotten: a delete could hit another context, and it is no driver fault.
+void TestDiagnosticsLog(UrGLBackend&) {
+    setenv("URGL_FPS_LOG", "1", 1);
+    for (const bool contextLost : {false, true}) {
+        g_allLines.clear();
+        {
+            UrGLBackend c(&CaptureAll);
+            CHECK(c.Init(&FakeProc));
+            CHECK(UploadSolid(c, 19725, 10, 20, 30) != 0);
+            for (int i = 0; i < 90; ++i) {
+                c.BeginFrame(64, 64);
+                c.EndFrame();
+                c.FlushDiagnostics();
+            }
+            CHECK(CountLines("FPS summary") == 0);
+            gGlDeletes = 0;
+            if (contextLost) CHECK(!c.Init(nullptr));
+            else c.Shutdown();
+            CHECK(CountLines("FPS summary") == 1);
+        }
+        CHECK(CountLines("FPS summary") == 1 && CountLines("missing") == 0);
+        CHECK((gGlDeletes == 0) == contextLost);
+    }
+    unsetenv("URGL_FPS_LOG");
+}
+
+// Standalone callers that never call ApplyConfig() still get URGL_ANISOTROPY, if the driver has it.
+void TestAnisotropyFromEnvironment(UrGLBackend&) {
+    setenv("URGL_ANISOTROPY", "4", 1);
+    struct Case {
+        GLint minorVersion;
+        const char* extension;
+        GLfloat limit, expected; // 0: not set
+    };
+    constexpr const char* kExtension = "GL_EXT_texture_filter_anisotropic";
+    for (const Case& t : {Case{6, nullptr, 16, 4}, Case{6, nullptr, 2, 2}, Case{6, nullptr, 1, 0},
+                          Case{3, kExtension, 16, 4}, Case{3, nullptr, 16, 0}}) {
+        g_fakeMinorVersion = t.minorVersion;
+        g_fakeExtension = t.extension;
+        g_fakeMaxAnisotropy = t.limit;
+        g_anisotropy.clear();
+        UrGLBackend c(&CaptureLog);
+        CHECK(c.Init(&FakeProc));
+        Begin(c, 0, 0, 0);
+        CHECK(UploadSolid(c, 19731, 10, 20, 30) != 0);
+        c.SetMaterial(Textured(19731));
+        DrawQuad(c);
+        CHECK(g_fakeSampler != 0 && g_anisotropy[g_fakeSampler] == t.expected);
+        c.EndFrame();
+        c.Shutdown();
+    }
+    g_fakeMinorVersion = 3;
+    g_fakeExtension = nullptr;
+    unsetenv("URGL_ANISOTROPY");
+}
+
+// Stock UT99 PF_NoSmooth: nearest texels, but still mipmapped in the distance.
+void TestNoSmoothKeepsMipmaps(UrGLBackend& b) {
+    ResetPostEffects(b);
+    std::vector<std::vector<std::uint8_t>> levels;
+    for (int size = 64; size > 0; size /= 2) {
+        std::vector<std::uint8_t> level;
+        for (int i = 0; i < size * size; ++i) {
+            const bool top = size == 64;
+            level.insert(level.end(), {0, static_cast<std::uint8_t>(top ? 0 : 255),
+                                       static_cast<std::uint8_t>(top ? 255 : 0), 255});
+        }
+        levels.push_back(std::move(level));
+    }
+    std::uint64_t id = 19741;
+    for (const TexClamp u : {TexClamp::Wrap, TexClamp::Clamp}) {
+        for (const TexClamp v : {TexClamp::Wrap, TexClamp::Clamp}) {
+            TextureUploadDesc desc;
+            desc.cacheId = id;
+            desc.width = desc.height = 64;
+            desc.numMips = static_cast<std::int32_t>(levels.size());
+            desc.format = TexFormat::RGBA8;
+            desc.uClamp = u;
+            desc.vClamp = v;
+            for (std::size_t m = 0; m < levels.size(); ++m) {
+                desc.mips[0][m].data = levels[m].data();
+                desc.mips[0][m].size = levels[m].size();
+            }
+            CHECK(b.UploadTexture2D(desc) != 0);
+            Begin(b, 0, 0, 0);
+            b.SetTransform(TransformType::WorldToCamera, Mat4::Identity());
+            b.SetTransform(TransformType::CameraToScreen, Mat4::Identity());
+            MaterialDesc m = Textured(id++);
+            m.noSmooth = true;
+            b.SetMaterial(m);
+            DrawQuad(b, QuadDesc{-1.0f, -1.0f, 0.0f, 1.0f, 0.5f, kWhite, 0.0f, 0.0f, 0.25f, 0.5f});
+            DrawQuad(b, QuadDesc{0.5f, 0.5f, 0.75f, 0.75f, 0.5f, kWhite, 0.0f, 0.0f, 1.0f, 1.0f});
+            b.EndFrame();
+            const Image img = Read(b);
+            EXPECT_PIXEL(img, 16, 32, 255, 0, 0, __LINE__);
+            EXPECT_PIXEL(img, 52, 12, 0, 255, 0, __LINE__);
+        }
+    }
+}
+
+bool g_failUploads = false;
+GLsizeiptr g_failFrom = 0; // only buffers of this many bytes and up
+GLenum g_injectedError = 0;
+void (*g_realTexImage2D)(GLenum, GLint, GLint, GLsizei, GLsizei, GLint, GLenum, GLenum,
+                         const void*) = nullptr;
+void (*g_realBufferData)(GLenum, GLsizeiptr, const void*, GLenum) = nullptr;
+GLenum (*g_realGetError)() = nullptr;
+void FailingTexImage2D(GLenum target, GLint level, GLint internalFormat, GLsizei w, GLsizei h,
+                       GLint border, GLenum format, GLenum type, const void* data) {
+    if (g_failUploads) g_injectedError = 0x0505; // GL_OUT_OF_MEMORY
+    else g_realTexImage2D(target, level, internalFormat, w, h, border, format, type, data);
+}
+void FailingBufferData(GLenum target, GLsizeiptr size, const void* data, GLenum usage) {
+    if (g_failUploads && size >= g_failFrom) g_injectedError = 0x0505;
+    else g_realBufferData(target, size, data, usage);
+}
+GLenum InjectedGetError() {
+    const GLenum injected = g_injectedError;
+    g_injectedError = 0;
+    return injected ? injected : g_realGetError();
+}
+void* FaultyProc(const char* name) {
+    void* const real = GetGLProc(name);
+    if (std::strcmp(name, "glTexImage2D") == 0) {
+        g_realTexImage2D = reinterpret_cast<decltype(g_realTexImage2D)>(real);
+        return reinterpret_cast<void*>(&FailingTexImage2D);
+    }
+    if (std::strcmp(name, "glBufferData") == 0) {
+        g_realBufferData = reinterpret_cast<decltype(g_realBufferData)>(real);
+        return reinterpret_cast<void*>(&FailingBufferData);
+    }
+    if (std::strcmp(name, "glGetError") == 0) {
+        g_realGetError = reinterpret_cast<decltype(g_realGetError)>(real);
+        return reinterpret_cast<void*>(&InjectedGetError);
+    }
+    return real;
+}
+
+// A texture the driver had no memory for must not be cached as if it were there.
+void TestFailedUploadIsRetried(UrGLBackend&) {
+    g_allLines.clear();
+    {
+        UrGLBackend c(&CaptureAll);
+        CHECK(c.Init(&FaultyProc));
+        Begin(c, 0, 0, 0);
+        g_failUploads = true;
+        CHECK(UploadSolid(c, 19751, 10, 200, 30) == 0);
+        CHECK(c.LookupTexture(19751) == 0);
+        CHECK(!c.UpdateTextureRect(19751, 0, 0, 1, 1, "\0\0\0"));
+        CHECK(CountLines("0x0505") == 1);
+        // Not hammered: the next draws neither decode, upload nor log it again.
+        CHECK(c.IsTextureCached(19751, 1));
+        CHECK(UploadSolid(c, 19751, 10, 200, 30) == 0);
+        CHECK(CountLines("0x0505") == 1);
+        g_failUploads = false;
+        c.EndFrame();
+        GLuint tex = 0;
+        for (int frame = 0; frame < 120 && !tex; ++frame) {
+            Begin(c, 0, 0, 0);
+            tex = UploadSolid(c, 19751, 10, 200, 30);
+            if (tex) {
+                c.SetMaterial(Textured(19751));
+                DrawQuad(c);
+            }
+            c.EndFrame();
+        }
+        CHECK(tex != 0);
+        EXPECT_PIXEL(Read(c), 32, 32, 10, 200, 30, __LINE__);
+
+        // Buffers: nothing may be drawn from storage that was never allocated.
+        const std::vector<std::uint8_t> bytes(64, 0);
+        const std::vector<std::uint8_t> big(9u * 1024u * 1024u, 0);
+        std::int32_t offset = -1;
+        const GLuint ringBefore = c.UploadDynamicVertexBuffer(bytes.data(), bytes.size(), &offset);
+        CHECK(ringBefore != 0);
+        g_failUploads = true;
+        CHECK(c.UploadVertexBuffer(501, 1, bytes.data(), bytes.size()) == 0);
+        CHECK(!c.IsBufferCached(501, 1, false, bytes.size()));
+        CHECK(c.UploadIndexBuffer(502, 1, bytes.data(), bytes.size(), 2) == 0);
+        CHECK(!c.IsBufferCached(502, 1, true, bytes.size()));
+        CHECK(c.UploadDynamicVertexBuffer(big.data(), big.size(), &offset) == 0);
+        CHECK(c.UploadDynamicIndexBuffer(big.data(), big.size(), 2, &offset) == 0);
+        // Small uploads still fit in the slot the ring stayed on.
+        CHECK(c.UploadDynamicVertexBuffer(bytes.data(), bytes.size(), &offset) == ringBefore);
+        g_failUploads = false;
+        CHECK(c.UploadVertexBuffer(501, 1, bytes.data(), bytes.size()) != 0);
+        CHECK(c.IsBufferCached(501, 1, false, bytes.size()));
+        CHECK(c.UploadIndexBuffer(502, 1, bytes.data(), bytes.size(), 2) != 0);
+        CHECK(c.IsBufferCached(502, 1, true, bytes.size()));
+        CHECK(c.UploadDynamicVertexBuffer(big.data(), big.size(), &offset) != 0 && offset == 0);
+        CHECK(c.UploadDynamicIndexBuffer(big.data(), big.size(), 2, &offset) != 0 && offset == 0);
+        // The other slots still have to grow, and that can fail too.
+        g_failUploads = true;
+        CHECK(c.UploadDynamicVertexBuffer(big.data(), big.size(), &offset) == 0);
+        CHECK(c.UploadDynamicIndexBuffer(big.data(), big.size(), 2, &offset) == 0);
+        g_failUploads = false;
+        for (int slot = 0; slot < 4; ++slot) {
+            CHECK(c.UploadDynamicVertexBuffer(big.data(), big.size(), &offset) != 0 && offset == 0);
+            CHECK(c.UploadDynamicIndexBuffer(big.data(), big.size(), 2, &offset) != 0 &&
+                  offset == 0);
+        }
+        CHECK(gl.GetError() == 0);
+        c.Shutdown();
+
+        // There may be no room for the ring right from the start.
+        g_failUploads = true;
+        g_failFrom = 1 << 20;
+        CHECK(c.Init(&FaultyProc));
+        CHECK(c.UploadDynamicVertexBuffer(bytes.data(), bytes.size(), &offset) == 0);
+        CHECK(c.UploadDynamicIndexBuffer(bytes.data(), bytes.size(), 2, &offset) == 0);
+        g_failUploads = false;
+        g_failFrom = 0;
+        CHECK(c.UploadDynamicVertexBuffer(bytes.data(), bytes.size(), &offset) != 0 && !offset);
+        CHECK(c.UploadDynamicIndexBuffer(bytes.data(), bytes.size(), 2, &offset) != 0 && !offset);
+        CHECK(gl.GetError() == 0);
+        c.Shutdown();
+    }
+    g_allLines.clear();
+}
+
+// GTAO and SSR belong to the solid surfaces. Smoke, glass and coronas in front of them keep their
+// own colour, and no surface gets the effects twice.
+void TestEffectsStayBehindForeground(UrGLBackend& b) {
+    const float kSpan = 96.0f;
+    const auto solid = [] {
+        MaterialDesc m = Flat(BlendMode::Overwrite);
+        m.zTest = m.zWrite = true;
+        return m;
+    };
+    const auto seeThrough = [](BlendMode mode) {
+        MaterialDesc m = Flat(mode);
+        m.zTest = true;
+        return m;
+    };
+    const auto begin = [&](int msaa, bool gtao, bool ssr) {
+        ResetPostEffects(b);
+        b.SetMsaaSamples(msaa);
+        b.SetGtao(gtao, 1.25f, 24.0f);
+        b.SetSsr(ssr, 1.0f);
+        Begin(b, 0, 0, 255);
+        b.SetLighting(false, false, false, 0, false);
+        b.SetTransform(TransformType::CameraToScreen, MakePerspectiveZ(true, 1.0f, 10000.0f));
+    };
+    // A wall with a step on the right: the wall is dark along x = 0, around pixel column 29.
+    const auto corner = [&](std::uint32_t color) {
+        b.SetMaterial(solid());
+        DrawQuad(b, QuadDesc{-kSpan, -kSpan, kSpan, kSpan, 80.0f, color});
+        DrawQuad(b, QuadDesc{0.0f, -kSpan, kSpan, kSpan, 66.0f, color});
+    };
+    const auto coverLowerHalf = [&](BlendMode mode, std::uint32_t color) {
+        b.SetMaterial(seeThrough(mode));
+        DrawQuad(b, QuadDesc{-kSpan, -kSpan, kSpan, 0.0f, 40.0f, color});
+    };
+    constexpr std::uint64_t kBlackTex = 19781, kGrayTex = 19782, kShineTex = 19783;
+    CHECK(UploadSolid(b, kBlackTex, 0, 0, 0) != 0);
+    CHECK(UploadSolid(b, kGrayTex, 128, 128, 128) != 0);
+    CHECK(UploadSolid(b, kShineTex, 64, 64, 64) != 0);
+    constexpr std::uint32_t kGray = 0xff808080u;
+    constexpr int kTop = 20;    // not covered
+    constexpr int kBottom = 44; // covered
+
+    for (int msaa : {0, 4}) {
+        begin(msaa, true, false);
+        corner(kGray);
+        b.EndFrame();
+        const Image bare = Read(b);
+        const int dark = bare.At(29, kBottom).r;
+        CHECK(dark < 110);
+        CHECK(Near(bare.At(29, kTop).r, dark, 1));
+
+        const struct {
+            BlendMode mode;
+            std::uint32_t color;
+            int expected;
+        } covers[] = {
+            {BlendMode::AlphaBlend, 0xffffffffu, 255},
+            {BlendMode::AlphaBlend, 0x80ffffffu, 128 + dark * 127 / 255},
+            {BlendMode::Premultiplied, 0xffc0c0c0u, 192},
+            {BlendMode::AlphaModulate, 0xffc0c0c0u, 192},
+            {BlendMode::Additive, 0xff404040u, dark + 64},
+            {BlendMode::Brighten, 0xff404040u, dark + 64},
+        };
+        for (const auto& cover : covers) {
+            begin(msaa, true, false);
+            corner(kGray);
+            coverLowerHalf(cover.mode, cover.color);
+            b.EndFrame();
+            const Image img = Read(b);
+            EXPECT_PIXEL(img, 29, kBottom, cover.expected, cover.expected, cover.expected,
+                         __LINE__, 2);
+            CHECK(Near(img.At(29, kTop).r, dark, 1)); // the bare part keeps its contact shadow
+        }
+
+        // A Shader that only darkens or modulates can still add a shine or a glow of its own.
+        for (const BlendMode mode : {BlendMode::Darken, BlendMode::Modulate}) {
+            for (const bool shine : {true, false}) {
+                // Neither surface changes what is behind it.
+                MaterialDesc m = Textured(mode == BlendMode::Darken ? kBlackTex : kGrayTex);
+                m.mode = MaterialMode::Shader;
+                m.blendMode = mode;
+                m.zTest = m.overlayPassTwoSided = true;
+                m.useVertexColor = false;
+                m.stages[shine ? 2 : 4].texCacheId = kShineTex;
+                m.stages[shine ? 2 : 4].isValid = true;
+                (shine ? m.specularPass : m.selfIllumPass) = true;
+                begin(msaa, true, false);
+                corner(kGray);
+                b.SetMaterial(m);
+                DrawQuad(b, QuadDesc{-kSpan, -kSpan, kSpan, 0.0f, 40.0f});
+                b.EndFrame();
+                const int expected = shine ? dark + 64 : 64;
+                EXPECT_PIXEL(Read(b), 29, kBottom, expected, expected, expected, __LINE__, 2);
+            }
+        }
+
+        // Screen-space sprites (coronas) come without a perspective transform.
+        begin(msaa, true, false);
+        corner(kGray);
+        b.PushState();
+        b.SetTransform(TransformType::CameraToScreen, Mat4::Identity());
+        b.SetMaterial(Flat(BlendMode::Additive));
+        DrawQuad(b, QuadDesc{-1.0f, -1.0f, 1.0f, 0.0f, 0.0f, 0xff404040u});
+        b.PopState();
+        b.EndFrame();
+        const Image corona = Read(b);
+        EXPECT_PIXEL(corona, 29, kBottom, dark + 64, dark + 64, dark + 64, __LINE__, 2);
+        CHECK(Near(corona.At(29, kTop).r, dark, 1));
+
+        // Solid geometry after the see-through draw still gets its own contact shadows, and the
+        // surfaces that already have theirs do not get darker. A read in mid-frame agrees.
+        const auto lateBox = [&] {
+            b.SetMaterial(solid());
+            DrawQuad(b, QuadDesc{-40.0f, 5.0f, -20.0f, 40.0f, 50.0f, kGray});
+            DrawQuad(b, QuadDesc{-24.0f, 4.0f, -16.0f, 32.0f, 40.0f, kGray});
+        };
+        begin(msaa, true, false);
+        corner(kGray);
+        lateBox();
+        b.EndFrame();
+        const Image solidOnly = Read(b);
+        begin(msaa, true, false);
+        corner(kGray);
+        coverLowerHalf(BlendMode::AlphaBlend, 0xffffffffu);
+        lateBox();
+        const Image midFrame = Read(b);
+        b.EndFrame();
+        const Image lateSolid = Read(b);
+        int darkest = 255;
+        for (int y = 2; y < 28; ++y) {
+            for (int x = 2; x < 62; ++x) {
+                darkest = std::min<int>(darkest, solidOnly.At(x, y).r);
+                // The wall does not get the shadow of a box that came later, hence the tolerance.
+                CHECK(Near(lateSolid.At(x, y).r, solidOnly.At(x, y).r, 4));
+                CHECK(Near(midFrame.At(x, y).r, lateSolid.At(x, y).r, 1));
+            }
+        }
+        CHECK(darkest < 110);
+        CHECK(solidOnly.At(11, 14).r < 120); // the late box has a corner of its own
+        EXPECT_PIXEL(lateSolid, 29, kBottom, 255, 255, 255, __LINE__, 1);
+        EXPECT_PIXEL(midFrame, 29, kBottom, 255, 255, 255, __LINE__, 1);
+
+        // Smoke in front of the late box is not darkened by the shadows of the box either.
+        begin(msaa, true, false);
+        corner(kGray);
+        coverLowerHalf(BlendMode::AlphaBlend, 0xffffffffu);
+        lateBox();
+        MaterialDesc smoke = seeThrough(BlendMode::AlphaBlend);
+        smoke.softParticle = true;
+        b.SetMaterial(smoke);
+        DrawQuad(b, QuadDesc{-30.0f, 0.0f, 0.0f, 30.0f, 30.0f, 0xffffffffu});
+        b.EndFrame();
+        EXPECT_PIXEL(Read(b), 11, 14, 255, 255, 255, __LINE__, 1);
+    }
+
+    // The effects read their pictures from texture units 0 to 3. The next surface gets its own
+    // back: a shine whose mask, in unit 3, hides it.
+    constexpr std::uint64_t kMaskTex = 19784;
+    const std::vector<std::uint8_t> hidden(4 * 4 * 4, 0);
+    CHECK(Upload(b, kMaskTex, 4, 4, TexFormat::RGBA8, hidden.data(), hidden.size()) != 0);
+    MaterialDesc shiny = Textured(kGrayTex);
+    shiny.mode = MaterialMode::Shader;
+    shiny.zTest = shiny.zWrite = true;
+    shiny.useVertexColor = false;
+    shiny.stages[2].texCacheId = kShineTex;
+    shiny.stages[3].texCacheId = kMaskTex;
+    shiny.stages[2].isValid = shiny.stages[3].isValid = true;
+    begin(0, true, false);
+    b.SetMaterial(shiny);
+    DrawQuad(b, QuadDesc{-kSpan, -kSpan, 0.0f, kSpan, 80.0f});
+    coverLowerHalf(BlendMode::Additive, 0xff000000u);
+    b.SetMaterial(shiny);
+    DrawQuad(b, QuadDesc{0.0f, -kSpan, kSpan, kSpan, 80.0f});
+    b.EndFrame();
+    const Image twoHalves = Read(b);
+    EXPECT_PIXEL(twoHalves, 16, kTop, 128, 128, 128, __LINE__, 1);
+    EXPECT_PIXEL(twoHalves, 48, kTop, 128, 128, 128, __LINE__, 1);
+
+    // A see-through draw before any solid one, and one that belongs to the sky zone's camera,
+    // must not use up the effects.
+    for (const bool skyCamera : {false, true}) {
+        begin(0, true, false);
+        b.SetMaterial(solid());
+        if (skyCamera) DrawQuad(b, QuadDesc{-kSpan, -kSpan, kSpan, kSpan, 80.0f, kGray});
+        b.PushState();
+        if (skyCamera) {
+            Mat4 view = Mat4::Identity();
+            view.m[12] = 5000.0f;
+            b.SetTransform(TransformType::WorldToCamera, view);
+            Mat4 model = Mat4::Identity();
+            model.m[12] = -5000.0f;
+            b.SetTransform(TransformType::LocalToWorld, model);
+        }
+        coverLowerHalf(BlendMode::Additive, 0xff000000u);
+        b.PopState();
+        corner(kGray);
+        b.EndFrame();
+        CHECK(Read(b).At(29, kTop).r < 110);
+    }
+
+    // SSR: a white cover over a mirror floor stays white; the floor around it, and a mirror drawn
+    // later, still reflect the red wall.
+    CHECK(UploadSolid(b, 401, 32, 32, 32) != 0);
+    const auto mirror = [&](float x0, float x1, float y) {
+        MaterialDesc m = Textured(401);
+        m.zTest = m.zWrite = m.twoSided = true;
+        m.hasPbrOrm = m.hasPbrRm = true;
+        m.ormChannels = 0;
+        m.roughness = 0.05f;
+        m.metallic = 1.0f;
+        b.SetMaterial(m);
+        const auto v = [&](float x, float z) {
+            return Vertex{{x, y, z}, {0.0f, 1.0f, 0.0f}, kWhite, {0.5f, 0.5f}};
+        };
+        DrawTriangles(b, {v(x0, 20.0f), v(x1, 20.0f), v(x1, 80.0f),
+                          v(x0, 20.0f), v(x1, 80.0f), v(x0, 80.0f)});
+    };
+    for (int msaa : {0, 4}) {
+        begin(msaa, false, true);
+        b.SetMaterial(solid());
+        DrawQuad(b, QuadDesc{-100.0f, -10.0f, 100.0f, 100.0f, 80.0f, kRed});
+        mirror(-100.0f, 0.0f, -10.0f);
+        b.SetMaterial(seeThrough(BlendMode::AlphaBlend));
+        DrawQuad(b, QuadDesc{-20.0f, -20.0f, -5.0f, 20.0f, 15.0f, 0xffffffffu});
+        mirror(0.0f, 100.0f, -10.0f);
+        b.EndFrame();
+        const Image img = Read(b);
+        EXPECT_PIXEL(img, 12, 44, 255, 255, 255, __LINE__, 1); // cover
+        CHECK(img.At(26, 44).r > img.At(26, 44).g + 40);        // first mirror
+        CHECK(img.At(48, 44).r > img.At(48, 44).g + 40);        // later mirror
+    }
+    ResetPostEffects(b);
+}
+
+// Solid things that appear after the first see-through draw get a GTAO pass that skips the parts of
+// the screen without a change. What they look like must not depend on that: compare every pixel of
+// theirs with a frame that has nothing see-through and so just one pass over everything.
+void TestLateGtaoMatchesOnePass(UrGLBackend& b) {
+    const auto solid = [] {
+        MaterialDesc m = Flat(BlendMode::Overwrite);
+        m.zTest = m.zWrite = true;
+        return m;
+    };
+    const auto frame = [&](int w, int h, bool seeThrough, const std::function<void()>& things) {
+        ResetPostEffects(b);
+        b.SetGtao(true, 1.25f, 24.0f);
+        b.BeginFrame(w, h);
+        b.Clear(true, 0.0f, 0.0f, 1.0f, 1.0f, true, 1.0f, true, 0);
+        b.SetLighting(false, false, false, 0, false);
+        b.SetTransform(TransformType::CameraToScreen, MakePerspectiveZ(true, 1.0f, 10000.0f));
+        b.SetMaterial(solid());
+        DrawQuad(b, QuadDesc{-96.0f, -96.0f, 96.0f, 96.0f, 80.0f, 0xffc06060u});
+        for (int i = -4; i < 4; ++i) { // steps, so that the wall has contact shadows too
+            const float x = 20.0f * static_cast<float>(i);
+            DrawQuad(b, QuadDesc{x, -96.0f, x + 9.0f, 96.0f, 72.0f, 0xffc06060u});
+        }
+        if (seeThrough) {
+            MaterialDesc nothing = Flat(BlendMode::Additive);
+            nothing.zTest = true;
+            b.SetMaterial(nothing);
+            DrawQuad(b, QuadDesc{-9.0f, -9.0f, 9.0f, 9.0f, 30.0f, 0xff000000u});
+        }
+        if (things) {
+            b.SetMaterial(solid());
+            things();
+        }
+        b.EndFrame();
+        std::vector<std::uint8_t> bgra(static_cast<std::size_t>(w) * static_cast<std::size_t>(h) *
+                                       4);
+        b.ReadPixels(w, h, bgra.data(), false);
+        return bgra;
+    };
+    struct Difference {
+        int things = 0, shaded = 0, wrongThings = 0, wrongWall = 0, darkest = 255;
+    };
+    const auto compare = [&](int w, int h, const std::vector<std::uint8_t>& wall,
+                             const std::function<void()>& things) {
+        const int before = g_drawArraysCalls;
+        const auto onePass = frame(w, h, false, things);
+        const int between = g_drawArraysCalls;
+        const auto twoPasses = frame(w, h, true, things);
+        // The see-through quad, two draws to find the changed parts, and the four draws of a pass.
+        CHECK((g_drawArraysCalls - between) - (between - before) == 1 + 2 + 4);
+        Difference d;
+        for (std::size_t i = 0; i < wall.size(); i += 4) {
+            const bool thing = onePass[i + 1] > onePass[i + 2]; // green, the wall is red
+            const auto& expected = thing ? onePass : wall;
+            bool same = true;
+            for (std::size_t c = i; c < i + 3; ++c) same &= Near(twoPasses[c], expected[c], 1);
+            if (thing) {
+                ++d.things;
+                d.shaded += onePass[i + 1] < 0xb0;
+                d.darkest = std::min<int>(d.darkest, twoPasses[i + 1]);
+                d.wrongThings += !same;
+            } else {
+                d.wrongWall += !same; // keeps the shadows it had
+            }
+        }
+        return d;
+    };
+
+    // Many things of all sizes.
+    const auto crowd = [&b] {
+        std::uint32_t seed = 7;
+        const auto random = [&seed](float from, float to) {
+            seed = seed * 1664525u + 1013904223u;
+            return from + (to - from) * static_cast<float>(seed >> 16) / 65535.0f;
+        };
+        for (int i = 0; i < 60; ++i) {
+            const float z = random(40.0f, 60.0f);
+            const float x = random(-z, z), y = random(-z, z);
+            const float size = random(0.2f, 9.0f);
+            DrawQuad(b, QuadDesc{x, y, x + size, y + size, z, 0xff60c060u});
+            DrawQuad(b, QuadDesc{x + size * 0.6f, y - 1.0f, x + size + 1.0f, y + size, z - 5.0f,
+                                 0xff60c060u});
+        }
+    };
+    const struct {
+        int w, h;
+    } sizes[] = {{321, 203}, {640, 361}, {97, 33}};
+    for (const auto& size : sizes) {
+        const Difference d = compare(size.w, size.h, frame(size.w, size.h, false, nullptr), crowd);
+        CHECK(d.things > size.w * size.h / 12 && d.shaded > d.things / 12);
+        CHECK(d.wrongThings == 0);
+        CHECK(d.wrongWall == 0);
+        if (d.wrongThings || d.wrongWall) {
+            std::fprintf(stderr, "  %dx%d: %d things (%d shaded), wrong %d, wall wrong %d\n",
+                         size.w, size.h, d.things, d.shaded, d.wrongThings, d.wrongWall);
+        }
+    }
+
+    // One thing of 6x6 pixels in each block of 8x8. Nothing else marks its part of the screen, and
+    // the last blocks lie beyond the last whole tile of 32x32.
+    constexpr int kWide = 127, kHigh = 63;
+    const auto wall = frame(kWide, kHigh, false, nullptr);
+    int missed = 0, flat = 0;
+    for (int top = 1; top < kHigh; top += 8) {
+        for (int left = 1; left < kWide; left += 8) {
+            const auto quad = [&b](int x0, int y0, int x1, int y1, float z) {
+                const auto across = [z](int x) { return z * (2.0f * x / kWide - 1.0f); };
+                const auto up = [z](int y) { return z * (1.0f - 2.0f * y / kHigh); };
+                DrawQuad(b, QuadDesc{across(x0), up(y1), across(x1), up(y0), z, 0xff60c060u});
+            };
+            const Difference d = compare(kWide, kHigh, wall, [&] {
+                quad(left, top, left + 6, top + 6, 60.0f);
+                quad(left, top, left + 3, top + 6, 48.0f);
+            });
+            CHECK(d.things == 6 * 6);
+            flat += d.darkest > 0xbe; // drawn as 0xc0
+            missed += d.wrongThings != 0 || d.wrongWall != 0;
+        }
+    }
+    CHECK(flat == 0);
+    CHECK(missed == 0);
+    if (flat || missed) {
+        std::fprintf(stderr, "  small things: %d without a shadow, %d differ\n", flat, missed);
+    }
+    ResetPostEffects(b);
+}
+
+// The surface program that can mix pictures is too big to draw everything with. Only materials with
+// a list of steps or a reference to a picture use it, in every kind of the program, and a list
+// that changes nothing draws the same as none.
+void TestMixedMaterialsHaveTheirOwnProgram(UrGLBackend& b) {
+    ResetPostEffects(b);
+    UploadPbrTextures(b);
+    constexpr std::uint64_t kPicture = 19790, kShine = 19791, kGlow = 19792;
+    CHECK(UploadSolid(b, kPicture, 100, 60, 30) != 0);
+    CHECK(UploadSolid(b, kShine, 20, 40, 60) != 0);
+    CHECK(UploadSolid(b, kGlow, 10, 50, 20) != 0);
+    enum Kind { kStock, kStockSsr, kPbr, kPbrSsr, kSoft };
+    GLuint used = 0;
+    const auto render = [&](Kind kind, MaterialDesc mat, bool lightingOnly = false) {
+        const bool ssr = kind == kStockSsr || kind == kPbrSsr;
+        b.SetSsr(ssr, 0.0f);
+        b.SetSsr(ssr, 1.0f);
+        b.SetSoftParticles(kind == kSoft, 24.0f);
+        Begin(b, 0, 0, 90);
+        b.SetTransform(TransformType::CameraToScreen, MakePerspectiveZ(true, 1.0f, 1000.0f));
+        b.SetLighting(false, false, false, 0, lightingOnly);
+        MaterialDesc far = Flat(BlendMode::Overwrite);
+        if (ssr) { // the first glossy thing of a frame makes the others write reflections too
+            far = Pbr(kAlbedo, kFlatN, kOrmSmooth);
+            far.hasPbrRm = true;
+        }
+        far.zTest = far.zWrite = true;
+        b.SetMaterial(far);
+        DrawQuad(b, QuadDesc{-400.0f, -400.0f, 400.0f, 400.0f, 300.0f, 0xff305070u});
+        mat.zTest = true;
+        mat.zWrite = kind != kSoft;
+        mat.softParticle = kind == kSoft;
+        if (kind == kSoft) mat.blendMode = BlendMode::AlphaBlend;
+        b.SetMaterial(mat);
+        DrawQuad(b, QuadDesc{-60.0f, -60.0f, 60.0f, 60.0f, 100.0f, 0xffffffffu});
+        used = b.ActiveProgramHandle();
+        b.EndFrame();
+        return Read(b);
+    };
+    const auto handle = [&](Kind kind, bool mixing) {
+        switch (kind) {
+        case kStock: return b.ShaderHandle(mixing);
+        case kStockSsr: return b.StockSsrShaderHandle(mixing);
+        case kPbr: return b.PbrShaderHandle(mixing);
+        case kPbrSsr: return b.PbrSsrShaderHandle(mixing);
+        default: return b.SoftShaderHandle(mixing);
+        }
+    };
+    for (const Kind kind : {kStock, kStockSsr, kPbr, kPbrSsr, kSoft}) {
+        for (const MaterialMode mode : {MaterialMode::Simple, MaterialMode::Shader}) {
+            const bool pbr = kind == kPbr || kind == kPbrSsr;
+            MaterialDesc m = pbr ? Pbr(kPicture, kFlatN, kOrmSmooth) : Textured(kPicture);
+            m.hasPbrRm = pbr && kind == kPbrSsr;
+            m.mode = mode;
+            if (mode == MaterialMode::Shader) {
+                m.stages[2].texCacheId = kShine;
+                m.stages[4].texCacheId = kGlow;
+                m.stages[2].isValid = m.stages[4].isValid = true;
+            }
+            const Image plain = render(kind, m);
+            CHECK(handle(kind, false) != 0 && used == handle(kind, false));
+            CHECK(plain.At(32, 32).r > 60);
+
+            MaterialDesc listed = m;
+            listed.numCombineNodes = 1;
+            listed.combineNodes[0].arg1 = kExprStageBase;
+            const Image mixed = render(kind, listed);
+            CHECK(handle(kind, true) != handle(kind, false) && used == handle(kind, true));
+            CHECK(mixed.bgra == plain.bgra);
+
+            if (mode == MaterialMode::Shader) {
+                MaterialDesc named = m; // the same pictures, by reference
+                named.diffuseExprRef = kExprStageBase;
+                named.specularExprRef = kExprStageBase + 2;
+                named.selfIllumExprRef = kExprStageBase + 4;
+                const Image same = render(kind, named);
+                CHECK(used == handle(kind, true));
+                CHECK(same.bgra == plain.bgra);
+            }
+            render(kind, m);
+            CHECK(used == handle(kind, false));
+        }
+    }
+
+    // Any reference will do, except for a pass that shows only the light.
+    std::int32_t MaterialDesc::*const refs[] = {
+        &MaterialDesc::diffuseExprRef,   &MaterialDesc::specularExprRef,
+        &MaterialDesc::selfIllumExprRef, &MaterialDesc::combinerExprRef,
+        &MaterialDesc::specMaskExpr,     &MaterialDesc::selfIllumMaskExpr,
+        &MaterialDesc::alphaExpr};
+    for (const auto ref : refs) {
+        MaterialDesc m = Textured(kPicture);
+        m.mode = MaterialMode::Shader;
+        m.*ref = kExprStageBase;
+        render(kStock, m);
+        CHECK(used == b.ShaderHandle(true));
+        render(kStock, m, true);
+        CHECK(used == b.ShaderHandle());
+    }
+    ResetPostEffects(b);
+}
+
+// UParticleMaterial, checked against OpenGLDrv SetParticleMaterial: sprite sheets blend two frames
+// by vertex alpha, Modulated fades toward gray, and no particle is ever lit.
+void TestParticleMaterial(UrGLBackend& b) {
+    constexpr std::uint64_t kFrames = 0x76001u, kDark = 0x76002u, kTan = 0x76003u;
+    const std::uint8_t frames[8] = {0, 0, 255, 255, 0, 255, 0, 128}; // opaque red, half clear green
+    CHECK(Upload(b, kFrames, 2, 1, TexFormat::RGBA8, frames, sizeof(frames)) != 0);
+    CHECK(UploadSolid(b, kDark, 64, 64, 64) != 0);
+    CHECK(UploadSolid(b, kTan, 200, 100, 50) != 0);
+    b.SetMsaaSamples(0);
+    ResetPostEffects(b);
+
+    struct SpriteVertex { // like the engine: the second UV set is the next frame of the sheet
+        float pos[3];
+        std::uint32_t color;
+        float uv0[2], uv1[2];
+    };
+    const auto drawSprite = [&b](std::uint32_t color, float z = 0.0f, float half = 1.0f,
+                                 bool withColor = true) {
+        const auto v = [&](float x, float y) {
+            return SpriteVertex{{x * half, y * half, z}, color, {0.1f, 0.5f}, {0.9f, 0.5f}};
+        };
+        const SpriteVertex quad[6] = {v(-1, 1), v(1, 1), v(1, -1), v(-1, 1), v(1, -1), v(-1, -1)};
+        std::int32_t offset = 0;
+        const GLuint vbo = b.UploadDynamicVertexBuffer(quad, sizeof(quad), &offset);
+        CHECK(vbo != 0);
+        StreamLayout layout{};
+        layout.streamCount = 1;
+        StreamBinding& s = layout.streams[0];
+        s.vbo = vbo;
+        s.stride = static_cast<std::int32_t>(sizeof(SpriteVertex));
+        s.baseOffset = offset;
+        const auto add = [&s](VertexAttribFunc func, VertexAttribType type, std::size_t off) {
+            s.attribs[s.attribCount++] = {static_cast<std::uint8_t>(func),
+                                          static_cast<std::uint8_t>(type),
+                                          static_cast<std::uint16_t>(off)};
+        };
+        add(VertexAttribFunc::Position, VertexAttribType::Float3, offsetof(SpriteVertex, pos));
+        if (withColor)
+            add(VertexAttribFunc::Diffuse, VertexAttribType::Color, offsetof(SpriteVertex, color));
+        add(VertexAttribFunc::TexCoord0, VertexAttribType::Float2, offsetof(SpriteVertex, uv0));
+        add(VertexAttribFunc::TexCoord1, VertexAttribType::Float2, offsetof(SpriteVertex, uv1));
+        b.BindVertexStreams(layout);
+        b.BindIndexBuffer(0, 0, 2, 0);
+        b.DrawPrimitive(PrimitiveType::TriangleList, 0, 2, 0, 5);
+    };
+    const auto particle = [](std::uint64_t tex, BlendMode blend) {
+        MaterialDesc m = Textured(tex);
+        m.mode = MaterialMode::Particle;
+        m.blendMode = blend;
+        m.unlit = true;
+        return m;
+    };
+
+    // Blended frames: vertex alpha mixes the two frames. It is not the opacity, which comes from
+    // the frames alone.
+    MaterialDesc blended = particle(kFrames, BlendMode::AlphaBlend);
+    blended.stages[1] = blended.stages[0];
+    blended.stages[1].coordSource = 1;
+    blended.particleBlendFrames = true;
+    const auto overBlue = [&](const MaterialDesc& m, std::uint32_t color) {
+        Begin(b, 0, 0, 255);
+        b.SetMaterial(m);
+        drawSprite(color);
+        return Read(b);
+    };
+    EXPECT_PIXEL(overBlue(blended, 0x00ffffffu), 32, 32, 255, 0, 0, __LINE__);
+    EXPECT_PIXEL(overBlue(blended, 0x40ffffffu), 32, 32, 167, 56, 32, __LINE__);
+    EXPECT_PIXEL(overBlue(blended, 0xffffffffu), 32, 32, 0, 128, 127, __LINE__);
+    EXPECT_PIXEL(overBlue(blended, 0xff808080u), 32, 32, 0, 64, 127, __LINE__);
+    // Without blended frames the vertex alpha is the opacity.
+    EXPECT_PIXEL(overBlue(particle(kFrames, BlendMode::AlphaBlend), 0x40ffffffu), 32, 32, 64, 0,
+                 191, __LINE__);
+
+    // Modulated: vertex alpha goes from the color (which the engine fades to neutral gray) to the
+    // texture, so a faded particle leaves the picture behind it alone.
+    const auto modulated = [&](std::uint32_t color) {
+        Begin(b, 100, 150, 200);
+        b.SetMaterial(particle(kDark, BlendMode::Modulate));
+        drawSprite(color);
+        return Read(b);
+    };
+    EXPECT_PIXEL(modulated(0xff7f7f7fu), 32, 32, 50, 75, 100, __LINE__);
+    EXPECT_PIXEL(modulated(0x807f7f7fu), 32, 32, 75, 112, 150, __LINE__);
+    EXPECT_PIXEL(modulated(0x007f7f7fu), 32, 32, 100, 150, 200, __LINE__);
+
+    // Unlit: neither the ambient light, dynamic lights nor Modulate2X reach a particle. Sprites
+    // take the vertex color and mesh particles the global color, never both.
+    LightDesc sun{};
+    sun.enabled = true;
+    sun.directional = true;
+    sun.direction = {0.0f, 0.0f, 1.0f};
+    sun.color = {1.0f, 1.0f, 1.0f};
+    const auto lit = [&](const MaterialDesc& m, bool withColor) {
+        Begin(b, 0, 0, 0);
+        b.SetLighting(true, true, true, 0, false);
+        b.SetAmbientLight({0.5f, 0.5f, 0.5f, 1.0f});
+        b.SetLight(0, sun);
+        b.SetMaterial(m);
+        b.SetGlobalColor({0.5f, 1.0f, 0.25f, 0.5f});
+        drawSprite(0xff808080u, 0.0f, 1.0f, withColor);
+        const Image img = Read(b);
+        b.SetGlobalColor({1.0f, 1.0f, 1.0f, 1.0f});
+        b.SetLighting(false, false, false, 0, false);
+        b.SetAmbientLight({0.0f, 0.0f, 0.0f, 1.0f});
+        b.SetLight(0, LightDesc{});
+        return img;
+    };
+    EXPECT_PIXEL(lit(particle(kTan, BlendMode::Overwrite), true), 32, 32, 100, 50, 25, __LINE__);
+    MaterialDesc mesh = particle(kTan, BlendMode::Overwrite);
+    mesh.particleTintFromGlobal = true;
+    EXPECT_PIXEL(lit(mesh, false), 32, 32, 100, 100, 13, __LINE__);
+    mesh.blendMode = BlendMode::AlphaBlend; // the global alpha fades the particle
+    EXPECT_PIXEL(lit(mesh, false), 32, 32, 50, 50, 6, __LINE__);
+
+    // The soft particle shader knows blended frames too, and still fades close to a wall.
+    b.SetSoftParticles(true, 24.0f);
+    const auto soft = [&](float z) {
+        Begin(b, 0, 0, 0);
+        b.SetTransform(TransformType::CameraToScreen, MakePerspectiveZ(true, 1.0f, 1000.0f));
+        MaterialDesc wall = Flat();
+        wall.zTest = wall.zWrite = true;
+        b.SetMaterial(wall);
+        DrawQuad(b, QuadDesc{-200.0f, -200.0f, 200.0f, 200.0f, 100.0f, 0xff000040u});
+        MaterialDesc m = blended;
+        m.zTest = m.softParticle = true;
+        b.SetMaterial(m);
+        drawSprite(0x40ffffffu, z, 200.0f);
+        CHECK(b.ActiveProgramHandle() == b.SoftShaderHandle());
+        b.EndFrame();
+        return Read(b);
+    };
+    EXPECT_PIXEL(soft(50.0f), 32, 32, 167, 56, 8, __LINE__, 3);
+    EXPECT_PIXEL(soft(99.0f), 32, 32, 0, 0, 64, __LINE__, 6);
+    b.SetSoftParticles(false, 24.0f);
+}
+
+// Stock keeps one constant color (GL_TEXTURE_ENV_COLOR) per material. SetMaterial loads it from the
+// ColorModifier, a later SetGlobalColor replaces it, and materials without one never read it. The
+// engine relies on that: UMeshEmitter sets every particle's color even when it is not to be used.
+void TestGlobalColorNeedsColorModifier(UrGLBackend& b) {
+    constexpr std::uint64_t kTan = 0x76011u;
+    CHECK(UploadSolid(b, kTan, 200, 100, 50) != 0);
+    b.SetMsaaSamples(0);
+    ResetPostEffects(b);
+    const Color4f tint{0.25f, 1.0f, 0.5f, 0.0f};
+    const auto draw = [&](const MaterialDesc& m, bool setGlobal) {
+        Begin(b, 0, 0, 0);
+        b.SetMaterial(m);
+        if (setGlobal) b.SetGlobalColor(tint);
+        DrawQuad(b);
+        return Read(b);
+    };
+    MaterialDesc plain = Textured(kTan);
+    EXPECT_PIXEL(draw(plain, true), 32, 32, 200, 100, 50, __LINE__);
+    plain.alphaTest = true; // a faded color must not cut the mesh away either
+    EXPECT_PIXEL(draw(plain, true), 32, 32, 200, 100, 50, __LINE__);
+
+    MaterialDesc modifier = Textured(kTan);
+    modifier.hasColorMod = true;
+    modifier.colorModTint = {0.5f, 0.5f, 0.5f, 1.0f};
+    EXPECT_PIXEL(draw(modifier, false), 32, 32, 100, 50, 25, __LINE__);
+    EXPECT_PIXEL(draw(modifier, true), 32, 32, 50, 100, 25, __LINE__);
+    EXPECT_PIXEL(draw(modifier, false), 32, 32, 100, 50, 25, __LINE__); // SetMaterial resets it
+
+    // PushState and PopState bring the modifier's own color back.
+    Begin(b, 0, 0, 0);
+    b.SetMaterial(modifier);
+    b.PushState();
+    b.SetGlobalColor(tint);
+    DrawQuad(b, QuadDesc{-1.0f, -1.0f, 0.0f, 1.0f});
+    b.PopState();
+    DrawQuad(b, QuadDesc{0.0f, -1.0f, 1.0f, 1.0f});
+    const Image popped = Read(b);
+    EXPECT_PIXEL(popped, 16, 32, 50, 100, 25, __LINE__);
+    EXPECT_PIXEL(popped, 48, 32, 100, 50, 25, __LINE__);
+    b.SetGlobalColor({1.0f, 1.0f, 1.0f, 1.0f});
+}
+
 } // namespace
 
 int main() {
@@ -5313,7 +8285,7 @@ int main() {
                              "URGL_SOFT_PARTICLES", "URGL_SOFT_PARTICLE_DEPTH",
                              "URGL_GTAO", "URGL_GTAO_STRENGTH", "URGL_GTAO_RADIUS",
                              "URGL_SSR", "URGL_SSR_STRENGTH", "URGL_FXAA", "URGL_SHARPEN",
-                             "URGL_ONE_X_BLENDING", "URGL_DETAIL_MAX",
+                             "URGL_ONE_X_BLENDING", "URGL_DETAIL_MAX", "URGL_SHADER_ALPHA_HUD",
                              "URGL_TRACE_DRAWS", "URGL_FPS_LOG"}) {
         unsetenv(name);
     }
@@ -5327,7 +8299,7 @@ int main() {
             return 1;
         }
         std::printf("SKIP: headless GL 4.3+ context unavailable\n");
-        return 0;
+        return 77;
     }
     if (const char* missing = LoadGL(gl, &GetGLProc)) {
         std::fprintf(stderr, "ERROR: missing OpenGL function %s\n", missing);
@@ -5345,7 +8317,9 @@ int main() {
                           {"lifecycle", TestLifecycle},
                           {"grade only", TestGradeOnly},
                           {"projector", TestProjector},
+                          {"projector surface", TestProjectorSurface},
                           {"shader mask expressions", TestShaderMaskExpressions},
+                          {"shader alpha expression", TestShaderAlphaExpression},
                           {"spotlight and invalid light", TestSpotlightAndInvalidLight},
                           {"non-finite inputs", TestNonFiniteInputs},
                           {"degenerate and odd textures", TestDegenerateAndOddTextures},
@@ -5375,6 +8349,41 @@ int main() {
                           {"metallic IBL, SSR, overlay, and projector parity",
                            TestMetallicIblSsrOverlayProjectorParity},
                           {"UE1 parity and RG8", TestUe1ParityAndRg8},
+                          {"UE1 macro and emissive", TestUe1MacroEmissive},
+                          {"ambient needs dynamic lighting", TestAmbientNeedsDynamicLighting},
+                          {"stored colors are light", TestStoredColorIsLight},
+                          {"combiner lights first picture", TestCombinerLightsFirstPicture},
+                          {"generated coordinates", TestGeneratedCoordinates},
+                          {"detail texture distance", TestDetailTextureDistance},
+                          {"detail octaves", TestDetailOctaves},
+                          {"fog picture beside holes", TestFogMapBesideHoles},
+                          {"UE1 alpha HUD", TestUe1AlphaHud},
+                          {"lightmap filter at surface edges", TestLightmapFilterEdges},
+                          {"detail own coordinates", TestDetailOwnCoordinates},
+                          {"detail over a bright surface", TestDetailOverBrightSurface},
+                          {"lit color stops before tint", TestLitColorStopsBeforeTint},
+                          {"glow, detail and shine", TestGlowDetailShineOrder},
+                          {"Neutral stops like stock", TestNeutralStopsLikeStock},
+                          {"specular modulate 2X", TestSpecularModulate2X},
+                          {"glow and shine passes", TestOverlayPasses},
+                          {"depth function after MSAA resolve", TestDepthFuncAfterMsaaResolve},
+                          {"fog across the camera plane", TestFogAcrossCameraPlane},
+                          {"bloom keeps stock blending", TestBloomKeepsStockBlending},
+                          {"screen flash stops at black and white", TestScreenFlashLimits},
+                          {"bloom alone glows, but not on the HUD", TestBloomAloneGlows},
+                          {"AlphaModulate PBR highlight", TestAlphaModulatePbrHighlight},
+                          {"dynamic ring keeps pushed state", TestDynamicRingKeepsPushedState},
+                          {"tone mapped menus blend like stock", TestToneMappedMenusKeepStockBlending},
+                          {"effects stay behind see-through draws", TestEffectsStayBehindForeground},
+                          {"late GTAO matches one pass", TestLateGtaoMatchesOnePass},
+                          {"mixed materials have their own program",
+                           TestMixedMaterialsHaveTheirOwnProgram},
+                          {"no-smooth keeps mipmaps", TestNoSmoothKeepsMipmaps},
+                          {"diagnostics log", TestDiagnosticsLog},
+                          {"anisotropy from environment", TestAnisotropyFromEnvironment},
+                          {"failed upload is retried", TestFailedUploadIsRetried},
+                          {"particle material", TestParticleMaterial},
+                          {"global color needs a ColorModifier", TestGlobalColorNeedsColorModifier},
                           {"combiner tree", TestCombinerTree},
                           {"render target", TestRenderTarget},
                           {"post process", TestPostProcess},

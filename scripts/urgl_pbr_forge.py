@@ -10,7 +10,7 @@ Implements all 5 guardrails & 5 stages from PBR Upgrade Roadmap.md:
            Reoriented Normal Mapping (RNM) fusion + unit-normal invariant (| ||n|| - 1 | <= 1e-5).
   Stage 4: Physically calibrated _ORM (R=AO [0.38..1.0], G=Roughness, B=Metallic) enforcing strict
            material-class bounds (zero wet plastic!) + selective _E + proportional mild-delighted _D.
-  Stage 5: Automated mathematical QA gate (qa_report.json + provenance.json) and dual output:
+  Stage 5: Automated mathematical QA gate (qa_report.json) and dual output:
            TexturesPBR_PBR_Only/ (_N/_ORM/_E) and TexturesPBR/ (+ optional color-locked _D).
 """
 from __future__ import annotations
@@ -20,10 +20,10 @@ import io
 import json
 import os
 import re
-import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
@@ -46,15 +46,20 @@ SKIP_PKG_RE = re.compile(
     r"hudcontent|xgamecontent|ut2004weapons|onsweapons)$",
     re.I,
 )
+
+# Names run words together (woodenfloor01, agrate2a), so a word counts anywhere in a name. The
+# lookarounds leave out longer words with another meaning (start, silicon, splatefloor).
 SKIP_TEX_RE = re.compile(
-    r"(sky|star|cloud|planet|earth|moon|nebula|corona|flare|spark|smoke|"
-    r"particle|flame|fire|beam|lens|halo|fog|fade|mask|alpha|shadow|"
-    r"font|hud|icon|cursor|crosshair|reticle|radar|minimap|splat|decal|"
-    r"envmap|cubemap|water|ocean|wave|caustic|glass_clear|invisible|null|"
-    r"trigger|clip|portal|zone|sprite|ring|shock|lightning)",
+    r"(sky|star(?!t)|cloud|planet|moon|nebula|corona|flare|spark|smoke|"
+    r"particle|flame|fire|(?<!cross)(?<!support)beam|lens|halo|fog|fade|mask(?!ed)|alpha|shadow|"
+    r"font|hud(?!son)|(?<!sil)icon|cursor|crosshair|reticle|radar|minimap|splat(?!e)|decal|"
+    r"envmap|cubemap|water|ocean(?!ic)|caustic|glass_clear|invisible|null|"
+    r"(?<!ou)trigger|portal|zone|sprite|shock|lightning)",
     re.I,
 )
-CHAR_PKG_RE = re.compile(r"(skins|boss|soldier|commando|female|male|skaarj|player|char)", re.I)
+# Effects, unless the name also has a material word (scorchedearthrock1, sandwave, pipering).
+UNSURE_SKIP_RE = re.compile(r"(earth|wave|clip|(?<!floo)ring)", re.I)
+CHAR_PKG_RE = re.compile(r"(skins|boss|soldier|commando|female|male|skaarj|player|char(?!ge|co|re))", re.I)
 
 # Calibrated material table matching PBR Upgrade Roadmap.md Section 2 Stage 4
 MATERIAL_PROFILES = {
@@ -68,27 +73,47 @@ MATERIAL_PROFILES = {
     "GlassTech":    {"r_min": 0.10, "r_max": 0.22, "m_min": 0.00, "m_max": 0.00, "n_str": 0.30},
 }
 
-SKIN_RE = re.compile(r"(skin|face|head|flesh|hair|arm|hand|neck|blkt|sldr.*4|cmdo.*4|fcmdo.*4)", re.I)
-CLOTH_RE = re.compile(r"(cloth|fabric|carpet|rug|velvet|banner|flag|curtain|tapestry|leather|boot|pants|cloth)", re.I)
-WOOD_RE = re.compile(r"(wood|plank|timber|crate|board|bark|log|rafter|deck_w)", re.I)
-GLASS_RE = re.compile(r"(glass|window|stained|visor|lens|monitor|screen|console|display|billboard|sign|neon)", re.I)
-STONE_RE = re.compile(
-    r"(stone|brick|rock|cliff|sand|dirt|mud|gravel|masonry|arch|gothic|ancient|"
-    r"castle|crypt|temple|pyramid|marble|tile|slate|terrain|ground|grass|moss|floor_s|face|decayed)",
+SKIN_RE = re.compile(
+    r"((?<!sur)(?<!inter)(?<!cliff)face|(?<!over)(?<!bulk)(?<!gear)head(?!er|light|quarter)|"
+    r"flesh|(?<!c)hair|blkt|sldr.*4|cmdo.*4)",
     re.I,
 )
-CONCRETE_RE = re.compile(r"(concrete|cement|plaster|stucco|asphalt|road|pave|city|urban|bldg|sidewalk|wall_c|base)", re.I)
+CLOTH_RE = re.compile(
+    r"(cloth|fabric|carpet|(?<!cor)rug(?!ged)|velvet|banner|flag(?!stone)|curtain|tapestry|"
+    r"leather|(?<!bam)boot|pants)",
+    re.I,
+)
+WOOD_RE = re.compile(r"(wood|plank|timber|crate|(?<!key)(?<!score)board|bark|rafter|deck_w)", re.I)
+GLASS_RE = re.compile(
+    r"(glass|window|stained|(?<!di)visor|lens|monitor|screen|console|display|billboard|"
+    r"(?<!de)sign(?!al)|neon)",
+    re.I,
+)
+STONE_RE = re.compile(
+    r"(stone|brick|rock(?!et)|cliff|sand|dirt(?!y)|mud|gravel|masonry|(?<!mon)(?<!se)arch(?!on|art)|"
+    r"gothic|ancient|castle|crypt|temple|pyramid|marble|(?<!jec)(?<!ros)(?<!rac)tile|slate|terrain|"
+    r"(?<!back)(?<!under)ground|grass|moss|floor_s|decayed)",
+    re.I,
+)
+CONCRETE_RE = re.compile(
+    r"(concrete|cement|plaster|stucco|asphalt|(?<!b)road|pave|(?<!tri)(?<!pa)city|urban|bldg|"
+    r"sidewalk|wall_c|base)",
+    re.I,
+)
 BARE_METAL_RE = re.compile(
-    r"(chrome|steel|iron|pipe|grate|grille|rivet|girder|truss|rail|vent|duct|"
-    r"alloy|brass|bronze|copper|gold|silver|gear|bolt|chain|catwalk|stair|ladder|"
+    r"(chrome|steel|(?<!env)iron|pipe|grate|grille|rivet|girder|truss|(?<!g)(?<!t)rail|vent|"
+    r"(?<!pro)duct|alloy|brass|bronze|copper|gold|silver|gear(?!ch)|bolt|chain|catwalk|stair|ladder|"
     r"lift|crane|armor|boss|xan|mech|diamond)",
     re.I,
 )
 PAINTED_METAL_RE = re.compile(
-    r"(metal|plate|hull|tech|panel|door|hatch|frame|trim|strut|machin|boiler|"
+    r"(metal|(?<!tem)plate|hull|tech|panel|(?<!out)(?<!in)door|hatch|frame|trim|strut|machin|boiler|"
     r"tank|uttech|indus|shiptech|humanoid|abaddon|coret|hyper|deck|liandri|wall_m|flr)",
     re.I,
 )
+# Too short to look for inside other words (armor, handle, logo).
+SKIN_WORDS = {"skin", "arm", "arms", "hand", "hands", "neck"}
+WOOD_WORDS = {"log", "logs"}
 EMISSIVE_NAME_RE = re.compile(
     r"(light|lamp|lit|glow|neon|slime|acid|lava|magma|bio|goo|screen|"
     r"monitor|console|comp|display|sign|billboard|window|stained|torch|"
@@ -98,16 +123,20 @@ EMISSIVE_NAME_RE = re.compile(
 )
 
 
-def classify_material(pkg: str, tex: str) -> str:
-    combined = f"{pkg}.{tex}"
-    # 1. Explicit texture-name material cues win over package-level defaults
-    if SKIN_RE.search(tex) or (CHAR_PKG_RE.search(pkg) and re.search(r"4$", tex)):
+def name_words(name: str) -> set[str]:
+    # Split CamelCase, acronym boundaries, digits and separators.
+    return {word.lower() for word in re.findall(r"[A-Z]+(?=[A-Z][a-z]|[^A-Za-z]|$)|[A-Z]?[a-z]+", name)}
+
+
+def material_from_name(tex: str) -> str | None:
+    words = name_words(tex)
+    if SKIN_RE.search(tex) or words & SKIN_WORDS:
         return "SkinHair"
     if CLOTH_RE.search(tex):
         return "ClothLeather"
     if GLASS_RE.search(tex):
         return "GlassTech"
-    if WOOD_RE.search(tex):
+    if WOOD_RE.search(tex) or words & WOOD_WORDS:
         return "Wood"
     if BARE_METAL_RE.search(tex):
         return "BareMetal"
@@ -115,16 +144,41 @@ def classify_material(pkg: str, tex: str) -> str:
         return "StoneBrick"
     if CONCRETE_RE.search(tex):
         return "Concrete"
-    # 2. Package-level material defaults
+    return None
+
+
+def skip_texture(tex: str) -> bool:
+    if SKIP_TEX_RE.search(tex):
+        return True
+    has_material = material_from_name(tex) or PAINTED_METAL_RE.search(tex)
+    return bool(UNSURE_SKIP_RE.search(tex)) and not has_material
+
+
+def classify_material(pkg: str, tex: str) -> str:
+    # Explicit texture-name material cues win over package-level defaults
+    if CHAR_PKG_RE.search(pkg) and tex.endswith("4"):
+        return "SkinHair"
+    family = material_from_name(tex)
+    if family:
+        return family
+    # Package-level material defaults
     if re.search(r"(gothic|ancient|castle|crypt|skybox|natural|terrain|arborea|decayed)", pkg, re.I):
         return "StoneBrick"
     if re.search(r"(^city$|citytex|urban)", pkg, re.I):
         return "Concrete"
     if re.search(r"(bossskins|metal|chrome)", pkg, re.I):
         return "BareMetal"
-    if PAINTED_METAL_RE.search(combined):
+    if PAINTED_METAL_RE.search(f"{pkg}.{tex}"):
         return "PaintedMetal"
     return "Concrete"
+
+
+problems: list[str] = []  # What could not be read or taken out. One entry fails the run.
+
+
+def problem(text: str):
+    problems.append(text)
+    print(f"[Warning] {text}", flush=True)
 
 
 # ---------------------------------------------------------------------------
@@ -145,13 +199,24 @@ def read_compact_index(data: bytes, pos: int):
     return (-val if neg else val), pos
 
 
+def usable_name(name: str) -> bool:
+    """A name turns into a file name, so a damaged one or a path must not get that far."""
+    return (bool(name.strip(". ")) and len(name) <= 64 and name.isprintable()
+            and not set(name) & set("/\\:"))
+
+
 def parse_package_imports(path: Path):
-    data = path.read_bytes()
-    if len(data) < 36:
+    try:
+        return parse_import_table(path.read_bytes())
+    except (IndexError, ValueError, struct.error):
+        problem(f"{path} is damaged and is left out")
         return set(), set()
+
+
+def parse_import_table(data: bytes):
     magic, ver, lic, flags, ncnt, noff, ecnt, eoff, icnt, ioff = struct.unpack_from("<IHHIIIIIII", data, 0)
     if magic != 0x9E2A83C1:
-        return set(), set()
+        raise ValueError("not an Unreal package")
     names = []
     pos = noff
     for _ in range(ncnt):
@@ -195,7 +260,7 @@ def parse_package_imports(path: Path):
     for i, (cpkg, cname, outer, obj) in enumerate(imports):
         if cname == "Texture":
             ch = full_chain(-(i + 1))
-            if len(ch) >= 2:
+            if len(ch) >= 2 and usable_name(ch[0]) and usable_name(ch[-1]):
                 textures.add((ch[0], ch[-1]))
         elif cname in ("StaticMesh", "Shader", "Combiner", "FinalBlend"):
             ch = full_chain(-(i + 1))
@@ -242,22 +307,33 @@ def collect_map_textures(game_dir: Path, map_paths: list[Path], follow_usx: bool
             all_tex.update(tex)
 
     filtered = []
+    skipped = set()
     for pkg, name in sorted(all_tex):
-        if SKIP_PKG_RE.match(pkg) or SKIP_TEX_RE.search(name):
+        if SKIP_PKG_RE.match(pkg) or skip_texture(name):
+            skipped.add((pkg, name))
             continue
         filtered.append((pkg, name))
 
     for utx_name in extra_utx:
         utx_path = find_file_ci(tex_dir, utx_name, (".utx",))
-        if utx_path:
-            out = subprocess.run(["unrealizer", "list", str(utx_path)], capture_output=True, text=True).stdout
-            for ln in out.splitlines():
+        if not utx_path:
+            problem(f"--extra-utx {utx_name}: there is no {utx_name}.utx in {tex_dir}")
+        else:
+            res = subprocess.run(["unrealizer", "list", str(utx_path)], capture_output=True, text=True)
+            if res.returncode != 0:
+                problem(f"Unrealizer cannot list {utx_path}")
+            for ln in res.stdout.splitlines():
                 if "Texture" in ln:
                     tok = ln.strip().split()[-1]
-                    if tok and not SKIP_TEX_RE.search(tok):
+                    if skip_texture(tok):
+                        skipped.add((utx_path.stem, tok))
+                    else:
                         pair = (utx_path.stem, tok)
                         if pair not in filtered:
                             filtered.append(pair)
+    if skipped:
+        names = ", ".join(f"{pkg}.{name}" for pkg, name in sorted(skipped))
+        print(f"[Stage 1] Skipped {len(skipped)} textures: {names}", flush=True)
     return filtered
 
 
@@ -435,8 +511,6 @@ def pad_image(rgb_u8: np.ndarray, pad: int, wrap: bool) -> np.ndarray:
 
 def comfy_toroidal_upscale(raw_png: Path, out_up_png: Path, is_char: bool, max_edge: int = 1024):
     """Pad toroidally (or edge-pad for UV sheets) -> BCGone -> 4x UniversalUpscaler -> crop -> clamp."""
-    if out_up_png.exists():
-        return
     im = Image.open(raw_png).convert("RGBA")
     w, h = im.size
     if w < 32 or h < 32:
@@ -497,8 +571,6 @@ def comfy_toroidal_upscale(raw_png: Path, out_up_png: Path, is_char: bool, max_e
 
 def comfy_toroidal_moge_normal(up_png: Path, out_moge_png: Path, is_char: bool):
     """Run local MoGe-2 ViT-Large normal predictor on toroidally padded image and crop exact interior."""
-    if out_moge_png.exists():
-        return
     im = Image.open(up_png).convert("RGB")
     w, h = im.size
     if w < 32 or h < 32:
@@ -537,15 +609,71 @@ def comfy_toroidal_moge_normal(up_png: Path, out_moge_png: Path, is_char: bool):
 
 
 # ---------------------------------------------------------------------------
+# Work-file cache
+# ---------------------------------------------------------------------------
+def file_stamp(path: Path) -> list[int]:
+    st = path.stat()
+    return [st.st_size, st.st_mtime_ns, st.st_ctime_ns]
+
+
+def refresh_cached_image(source: Path, target: Path, generate, **options) -> bool:
+    metadata = target.with_suffix(".json")
+    key = {"source": str(source.resolve()), "stamp": file_stamp(source), "options": options}
+    try:
+        cached = json.loads(metadata.read_text(encoding="utf-8"))
+        if cached == {"key": key, "output": file_stamp(target)}:
+            return True
+    except (OSError, ValueError):
+        pass
+
+    # Publish only completed images. A missing or mismatched stamp forces a retry.
+    with tempfile.TemporaryDirectory(dir=target.parent) as tmp:
+        image = Path(tmp) / target.name
+        if generate(source, image, **options) is False or not image.is_file():
+            metadata.unlink(missing_ok=True)
+            target.unlink(missing_ok=True)
+            return False
+        with Image.open(image) as generated:
+            generated.verify()
+        if file_stamp(source) != key["stamp"]:
+            raise RuntimeError(f"Source changed while generating {target.name}: {source}")
+        image.replace(target)
+        stamp = Path(tmp) / metadata.name
+        stamp.write_text(json.dumps({"key": key, "output": file_stamp(target)}), encoding="utf-8")
+        stamp.replace(metadata)
+    return True
+
+
+def export_texture(utx: Path, out_png: Path, tex: str) -> bool:
+    res = subprocess.run(
+        ["unrealizer", "export-texture", "-o", str(out_png), str(utx), tex],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    return res.returncode == 0
+
+
+# ---------------------------------------------------------------------------
 # TGA Writers (24-bit RGB, uncompressed top-left origin)
 # ---------------------------------------------------------------------------
+def tga_rgb_header(w: int, h: int) -> bytes:
+    return struct.pack("<BBBHHBHHHHBB", 0, 0, 2, 0, 0, 0, 0, 0, w, h, 24, 0x20)
+
+
+def matches_forge_tga(path: Path) -> bool:
+    with path.open("rb") as f:
+        header = f.read(18)
+        if len(header) != 18:
+            return False
+        w, h = struct.unpack_from("<HH", header, 12)
+        return header == tga_rgb_header(w, h) and os.fstat(f.fileno()).st_size == 18 + w * h * 3
+
+
 def save_tga_rgb(path: Path, rgb_u8: np.ndarray):
     h, w, _ = rgb_u8.shape
-    header = struct.pack("<BBBHHBHHHHBB", 0, 0, 2, 0, 0, 0, 0, 0, w, h, 24, 0x20)
     bgr = np.ascontiguousarray(rgb_u8[:, :, ::-1])
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "wb") as f:
-        f.write(header)
+        f.write(tga_rgb_header(w, h))
         f.write(bgr.tobytes())
 
 
@@ -561,9 +689,27 @@ def forge_texture(
     pbr_only_dir: Path,
     full_pbr_dir: Path,
 ) -> dict | None:
+    def update_outputs(normal=None, orm=None, emissive=None, diffuse=None):
+        # Use the same list for writes and cleanup. Only the full tree owns diffuse maps.
+        maps = {"N": normal, "ORM": orm, "E": emissive}
+        for root, outputs in ((pbr_only_dir, maps), (full_pbr_dir, {**maps, "D": diffuse})):
+            folder = root / pkg
+            for suffix, pixels in outputs.items():
+                path = folder / f"{tex}_{suffix}.tga"
+                if pixels is not None:
+                    save_tga_rgb(path, pixels)
+                elif not folder.is_symlink() and not path.is_symlink() and path.is_file():
+                    # A skipped source may never have been forged in this output tree.
+                    if normal is None and not matches_forge_tga(path):
+                        continue
+                    path.unlink(missing_ok=True)
+
+    if any(not name or name == ".." or Path(name).name != name for name in (pkg, tex)):
+        raise ValueError("Expected a single package and texture name")
     raw_im = Image.open(raw_png).convert("RGBA")
     rw, rh = raw_im.size
     if rw < 32 or rh < 32:
+        update_outputs()
         return None
     up_im = Image.open(up_png).convert("RGBA") if up_png.exists() else raw_im
     w, h = up_im.size
@@ -573,6 +719,7 @@ def forge_texture(
     alpha = up_arr[:, :, 3]
     # Skip mostly-transparent foliage/fences/decals
     if float(np.mean(alpha < 0.5)) > 0.35:
+        update_outputs()
         return None
 
     is_char = bool(CHAR_PKG_RE.search(pkg))
@@ -595,7 +742,7 @@ def forge_texture(
         lab_up[:, :, ch] += strength * diff_lf
     locked_rgb = lab_to_rgb(lab_up)
 
-    # Verify downscaled Delta-E and SSIM against original native stock diffuse
+    # Verify downscaled Delta-E against original native stock diffuse
     down_im = Image.fromarray(np.clip(locked_rgb * 255.0, 0, 255).astype(np.uint8), "RGB").resize(
         (rw, rh), Image.Resampling.LANCZOS
     )
@@ -614,10 +761,6 @@ def forge_texture(
         )
         down_rgb = np.asarray(down_im, dtype=np.float32) / 255.0
         delta_e = float(np.mean(np.sqrt(np.sum((rgb_to_lab(down_rgb) - lab_stock) ** 2, axis=-1))))
-
-    stock_lum = 0.2126 * stock_rgb[:, :, 0] + 0.7152 * stock_rgb[:, :, 1] + 0.0722 * stock_rgb[:, :, 2]
-    down_lum = 0.2126 * down_rgb[:, :, 0] + 0.7152 * down_rgb[:, :, 1] + 0.0722 * down_rgb[:, :, 2]
-    ssim = compute_ssim_gray(stock_lum, down_lum)
 
     # --- Stage 3: Intrinsic Decomposition + Flat-Decal Mask + Hybrid Normals ---
     lab_lock = rgb_to_lab(locked_rgb)
@@ -734,16 +877,22 @@ def forge_texture(
     # Mild proportional delighting for optional _D (lifts deep baked crevice shadows <= 10% so AO doesn't double-darken!)
     delight_lift = 1.0 + 0.10 * (1.0 - ao)[:, :, None]
     d_rgb = np.clip(locked_rgb * delight_lift, 0.0, 1.0)
-    # Re-verify Delta-E after mild delighting
+    # Keep the delighting only while the colors stay close to stock
     d_down = np.asarray(
         Image.fromarray(np.clip(d_rgb * 255.0, 0, 255).astype(np.uint8), "RGB").resize((rw, rh), Image.Resampling.LANCZOS),
         dtype=np.float32,
     ) / 255.0
-    delta_e_final = float(np.mean(np.sqrt(np.sum((rgb_to_lab(d_down) - lab_stock) ** 2, axis=-1))))
-    if delta_e_final > 3.2:
+    if float(np.mean(np.sqrt(np.sum((rgb_to_lab(d_down) - lab_stock) ** 2, axis=-1)))) > 3.2:
         d_rgb = locked_rgb
-        delta_e_final = delta_e
     d_u8 = np.clip(d_rgb * 255.0, 0.0, 255.0).round().astype(np.uint8)
+
+    # Verify Delta-E and SSIM of the pixels that are written, downscaled, against stock
+    down_im = Image.fromarray(d_u8, "RGB").resize((rw, rh), Image.Resampling.LANCZOS)
+    down_rgb = np.asarray(down_im, dtype=np.float32) / 255.0
+    delta_e = float(np.mean(np.sqrt(np.sum((rgb_to_lab(down_rgb) - lab_stock) ** 2, axis=-1))))
+    stock_lum = 0.2126 * stock_rgb[:, :, 0] + 0.7152 * stock_rgb[:, :, 1] + 0.0722 * stock_rgb[:, :, 2]
+    down_lum = 0.2126 * down_rgb[:, :, 0] + 0.7152 * down_rgb[:, :, 1] + 0.0722 * down_rgb[:, :, 2]
+    ssim = compute_ssim_gray(stock_lum, down_lum)
 
     # Selective Emissive (_E): strictly gated to true lights/lamps/slime/lava/screens
     wrote_emissive = False
@@ -758,14 +907,8 @@ def forge_texture(
             wrote_emissive = True
 
     # Write dual outputs: PBR-Only (_N + _ORM + _E) and Full (+ optional color-locked _D)
-    for out_root, include_d in ((pbr_only_dir, False), (full_pbr_dir, True)):
-        pkg_out = out_root / pkg
-        save_tga_rgb(pkg_out / f"{tex}_N.tga", normal_u8)
-        save_tga_rgb(pkg_out / f"{tex}_ORM.tga", orm_u8)
-        if wrote_emissive and emiss_u8 is not None:
-            save_tga_rgb(pkg_out / f"{tex}_E.tga", emiss_u8)
-        if include_d and float(np.min(alpha)) >= 0.95:
-            save_tga_rgb(pkg_out / f"{tex}_D.tga", d_u8)
+    wrote_diffuse = float(np.min(alpha)) >= 0.95
+    update_outputs(normal_u8, orm_u8, emiss_u8, d_u8 if wrote_diffuse else None)
 
     # --- Stage 5: Automated Mathematical QA Metrics ---
     # Decode quantized normal to verify unit invariant
@@ -774,6 +917,7 @@ def forge_texture(
     unit_err_float = float(np.max(np.abs(np.sqrt(nx * nx + ny * ny + nz * nz) - 1.0)))
     min_nz = float(np.min(nz))
     has_nan = bool(np.isnan(normal_f).any() or np.isnan(orm_f).any() or np.isnan(d_rgb).any())
+    # Guards the edge step above. A seam that the upscaler put into the colors does not show here.
     seam_n = toroidal_seam_error(normal_f) if not is_char else 0.0
     wet_plastic = bool(family in ("SkinHair", "ClothLeather", "StoneBrick", "Concrete", "Wood") and float(np.max(metallic)) > 0.01)
 
@@ -784,8 +928,9 @@ def forge_texture(
         "is_char": is_char,
         "orig_size": [rw, rh],
         "out_size": [w, h],
+        "diffuse": wrote_diffuse,
         "emissive": wrote_emissive,
-        "delta_e": round(delta_e_final, 3),
+        "delta_e": round(delta_e, 3),
         "ssim": round(ssim, 4),
         "unit_normal_err": round(unit_err_float, 7),
         "min_nz": round(min_nz, 4),
@@ -807,6 +952,7 @@ def main():
     ap.add_argument("--max-textures", type=int, default=500)
     ap.add_argument("--limit", type=int, default=0, help="Optional calibration limit (0 = all)")
     args = ap.parse_args()
+    problems.clear()
 
     game_dir = Path(args.game_dir)
     work_dir = Path(args.work_dir)
@@ -826,6 +972,7 @@ def main():
     pairs = collect_map_textures(game_dir, map_paths, follow_usx=args.follow_usx, extra_utx=args.extra_utx)
     print(f"[Stage 1] Collected {len(pairs)} candidate textures across {len(map_paths)} map(s)", flush=True)
     if len(pairs) > args.max_textures:
+        print(f"[Stage 1] Only the first {args.max_textures} of them are made (--max-textures)", flush=True)
         pairs = pairs[: args.max_textures]
     if args.limit > 0:
         pairs = pairs[: args.limit]
@@ -842,14 +989,13 @@ def main():
         if not utx:
             continue
         out_png = raw_dir / f"{pkg}__{tex}.png"
-        if not out_png.exists():
-            res = subprocess.run(
-                ["unrealizer", "export-texture", "-o", str(out_png), str(utx), tex],
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            )
-            if res.returncode != 0 or not out_png.exists():
-                continue
-        exported.append((pkg, tex, out_png))
+        if refresh_cached_image(utx, out_png, export_texture, tex=tex):
+            exported.append((pkg, tex, out_png))
+        else:
+            problem(f"Unrealizer cannot export {pkg}.{tex}")
+    no_utx = sorted(pkg for pkg, utx in pkg_files.items() if not utx)
+    if no_utx:  # Pictures inside script packages, for example.
+        print(f"[Stage 1] No .utx file, left out: {', '.join(no_utx)}", flush=True)
     print(f"[Stage 1] Exported {len(exported)} textures via Unrealizer", flush=True)
 
     # Stage 2: Toroidal / UV-pad ComfyUI Upscaling (keep upscale models hot in VRAM!)
@@ -857,8 +1003,8 @@ def main():
     for i, (pkg, tex, raw_png) in enumerate(exported, 1):
         up_png = up_dir / raw_png.name
         is_char = bool(CHAR_PKG_RE.search(pkg))
-        if not up_png.exists():
-            comfy_toroidal_upscale(raw_png, up_png, is_char=is_char, max_edge=args.max_edge)
+        refresh_cached_image(raw_png, up_png, comfy_toroidal_upscale,
+                             is_char=is_char, max_edge=args.max_edge)
         if i % 40 == 0 or i == len(exported):
             print(f"[Stage 2] Toroidal upscale {i}/{len(exported)} ({time.monotonic()-t_up:.1f}s)", flush=True)
 
@@ -868,8 +1014,10 @@ def main():
         up_png = up_dir / raw_png.name
         moge_png = moge_dir / raw_png.name
         is_char = bool(CHAR_PKG_RE.search(pkg))
-        if up_png.exists() and not moge_png.exists():
-            comfy_toroidal_moge_normal(up_png, moge_png, is_char=is_char)
+        if up_png.exists():
+            refresh_cached_image(up_png, moge_png, comfy_toroidal_moge_normal, is_char=is_char)
+        else:
+            moge_png.unlink(missing_ok=True)
         if i % 40 == 0 or i == len(exported):
             print(f"[Stage 3a] MoGe-2 semantic normals {i}/{len(exported)} ({time.monotonic()-t_mg:.1f}s)", flush=True)
 
@@ -890,7 +1038,9 @@ def main():
     for d in (pbr_only_dir, full_pbr_dir):
         (d / "UrGLDrv_Materials.ini").write_text(ini_hdr, encoding="utf-8")
 
-    # Stage 5: Aggregate Math QA Report + Provenance Receipt
+    # Stage 5: Math QA report
+    # Delta-E and SSIM judge the diffuse maps. Without one, the game shows its own picture.
+    diffuse = [r for r in records if r["diffuse"]]
     qa = {
         "generated_utc": datetime.now(timezone.utc).isoformat(),
         "pipeline": "urgl-pbr-forge v1 (Artist-Intent Roadmap)",
@@ -903,17 +1053,21 @@ def main():
         "total_textures": len(records),
         "families": {fam: sum(1 for r in records if r["family"] == fam) for fam in sorted({r["family"] for r in records})},
         "emissive_count": sum(1 for r in records if r["emissive"]),
-        "mean_delta_e": round(float(np.mean([r["delta_e"] for r in records])), 3) if records else 0.0,
-        "max_delta_e": round(float(np.max([r["delta_e"] for r in records])), 3) if records else 0.0,
-        "mean_ssim": round(float(np.mean([r["ssim"] for r in records])), 4) if records else 0.0,
-        "min_ssim": round(float(np.min([r["ssim"] for r in records])), 4) if records else 0.0,
+        "mean_delta_e": round(float(np.mean([r["delta_e"] for r in diffuse])), 3) if diffuse else 0.0,
+        "max_delta_e": round(float(np.max([r["delta_e"] for r in diffuse])), 3) if diffuse else 0.0,
+        "mean_ssim": round(float(np.mean([r["ssim"] for r in diffuse])), 4) if diffuse else 0.0,
+        "min_ssim": round(float(np.min([r["ssim"] for r in diffuse])), 4) if diffuse else 0.0,
         "max_unit_normal_err": round(float(np.max([r["unit_normal_err"] for r in records])), 7) if records else 0.0,
         "min_nz": round(float(np.min([r["min_nz"] for r in records])), 4) if records else 0.0,
         "max_seam_err_normal": round(float(np.max([r["seam_err_normal"] for r in records])), 5) if records else 0.0,
         "nan_count": sum(1 for r in records if r["has_nan"]),
         "wet_plastic_violations": sum(1 for r in records if r["wet_plastic_violation"]),
+        "problems": list(problems),
         "gates_passed": (
-            all(r["delta_e"] <= 3.5 for r in records)
+            bool(records)
+            and not problems
+            and all(r["delta_e"] <= 3.5 and r["ssim"] >= 0.88 for r in diffuse)
+            and all(r["seam_err_normal"] <= 4 / 255 for r in records)
             and all(r["unit_normal_err"] <= 1e-4 and r["min_nz"] > 0 and not r["has_nan"] for r in records)
             and all(not r["wet_plastic_violation"] for r in records)
         ),
@@ -925,10 +1079,12 @@ def main():
         f"mean_dE={qa['mean_delta_e']} (max {qa['max_delta_e']}) | "
         f"mean_SSIM={qa['mean_ssim']} (min {qa['min_ssim']}) | "
         f"max_unit_err={qa['max_unit_normal_err']} | max_seam={qa['max_seam_err_normal']} | "
-        f"wet_plastic={qa['wet_plastic_violations']} | PASS={qa['gates_passed']}",
+        f"wet_plastic={qa['wet_plastic_violations']} | problems={len(problems)} | "
+        f"PASS={qa['gates_passed']}",
         flush=True,
     )
+    return 0 if qa["gates_passed"] else 1
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

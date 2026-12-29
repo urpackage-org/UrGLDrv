@@ -426,6 +426,7 @@ inline T ReadOffset(const void* base, std::size_t offset) {
 }
 
 extern FOutputDevice* GLog;
+extern UBOOL GIsEditor;
 
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Winvalid-offsetof"

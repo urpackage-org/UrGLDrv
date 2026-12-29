@@ -26,12 +26,13 @@ struct alignas(16) ObjectLightUBO {
     float ambientColor[4]{};
     float globalColor[4]{};
     std::int32_t lightFlags[4]{};  // x = useStatic, y = useDynamic, z = mod2X, w = hasLightmap
-    std::int32_t objectFlags[4]{}; // x = lightmapUVSlot, y = bicubicLightmaps, z = Float3 UV0
-    float lightPos[kMaxLights][4]{};
-    float lightDir[kMaxLights][4]{}; // xyz = direction, w = spotlight cosine cutoff
-    float lightColor[kMaxLights][4]{};
+    // x = lightmapUVSlot, y = bicubicLightmaps, z = Float3 UV0, w = globalColor replaces colorModTint
+    std::int32_t objectFlags[4]{};
+    float lightPos[kMaxLights][4]{};   // xyz = position, w = constant part of the fade
+    float lightDir[kMaxLights][4]{};   // xyz = direction, w = spotlight cosine cutoff
+    float lightColor[kMaxLights][4]{}; // rgb = color, w = slope of the fade
     std::int32_t lightEnabled[2][4]{};
-    std::int32_t lightDirectional[2][4]{};
+    std::int32_t lightDirectional[2][4]{}; // 1 = directional, 2 = quadratic fade
     float lightmapBounds[4]{0.0f, 0.0f, 1.0f, 1.0f}; // xy = minUV, zw = maxUV (atlas chart clamp)
 };
 static_assert(offsetof(ObjectLightUBO, objectFlags) == 112);
@@ -49,11 +50,11 @@ struct alignas(16) MaterialUBO {
     std::int32_t texIsCube[2][4]{};
     // Pack projection flags and counts to keep subsequent std140 offsets stable.
     std::int32_t texProjected[4]{}; // x = stage mask, y = 4 bits per coordinate count
-    std::int32_t exprRefs2[4]{-1, -1, -1, -1}; // x = specMaskExpr, y = selfIllumMaskExpr
+    std::int32_t exprRefs2[4]{-1, -1, -1, -1}; // specMaskExpr, selfIllumMaskExpr, alphaExpr
     std::int32_t texHasConst[2][4]{};
     std::int32_t matFlags0[4]{}; // x = mode, y = blendMode, z = alphaTest, w = useVertexColor
     std::int32_t matFlags1[4]{}; // x = useConstantColor, y = combineOp, z = alphaOp, w = invertMask
-    std::int32_t matFlags2[4]{}; // x = mod2X, y = mod4X, z = performLightingOnSpecular, w = modulateSpecular2X
+    std::int32_t matFlags2[4]{}; // x = mod2X, y = mod4X, w = modulateSpecular2X
     // x = hasDetail, y = hasNormalMap, z = PBR (8=on, 1/2/4=ORM, 16=height), w = bareSkinMatte
     std::int32_t matFlags3[4]{};
     float pbrParams[4]{}; // x = roughness, y = metallic, z = normalStrength, w = specularScale
@@ -62,7 +63,9 @@ struct alignas(16) MaterialUBO {
     std::int32_t combineArgs[kMaxCombineNodes][4]{}; // x = arg1, y = arg2, z = mask
     float extraConstColors[kMaxExtraConstColors][4]{};
     std::int32_t exprRefs[4]{};    // x = diffuse, y = specular, z = selfIllum, w = combiner
-    std::int32_t combineInfo[4]{}; // x = numCombineNodes, y = legacySlotMask, z = vcFlags, w = flags
+    // x = numCombineNodes, y = legacySlotMask, w = flags, z = color flags: 1/2 = an expression
+    // already used the vertex color/alpha, 4 = ColorModifier, 8 = particle frames blend, 16 = global tint
+    std::int32_t combineInfo[4]{};
     float fxParams[4]{};           // x = POM scale, y = detailScaleV (UT99 POM), z = skin wrap, w = IBL strength
     float fxParams2[4]{0.0f, 1.0f, 0.0f, 0.0f}; // x = softParticleDepth (0 = off), y = emissiveScale, zw = reserved
     float rimParams[4]{0.0f, 0.0f, 0.0f, 3.0f}; // xyz = rimColor * rimStrength, w = rimPower
@@ -92,7 +95,8 @@ public:
     static GLuint BuildProgram(const GLApi& gl, const char* vsSource, const char* fsSource,
                                LogFn log);
 
-    bool Init(const GLApi& gl, LogFn log, bool pbr = false, bool soft = false, bool ssr = false);
+    // mixing: also reads combineNodes and the *Expr fields of a material (NeedsMixing).
+    bool Init(const GLApi& gl, LogFn log, bool pbr, bool soft, bool ssr, bool mixing);
     void Destroy(const GLApi& gl);
     void Reset();
 
@@ -113,9 +117,12 @@ private:
 //              uParams[1] = (toneMapMode, exposure, 0, 0)
 //   bright:    uParams = (threshold, linearize, 0, 0)
 //   blur:      uParams = (texelStep.x, texelStep.y, 0, 0)
-//   gtao:      uP (loc 0) = proj, uParams (loc 4) = (radius, fullW, fullH, 0)
-//   gtaoBlur:  uParams (loc 0) = (texelStep.x, texelStep.y, 0, 0)
-//   gtaoApply: uP (loc 0) = proj, uParams (loc 4) = (strength, 0, 0, 0)
+//   gtao:      uP (loc 0) = proj, uParams (loc 4) = (radius, fullW, fullH, 0),
+//              uMarkUv (loc 5) = (scale.x, scale.y, 0, 0)
+//   gtaoBlur:  uParams (loc 0) = (texelStep.x, texelStep.y, 0, 0), uMarkUv (loc 1)
+//   gtaoApply: uP (loc 0) = proj, uParams (loc 4) = (strength, lateOnly, haveBlocks, 0)
+//   gtaoBlock: no uniforms (reads uDepth, uAppliedDepth)
+//   gtaoMark:  no uniforms (reads uBlocks)
 //   depthResolve: no uniforms (reads uMsaaDepth sample 0)
 //   ssrResolve: no uniforms (reads uMsaaGbuf sample 0)
 //   ssrTrace:  uP (loc 0) = proj, uParams (loc 4) = (maxDist, maxRoughness, strength, 0)
@@ -129,6 +136,8 @@ struct PostPrograms {
     GLuint gtao = 0;
     GLuint gtaoBlur = 0;
     GLuint gtaoApply = 0;
+    GLuint gtaoBlock = 0;
+    GLuint gtaoMark = 0;
     GLuint depthResolve = 0;
     GLuint ssrResolve = 0;
     GLuint ssrTrace = 0;

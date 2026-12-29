@@ -17,8 +17,8 @@ Runs real UnrealTournament.exe launches in an isolated sandbox and checks:
 
 .EXAMPLE
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\smoke_test_win.ps1 `
-    -SandboxRoot C:\Users\shino\ut99-rc7-test `
-    -BuildRoot C:\Users\shino\urgl-build
+    -SandboxRoot C:\urgl-test\ut99-rc7 `
+    -BuildRoot C:\urgl-test\build
 #>
 param(
     [Parameter(Mandatory = $true)]
@@ -299,7 +299,8 @@ function Run-SmokeCase {
         [bool]$RecIni,
         [bool]$PressEsc,
         [bool]$Borderless,
-        [bool]$ToggleAltEnter
+        [bool]$ToggleAltEnter,
+        [switch]$CheckCoronas
     )
 
     $sys = Join-Path $GameDir 'System'
@@ -322,6 +323,12 @@ function Run-SmokeCase {
         $txt = [regex]::Replace($txt, '(?m)^WindowedViewportX=.*$', "WindowedViewportX=$($b.Width)")
         $txt = [regex]::Replace($txt, '(?m)^WindowedViewportY=.*$', "WindowedViewportY=$($b.Height)")
     }
+    $coronas = 1
+    if ($CheckCoronas) {
+        $txt = [regex]::Replace($txt, '(?ims)^[ \t]*\[[ \t]*UrGLDrv\.UrGLRenderDevice[ \t]*\].*?(?=^[ \t]*\[|\z)', '')
+        $txt += "`r`n[UrGLDrv.UrGLRenderDevice]`r`nCoronas=False`r`n"
+        $coronas = 0
+    }
     [System.IO.File]::WriteAllText($ini, $txt, $enc)
 
     Remove-Item -Force (Join-Path $sys 'UrGLDrv.ini') -ErrorAction SilentlyContinue
@@ -341,6 +348,8 @@ Sharpen=0.25
 SidecarPBR=True
 MenuPreviewPBR=True
 "@ | Set-Content -Path (Join-Path $sys 'UrGLDrv.ini') -Encoding ASCII
+    } elseif ($CheckCoronas) {
+        "[UrGLDrv.UrGLRenderDevice]`r`nCoronas=True" | Set-Content -Path (Join-Path $sys 'UrGLDrv.ini') -Encoding ASCII
     }
 
     $logPath = Join-Path $OutDir "$Name.log"
@@ -366,6 +375,8 @@ MenuPreviewPBR=True
     $p = $null
     try {
         $p = Start-Process -FilePath (Join-Path $sys 'UnrealTournament.exe') -ArgumentList $argString -WorkingDirectory $sys -PassThru
+        # Windows PowerShell 5.1 needs the process handle cached before exit to read ExitCode.
+        $null = $p.Handle
         Start-Sleep -Seconds $WaitSeconds
 
         if ($ToggleAltEnter -and -not $p.HasExited) {
@@ -429,18 +440,27 @@ MenuPreviewPBR=True
         if ($p -ne $null) {
             try {
                 $p.Refresh()
-                if (-not $p.HasExited) {
-                    $p.CloseMainWindow() | Out-Null
-                    Start-Sleep -Milliseconds 1500
-                    $p.Refresh()
-                    if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
+                if ($p.HasExited) {
+                    $caseFails.Add('exited_before_close')
+                } elseif (-not $p.CloseMainWindow()) {
+                    $caseFails.Add('close_request_failed')
+                }
+                if (-not $p.WaitForExit(5000)) {
+                    $caseFails.Add('shutdown_timeout')
+                } elseif ($p.ExitCode -ne 0) {
+                    $caseFails.Add("exit_code($($p.ExitCode))")
                 }
             } catch {
-                Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+                $caseFails.Add("shutdown_error($($_.Exception.Message))")
+            }
+            if (-not $p.HasExited) {
+                Stop-Process -InputObject $p -Force -ErrorAction SilentlyContinue
+                if (-not $p.WaitForExit(5000)) {
+                    throw "$Name failed to terminate after forced shutdown"
+                }
             }
         }
         Remove-Item -Force (Join-Path $sys 'Running.ini') -ErrorAction SilentlyContinue
-        Start-Sleep -Milliseconds 500
     }
 
     if (-not $responding) { $caseFails.Add("process_not_responding") }
@@ -470,6 +490,10 @@ MenuPreviewPBR=True
         if ($Fullscreen -eq 'True' -and $logText -notmatch 'UrGLDrv: SetRes [0-9]+x[0-9]+ fullscreen') {
             $caseFails.Add("missing_fullscreen_setres")
         }
+        # Engine options come from UnrealTournament.ini and are on unless it says otherwise.
+        if ($logText -notmatch "UrGLDrv: VolumetricLighting=1 ShinySurfaces=1 Coronas=$coronas HighDetailActors=1 DetailTextures=1") {
+            $caseFails.Add("engine_options_mismatch")
+        }
         if ($ToggleAltEnter) {
             # Verify the full windowed -> fullscreen -> windowed round-trip sequence.
             $modes = @()
@@ -479,6 +503,8 @@ MenuPreviewPBR=True
             }
         }
         $forbidden = @(
+            'Critical:|Fatal error|General protection fault|Assertion failed|appError called',
+            'Access violation|EXCEPTION_ACCESS_VIOLATION|Unhandled exception|Developer Backtrace:',
             'UrGLDrv: ApplyFullscreenMode failed',
             'ChangeDisplaySettingsW.*failed',
             'fullscreen display mode unavailable',
@@ -515,12 +541,19 @@ $intPath = Join-Path $BuildRoot 'System\ut99\UrGLDrv.int'
 $win64Dir = Join-Path $SandboxRoot 'game_win64'
 $win32Dir = Join-Path $SandboxRoot 'game_win32'
 
+foreach ($dir in @($win64Dir, $win32Dir)) {
+    $exe = Join-Path $dir 'System\UnrealTournament.exe'
+    if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) {
+        throw "Cannot run smoke cases. Missing game executable at $exe"
+    }
+}
+
 Install-Driver $win64Dir (Join-Path $BuildRoot 'build_ut99_win64\UrGLDrv.dll') $intPath
 Install-Driver $win32Dir (Join-Path $BuildRoot 'build_ut99_win32\UrGLDrv.dll') $intPath
 
 # Win64 cases: stock Default.ini 1024x768 fullscreen snap, menu, Recommended INI on DM-Deck16][, borderless + Alt+Enter.
 Run-SmokeCase -Name 'win64_default_1024_full' -GameDir $win64Dir -Fullscreen 'True'  -Fx 1024 -Fy 768  -MapArg '' -RecIni $false -PressEsc $false -Borderless $false -ToggleAltEnter $false
-Run-SmokeCase -Name 'win64_windowed_menu'     -GameDir $win64Dir -Fullscreen 'False' -Fx 0    -Fy 0    -MapArg '' -RecIni $false -PressEsc $true  -Borderless $false -ToggleAltEnter $false
+Run-SmokeCase -Name 'win64_windowed_menu'     -GameDir $win64Dir -Fullscreen 'False' -Fx 0    -Fy 0    -MapArg '' -RecIni $false -PressEsc $true  -Borderless $false -ToggleAltEnter $false -CheckCoronas
 Run-SmokeCase -Name 'win64_rec_deck'          -GameDir $win64Dir -Fullscreen 'True'  -Fx 1920 -Fy 1200 -MapArg 'DM-Deck16][?spectatoronly=1' -RecIni $true -PressEsc $false -Borderless $false -ToggleAltEnter $false
 Run-SmokeCase -Name 'win64_borderless_toggle' -GameDir $win64Dir -Fullscreen 'False' -Fx 1920 -Fy 1200 -MapArg '' -RecIni $false -PressEsc $true  -Borderless $true  -ToggleAltEnter $true
 
@@ -528,6 +561,10 @@ Run-SmokeCase -Name 'win64_borderless_toggle' -GameDir $win64Dir -Fullscreen 'Fa
 Run-SmokeCase -Name 'win32_default_1024_full' -GameDir $win32Dir -Fullscreen 'True'  -Fx 1024 -Fy 768  -MapArg '' -RecIni $false -PressEsc $false -Borderless $false -ToggleAltEnter $false
 Run-SmokeCase -Name 'win32_rec_deck'          -GameDir $win32Dir -Fullscreen 'True'  -Fx 1920 -Fy 1200 -MapArg 'DM-Deck16][?spectatoronly=1' -RecIni $true -PressEsc $false -Borderless $false -ToggleAltEnter $false
 
+if ($results.Count -eq 0) {
+    "FAIL (no smoke cases ran)" | Set-Content -Path (Join-Path $OutDir 'done.txt') -Encoding ASCII
+    throw "No smoke cases ran."
+}
 $results | Set-Content -Path (Join-Path $OutDir 'summary.txt') -Encoding UTF8
 if ($failures.Count -gt 0) {
     "FAIL ($($failures.Count) case(s) failed)" | Set-Content -Path (Join-Path $OutDir 'done.txt') -Encoding ASCII

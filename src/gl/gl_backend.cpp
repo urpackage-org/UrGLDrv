@@ -155,6 +155,78 @@ Vec3 ComputeCamWorldPos(const Mat4& view) {
     };
 }
 
+// A camera that moved further than this since the last frame belongs to the sky zone.
+constexpr float kMaxWorldEyeStep = 2000.0f;
+
+// Edges in pixels of a block in kGtaoBlockFragmentShaderSrc and a tile in kGtaoMarkFragmentShaderSrc.
+constexpr int kGtaoBlock = 8;
+constexpr int kGtaoMarkTile = 32;
+
+bool EyesWithin(const Vec3& a, const Vec3& b, float distance) {
+    const float dx = a.x - b.x;
+    const float dy = a.y - b.y;
+    const float dz = a.z - b.z;
+    return dx * dx + dy * dy + dz * dz <= distance * distance;
+}
+
+// Whether an input of a material can be read. `ref` is a kExpr reference, and `readable` has a bit
+// for each stage that gives a color. The steps of a mix only read earlier ones. With `alphaOnly`
+// an input that gives a step no more than its color does not count.
+bool CanRead(const MaterialDesc& mat, std::uint32_t readable, std::int32_t ref,
+             bool alphaOnly = false) {
+    if (ref >= kExprNodeBase && ref < kExprNodeBase + static_cast<int>(kMaxCombineNodes)) {
+        const CombineNode& node = mat.combineNodes[ref - kExprNodeBase];
+        const auto can = [&](std::int32_t arg) {
+            return arg >= ref || CanRead(mat, readable, arg, alphaOnly);
+        };
+        if (alphaOnly) {
+            if (node.alphaOp == AlphaOp::UseMask) return can(node.mask);
+            if (node.alphaOp == AlphaOp::UseAlphaMat1) return can(node.arg1);
+            if (node.alphaOp == AlphaOp::UseAlphaMat2) return can(node.arg2);
+            return can(node.arg1) && can(node.arg2);
+        }
+        return can(node.arg1) && can(node.arg2) && can(node.mask);
+    }
+    if (ref < kExprStageBase || ref >= static_cast<int>(kMaxTexStages)) return true;
+    return ((readable >> ref) & 1u) != 0;
+}
+
+// Whether the pictures of a material are mixed by its list of steps, or picked by reference. Only
+// the mixing twin of a surface program reads those fields.
+bool NeedsMixing(const MaterialDesc& mat) {
+    return mat.numCombineNodes > 0 || mat.diffuseExprRef >= 0 || mat.specularExprRef >= 0 ||
+           mat.selfIllumExprRef >= 0 || mat.combinerExprRef >= 0 || mat.specMaskExpr >= 0 ||
+           mat.selfIllumMaskExpr >= 0 || mat.alphaExpr >= 0;
+}
+
+struct Overlays {
+    bool selfIllum = false;
+    bool specular = false;
+};
+
+// Which overlays a Shader can show. A picture that is not there reads as white, so it must neither
+// glow or shine itself nor open the mask for the whole surface.
+Overlays UsableOverlays(const MaterialDesc& mat, std::uint32_t readable) {
+    const auto usable = [&](std::int32_t exprRef, int slot, bool isMask) {
+        if (exprRef >= 0) return CanRead(mat, readable, exprRef);
+        const TexStageDesc& stage = mat.stages[slot];
+        const bool used = ((mat.legacySlotMask >> slot) & 1u) != 0 &&
+                          (stage.isValid || stage.hasConstColor);
+        return used ? ((readable >> slot) & 1u) != 0 : isMask;
+    };
+    Overlays out{};
+    out.selfIllum =
+        usable(mat.selfIllumExprRef, 4, false) && usable(mat.selfIllumMaskExpr, 5, true);
+    out.specular = usable(mat.specularExprRef, 2, false) &&
+                   (mat.modulateSpecular2X || usable(mat.specMaskExpr, 3, true));
+    return out;
+}
+
+bool IsIdentityView(const Mat4& view) {
+    const Mat4 identity = Mat4::Identity();
+    return std::equal(std::begin(view.m), std::end(view.m), std::begin(identity.m));
+}
+
 bool IsAffineColumn(const Mat4& m, float eps = 1e-5f) {
     return std::fabs(m.m[3]) < eps && std::fabs(m.m[7]) < eps && std::fabs(m.m[11]) < eps;
 }
@@ -250,7 +322,6 @@ void UrGLBackend::LogFpsSummary() {
 
 void UrGLBackend::FlushDiagnostics() {
     DrainDebugMessages();
-    LogFpsSummary();
 }
 
 void UrGLBackend::TraceNote(const char* note) const {
@@ -265,12 +336,18 @@ void UrGLBackend::TraceDraw(const char* kind, int count) {
     const Vec3 eye = ComputeCamWorldPos(state_.view);
     const MaterialDesc& m = state_.material;
     Log("UrGLDrv: trace: #%u %s n=%d off=%d sd=%zu aff=%d persp=%d blend=%d zT=%d zW=%d mode=%d "
-        "vp=%d,%d,%dx%d proj=[%.3f,%.3f,%.3f,%.3f|%.3f,%.3f] eye=(%.0f,%.0f,%.0f)",
+        "vp=%d,%d,%dx%d proj=[%.3f,%.3f,%.3f,%.3f|%.3f,%.3f] eye=(%.0f,%.0f,%.0f) detail=%d/%d "
+        "color=%d/%d dyn=%d stat=%d 2x=%d lm=%d only=%d mix=%d ambient=%.2f,%.2f,%.2f",
         traceDrawIndex_++, kind, count, state_.offscreenTarget ? 1 : 0, StateDepth(),
         affineMvp ? 1 : 0, perspProj ? 1 : 0, static_cast<int>(m.blendMode), m.zTest ? 1 : 0,
         m.zWrite ? 1 : 0, static_cast<int>(m.mode), state_.viewport.x, state_.viewport.y,
         state_.viewport.w, state_.viewport.h, state_.proj.m[0], state_.proj.m[5], state_.proj.m[10],
-        state_.proj.m[11], state_.proj.m[14], state_.proj.m[15], eye.x, eye.y, eye.z);
+        state_.proj.m[11], state_.proj.m[14], state_.proj.m[15], eye.x, eye.y, eye.z,
+        m.hasDetail ? 1 : 0, m.detailCoordStage, glState_.hasColor ? 1 : 0,
+        m.useVertexColor ? 1 : 0, state_.useDynamicLighting ? 1 : 0,
+        state_.useStaticLighting ? 1 : 0, state_.modulateLighting2X ? 1 : 0,
+        state_.lightmapCacheId != 0 ? 1 : 0, state_.lightingOnly ? 1 : 0, NeedsMixing(m) ? 1 : 0,
+        state_.ambientLight.r, state_.ambientLight.g, state_.ambientLight.b);
 }
 
 void UrGLBackend::SetAnisotropy(int level) {
@@ -378,101 +455,85 @@ bool UrGLBackend::HasGLExtension(const char* name) const {
     return false;
 }
 
-bool UrGLBackend::EnsureStockSsrShader() {
-    if (stockSsrShader_.Handle()) return true;
-    if (stockSsrShaderAttempted_) return false;
-    stockSsrShaderAttempted_ = true;
-    const bool ok = stockSsrShader_.Init(gl_, log_, false, false, true);
+bool UrGLBackend::EnsureShaderPair(ShaderPair& pair, bool pbr, bool soft, bool ssr,
+                                   const char* failure) {
+    if (pair.plain.Handle()) return true;
+    if (pair.attempted) return false;
+    pair.attempted = true;
+    const bool ok = pair.plain.Init(gl_, log_, pbr, soft, ssr, false);
+    if (!ok) {
+        Log("UrGLDrv: %s", failure);
+    } else if (!pair.mixing.Init(gl_, log_, pbr, soft, ssr, true)) {
+        Log("UrGLDrv: shader init for mixed materials failed; drawing them simplified");
+    }
     glState_.programBound = false;
     glState_.program = 0;
-    if (!ok) Log("UrGLDrv: stock SSR shader init failed; SSR disabled");
     return ok;
+}
+
+bool UrGLBackend::EnsureStockSsrShader() {
+    return EnsureShaderPair(stockSsrShader_, false, false, true,
+                            "stock SSR shader init failed; SSR disabled");
 }
 
 bool UrGLBackend::EnsurePbrShader() {
-    if (pbrShader_.Handle()) return true;
-    if (pbrShaderAttempted_) return false;
-    pbrShaderAttempted_ = true;
-    const bool ok = pbrShader_.Init(gl_, log_, true, false, false);
-    glState_.programBound = false;
-    glState_.program = 0;
-    if (!ok) Log("UrGLDrv: PBR shader init failed; falling back to stock shader");
-    return ok;
+    return EnsureShaderPair(pbrShader_, true, false, false,
+                            "PBR shader init failed; falling back to stock shader");
 }
 
 bool UrGLBackend::EnsurePbrSsrShader() {
-    if (pbrSsrShader_.Handle()) return true;
-    if (pbrSsrShaderAttempted_) return false;
-    pbrSsrShaderAttempted_ = true;
-    const bool ok = pbrSsrShader_.Init(gl_, log_, true, false, true);
-    glState_.programBound = false;
-    glState_.program = 0;
-    if (!ok) Log("UrGLDrv: PBR SSR shader init failed; falling back to stock SSR shader");
-    return ok;
+    return EnsureShaderPair(pbrSsrShader_, true, false, true,
+                            "PBR SSR shader init failed; falling back to stock SSR shader");
 }
 
 bool UrGLBackend::EnsureSoftShader() {
-    if (softShader_.Handle()) return true;
-    if (softShaderAttempted_) return false;
-    softShaderAttempted_ = true;
-    const bool ok = softShader_.Init(gl_, log_, false, true, false);
-    glState_.programBound = false;
-    glState_.program = 0;
-    if (!ok) Log("UrGLDrv: soft-particle shader init failed; soft particles disabled");
-    return ok;
+    return EnsureShaderPair(softShader_, false, true, false,
+                            "soft-particle shader init failed; soft particles disabled");
 }
 
-void UrGLBackend::CheckGLErrors(const char* stage) {
-    if (!gl_.GetError) return;
-    int logged = 0;
+bool UrGLBackend::CheckGLErrors(const char* stage) {
+    if (!gl_.GetError) return false;
+    bool found = false;
     for (int i = 0; i < 16; ++i) {
         const GLenum err = gl_.GetError();
         if (err == 0u) break; // GL_NO_ERROR
-        if (logged < 8) {
+        found = true;
+        if (i < 8 && debugLogged_ < kMaxDebugLogged) {
             Log("UrGLDrv: OpenGL error 0x%04x during %s", static_cast<unsigned>(err),
                 stage ? stage : "unknown");
-            ++logged;
+            if (++debugLogged_ == kMaxDebugLogged) {
+                Log("UrGLDrv: further GL errors are not logged");
+            }
         }
     }
+    return found;
 }
 
 bool UrGLBackend::InitPipelineObjects() {
     // Compile only the lean stock shader during Init() so cold first-run startup never stalls
     // the UI thread compiling unused PBR/SSR/soft-particle variants.
-    stockSsrShaderAttempted_ = false;
-    pbrShaderAttempted_ = false;
-    pbrSsrShaderAttempted_ = false;
-    softShaderAttempted_ = false;
-    if (!shader_.Init(gl_, log_, false, false, false)) return false;
+    if (!EnsureShaderPair(stockShader_, false, false, false, "shader init failed")) return false;
 
     gl_.GenVertexArrays(1, &vao_);
     gl_.BindVertexArray(vao_);
 
-    gl_.GenBuffers(kRingSlots, dynVbo_);
-    gl_.GenBuffers(kRingSlots, dynIbo_);
+    dynVbo_.assign(kRingSlots, 0);
+    dynIbo_.assign(kRingSlots, 0);
+    gl_.GenBuffers(kRingSlots, dynVbo_.data());
+    gl_.GenBuffers(kRingSlots, dynIbo_.data());
     gl_.GenBuffers(1, &quadIbo_);
     gl_.GenBuffers(1, &uboViewFog_);
     gl_.GenBuffers(1, &uboObjectLight_);
     gl_.GenBuffers(1, &uboMaterial_);
 
     // Triple-buffered streaming dynamic ring buffers (rotate on wrap so saved slices stay valid).
+    // They start out full, so each slot gets its storage from RotateDynamicRing, which checks it.
     dynVboIndex_ = 0;
-    dynVboCapacity_ = kDynVboInitialCapacity;
-    dynVboOffset_ = 0;
-    for (GLuint vbo : dynVbo_) {
-        gl_.BindBuffer(GL_ARRAY_BUFFER, vbo);
-        gl_.BufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(dynVboCapacity_), nullptr,
-                       GL_DYNAMIC_DRAW);
-    }
-
+    dynVboSlotSizes_.assign(kRingSlots, 0);
+    dynVboOffset_ = dynVboCapacity_ = kDynVboInitialCapacity;
     dynIboIndex_ = 0;
-    dynIboCapacity_ = kDynIboInitialCapacity;
-    dynIboOffset_ = 0;
-    for (GLuint ibo : dynIbo_) {
-        gl_.BindBuffer(GL_ARRAY_BUFFER, ibo);
-        gl_.BufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(dynIboCapacity_), nullptr,
-                       GL_DYNAMIC_DRAW);
-    }
+    dynIboSlotSizes_.assign(kRingSlots, 0);
+    dynIboOffset_ = dynIboCapacity_ = kDynIboInitialCapacity;
 
     // Prebuild quad index buffer for up to kMaxQuads quads (uint32 indices).
     std::vector<std::uint32_t> quadIndices;
@@ -541,7 +602,7 @@ bool UrGLBackend::InitPipelineObjects() {
     gl_.TexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_MAX_LEVEL, 0);
     gl_.BindTexture(GL_TEXTURE_CUBE_MAP, 0);
 
-    // Samplers: 0=WW, 1=WC, 2=CW, 3=CC (trilinear, -0.5 LOD bias, up to 8x aniso),
+    // Samplers: 0=WW, 1=WC, 2=CW, 3=CC (trilinear, lodBias_, up to 8x aniso),
     // 4=Clamp/Clamp linear with 0 bias and 1x aniso (lightmaps/render targets).
     GLint major = 0, minor = 0;
     gl_.GetIntegerv(GL_MAJOR_VERSION, &major);
@@ -571,13 +632,14 @@ bool UrGLBackend::InitPipelineObjects() {
         gl_.SamplerParameteri(s, GL_TEXTURE_WRAP_S, static_cast<GLint>(kWrapModes[i][0]));
         gl_.SamplerParameteri(s, GL_TEXTURE_WRAP_T, static_cast<GLint>(kWrapModes[i][1]));
         gl_.SamplerParameteri(s, GL_TEXTURE_WRAP_R, static_cast<GLint>(GL_CLAMP_TO_EDGE));
-        gl_.SamplerParameterf(s, GL_TEXTURE_LOD_BIAS, -0.5f);
+        gl_.SamplerParameterf(s, GL_TEXTURE_LOD_BIAS, lodBias_);
         if (useAniso) gl_.SamplerParameterf(s, GL_TEXTURE_MAX_ANISOTROPY, targetAniso);
     }
-    {
-        const GLuint s = samplers_[4];
-        gl_.SamplerParameteri(s, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-        gl_.SamplerParameteri(s, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    for (const std::size_t i : {std::size_t{4}, std::size_t{9}}) {
+        const GLuint s = samplers_[i];
+        const auto filter = static_cast<GLint>(i == 4 ? GL_LINEAR : GL_NEAREST);
+        gl_.SamplerParameteri(s, GL_TEXTURE_MIN_FILTER, filter);
+        gl_.SamplerParameteri(s, GL_TEXTURE_MAG_FILTER, filter);
         gl_.SamplerParameteri(s, GL_TEXTURE_WRAP_S, static_cast<GLint>(GL_CLAMP_TO_EDGE));
         gl_.SamplerParameteri(s, GL_TEXTURE_WRAP_T, static_cast<GLint>(GL_CLAMP_TO_EDGE));
         gl_.SamplerParameteri(s, GL_TEXTURE_WRAP_R, static_cast<GLint>(GL_CLAMP_TO_EDGE));
@@ -586,7 +648,8 @@ bool UrGLBackend::InitPipelineObjects() {
     }
     for (std::size_t i = 0; i < 4; ++i) {
         const GLuint s = samplers_[5 + i];
-        gl_.SamplerParameteri(s, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        // Stock UT99 PF_NoSmooth: blocky up close, still mipmapped in the distance.
+        gl_.SamplerParameteri(s, GL_TEXTURE_MIN_FILTER, GL_NEAREST_MIPMAP_LINEAR);
         gl_.SamplerParameteri(s, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
         gl_.SamplerParameteri(s, GL_TEXTURE_WRAP_S, static_cast<GLint>(kWrapModes[i][0]));
         gl_.SamplerParameteri(s, GL_TEXTURE_WRAP_T, static_cast<GLint>(kWrapModes[i][1]));
@@ -600,15 +663,12 @@ bool UrGLBackend::InitPipelineObjects() {
 }
 
 void UrGLBackend::DestroyPipelineObjects() {
-    shader_.Destroy(gl_);
-    stockSsrShader_.Destroy(gl_);
-    pbrShader_.Destroy(gl_);
-    pbrSsrShader_.Destroy(gl_);
-    softShader_.Destroy(gl_);
-    stockSsrShaderAttempted_ = false;
-    pbrShaderAttempted_ = false;
-    pbrSsrShaderAttempted_ = false;
-    softShaderAttempted_ = false;
+    for (ShaderPair* pair :
+         {&stockShader_, &stockSsrShader_, &pbrShader_, &pbrSsrShader_, &softShader_}) {
+        pair->plain.Destroy(gl_);
+        pair->mixing.Destroy(gl_);
+        pair->attempted = false;
+    }
     bool anySampler = false;
     for (GLuint s : samplers_) anySampler = anySampler || (s != 0);
     if (anySampler) {
@@ -635,17 +695,9 @@ void UrGLBackend::DestroyPipelineObjects() {
         gl_.DeleteBuffers(1, &uboMaterial_);
         uboMaterial_ = 0;
     }
-    for (GLuint& vbo : dynVbo_) {
-        if (vbo) {
-            gl_.DeleteBuffers(1, &vbo);
-            vbo = 0;
-        }
-    }
-    for (GLuint& ibo : dynIbo_) {
-        if (ibo) {
-            gl_.DeleteBuffers(1, &ibo);
-            ibo = 0;
-        }
+    for (std::vector<GLuint>* ring : {&dynVbo_, &dynIbo_}) {
+        if (!ring->empty()) gl_.DeleteBuffers(static_cast<GLsizei>(ring->size()), ring->data());
+        ring->clear();
     }
     if (quadIbo_) {
         gl_.DeleteBuffers(1, &quadIbo_);
@@ -686,6 +738,8 @@ bool UrGLBackend::Init(GetProcFn getProc) {
     ldr_ = LdrTarget{};
     ui_ = UiTarget{};
     depthResolve_ = DepthResolveTarget{};
+    appliedDepth_ = DepthResolveTarget{};
+    keepResolvedDepth_ = false;
     readback_ = ReadbackTargets{};
     post_ = PostPrograms{};
     postVao_ = 0;
@@ -699,16 +753,12 @@ bool UrGLBackend::Init(GetProcFn getProc) {
     minPerspectiveDepth_ = kMaxStateDepth + 1;
     softDepthValid_ = false;
     aoEligible_ = true;
-    segmentHasPerspective_ = false;
-    segmentHadAoEligible_ = false;
-    segmentFullViewport_ = true;
-    segmentHasIneligible_ = false;
-    segmentProjMismatch_ = false;
-    segmentHasSsrCandidate_ = false;
+    ResetSegment();
     gbufDirty_ = false;
     sceneColorResolved_ = false;
     segmentProj_ = Mat4::Identity();
     segmentEye_ = Vec3{};
+    segmentDrawEye_ = Vec3{};
     hasFrameEye_ = false;
     frameEye_ = Vec3{};
     hasLastWorldEye_ = false;
@@ -721,19 +771,11 @@ bool UrGLBackend::Init(GetProcFn getProc) {
     iboCache_.clear();
     texCache_.clear();
     rtCache_.clear();
-    shader_.Reset();
-    stockSsrShader_.Reset();
-    pbrShader_.Reset();
-    pbrSsrShader_.Reset();
-    softShader_.Reset();
-    stockSsrShaderAttempted_ = false;
-    pbrShaderAttempted_ = false;
-    pbrSsrShaderAttempted_ = false;
-    softShaderAttempted_ = false;
+    stockShader_ = stockSsrShader_ = pbrShader_ = pbrSsrShader_ = softShader_ = ShaderPair{};
     vao_ = 0;
-    for (GLuint& handle : dynVbo_) handle = 0;
+    dynVbo_.clear();
     dynVboIndex_ = 0;
-    for (GLuint& handle : dynIbo_) handle = 0;
+    dynIbo_.clear();
     dynIboIndex_ = 0;
     quadIbo_ = 0;
     uboViewFog_ = 0;
@@ -756,6 +798,8 @@ bool UrGLBackend::Init(GetProcFn getProc) {
     lastObjectLight_ = ObjectLightUBO{};
     lastMaterial_ = MaterialUBO{};
     glState_ = CachedGLState{};
+    LogFpsSummary();
+    if (!getProc) return false; // the caller only wanted the handles of a lost context forgotten
 
     if (const char* missing = LoadGL(gl_, getProc)) {
         Log("UrGLDrv: missing OpenGL function %s", missing);
@@ -791,16 +835,6 @@ bool UrGLBackend::Init(GetProcFn getProc) {
         gl_.Enable(GL_DEBUG_OUTPUT);
         gl_.DebugMessageCallback(&UrGLBackend::DebugCallback, this);
     }
-    if (!InitPipelineObjects()) {
-        DestroyPipelineObjects();
-        if (debugEnabled_) {
-            gl_.DebugMessageCallback(nullptr, nullptr);
-            debugEnabled_ = false;
-        }
-        DrainDebugMessages(); // no EndFrame() will follow
-        return false;
-    }
-    gl_.GetIntegerv(GL_MAX_SAMPLES, &maxSamples_);
     if (!configApplied_) {
         // Standalone callers may invoke Init() without ApplyConfig(); reuse urgl_config parsing
         // so invalid env values cannot clobber previously set values.
@@ -841,6 +875,7 @@ bool UrGLBackend::Init(GetProcFn getProc) {
         SetSsr(envCfg.ssr, envCfg.ssrStrength);
         SetFxaa(envCfg.fxaa);
         SetSharpen(envCfg.sharpen);
+        SetAnisotropy(envCfg.anisotropy); // read by InitPipelineObjects()
         SetSidecarPbr(envCfg.sidecarPbr);
         SetSidecarDiffuse(envCfg.sidecarDiffuse);
         SetMenuPreviewPbr(envCfg.menuPreviewPbr);
@@ -852,6 +887,16 @@ bool UrGLBackend::Init(GetProcFn getProc) {
         SetOneXBlending(envCfg.oneXBlending);
         SetDetailMax(envCfg.detailMax);
     }
+    if (!InitPipelineObjects()) {
+        DestroyPipelineObjects();
+        if (debugEnabled_) {
+            gl_.DebugMessageCallback(nullptr, nullptr);
+            debugEnabled_ = false;
+        }
+        DrainDebugMessages(); // no EndFrame() will follow
+        return false;
+    }
+    gl_.GetIntegerv(GL_MAX_SAMPLES, &maxSamples_);
     ready_ = true;
     CheckGLErrors("Init");
     return true;
@@ -1050,6 +1095,21 @@ bool UrGLBackend::CreateSceneTargets(const SceneTargetConfig& cfg) {
             if (ok) gl_.Clear(GL_COLOR_BUFFER_BIT);
         }
         gl_.ClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+        if (ok) {
+            gtao_.blockWidth = (width_ + kGtaoBlock - 1) / kGtaoBlock;
+            gtao_.blockHeight = (height_ + kGtaoBlock - 1) / kGtaoBlock;
+            gtao_.blockTex = CreateColorTexture(gtao_.blockWidth, gtao_.blockHeight, GL_R8,
+                                                /*nearest=*/true);
+            gtao_.blockFbo = makeTextureFbo(gtao_.blockTex);
+            ok = complete();
+        }
+        if (ok) {
+            gtao_.markWidth = (width_ + kGtaoMarkTile - 1) / kGtaoMarkTile;
+            gtao_.markHeight = (height_ + kGtaoMarkTile - 1) / kGtaoMarkTile;
+            gtao_.markTex = CreateColorTexture(gtao_.markWidth, gtao_.markHeight, GL_R8);
+            gtao_.markFbo = makeTextureFbo(gtao_.markTex);
+            ok = complete();
+        }
     }
 
     if (ok && cfg.ssr) {
@@ -1084,13 +1144,15 @@ bool UrGLBackend::CreateSceneTargets(const SceneTargetConfig& cfg) {
         }
     }
 
-    if (ok && cfg.needDepthTex) {
-        depthResolve_.tex = CreateDepthTexture(width_, height_);
-        gl_.GenFramebuffers(1, &depthResolve_.fbo);
-        gl_.BindFramebuffer(GL_FRAMEBUFFER, depthResolve_.fbo);
+    for (DepthResolveTarget* target : {&depthResolve_, &appliedDepth_}) {
+        const bool wanted = cfg.needDepthTex && (target == &depthResolve_ || cfg.gtao);
+        if (!ok || !wanted) continue;
+        target->tex = CreateDepthTexture(width_, height_);
+        gl_.GenFramebuffers(1, &target->fbo);
+        gl_.BindFramebuffer(GL_FRAMEBUFFER, target->fbo);
         glState_.fboValid = false;
         gl_.FramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_TEXTURE_2D,
-                                 depthResolve_.tex, 0);
+                                 target->tex, 0);
         if (gl_.DrawBuffers) {
             const GLenum none = GL_NONE;
             gl_.DrawBuffers(1, &none);
@@ -1125,13 +1187,15 @@ void UrGLBackend::PrepareSceneTargets() {
     const bool requestBloom = bloomEnabled_ && bloomIntensity_ > 0.0f;
     const bool requestGtao = gtaoEnabled_ && gtaoStrength_ > 0.0f;
     const bool requestSsr = ssrEnabled_ && ssrStrength_ > 0.0f;
-    const bool hdr = bloomEnabled_ || (toneMapMode_ != 0);
+    // Bloom alone keeps the 0..1 scene, so stock clamping and the Translucent screen blend stay.
+    const bool hdr = toneMapMode_ != 0;
     const bool gradeIsIdentity = std::fabs(brightness_ - 0.5f) < 1e-4f &&
                                  std::fabs(contrast_ - 0.5f) < 1e-4f &&
                                  std::fabs(gamma_ - 1.0f) < 1e-4f;
     const bool needGrade = !gradeIsIdentity;
-    const bool anyRequested = samples > 0 || hdr || softParticles_ || requestGtao ||
-                              requestSsr || fxaaEnabled_ || (sharpen_ > 0.0f) || needGrade;
+    const bool anyRequested = samples > 0 || hdr || requestBloom || softParticles_ ||
+                              requestGtao || requestSsr || fxaaEnabled_ || (sharpen_ > 0.0f) ||
+                              needGrade;
     if (width_ <= 0 || height_ <= 0 || !anyRequested) {
         DestroySceneTargets();
         return;
@@ -1170,39 +1234,41 @@ void UrGLBackend::PrepareSceneTargets() {
     const bool wantFxaa = fxaaEnabled_ && (post_.fxaa != 0);
     const bool wantCas = (sharpen_ > 0.0f) && (post_.cas != 0);
     const bool needLdr = wantFxaa || wantCas;
-    const bool needUi = hdr || needLdr || wantGtao || wantSsr;
     const bool needDepthTex = wantSoft || wantGtao || wantSsr;
+    // Every full-screen effect needs the HUD on a layer of its own.
+    const auto needsUi = [](const SceneTargetConfig& c) {
+        return c.hdr || c.bloom || c.needLdr || c.gtao || c.ssr;
+    };
+    const auto hasAny = [](const SceneTargetConfig& c) {
+        return c.samples > 0 || c.hdr || c.bloom || c.needDepthTex || c.needLdr || c.needGrade;
+    };
 
-    if (!samples && !hdr && !needDepthTex && !needLdr && !needGrade) {
+    SceneTargetConfig desired{width_, height_, samples, hdr, wantBloom, needDepthTex,
+                              false, wantGtao, wantSsr, needLdr, needGrade};
+    desired.needUi = needsUi(desired);
+    if (!hasAny(desired)) {
         DestroySceneTargets();
         return;
     }
-
-    const SceneTargetConfig desired{width_, height_, samples, hdr, wantBloom, needDepthTex,
-                                    needUi, wantGtao, wantSsr, needLdr, needGrade};
     if (scene_.fbo && scene_.requested == desired) return;
     DestroySceneTargets();
     if (sceneFailed_ && failedConfig_ == desired) return;
 
     if (!postVao_) gl_.GenVertexArrays(1, &postVao_);
-    const auto hasAny = [](const SceneTargetConfig& c) {
-        return c.samples > 0 || c.hdr || c.needDepthTex || c.needLdr || c.needGrade;
-    };
-
     // Fallback order: full -> drop SSR -> drop GTAO -> drop soft particles ->
-    // drop FXAA/CAS -> drop MSAA -> drop HDR -> direct FBO 0.
+    // drop FXAA/CAS -> drop MSAA -> drop HDR and bloom -> direct FBO 0.
     SceneTargetConfig attempt = desired;
     bool ok = CreateSceneTargets(attempt);
     if (!ok && attempt.ssr) {
         attempt.ssr = false;
         attempt.needDepthTex = wantSoft || attempt.gtao;
-        attempt.needUi = attempt.hdr || attempt.needLdr || attempt.gtao;
+        attempt.needUi = needsUi(attempt);
         if (hasAny(attempt)) ok = CreateSceneTargets(attempt);
     }
     if (!ok && attempt.gtao) {
         attempt.gtao = false;
         attempt.needDepthTex = wantSoft;
-        attempt.needUi = attempt.hdr || attempt.needLdr;
+        attempt.needUi = needsUi(attempt);
         if (hasAny(attempt)) ok = CreateSceneTargets(attempt);
     }
     if (!ok && attempt.needDepthTex) {
@@ -1211,17 +1277,17 @@ void UrGLBackend::PrepareSceneTargets() {
     }
     if (!ok && attempt.needLdr) {
         attempt.needLdr = false;
-        attempt.needUi = attempt.hdr || attempt.gtao || attempt.ssr;
+        attempt.needUi = needsUi(attempt);
         if (hasAny(attempt)) ok = CreateSceneTargets(attempt);
     }
     if (!ok && attempt.samples > 0) {
         attempt.samples = 0;
         if (hasAny(attempt)) ok = CreateSceneTargets(attempt);
     }
-    if (!ok && attempt.hdr) {
+    if (!ok && (attempt.hdr || attempt.bloom)) {
         attempt.hdr = false;
         attempt.bloom = false;
-        attempt.needUi = attempt.needLdr || attempt.gtao || attempt.ssr;
+        attempt.needUi = needsUi(attempt);
         if (hasAny(attempt)) ok = CreateSceneTargets(attempt);
     }
 
@@ -1270,6 +1336,10 @@ void UrGLBackend::DestroySceneTargets() {
         delFbo(gtao_.fbo[i]);
         delTex(gtao_.tex[i]);
     }
+    delFbo(gtao_.blockFbo);
+    delTex(gtao_.blockTex);
+    delFbo(gtao_.markFbo);
+    delTex(gtao_.markTex);
     delFbo(ssr_.fbo);
     delTex(ssr_.tex);
     delFbo(ldr_.fbo);
@@ -1279,6 +1349,8 @@ void UrGLBackend::DestroySceneTargets() {
     delTex(ui_.colorTex);
     delFbo(depthResolve_.fbo);
     delTex(depthResolve_.tex);
+    delFbo(appliedDepth_.fbo);
+    delTex(appliedDepth_.tex);
     delFbo(readback_.hdrFbo);
     delTex(readback_.hdrTex);
     delFbo(readback_.ldrFbo);
@@ -1291,6 +1363,8 @@ void UrGLBackend::DestroySceneTargets() {
     ldr_ = LdrTarget{};
     ui_ = UiTarget{};
     depthResolve_ = DepthResolveTarget{};
+    appliedDepth_ = DepthResolveTarget{};
+    keepResolvedDepth_ = false;
     readback_ = ReadbackTargets{};
     softDepthValid_ = false;
     gbufDirty_ = false;
@@ -1299,15 +1373,16 @@ void UrGLBackend::DestroySceneTargets() {
 }
 
 void UrGLBackend::RestoreDrawState() {
-    // Unbind post-pass textures (units 0..2, avoids feedback loops) and force draw state reapply.
-    for (GLuint u = 0; u < 3; ++u) {
+    // Unbind post-pass textures (units 0..3, avoids feedback loops) and force draw state reapply.
+    constexpr GLuint kPostUnits = 4;
+    for (GLuint u = 0; u < kPostUnits; ++u) {
         gl_.ActiveTexture(GL_TEXTURE0 + u);
         gl_.BindTexture(GL_TEXTURE_2D, whiteTex2D_);
         gl_.BindSampler(u, samplers_[4]);
         glState_.boundTex2D[u] = whiteTex2D_;
         glState_.boundSampler[u] = samplers_[4];
     }
-    glState_.activeTexUnit = 2;
+    glState_.activeTexUnit = kPostUnits - 1;
     gl_.UseProgram(0);
     gl_.BindVertexArray(vao_);
     glState_.vaoBound = true; // vao_ keeps its own attribute and element bindings
@@ -1343,6 +1418,8 @@ void UrGLBackend::ClearSceneGbuf() {
 
 void UrGLBackend::ResolveSceneDepth() {
     if (!scene_.fbo || !depthResolve_.fbo || !depthResolve_.tex) return;
+    if (keepResolvedDepth_ && appliedDepth_.tex) std::swap(depthResolve_, appliedDepth_);
+    keepResolvedDepth_ = false;
     if (glState_.boundTex2D[kSoftDepthTexUnit] == depthResolve_.tex) {
         if (glState_.activeTexUnit != kSoftDepthTexUnit) {
             gl_.ActiveTexture(GL_TEXTURE0 + kSoftDepthTexUnit);
@@ -1364,6 +1441,7 @@ void UrGLBackend::ResolveSceneDepth() {
         gl_.Enable(GL_DEPTH_TEST);
         gl_.DepthFunc(GL_ALWAYS);
         gl_.DepthMask(GL_TRUE);
+        glState_.depthFunc = GL_ALWAYS;
         gl_.BindFramebuffer(GL_FRAMEBUFFER, depthResolve_.fbo);
         gl_.Viewport(0, 0, width_, height_);
         gl_.BindVertexArray(postVao_);
@@ -1457,7 +1535,7 @@ bool UrGLBackend::EnsureReadbackLdrTarget() {
 }
 
 void UrGLBackend::RunSegmentPostPasses(GLuint applyFbo, GLuint traceColorTex,
-                                       bool resolveColorBeforeSsr, bool runGtao, bool runSsr,
+                                       bool resolveColorBeforeSsr, const SegmentPasses& passes,
                                        const Mat4& proj, bool depthAlreadyResolved) {
     gl_.Disable(GL_SCISSOR_TEST);
     gl_.Disable(GL_DEPTH_TEST);
@@ -1478,25 +1556,56 @@ void UrGLBackend::RunSegmentPostPasses(GLuint applyFbo, GLuint traceColorTex,
     gl_.BindVertexArray(postVao_);
 
     // 2. GTAO trace -> 2-pass separable bilateral blur -> full-res bilateral upsample apply.
-    if (runGtao) {
-        gl_.BindFramebuffer(GL_FRAMEBUFFER, gtao_.fbo[0]);
-        gl_.Viewport(0, 0, gtao_.width, gtao_.height);
+    if (passes.gtao) {
+        const bool marked = passes.lateOnly && post_.gtaoMark;
+        GLfloat markUv[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         gl_.ActiveTexture(GL_TEXTURE0);
         gl_.BindTexture(GL_TEXTURE_2D, depthResolve_.tex);
-        gl_.BindSampler(0, samplers_[8]); // nearest clamp
+        gl_.BindSampler(0, samplers_[9]); // nearest clamp
+        gl_.ActiveTexture(GL_TEXTURE0 + 1);
+        if (marked) {
+            // Often only a few small things were drawn since the pass before. Find out where, so
+            // that the rest of the screen costs next to nothing.
+            gl_.BindFramebuffer(GL_FRAMEBUFFER, gtao_.blockFbo);
+            gl_.Viewport(0, 0, gtao_.blockWidth, gtao_.blockHeight);
+            gl_.BindTexture(GL_TEXTURE_2D, appliedDepth_.tex);
+            gl_.BindSampler(1, samplers_[9]);
+            gl_.UseProgram(post_.gtaoBlock);
+            gl_.DrawArrays(GL_TRIANGLES, 0, 3);
+            gl_.BindFramebuffer(GL_FRAMEBUFFER, gtao_.markFbo);
+            gl_.Viewport(0, 0, gtao_.markWidth, gtao_.markHeight);
+            gl_.ActiveTexture(GL_TEXTURE0);
+            gl_.BindTexture(GL_TEXTURE_2D, gtao_.blockTex);
+            gl_.UseProgram(post_.gtaoMark);
+            gl_.DrawArrays(GL_TRIANGLES, 0, 3);
+            gl_.BindTexture(GL_TEXTURE_2D, depthResolve_.tex);
+            gl_.ActiveTexture(GL_TEXTURE0 + 1);
+            markUv[0] = static_cast<GLfloat>(width_) /
+                        static_cast<GLfloat>(gtao_.markWidth * kGtaoMarkTile);
+            markUv[1] = static_cast<GLfloat>(height_) /
+                        static_cast<GLfloat>(gtao_.markHeight * kGtaoMarkTile);
+        }
+        gl_.BindTexture(GL_TEXTURE_2D, marked ? gtao_.markTex : whiteTex2D_);
+        gl_.BindSampler(1, samplers_[4]);
+        gl_.ActiveTexture(GL_TEXTURE0);
+
+        gl_.BindFramebuffer(GL_FRAMEBUFFER, gtao_.fbo[0]);
+        gl_.Viewport(0, 0, gtao_.width, gtao_.height);
         gl_.UseProgram(post_.gtao);
         gl_.UniformMatrix4fv(0, 1, GL_FALSE, proj.m);
         const GLfloat gtaoParams[4] = {
             gtaoRadius_, static_cast<GLfloat>(width_), static_cast<GLfloat>(height_), 0.0f,
         };
         gl_.Uniform4fv(4, 1, gtaoParams);
+        gl_.Uniform4fv(5, 1, markUv);
         gl_.DrawArrays(GL_TRIANGLES, 0, 3);
 
         // Horizontal bilateral blur: gtao_.tex[0] -> gtao_.fbo[1] (nearest / texelFetch)
         gl_.BindFramebuffer(GL_FRAMEBUFFER, gtao_.fbo[1]);
         gl_.BindTexture(GL_TEXTURE_2D, gtao_.tex[0]);
-        gl_.BindSampler(0, samplers_[8]); // nearest clamp
+        gl_.BindSampler(0, samplers_[9]); // nearest clamp
         gl_.UseProgram(post_.gtaoBlur);
+        gl_.Uniform4fv(1, 1, markUv);
         const GLfloat stepX[4] = {1.0f / static_cast<GLfloat>(gtao_.width), 0.0f, 0.0f, 0.0f};
         gl_.Uniform4fv(0, 1, stepX);
         gl_.DrawArrays(GL_TRIANGLES, 0, 3);
@@ -1516,20 +1625,27 @@ void UrGLBackend::RunSegmentPostPasses(GLuint applyFbo, GLuint traceColorTex,
         gl_.BlendFuncSeparate(GL_DST_COLOR, GL_ZERO, GL_ZERO, GL_ONE);
         gl_.ActiveTexture(GL_TEXTURE0);
         gl_.BindTexture(GL_TEXTURE_2D, gtao_.tex[0]);
-        gl_.BindSampler(0, samplers_[8]);
+        gl_.BindSampler(0, samplers_[9]);
         gl_.ActiveTexture(GL_TEXTURE0 + 1);
         gl_.BindTexture(GL_TEXTURE_2D, depthResolve_.tex);
-        gl_.BindSampler(1, samplers_[8]);
+        gl_.BindSampler(1, samplers_[9]);
+        gl_.ActiveTexture(GL_TEXTURE0 + 2);
+        gl_.BindTexture(GL_TEXTURE_2D, passes.lateOnly ? appliedDepth_.tex : whiteTex2D_);
+        gl_.BindSampler(2, samplers_[9]);
+        gl_.ActiveTexture(GL_TEXTURE0 + 3);
+        gl_.BindTexture(GL_TEXTURE_2D, marked ? gtao_.blockTex : whiteTex2D_);
+        gl_.BindSampler(3, samplers_[9]);
         gl_.UseProgram(post_.gtaoApply);
         gl_.UniformMatrix4fv(0, 1, GL_FALSE, proj.m);
-        const GLfloat applyParams[4] = {gtaoStrength_, 0.0f, 0.0f, 0.0f};
+        const GLfloat applyParams[4] = {gtaoStrength_, passes.lateOnly ? 1.0f : 0.0f,
+                                        marked ? 1.0f : 0.0f, 0.0f};
         gl_.Uniform4fv(4, 1, applyParams);
         gl_.DrawArrays(GL_TRIANGLES, 0, 3);
         gl_.Disable(GL_BLEND);
     }
 
     // 3 & 4. Resolve color + exact sample-0 gbuf (MSAA), then half-res SSR trace -> full-res apply.
-    if (runSsr) {
+    if (passes.ssr) {
         if (resolveColorBeforeSsr && scene_.multisampled && scene_.resolveFbo) {
             gl_.BindFramebuffer(GL_READ_FRAMEBUFFER, scene_.fbo);
             gl_.BindFramebuffer(GL_DRAW_FRAMEBUFFER, scene_.resolveFbo);
@@ -1559,10 +1675,10 @@ void UrGLBackend::RunSegmentPostPasses(GLuint applyFbo, GLuint traceColorTex,
         gl_.BindSampler(0, samplers_[4]);
         gl_.ActiveTexture(GL_TEXTURE0 + 1);
         gl_.BindTexture(GL_TEXTURE_2D, depthResolve_.tex);
-        gl_.BindSampler(1, samplers_[8]);
+        gl_.BindSampler(1, samplers_[9]);
         gl_.ActiveTexture(GL_TEXTURE0 + 2);
         gl_.BindTexture(GL_TEXTURE_2D, scene_.gbufTex);
-        gl_.BindSampler(2, samplers_[8]);
+        gl_.BindSampler(2, samplers_[9]);
         gl_.UseProgram(post_.ssrTrace);
         gl_.UniformMatrix4fv(0, 1, GL_FALSE, proj.m);
         const GLfloat ssrParams[4] = {1200.0f, 0.35f, ssrStrength_, 0.0f};
@@ -1580,47 +1696,115 @@ void UrGLBackend::RunSegmentPostPasses(GLuint applyFbo, GLuint traceColorTex,
         gl_.BindSampler(0, samplers_[4]);
         gl_.ActiveTexture(GL_TEXTURE0 + 1);
         gl_.BindTexture(GL_TEXTURE_2D, scene_.gbufTex);
-        gl_.BindSampler(1, samplers_[8]);
+        gl_.BindSampler(1, samplers_[9]);
         gl_.ActiveTexture(GL_TEXTURE0 + 2);
         gl_.BindTexture(GL_TEXTURE_2D, depthResolve_.tex);
-        gl_.BindSampler(2, samplers_[8]);
+        gl_.BindSampler(2, samplers_[9]);
         gl_.UseProgram(post_.ssrApply);
         gl_.DrawArrays(GL_TRIANGLES, 0, 3);
         gl_.Disable(GL_BLEND);
     }
 }
 
-void UrGLBackend::FlushSegmentEffects(bool endingInDepthClear) {
-    const bool hadPersp = segmentHasPerspective_;
-    const bool eligible = segmentHadAoEligible_;
-    const bool fullVp = segmentFullViewport_;
-    const bool hasIneligible = segmentHasIneligible_;
-    const bool projMismatch = segmentProjMismatch_;
-    const bool hadSsrCand = segmentHasSsrCandidate_;
-    const bool wasSoftDepthValid = softDepthValid_;
-    const Mat4 proj = segmentProj_;
-    const Vec3 eye = segmentEye_;
+void UrGLBackend::ResetSegment() {
     segmentHasPerspective_ = false;
     segmentHadAoEligible_ = false;
     segmentFullViewport_ = true;
     segmentHasIneligible_ = false;
     segmentProjMismatch_ = false;
     segmentHasSsrCandidate_ = false;
+    segmentPendingSolid_ = false;
+    segmentEarlyPasses_ = 0;
+}
+
+bool UrGLBackend::SegmentEligible() const {
+    return segmentHasPerspective_ && segmentHadAoEligible_ && segmentFullViewport_ &&
+           !segmentHasIneligible_ && !segmentProjMismatch_;
+}
+
+UrGLBackend::SegmentPasses UrGLBackend::PendingSegmentPasses() const {
+    SegmentPasses passes;
+    if (!SegmentEligible() || !depthResolve_.tex) return passes;
+    passes.lateOnly = segmentEarlyPasses_ > 0;
+    passes.gtao = scene_.active.gtao && gtao_.fbo[0] && gtao_.fbo[1] && gtaoStrength_ > 0.0f &&
+                  (!passes.lateOnly || segmentPendingSolid_);
+    passes.ssr = scene_.active.ssr && ssr_.fbo && scene_.gbufTex && ssrStrength_ > 0.0f &&
+                 segmentHasSsrCandidate_;
+    return passes;
+}
+
+void UrGLBackend::ApplyEffectsBeforeForeground(bool sprites) {
+    // GTAO and SSR belong to the solid surfaces. Run them before a see-through draw, so smoke,
+    // glass and coronas are neither darkened nor covered by reflections. Solid geometry that
+    // follows gets a pass of its own, limited to the pixels it changed.
+    constexpr int kMaxEarlyPasses = 3;
+    if (!scene_.fbo || !(scene_.active.gtao || scene_.active.ssr)) return;
+    if (state_.offscreenTarget || uiPhase_ || !finiteMvp_) return;
+    const MaterialDesc& mat = state_.material;
+    if (!affineMvp_ && (mat.zWrite || !IsIdentityView(state_.view))) {
+        segmentDrawEye_ = ComputeCamWorldPos(state_.view); // camera-space sprites keep the last one
+    }
+    if (mat.zWrite) {
+        if (!affineMvp_ && mat.blendMode != BlendMode::Invisible) segmentPendingSolid_ = true;
+        return;
+    }
+    if (!segmentPendingSolid_ || state_.lightingOnly) return;
+    if (mat.mode == MaterialMode::Terrain || mat.mode == MaterialMode::Projector) return;
+    switch (mat.blendMode) {
+    case BlendMode::AlphaBlend:
+    case BlendMode::AlphaModulate:
+    case BlendMode::Translucent:
+    case BlendMode::Brighten:
+    case BlendMode::Premultiplied:
+    case BlendMode::Additive:
+        break;
+    default: // Modulate and Darken scale what is behind them, just like GTAO
+        // The passes that a Shader adds for its glow and shine do not.
+        if (mat.mode != MaterialMode::Shader ||
+            !(mat.selfIllumPass || (mat.specularPass && !mat.modulateSpecular2X))) {
+            return;
+        }
+        break;
+    }
+    // Meshes with a see-through section are often mixed with solid ones: these only start the
+    // first pass, so that the others are left for particles and sprites.
+    const bool particle = sprites || affineMvp_ || mat.softParticle;
+    if (segmentEarlyPasses_ >= (particle ? kMaxEarlyPasses : 1)) return;
+    // Leave the sky zone alone: its camera is far from the one of the world.
+    if (!EyesWithin(segmentDrawEye_, segmentEye_, 1.0f)) return;
+    if (hasLastWorldEye_ && !EyesWithin(segmentEye_, lastWorldEye_, kMaxWorldEyeStep)) return;
+    const SegmentPasses passes = PendingSegmentPasses();
+    if (!passes) return;
+
+    if (TracingDraws()) TraceNote("ApplyEffectsBeforeForeground");
+    RunSegmentPostPasses(scene_.colorOnlyFbo ? scene_.colorOnlyFbo : scene_.fbo, scene_.colorTex,
+                         /*resolveColorBeforeSsr=*/scene_.multisampled, passes, segmentProj_,
+                         softDepthValid_);
+    ++segmentEarlyPasses_;
+    segmentPendingSolid_ = false;
+    segmentHasSsrCandidate_ = false;
+    keepResolvedDepth_ = true;
+    softDepthValid_ = true;
+    ClearSceneGbuf(); // the surfaces drawn so far have their reflections
+    RestoreDrawState();
+}
+
+void UrGLBackend::FlushSegmentEffects(bool endingInDepthClear) {
+    const bool hadPersp = segmentHasPerspective_;
+    const bool segEligible = SegmentEligible();
+    const SegmentPasses passes = PendingSegmentPasses();
+    const bool wasSoftDepthValid = softDepthValid_;
+    const Mat4 proj = segmentProj_;
+    const Vec3 eye = segmentEye_;
+    ResetSegment();
     softDepthValid_ = false;
 
     if (!ready_ || !scene_.fbo || !hadPersp) return;
     if (!(scene_.active.gtao || scene_.active.ssr)) return;
 
-    const bool segEligible = eligible && fullVp && !hasIneligible && !projMismatch;
-    bool skipEffects = !segEligible;
-    if (!skipEffects && endingInDepthClear && hasLastWorldEye_) {
-        const float dx = eye.x - lastWorldEye_.x;
-        const float dy = eye.y - lastWorldEye_.y;
-        const float dz = eye.z - lastWorldEye_.z;
-        if (dx * dx + dy * dy + dz * dz > 2000.0f * 2000.0f) {
-            skipEffects = true;
-        }
-    }
+    const bool skipEffects =
+        !segEligible || (endingInDepthClear && hasLastWorldEye_ &&
+                         !EyesWithin(eye, lastWorldEye_, kMaxWorldEyeStep));
     if (segEligible) {
         frameEye_ = eye;
         hasFrameEye_ = true;
@@ -1635,11 +1819,7 @@ void UrGLBackend::FlushSegmentEffects(bool endingInDepthClear) {
         return;
     }
 
-    const bool runGtao = scene_.active.gtao && gtao_.fbo[0] && gtao_.fbo[1] && depthResolve_.tex &&
-                         gtaoStrength_ > 0.0f;
-    const bool runSsr = scene_.active.ssr && ssr_.fbo && depthResolve_.tex && scene_.gbufTex &&
-                        hadSsrCand && ssrStrength_ > 0.0f;
-    if (runGtao || runSsr) {
+    if (passes) {
         if (!endingInDepthClear && scene_.multisampled && scene_.resolveFbo) {
             // Final 3D segment: resolve MSAA color once and apply GTAO/SSR directly to the
             // single-sample resolve target so CompositeFromScene can skip a second MSAA resolve.
@@ -1651,14 +1831,14 @@ void UrGLBackend::FlushSegmentEffects(bool endingInDepthClear) {
                                 GL_NEAREST);
             glState_.fboValid = false;
             RunSegmentPostPasses(scene_.resolveFbo, scene_.colorTex,
-                                 /*resolveColorBeforeSsr=*/false, runGtao, runSsr, proj,
+                                 /*resolveColorBeforeSsr=*/false, passes, proj,
                                  wasSoftDepthValid);
             sceneColorResolved_ = true;
         } else {
             const GLuint applyFbo = scene_.colorOnlyFbo ? scene_.colorOnlyFbo : scene_.fbo;
             RunSegmentPostPasses(applyFbo, scene_.colorTex,
-                                 /*resolveColorBeforeSsr=*/scene_.multisampled, runGtao, runSsr,
-                                 proj, wasSoftDepthValid);
+                                 /*resolveColorBeforeSsr=*/scene_.multisampled, passes, proj,
+                                 wasSoftDepthValid);
         }
         // 5. Clear gbuf at segment end so stale reflection masks never bleed into the next segment.
         if (scene_.active.ssr && gbufDirty_) {
@@ -1760,7 +1940,7 @@ void UrGLBackend::CompositeFromScene(GLuint dstFbo, bool applyGrade, GLuint srcC
         gl_.DrawArrays(GL_TRIANGLES, 0, 3);
     };
 
-    const bool hasScene = hasPerspectiveDraw_ && (hasMainWorldPerspective_ || !hasPreSceneUiDraw_);
+    const bool hasScene = HasWorldScene();
     const bool clippedBloom =
         hasPerspBounds_ && (perspMinX_ > 0 || perspMinY_ > 0 || perspMaxX_ < width_ ||
                             perspMaxY_ < height_);
@@ -1875,7 +2055,7 @@ void UrGLBackend::BeginUiPhase() {
         return;
     }
     if (TracingDraws()) TraceNote("BeginUiPhase");
-    const bool hasScene = hasPerspectiveDraw_ && (hasMainWorldPerspective_ || !hasPreSceneUiDraw_);
+    const bool hasScene = HasWorldScene();
     const bool runFxaa =
         hasScene && scene_.active.needLdr && ldr_.fbo && fxaaEnabled_ && post_.fxaa != 0;
     const bool runCas = hasScene && scene_.active.needLdr && ldr_.fbo &&
@@ -2034,6 +2214,16 @@ void UrGLBackend::CheckUiPhaseTransition() {
     }
 }
 
+bool UrGLBackend::HasWorldScene() const {
+    return hasPerspectiveDraw_ && (hasMainWorldPerspective_ || !hasPreSceneUiDraw_);
+}
+
+bool UrGLBackend::DrawsHdrScene() const {
+    // Frames without a world scene (menus, loading screens) are composited without tone mapping,
+    // so their draws keep the stock 0..1 clamp and screen blend.
+    return scene_.active.hdr && !state_.offscreenTarget && !uiPhase_ && HasWorldScene();
+}
+
 bool UrGLBackend::WillUsePbr() {
     const MaterialDesc& mat = state_.material;
     const std::int32_t effMode = state_.lightingOnly
@@ -2050,7 +2240,7 @@ bool UrGLBackend::WillUsePbr() {
 }
 
 bool UrGLBackend::IsSoftParticleEligible(bool wantPbr) const {
-    if (!softParticles_ || !depthResolve_.tex || !softShader_.Handle()) return false;
+    if (!softParticles_ || !depthResolve_.tex || !SoftShaderHandle()) return false;
     if (state_.offscreenTarget || uiPhase_ || !aoEligible_) return false;
     if (wantPbr) return false;
     const MaterialDesc& m = state_.material;
@@ -2194,15 +2384,11 @@ void UrGLBackend::BeginFrame(int w, int h) {
     minPerspectiveDepth_ = kMaxStateDepth + 1;
     softDepthValid_ = false;
     aoEligible_ = true;
-    segmentHasPerspective_ = false;
-    segmentHadAoEligible_ = false;
-    segmentFullViewport_ = true;
-    segmentHasIneligible_ = false;
-    segmentProjMismatch_ = false;
-    segmentHasSsrCandidate_ = false;
+    ResetSegment();
     sceneColorResolved_ = false;
     segmentProj_ = Mat4::Identity();
     segmentEye_ = Vec3{};
+    segmentDrawEye_ = Vec3{};
     stack_.clear();
     overflow_ = 0;
     state_ = RenderState{};
@@ -2216,20 +2402,14 @@ void UrGLBackend::BeginFrame(int w, int h) {
     viewFogUploaded_ = objectLightUploaded_ = materialUploaded_ = false;
     if (ready_) {
         // Rotate and orphan dynamic ring buffers at frame start only if >75% consumed.
-        if (dynVbo_[0] && dynVbo_[1] && dynVbo_[2] && dynVboCapacity_ > 0 &&
-            dynVboOffset_ > (dynVboCapacity_ * 3u) / 4u) {
-            dynVboIndex_ = (dynVboIndex_ + 1) % kRingSlots;
-            gl_.BindBuffer(GL_ARRAY_BUFFER, dynVbo_[dynVboIndex_]);
-            gl_.BufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(dynVboCapacity_), nullptr,
-                           GL_DYNAMIC_DRAW);
+        if (!dynVbo_.empty() && dynVboCapacity_ > 0 &&
+            dynVboOffset_ > (dynVboCapacity_ * 3u) / 4u &&
+            RotateDynamicRing(dynVbo_, dynVboSlotSizes_, dynVboIndex_, dynVboCapacity_, 0)) {
             dynVboOffset_ = 0;
         }
-        if (dynIbo_[0] && dynIbo_[1] && dynIbo_[2] && dynIboCapacity_ > 0 &&
-            dynIboOffset_ > (dynIboCapacity_ * 3u) / 4u) {
-            dynIboIndex_ = (dynIboIndex_ + 1) % kRingSlots;
-            gl_.BindBuffer(GL_ARRAY_BUFFER, dynIbo_[dynIboIndex_]);
-            gl_.BufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(dynIboCapacity_), nullptr,
-                           GL_DYNAMIC_DRAW);
+        if (!dynIbo_.empty() && dynIboCapacity_ > 0 &&
+            dynIboOffset_ > (dynIboCapacity_ * 3u) / 4u &&
+            RotateDynamicRing(dynIbo_, dynIboSlotSizes_, dynIboIndex_, dynIboCapacity_, 0)) {
             dynIboOffset_ = 0;
         }
 
@@ -2478,16 +2658,10 @@ void UrGLBackend::ReadPixels(int w, int h, std::uint8_t* out_bgra, bool flipped)
         if (ui_.fbo && uiPhase_) {
             GradeTexture(copyFbo_, ui_.colorTex);
         } else {
-            const bool segEligible = segmentHasPerspective_ && segmentHadAoEligible_ &&
-                                     segmentFullViewport_ && !segmentHasIneligible_ &&
-                                     !segmentProjMismatch_;
-            bool runGtao = segEligible && scene_.active.gtao && gtao_.fbo[0] && gtao_.fbo[1] &&
-                           depthResolve_.tex && gtaoStrength_ > 0.0f;
-            bool runSsr = segEligible && scene_.active.ssr && ssr_.fbo && depthResolve_.tex &&
-                          scene_.gbufTex && segmentHasSsrCandidate_ && ssrStrength_ > 0.0f;
+            const SegmentPasses passes = PendingSegmentPasses();
             GLuint srcColorTex = 0;
             bool resolveMsaa = true;
-            if (runGtao || runSsr) {
+            if (passes) {
                 GLuint segTargetFbo = 0;
                 GLuint segColorTex = 0;
                 if (scene_.multisampled && scene_.resolveFbo) {
@@ -2507,17 +2681,14 @@ void UrGLBackend::ReadPixels(int w, int h, std::uint8_t* out_bgra, bool flipped)
                                         GL_COLOR_BUFFER_BIT, GL_NEAREST);
                     glState_.fboValid = false;
                     RunSegmentPostPasses(segTargetFbo, segColorTex, /*resolveColorBeforeSsr=*/false,
-                                         runGtao, runSsr, segmentProj_,
+                                         passes, segmentProj_,
                                          /*depthAlreadyResolved=*/softDepthValid_);
                     srcColorTex = segColorTex;
                     resolveMsaa = false;
-                } else {
-                    runGtao = false;
-                    runSsr = false;
                 }
             }
             const bool hasScene =
-                hasPerspectiveDraw_ && (hasMainWorldPerspective_ || !hasPreSceneUiDraw_);
+                HasWorldScene();
             const bool runFxaa = hasScene && scene_.active.needLdr && ldr_.fbo &&
                                  fxaaEnabled_ && post_.fxaa != 0;
             const bool runCas = hasScene && scene_.active.needLdr && ldr_.fbo &&
@@ -2633,6 +2804,7 @@ void UrGLBackend::SetTransform(TransformType type, const Mat4& matrix) {
 }
 
 void UrGLBackend::SetGlobalColor(const Color4f& color) {
+    state_.globalColorAfterMaterial = true;
     const std::uint32_t bgra = color.ToBGRA();
     if (state_.globalColor == bgra) return;
     state_.globalColor = bgra;
@@ -2693,7 +2865,15 @@ void UrGLBackend::SetLightmapBounds(float minU, float minV, float maxU, float ma
 
 void UrGLBackend::SetLight(int index, const LightDesc& light) {
     if (index < 0 || index >= static_cast<int>(kMaxLights)) return;
-    state_.lights[static_cast<std::size_t>(index)] = light;
+    LightDesc& slot = state_.lights[static_cast<std::size_t>(index)];
+    slot = light;
+    // One bad number would spread over everything the light reaches.
+    for (const float value :
+         {light.position.x, light.position.y, light.position.z, light.direction.x,
+          light.direction.y, light.direction.z, light.color.x, light.color.y, light.color.z,
+          light.fadeConstant, light.fadeSlope, light.spotCosCutoff}) {
+        if (!std::isfinite(value)) slot.enabled = false;
+    }
     objectLightDirty_ = true;
 }
 
@@ -2731,6 +2911,7 @@ void UrGLBackend::SetMaterial(const MaterialDesc& material) {
         objectLightDirty_ = true;
     }
     state_.material = material;
+    state_.globalColorAfterMaterial = false;
     materialDirty_ = true;
 }
 
@@ -2739,7 +2920,7 @@ void UrGLBackend::BindVertexStreams(const StreamLayout& layout) {
     if (state_.streams.streamCount > kMaxVertexStreams)
         state_.streams.streamCount = static_cast<std::uint32_t>(kMaxVertexStreams);
     if (dynVboLegacyPending_) {
-        const GLuint activeDynVbo = dynVbo_[dynVboIndex_];
+        const GLuint activeDynVbo = dynVbo_.empty() ? 0 : dynVbo_[dynVboIndex_];
         for (std::uint32_t s = 0; s < state_.streams.streamCount; ++s) {
             StreamBinding& sb = state_.streams.streams[s];
             if (sb.cacheId == 0 && sb.vbo == activeDynVbo && sb.baseOffset == 0) {
@@ -2759,7 +2940,7 @@ void UrGLBackend::BindIndexBuffer(std::uint64_t cacheId, GLuint handle, std::int
     state_.indexBufferHandle = handle;
     state_.indexSize = (indexSize == 4) ? 4 : 2;
     state_.baseIndex = baseIndex;
-    if (byteOffset == 0 && dynIboLegacyPending_ && cacheId == 0 &&
+    if (byteOffset == 0 && dynIboLegacyPending_ && cacheId == 0 && !dynIbo_.empty() &&
         handle == dynIbo_[dynIboIndex_]) {
         state_.indexBufferByteOffset = lastDynIboOffset_;
         dynIboLegacyPending_ = false;
@@ -2773,36 +2954,93 @@ GLuint UrGLBackend::UploadVertexBuffer(std::uint64_t cacheId, std::int32_t revis
     if (!ready_ || !cacheId || !data || !sizeBytes) return 0;
     auto& entry = vboCache_[cacheId];
     if (entry.handle && entry.revision == revision && sizeBytes <= entry.size) return entry.handle;
+    return FillStaticBuffer(entry, revision, data, sizeBytes) ? entry.handle : 0;
+}
+
+bool UrGLBackend::FillStaticBuffer(BufferEntry& entry, std::int32_t revision, const void* data,
+                                   std::size_t sizeBytes) {
+    // Reading errors can stall a threaded driver, so skip it for same-size updates: animated
+    // meshes do those every frame.
+    const bool newStorage = !entry.handle || sizeBytes != entry.size;
+    if (newStorage) CheckGLErrors("an earlier call");
     if (!entry.handle) gl_.GenBuffers(1, &entry.handle);
     gl_.BindBuffer(GL_ARRAY_BUFFER, entry.handle);
     gl_.BufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(sizeBytes), data, GL_STATIC_DRAW);
+    if (newStorage && CheckGLErrors("a buffer upload")) {
+        entry.revision = -1;
+        entry.size = 0; // never matches, so the next draw uploads again
+        return false;
+    }
     entry.revision = revision;
     entry.size = sizeBytes;
-    return entry.handle;
+    return true;
+}
+
+bool UrGLBackend::StateDrawsFrom(GLuint buffer) const {
+    const auto uses = [buffer](const RenderState& s) {
+        if (s.indexBufferHandle == buffer) return true;
+        for (std::uint32_t i = 0; i < s.streams.streamCount; ++i) {
+            if (s.streams.streams[i].vbo == buffer) return true;
+        }
+        return false;
+    };
+    return uses(state_) || std::any_of(stack_.begin(), stack_.end(), uses);
+}
+
+bool UrGLBackend::RotateDynamicRing(std::vector<GLuint>& ring, std::vector<std::size_t>& slotSizes,
+                                    std::size_t& index, std::size_t& capacity,
+                                    std::size_t sizeBytes) {
+    // Orphaning drops a buffer's contents, so step over every slot the live or a pushed state
+    // still draws from. The current slot is never reused either: an upload the caller has not
+    // bound yet may be in it.
+    std::size_t next = index;
+    for (std::size_t step = 1; step < ring.size(); ++step) {
+        const std::size_t candidate = (index + step) % ring.size();
+        if (!StateDrawsFrom(ring[candidate])) {
+            next = candidate;
+            break;
+        }
+    }
+    const std::size_t wanted = std::max(capacity, AlignUp16(sizeBytes));
+    const bool added = next == index;
+    if (added) next = ring.size();
+    const bool newStorage = added || wanted != slotSizes[next];
+    if (newStorage) CheckGLErrors("an earlier call");
+    if (added) {
+        slotSizes.push_back(0); // first: if the other one runs out of memory, a size too many is fine
+        ring.push_back(0);
+        gl_.GenBuffers(1, &ring[next]);
+    }
+    gl_.BindBuffer(GL_ARRAY_BUFFER, ring[next]);
+    gl_.BufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(wanted), nullptr, GL_DYNAMIC_DRAW);
+    if (newStorage && CheckGLErrors("a dynamic buffer upload")) {
+        // Stay on the current slot. Whatever slot is picked next gets its storage again.
+        slotSizes[next] = 0;
+        if (added) {
+            gl_.DeleteBuffers(1, &ring[next]);
+            ring.pop_back();
+            slotSizes.pop_back();
+        }
+        return false;
+    }
+    slotSizes[next] = wanted;
+    index = next;
+    capacity = wanted;
+    return true;
 }
 
 GLuint UrGLBackend::UploadDynamicVertexBuffer(const void* data, std::size_t sizeBytes,
                                               std::int32_t* outByteOffset) {
     if (outByteOffset) *outByteOffset = 0;
-    if (!ready_ || !dynVbo_[0] || !dynVbo_[1] || !dynVbo_[2] || !data || !sizeBytes ||
-        sizeBytes > kMaxDynamicUploadBytes) {
+    if (!ready_ || dynVbo_.empty() || !data || !sizeBytes || sizeBytes > kMaxDynamicUploadBytes)
         return 0;
-    }
 
     std::size_t offset = AlignUp16(dynVboOffset_);
-    if (sizeBytes > dynVboCapacity_) {
-        dynVboIndex_ = (dynVboIndex_ + 1) % kRingSlots;
-        dynVboCapacity_ = AlignUp16(sizeBytes);
-        gl_.BindBuffer(GL_ARRAY_BUFFER, dynVbo_[dynVboIndex_]);
-        gl_.BufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(dynVboCapacity_), nullptr,
-                       GL_DYNAMIC_DRAW);
-        offset = 0;
-    } else if (offset + sizeBytes > dynVboCapacity_) {
-        // Rotate to the alternate ring buffer and orphan it so saved slices stay valid.
-        dynVboIndex_ = (dynVboIndex_ + 1) % kRingSlots;
-        gl_.BindBuffer(GL_ARRAY_BUFFER, dynVbo_[dynVboIndex_]);
-        gl_.BufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(dynVboCapacity_), nullptr,
-                       GL_DYNAMIC_DRAW);
+    if (offset + sizeBytes > dynVboCapacity_) {
+        if (!RotateDynamicRing(dynVbo_, dynVboSlotSizes_, dynVboIndex_, dynVboCapacity_,
+                               sizeBytes)) {
+            return 0;
+        }
         offset = 0;
     } else {
         gl_.BindBuffer(GL_ARRAY_BUFFER, dynVbo_[dynVboIndex_]);
@@ -2833,11 +3071,7 @@ GLuint UrGLBackend::UploadIndexBuffer(std::uint64_t cacheId, std::int32_t revisi
         entry.indexSize == idxBytes) {
         return entry.handle;
     }
-    if (!entry.handle) gl_.GenBuffers(1, &entry.handle);
-    gl_.BindBuffer(GL_ARRAY_BUFFER, entry.handle);
-    gl_.BufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(sizeBytes), data, GL_STATIC_DRAW);
-    entry.revision = revision;
-    entry.size = sizeBytes;
+    if (!FillStaticBuffer(entry, revision, data, sizeBytes)) return 0;
     entry.indexSize = idxBytes;
     return entry.handle;
 }
@@ -2846,24 +3080,15 @@ GLuint UrGLBackend::UploadDynamicIndexBuffer(const void* data, std::size_t sizeB
                                              std::int32_t /*indexSize*/,
                                              std::int32_t* outByteOffset) {
     if (outByteOffset) *outByteOffset = 0;
-    if (!ready_ || !dynIbo_[0] || !dynIbo_[1] || !dynIbo_[2] || !data || !sizeBytes ||
-        sizeBytes > kMaxDynamicUploadBytes) {
+    if (!ready_ || dynIbo_.empty() || !data || !sizeBytes || sizeBytes > kMaxDynamicUploadBytes)
         return 0;
-    }
 
     std::size_t offset = AlignUp16(dynIboOffset_);
-    if (sizeBytes > dynIboCapacity_) {
-        dynIboIndex_ = (dynIboIndex_ + 1) % kRingSlots;
-        dynIboCapacity_ = AlignUp16(sizeBytes);
-        gl_.BindBuffer(GL_ARRAY_BUFFER, dynIbo_[dynIboIndex_]);
-        gl_.BufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(dynIboCapacity_), nullptr,
-                       GL_DYNAMIC_DRAW);
-        offset = 0;
-    } else if (offset + sizeBytes > dynIboCapacity_) {
-        dynIboIndex_ = (dynIboIndex_ + 1) % kRingSlots;
-        gl_.BindBuffer(GL_ARRAY_BUFFER, dynIbo_[dynIboIndex_]);
-        gl_.BufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(dynIboCapacity_), nullptr,
-                       GL_DYNAMIC_DRAW);
+    if (offset + sizeBytes > dynIboCapacity_) {
+        if (!RotateDynamicRing(dynIbo_, dynIboSlotSizes_, dynIboIndex_, dynIboCapacity_,
+                               sizeBytes)) {
+            return 0;
+        }
         offset = 0;
     } else {
         gl_.BindBuffer(GL_ARRAY_BUFFER, dynIbo_[dynIboIndex_]);
@@ -2884,13 +3109,43 @@ GLuint UrGLBackend::UploadDynamicIndexBuffer(const void* data, std::size_t sizeB
     return dynIbo_[dynIboIndex_];
 }
 
+bool UrGLBackend::UploadDeferred(const TextureEntry& entry) const {
+    return !entry.handle && frameCounter_ < entry.retryFrame;
+}
+
+// Called after an upload into new storage. A texture the driver had no room for is not kept: its
+// uses fall back as if it were missing, and it is tried again a little later.
+bool UrGLBackend::RejectFailedTexture(std::uint64_t cacheId, GLuint tex, bool isCubemap) {
+    if (!CheckGLErrors("a texture upload")) return false;
+    ForgetTextureHandle(tex);
+    gl_.DeleteTextures(1, &tex);
+    TextureEntry failed{};
+    failed.isCubemap = isCubemap;
+    failed.retryFrame = frameCounter_ + kUploadRetryFrames;
+    texCache_[cacheId] = failed;
+    objectLightDirty_ = true;
+    materialDirty_ = true;
+    return true;
+}
+
 GLuint UrGLBackend::UploadTexture2D(const TextureUploadDesc& desc) {
     if (!ready_ || !desc.cacheId || desc.width <= 0 || desc.height <= 0 || desc.numMips <= 0)
         return 0;
     auto it = texCache_.find(desc.cacheId);
+    if (it != texCache_.end() && UploadDeferred(it->second)) return 0;
     if (it != texCache_.end() && it->second.handle && it->second.revision == desc.revision &&
         !it->second.isCubemap) {
         return it->second.handle;
+    }
+
+    if (desc.rectsUpdated) {
+        if (it == texCache_.end()) return 0;
+        auto& entry = it->second;
+        if (!entry.handle || entry.isCubemap || entry.width != desc.width ||
+            entry.height != desc.height || entry.format != desc.format ||
+            entry.numMips != desc.numMips) return 0;
+        entry.revision = desc.revision;
+        return entry.handle;
     }
 
     const GLTexFormatInfo fmt = MapTexFormat(desc.format, hasS3tc_);
@@ -2914,6 +3169,10 @@ GLuint UrGLBackend::UploadTexture2D(const TextureUploadDesc& desc) {
         }
     }
     const bool created = (tex == 0);
+    // Not for same-size updates: animated textures do those every frame.
+    const bool newStorage = created || it->second.width != desc.width ||
+                            it->second.height != desc.height || it->second.format != desc.format;
+    if (newStorage) CheckGLErrors("an earlier call");
     if (created) gl_.GenTextures(1, &tex);
 
     gl_.PixelStorei(GL_UNPACK_ALIGNMENT, 1);
@@ -2980,6 +3239,8 @@ GLuint UrGLBackend::UploadTexture2D(const TextureUploadDesc& desc) {
     if (glState_.activeTexUnit < glState_.boundTex2D.size())
         glState_.boundTex2D[glState_.activeTexUnit] = 0;
 
+    if (newStorage && RejectFailedTexture(desc.cacheId, tex, false)) return 0;
+
     texCache_[desc.cacheId] = TextureEntry{
         tex, desc.revision, desc.width, desc.height, false, desc.uClamp, desc.vClamp,
         desc.format, uploadedMips};
@@ -3037,6 +3298,7 @@ GLuint UrGLBackend::UploadCubemap(const TextureUploadDesc& desc) {
     if (!ready_ || !desc.cacheId || desc.width <= 0 || desc.height <= 0 || desc.numMips <= 0)
         return 0;
     auto it = texCache_.find(desc.cacheId);
+    if (it != texCache_.end() && UploadDeferred(it->second)) return 0;
     if (it != texCache_.end() && it->second.handle && it->second.revision == desc.revision &&
         it->second.isCubemap) {
         return it->second.handle;
@@ -3072,6 +3334,10 @@ GLuint UrGLBackend::UploadCubemap(const TextureUploadDesc& desc) {
         }
     }
     const bool created = (tex == 0);
+    // Not for same-size updates: animated textures do those every frame.
+    const bool newStorage = created || it->second.width != desc.width ||
+                            it->second.height != desc.height || it->second.format != desc.format;
+    if (newStorage) CheckGLErrors("an earlier call");
     if (created) gl_.GenTextures(1, &tex);
 
     gl_.PixelStorei(GL_UNPACK_ALIGNMENT, 1);
@@ -3144,6 +3410,8 @@ GLuint UrGLBackend::UploadCubemap(const TextureUploadDesc& desc) {
         glState_.activeTexUnit < kCubeTexUnitBase + kMaxTexStages)
         glState_.boundTexCube[glState_.activeTexUnit - kCubeTexUnitBase] = 0;
 
+    if (newStorage && RejectFailedTexture(desc.cacheId, tex, true)) return 0;
+
     texCache_[desc.cacheId] = TextureEntry{
         tex, desc.revision, desc.width, desc.height, true, TexClamp::Clamp, TexClamp::Clamp,
         desc.format, minMipsAcrossFaces};
@@ -3193,7 +3461,9 @@ bool UrGLBackend::IsTextureCached(std::uint64_t cacheId, std::int32_t revision,
     if (outIsCubemap) *outIsCubemap = false;
     if (!cacheId) return false;
     auto it = texCache_.find(cacheId);
-    if (it == texCache_.end() || !it->second.handle || it->second.revision != revision) {
+    if (it == texCache_.end()) return false;
+    // A refused texture counts as cached until its retry, so callers do not decode it every draw.
+    if (!UploadDeferred(it->second) && (!it->second.handle || it->second.revision != revision)) {
         return false;
     }
     if (outIsCubemap) *outIsCubemap = it->second.isCubemap;
@@ -3550,7 +3820,7 @@ void UrGLBackend::ApplyRenderState(bool writeGbuf) {
         }
         glState_.blendEnabled = blendEnabled;
     }
-    const bool hdrScene = scene_.active.hdr && !state_.offscreenTarget && !uiPhase_;
+    const bool hdrScene = DrawsHdrScene();
     if (blendEnabled &&
         (!valid || !glState_.blendFuncValid || glState_.blendMode != mat.blendMode ||
          glState_.blendHdrScene != hdrScene)) {
@@ -3791,6 +4061,7 @@ bool UrGLBackend::BindTexturesAndUniforms(bool hasColor, bool hasUV1, bool hasUV
     // Resolve and bind active material stages only; unbound units keep frame-start fallbacks.
     std::int32_t resolvedValid[kMaxTexStages]{};
     std::int32_t resolvedIsCube[kMaxTexStages]{};
+    std::uint32_t readable = 0;
     for (std::size_t i = 0; i < kMaxTexStages; ++i) {
         const TexStageDesc& stage = mat.stages[i];
         bool foundIsCube = false;
@@ -3802,13 +4073,14 @@ bool UrGLBackend::BindTexturesAndUniforms(bool hasColor, bool hasUV1, bool hasUV
         const bool isCube = valid ? foundIsCube : stage.isCubemap;
         resolvedValid[i] = valid ? 1 : 0;
         resolvedIsCube[i] = isCube ? 1 : 0;
+        if (valid || stage.hasConstColor) readable |= 1u << i;
 
         if (!valid) continue;
 
         const int clampedIdx = std::clamp(samplerIdx, 0, 4);
         const bool nearest = mat.noSmooth && (i == 0);
         const std::size_t finalSamplerIdx =
-            nearest ? static_cast<std::size_t>(clampedIdx < 4 ? 5 + clampedIdx : 8)
+            nearest ? static_cast<std::size_t>(clampedIdx < 4 ? 5 + clampedIdx : 9)
                     : static_cast<std::size_t>(clampedIdx);
         const GLuint sampler = samplers_[finalSamplerIdx];
         if (isCube) {
@@ -3888,19 +4160,19 @@ bool UrGLBackend::BindTexturesAndUniforms(bool hasColor, bool hasUV1, bool hasUV
     const bool usePbrSsr = wantPbr && needGbufWrite && EnsurePbrSsrShader();
     const bool usePbr = usePbrSsr || (wantPbr && EnsurePbrShader());
     const bool writeGbuf =
-        usePbr ? usePbrSsr : (needGbufWrite && stockSsrShader_.Handle() != 0);
+        usePbr ? usePbrSsr : (needGbufWrite && StockSsrShaderHandle() != 0);
     const bool useSoft = IsSoftParticleEligible(usePbr);
-    GLuint targetProg = (writeGbuf && stockSsrShader_.Handle() != 0)
-        ? stockSsrShader_.Handle()
-        : shader_.Handle();
+    const bool mixing = NeedsMixing(mat) && !state_.lightingOnly;
+    GLuint targetProg = (writeGbuf && StockSsrShaderHandle() != 0) ? StockSsrShaderHandle(mixing)
+                                                                   : ShaderHandle(mixing);
     if (usePbr) {
-        targetProg = usePbrSsr ? pbrSsrShader_.Handle() : pbrShader_.Handle();
+        targetProg = usePbrSsr ? PbrSsrShaderHandle(mixing) : PbrShaderHandle(mixing);
         if (ssrScene && isGlossyPbr && usePbrSsr) {
             gbufDirty_ = true;
             if (segmentHasPerspective_) segmentHasSsrCandidate_ = true;
         }
     } else if (useSoft) {
-        targetProg = softShader_.Handle();
+        targetProg = SoftShaderHandle(mixing);
         if (glState_.boundTex2D[kSoftDepthTexUnit] != depthResolve_.tex) {
             setActiveUnit(kSoftDepthTexUnit);
             gl_.BindTexture(GL_TEXTURE_2D, depthResolve_.tex);
@@ -3938,7 +4210,8 @@ bool UrGLBackend::BindTexturesAndUniforms(bool hasColor, bool hasUV1, bool hasUV
     bool anyUboUploaded = false;
 
     // UBO 0: ViewFogBlock
-    if (viewFogDirty_ || !viewFogUploaded_) {
+    const std::int32_t hdrFlag = DrawsHdrScene() ? (toneMapMode_ == 3 ? 2 : 1) : 0;
+    if (viewFogDirty_ || !viewFogUploaded_ || lastViewFog_.viewFlags[3] != hdrFlag) {
         ViewFogUBO ubo{};
         ubo.view = state_.view;
         ubo.proj = state_.proj;
@@ -3956,8 +4229,7 @@ bool UrGLBackend::BindTexturesAndUniforms(bool hasColor, bool hasUV1, bool hasUV
         ubo.viewFlags[0] = state_.offscreenTarget ? 1 : 0;
         ubo.viewFlags[1] = state_.fog.enabled ? 1 : 0;
         ubo.viewFlags[2] = state_.clipPlaneEnabled ? 1 : 0;
-        const bool hdrScene = scene_.active.hdr && !state_.offscreenTarget && !uiPhase_;
-        ubo.viewFlags[3] = hdrScene ? (toneMapMode_ == 3 ? 2 : 1) : 0;
+        ubo.viewFlags[3] = hdrFlag;
         ubo.clipPlane[0] = state_.clipPlane[0];
         ubo.clipPlane[1] = state_.clipPlane[1];
         ubo.clipPlane[2] = state_.clipPlane[2];
@@ -3983,10 +4255,12 @@ bool UrGLBackend::BindTexturesAndUniforms(bool hasColor, bool hasUV1, bool hasUV
     const std::int32_t lmUvSlot = hasUV1 ? 1 : 0;
     const std::int32_t bicubicLm = (bicubicLightmaps_ && state_.allowBicubicLightmap) ? 1 : 0;
     const std::int32_t uv0HasZ = hasUV0Z ? 1 : 0;
+    const std::int32_t globalTint = (mat.hasColorMod && state_.globalColorAfterMaterial) ? 1 : 0;
     if (objectLightDirty_ || !objectLightUploaded_ || lastObjectLight_.lightFlags[2] != mod2x ||
         lastObjectLight_.lightFlags[3] != hasLm || lastObjectLight_.objectFlags[0] != lmUvSlot ||
         lastObjectLight_.objectFlags[1] != bicubicLm ||
-        lastObjectLight_.objectFlags[2] != uv0HasZ) {
+        lastObjectLight_.objectFlags[2] != uv0HasZ ||
+        lastObjectLight_.objectFlags[3] != globalTint) {
         ObjectLightUBO ubo{};
         ubo.model = state_.model;
         ubo.ambientColor[0] = state_.ambientLight.r;
@@ -4005,12 +4279,13 @@ bool UrGLBackend::BindTexturesAndUniforms(bool hasColor, bool hasUV1, bool hasUV
         ubo.objectFlags[0] = lmUvSlot;
         ubo.objectFlags[1] = bicubicLm;
         ubo.objectFlags[2] = uv0HasZ;
+        ubo.objectFlags[3] = globalTint;
         for (std::size_t i = 0; i < kMaxLights; ++i) {
             const LightDesc& l = state_.lights[i];
             ubo.lightPos[i][0] = l.position.x;
             ubo.lightPos[i][1] = l.position.y;
             ubo.lightPos[i][2] = l.position.z;
-            ubo.lightPos[i][3] = l.radius;
+            ubo.lightPos[i][3] = l.fadeConstant;
             ubo.lightDir[i][0] = l.direction.x;
             ubo.lightDir[i][1] = l.direction.y;
             ubo.lightDir[i][2] = l.direction.z;
@@ -4018,7 +4293,7 @@ bool UrGLBackend::BindTexturesAndUniforms(bool hasColor, bool hasUV1, bool hasUV
             ubo.lightColor[i][0] = l.color.x;
             ubo.lightColor[i][1] = l.color.y;
             ubo.lightColor[i][2] = l.color.z;
-            ubo.lightColor[i][3] = 1.0f;
+            ubo.lightColor[i][3] = l.fadeSlope;
             ubo.lightEnabled[i >> 2][i & 3] = l.enabled ? 1 : 0;
             ubo.lightDirectional[i >> 2][i & 3] = l.directional ? 1 : (l.quadratic ? 2 : 0);
         }
@@ -4053,7 +4328,9 @@ bool UrGLBackend::BindTexturesAndUniforms(bool hasColor, bool hasUV1, bool hasUV
         (specularAA_ ? 32 : 0) |
         (hasRm ? 64 : 0) |
         (mat.preserveSpecularOverlay ? 128 : 0) |
-        (menuPreviewPbr ? 256 : 0);
+        (menuPreviewPbr ? 256 : 0) |
+        (std::clamp(mat.detailCoordStage + 1, 0, static_cast<std::int32_t>(kMaxTexStages)) << 9) |
+        (mat.alphaHud ? 4096 : 0);
     const float effIbl = (ambientIbl_ && hasRm && (isLit || menuPreviewPbr)) ? 1.0f : 0.0f;
     const std::int32_t skinFlag =
         mat.bareSkinMatte
@@ -4072,10 +4349,39 @@ bool UrGLBackend::BindTexturesAndUniforms(bool hasColor, bool hasUV1, bool hasUV
             break;
         }
     }
-    const std::int32_t useVertCol = (mat.useVertexColor && hasColor) ? 1 : 0;
+    const bool storedLight =
+        mat.vertexColorIsLight &&
+        (effMode <= static_cast<std::int32_t>(MaterialMode::Combiner) ||
+         effMode == static_cast<std::int32_t>(MaterialMode::Terrain));
+    const std::int32_t useVertCol =
+        (mat.useVertexColor && hasColor && (!storedLight || state_.useStaticLighting)) ? 1 : 0;
+    constexpr std::int32_t kNoSurface = 1 << 9, kNoSpecular = 2 << 9, kNoSelfIllum = 4 << 9;
+    std::int32_t leaveOut = 0;
+    if (shaderPass_ == ShaderPass::Specular) {
+        leaveOut = kNoSurface | kNoSelfIllum;
+    } else if (shaderPass_ == ShaderPass::SelfIllum) {
+        leaveOut = kNoSurface | kNoSpecular;
+    } else if (effMode == static_cast<std::int32_t>(MaterialMode::Shader)) {
+        const Overlays overlays = UsableOverlays(mat, readable);
+        if (mat.specularPass || !overlays.specular) leaveOut |= kNoSpecular;
+        if (mat.selfIllumPass || !overlays.selfIllum) leaveOut |= kNoSelfIllum;
+    }
+    const std::int32_t effCombineZ =
+        leaveOut | (mat.exprUsesVertexColorRgb ? 1 : 0) |
+        ((mat.exprUsesVertexColorAlpha || mat.ignoreVertexAlpha ||
+          (storedLight && state_.useDynamicLighting)) ? 2 : 0) |
+        (mat.hasColorMod ? 4 : 0) | (mat.particleBlendFrames ? 8 : 0) |
+        (mat.particleTintFromGlobal ? 16 : 0) | (mat.projectorFacingFade ? 32 : 0) |
+        (mat.projectorBaseBlend == kProjectorBaseModulate2X ? 64 : 0) |
+        (mat.projectorBaseBlend == kProjectorBaseAlphaBlend ? 128 : 0) |
+        ((mat.combinerLightsFirst && lmTex == 0 &&
+          effMode == static_cast<std::int32_t>(MaterialMode::Combiner) &&
+          (state_.useStaticLighting || state_.useDynamicLighting)) ? 256 : 0) |
+        (mat.detailOnGlow ? 4096 : 0);
     const float effSoftDepth = useSoft ? softParticleDepth_ : 0.0f;
     if (materialDirty_ || !materialUploaded_ || stageMetaChanged ||
         lastMaterial_.matFlags0[0] != effMode || lastMaterial_.matFlags0[3] != useVertCol ||
+        lastMaterial_.combineInfo[2] != effCombineZ ||
         lastMaterial_.fxParams2[0] != effSoftDepth) {
         MaterialUBO ubo{};
         const auto clampFinite = [](float v, float lo, float hi, float def) {
@@ -4113,10 +4419,9 @@ bool UrGLBackend::BindTexturesAndUniforms(bool hasColor, bool hasUV1, bool hasUV
         ubo.matFlags1[0] = mat.useConstantColor ? 1 : 0;
         ubo.matFlags1[1] = static_cast<std::int32_t>(mat.combineOp);
         ubo.matFlags1[2] = static_cast<std::int32_t>(mat.alphaOp);
-        ubo.matFlags1[3] = mat.invertMask ? 1 : 0;
+        ubo.matFlags1[3] = (mat.invertMask ? 1 : 0) | (mat.combineMarks << 3);
         ubo.matFlags2[0] = mat.modulate2X ? 1 : 0;
         ubo.matFlags2[1] = mat.modulate4X ? 1 : 0;
-        ubo.matFlags2[2] = mat.performLightingOnSpecular ? 1 : 0;
         ubo.matFlags2[3] = mat.modulateSpecular2X ? 1 : 0;
         ubo.matFlags3[0] = hasDetail;
         ubo.matFlags3[1] = hasNormalMap;
@@ -4135,7 +4440,7 @@ bool UrGLBackend::BindTexturesAndUniforms(bool hasColor, bool hasUV1, bool hasUV
             ubo.combineOps[i][0] = static_cast<std::int32_t>(node.op);
             ubo.combineOps[i][1] = static_cast<std::int32_t>(node.alphaOp);
             ubo.combineOps[i][2] = (node.invertMask ? 1 : 0) | (node.modulate2X ? 2 : 0) |
-                                   (node.modulate4X ? 4 : 0);
+                                   (node.modulate4X ? 4 : 0) | (node.marks << 3);
             ubo.combineArgs[i][0] = node.arg1;
             ubo.combineArgs[i][1] = node.arg2;
             ubo.combineArgs[i][2] = node.mask;
@@ -4152,11 +4457,12 @@ bool UrGLBackend::BindTexturesAndUniforms(bool hasColor, bool hasUV1, bool hasUV
         ubo.exprRefs[3] = mat.combinerExprRef;
         ubo.exprRefs2[0] = mat.specMaskExpr;
         ubo.exprRefs2[1] = mat.selfIllumMaskExpr;
+        // A picture that is not there reads as white. Then the surface keeps its own alpha.
+        ubo.exprRefs2[2] =
+            CanRead(mat, readable, mat.alphaExpr, true) ? mat.alphaExpr : kExprUnused;
         ubo.combineInfo[0] = numNodes;
         ubo.combineInfo[1] = static_cast<std::int32_t>(mat.legacySlotMask);
-        ubo.combineInfo[2] = (mat.exprUsesVertexColorRgb ? 1 : 0) |
-                             (mat.exprUsesVertexColorAlpha ? 2 : 0) |
-                             (mat.hasColorMod ? 4 : 0);
+        ubo.combineInfo[2] = effCombineZ;
         ubo.combineInfo[3] = effCombineW;
         const float effPomScale = (pomEnabled_ && (pbrBits & 16) != 0)
             ? (mat.pomScale >= 0.0f ? std::clamp(mat.pomScale, 0.0f, 0.1f) : pomScale_)
@@ -4187,10 +4493,67 @@ bool UrGLBackend::BindTexturesAndUniforms(bool hasColor, bool hasUV1, bool hasUV
     return writeGbuf;
 }
 
+// One bit for each stage that gives a color: the driver has its picture, or it is a plain color.
+std::uint32_t UrGLBackend::ReadableStages(const MaterialDesc& mat) const {
+    std::uint32_t readable = 0;
+    for (std::size_t i = 0; i < kMaxTexStages; ++i) {
+        const TexStageDesc& stage = mat.stages[i];
+        if (stage.hasConstColor ||
+            (stage.isValid && LookupTextureInfo(stage.texCacheId, nullptr, nullptr) != 0)) {
+            readable |= 1u << i;
+        }
+    }
+    return readable;
+}
+
+// One draw for most materials. A Shader with an Opacity puts its masked self-illumination and then
+// its specular over the finished surface, as OpenGLDrv SetShaderMaterial does (0x2c5ba, 0x2c898).
+// One difference: stock fogs a ModulateSpecular2X pass to black, which would turn far glass dark.
+// Here it fades to neutral gray, like every other Modulate draw.
+template <typename Draw>
+void UrGLBackend::DrawPasses(const char* kind, int count, bool hasColor, bool hasUV1,
+                             bool hasUV0Z, const Draw& draw) {
+    const auto pass = [&] {
+        TraceDraw(kind, count);
+        ApplyRenderState(BindTexturesAndUniforms(hasColor, hasUV1, hasUV0Z));
+        draw();
+    };
+    pass();
+
+    MaterialDesc& mat = state_.material;
+    if (mat.mode != MaterialMode::Shader || state_.lightingOnly ||
+        (!mat.selfIllumPass && !mat.specularPass)) {
+        return;
+    }
+    const MaterialDesc surface = mat;
+    const Overlays overlays = UsableOverlays(surface, ReadableStages(surface));
+    mat.zTest = true;
+    mat.zWrite = false;
+    mat.alphaTest = false;
+    mat.alphaCutout = 0.0f;
+    mat.twoSided = surface.overlayPassTwoSided;
+    const auto over = [&](ShaderPass part, BlendMode blend) {
+        shaderPass_ = part;
+        mat.blendMode = blend;
+        materialDirty_ = true;
+        pass();
+    };
+    if (surface.selfIllumPass && overlays.selfIllum) {
+        over(ShaderPass::SelfIllum, BlendMode::AlphaBlend);
+    }
+    if (surface.specularPass && overlays.specular) {
+        over(ShaderPass::Specular,
+             surface.modulateSpecular2X ? BlendMode::Modulate : BlendMode::Additive);
+    }
+    shaderPass_ = ShaderPass::Surface;
+    mat = surface;
+    materialDirty_ = true;
+}
+
 void UrGLBackend::DrawPrimitive(PrimitiveType type, std::int32_t firstIndex,
                                 std::int32_t numPrimitives, std::int32_t /*minIndex*/,
                                 std::int32_t /*maxIndex*/) {
-    if (!ready_ || !shader_.Handle()) return;
+    if (!ready_ || !ShaderHandle()) return;
     if (state_.offscreenTarget && state_.renderTargetCacheId == 0) return;
     if (state_.indexBufferInvalid) return;
 
@@ -4200,35 +4563,34 @@ void UrGLBackend::DrawPrimitive(PrimitiveType type, std::int32_t firstIndex,
     if (!HasValidVertexLayout(state_.streams)) return;
 
     CheckUiPhaseTransition();
+    ApplyEffectsBeforeForeground(/*sprites=*/false);
     PrepareSoftDepth();
     ApplyActiveFramebuffer();
-    TraceDraw("Prim", numPrimitives);
 
     bool hasColor = false;
     bool hasUV1 = false;
     bool hasUV0Z = false;
     if (!BindVertexLayout(state_.streams, &hasColor, &hasUV1, &hasUV0Z)) return;
-    const bool writeGbuf = BindTexturesAndUniforms(hasColor, hasUV1, hasUV0Z);
-    ApplyRenderState(writeGbuf);
-
-    if (state_.indexBufferHandle != 0) {
-        const GLenum idxType = (state_.indexSize == 4) ? GL_UNSIGNED_INT : GL_UNSIGNED_SHORT;
-        const auto byteOff =
-            static_cast<std::uintptr_t>(std::max(0, state_.indexBufferByteOffset)) +
-            static_cast<std::uintptr_t>(std::max(0, firstIndex)) *
-                static_cast<std::uintptr_t>(state_.indexSize == 4 ? 4 : 2);
-        BindElementArray(state_.indexBufferHandle);
-        gl_.DrawElementsBaseVertex(glMode, indexCount, idxType,
-                                   reinterpret_cast<const void*>(byteOff), state_.baseIndex);
-    } else {
-        BindElementArray(0);
-        gl_.DrawArrays(glMode, std::max(0, firstIndex), indexCount);
-    }
+    DrawPasses("Prim", numPrimitives, hasColor, hasUV1, hasUV0Z, [&] {
+        if (state_.indexBufferHandle != 0) {
+            const GLenum idxType = (state_.indexSize == 4) ? GL_UNSIGNED_INT : GL_UNSIGNED_SHORT;
+            const auto byteOff =
+                static_cast<std::uintptr_t>(std::max(0, state_.indexBufferByteOffset)) +
+                static_cast<std::uintptr_t>(std::max(0, firstIndex)) *
+                    static_cast<std::uintptr_t>(state_.indexSize == 4 ? 4 : 2);
+            BindElementArray(state_.indexBufferHandle);
+            gl_.DrawElementsBaseVertex(glMode, indexCount, idxType,
+                                       reinterpret_cast<const void*>(byteOff), state_.baseIndex);
+        } else {
+            BindElementArray(0);
+            gl_.DrawArrays(glMode, std::max(0, firstIndex), indexCount);
+        }
+    });
 }
 
 void UrGLBackend::DrawDynQuads(std::int32_t numQuads, std::int32_t vertexStride,
                                std::uint32_t componentFlags, bool rgbaColor) {
-    if (!ready_ || !shader_.Handle() || !quadIbo_ || numQuads <= 0 || vertexStride <= 0 ||
+    if (!ready_ || !ShaderHandle() || !quadIbo_ || numQuads <= 0 || vertexStride <= 0 ||
         componentFlags == 0 || scratch_.empty()) {
         return;
     }
@@ -4275,24 +4637,23 @@ void UrGLBackend::DrawDynQuads(std::int32_t numQuads, std::int32_t vertexStride,
     if (!HasValidVertexLayout(layout)) return;
 
     CheckUiPhaseTransition();
+    ApplyEffectsBeforeForeground(/*sprites=*/true);
     PrepareSoftDepth();
     ApplyActiveFramebuffer();
-    TraceDraw("DynQ", clampedQuads);
 
     bool hasColor = false;
     bool hasUV1 = false;
     bool hasUV0Z = false;
     if (!BindVertexLayout(layout, &hasColor, &hasUV1, &hasUV0Z)) return;
-    const bool writeGbuf = BindTexturesAndUniforms(hasColor, hasUV1, hasUV0Z);
-    ApplyRenderState(writeGbuf);
-
-    BindElementArray(quadIbo_);
-    gl_.DrawElements(GL_TRIANGLES, static_cast<GLsizei>(clampedQuads * 6), GL_UNSIGNED_INT,
-                     nullptr);
+    DrawPasses("DynQ", clampedQuads, hasColor, hasUV1, hasUV0Z, [&] {
+        BindElementArray(quadIbo_);
+        gl_.DrawElements(GL_TRIANGLES, static_cast<GLsizei>(clampedQuads * 6), GL_UNSIGNED_INT,
+                         nullptr);
+    });
 }
 
 void UrGLBackend::DrawQuads(std::int32_t firstVertex, std::int32_t numQuads) {
-    if (!ready_ || !shader_.Handle() || !quadIbo_ || numQuads <= 0) return;
+    if (!ready_ || !ShaderHandle() || !quadIbo_ || numQuads <= 0) return;
     if (state_.offscreenTarget && state_.renderTargetCacheId == 0) return;
 
     const std::int32_t clampedQuads =
@@ -4300,20 +4661,19 @@ void UrGLBackend::DrawQuads(std::int32_t firstVertex, std::int32_t numQuads) {
     if (!HasValidVertexLayout(state_.streams)) return;
 
     CheckUiPhaseTransition();
+    ApplyEffectsBeforeForeground(/*sprites=*/true);
     PrepareSoftDepth();
     ApplyActiveFramebuffer();
-    TraceDraw("Quads", clampedQuads);
 
     bool hasColor = false;
     bool hasUV1 = false;
     bool hasUV0Z = false;
     if (!BindVertexLayout(state_.streams, &hasColor, &hasUV1, &hasUV0Z)) return;
-    const bool writeGbuf = BindTexturesAndUniforms(hasColor, hasUV1, hasUV0Z);
-    ApplyRenderState(writeGbuf);
-
-    BindElementArray(quadIbo_);
-    gl_.DrawElementsBaseVertex(GL_TRIANGLES, static_cast<GLsizei>(clampedQuads * 6),
-                               GL_UNSIGNED_INT, nullptr, firstVertex);
+    DrawPasses("Quads", clampedQuads, hasColor, hasUV1, hasUV0Z, [&] {
+        BindElementArray(quadIbo_);
+        gl_.DrawElementsBaseVertex(GL_TRIANGLES, static_cast<GLsizei>(clampedQuads * 6),
+                                   GL_UNSIGNED_INT, nullptr, firstVertex);
+    });
 }
 
 int UrGLBackend::LockScratch(std::uint8_t** outBuf, int numVerts, int componentSize) {

@@ -36,8 +36,15 @@ struct FRenderCaps {
     INT MaxSimultaneousTerrainLayers;
     INT PixelShaderVersion;
     INT Reserved0;
-    INT Reserved1;
+    INT TerrainWeightMaps; // v3374; the v3369 engine goes by GIsOpenGL instead
 };
+
+// What we tell the engine we can do. With TerrainWeightMaps the terrain layers come as
+// weights that add up to one and must be summed. Without it (stock OpenGLDrv) each layer
+// comes with its own alpha map and is blended over the ones below, which is how
+// MaterialMode::Terrain draws. No pixel shaders, so UHardwareShader uses its
+// FallbackMaterial instead of drawing vertex color.
+inline constexpr FRenderCaps kRenderCaps{1, 0, 1, 0};
 
 struct FOutputDevice;
 struct UClass;
@@ -101,7 +108,13 @@ enum EMaterialType : DWORD {
     MT_TexModifier = 0x1000,
     MT_Texture = 0x2000,
 };
-enum ELightEffect : BYTE { LE_Negative = 19, LE_Sunlight = 20, LE_QuadraticNonIncidence = 21 };
+enum ELightEffect : BYTE {
+    LE_StaticSpot = 8,
+    LE_Spotlight = 12,
+    LE_Negative = 19,
+    LE_Sunlight = 20,
+    LE_QuadraticNonIncidence = 21,
+};
 enum EPrecacheMode : INT {};
 enum EVertexShader : INT {};
 enum EHardwareEmulationMode : INT {};
@@ -156,6 +169,11 @@ struct FTexture : FBaseTexture { // 18 slots: v3369 has no IsValidMip
     virtual UTexture* GetUTexture() = 0; // [17]
 };
 
+struct FCompositeTexture : FBaseTexture {
+    virtual INT GetNumChildren() = 0; // [14]
+    virtual FTexture* GetChild(INT index, INT* x, INT* y) = 0; // [15]
+};
+
 struct FCubemap : FBaseTexture {
     virtual FTexture* GetFace(INT FaceIndex) = 0; // [14]
 };
@@ -184,6 +202,9 @@ constexpr std::size_t kUClassStorage = 0x600; // a little slack; Core owns the l
 // URenderDevice capability flags verified against Win32 OpenGLDrv.dll Init/SetRes and
 // Engine.dll UShadowBitmapMaterial::Get (+0x54 enables dynamic shadow render targets).
 // Retail v3369 has no SupportsNPOT field (+0x5c is UseCompressedLightmaps).
+constexpr std::size_t kRenderDeviceHighDetailActorsOffset = 0x3c;       // UBOOL, config
+constexpr std::size_t kRenderDeviceSuperHighDetailActorsOffset = 0x40;  // UBOOL, config
+constexpr std::size_t kRenderDeviceDetailTexturesOffset = 0x44;         // UBOOL, config
 constexpr std::size_t kRenderDeviceSupportsCubemapsOffset = 0x4c;       // UBOOL
 constexpr std::size_t kRenderDeviceSupportsZTrickOffset = 0x50;         // UBOOL
 constexpr std::size_t kRenderDeviceSupportsRenderTargetsOffset = 0x54;  // UBOOL
@@ -245,6 +266,9 @@ constexpr std::size_t kUClientGammaOffset = 0x88;
 constexpr std::size_t kUTextureDetailOffset = 0x60;
 constexpr std::size_t kUTextureDetailScaleOffset = 0x64;
 constexpr std::size_t kUTextureFlagsOffset = 0x88; // bit 0 bMasked, 1 bAlphaTexture, 2 bTwoSided
+constexpr std::size_t kUTextureMipsOffset = 0xb4;
+constexpr std::size_t kMipmapStride = 0x28;
+constexpr std::size_t kMipmapDataOffset = 0x1c; // FArray in the lazy byte array
 
 constexpr std::size_t kUObjectClassOffset = 0x28;
 constexpr std::size_t kUClassSuperClassOffset = 0x2c;
@@ -305,7 +329,10 @@ constexpr std::size_t kUTerrainMaterialRenderMethodOffset = 0x50;
 constexpr std::size_t kUTerrainMaterialFlagsOffset = 0x54;
 
 constexpr std::size_t kUParticleMaterialBlendingOffset = 0x44;
+// Order verified against Engine.dll USpriteEmitter::RenderParticles (0x104f130d..0x104f138d).
+constexpr std::size_t kUParticleMaterialBlendFramesOffset = 0x48;
 constexpr std::size_t kUParticleMaterialRenderTwoSidedOffset = 0x4c;
+constexpr std::size_t kUParticleMaterialUseTFactorOffset = 0x50;
 constexpr std::size_t kUParticleMaterialBitmapMaterialOffset = 0x54;
 constexpr std::size_t kUParticleMaterialAlphaTestOffset = 0x58;
 constexpr std::size_t kUParticleMaterialAlphaRefOffset = 0x5c;
@@ -319,6 +346,13 @@ constexpr std::size_t kUProjectorMaterialMaterialBlendingOffset = 0x50;
 constexpr std::size_t kUProjectorMaterialFrameBufferBlendingOffset = 0x51;
 constexpr std::size_t kUProjectorMaterialMatrixOffset = 0x54;
 constexpr std::size_t kUProjectorMaterialGradientMatrixOffset = 0x94;
+// Flag names: see ue2_abi_3374_linux.h.
+constexpr DWORD kProjectorFlagProjected = 0x01;
+constexpr DWORD kProjectorFlagGradient = 0x04;
+constexpr DWORD kProjectorFlagOnAlpha = 0x08;
+constexpr DWORD kProjectorFlagOnBackfaces = 0x10;
+constexpr DWORD kProjectorFlagStatic = 0x20;
+constexpr DWORD kProjectorFlagTwoSided = 0x40;
 constexpr std::size_t kUProjectorMaterialFlagsOffset = 0xd4;
 
 // --- Runtime imports ---------------------------------------------------------
@@ -426,7 +460,7 @@ inline FLOAT ViewportTimeSeconds(const UViewport* vp) {
 inline bool TextureMipValid(FTexture* tex, INT mip) {
     if (!tex || mip < 0 || mip >= tex->GetNumMips()) return false;
     if (const UTexture* utex = tex->GetUTexture()) {
-        const auto mips = ReadOffset<FArray>(utex, 0xb4);
+        const auto mips = ReadOffset<FArray>(utex, kUTextureMipsOffset);
         if (mips.ArrayNum > 0 && mip >= mips.ArrayNum) return false;
     }
     return true;

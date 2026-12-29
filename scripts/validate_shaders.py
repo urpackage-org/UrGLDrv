@@ -7,6 +7,10 @@ import subprocess
 import sys
 import tempfile
 
+# MSVC limits on one string literal and on adjacent literals joined together, in bytes.
+MSVC_MAX_LITERAL = 16380
+MSVC_MAX_STRING = 65535
+
 # Each entry is (vertex_shader, fragment_shader, defines_tuple).
 EXPECTED_PROGRAMS = [
     ("kVertexShaderSrc", "kFragmentShaderSrc", ()),
@@ -14,9 +18,16 @@ EXPECTED_PROGRAMS = [
     ("kVertexShaderSrc", "kFragmentShaderSrc", ("URGL_PBR",)),
     ("kVertexShaderSrc", "kFragmentShaderSrc", ("URGL_PBR", "URGL_SSR")),
     ("kVertexShaderSrc", "kFragmentShaderSrc", ("URGL_SOFT",)),
+    ("kVertexShaderSrc", "kFragmentShaderSrc", ("URGL_MIX",)),
+    ("kVertexShaderSrc", "kFragmentShaderSrc", ("URGL_SSR", "URGL_MIX")),
+    ("kVertexShaderSrc", "kFragmentShaderSrc", ("URGL_PBR", "URGL_MIX")),
+    ("kVertexShaderSrc", "kFragmentShaderSrc", ("URGL_PBR", "URGL_SSR", "URGL_MIX")),
+    ("kVertexShaderSrc", "kFragmentShaderSrc", ("URGL_SOFT", "URGL_MIX")),
     ("kPostVertexShaderSrc", "kCompositeFragmentShaderSrc", ()),
     ("kPostVertexShaderSrc", "kBrightFragmentShaderSrc", ()),
     ("kPostVertexShaderSrc", "kBlurFragmentShaderSrc", ()),
+    ("kPostVertexShaderSrc", "kGtaoBlockFragmentShaderSrc", ()),
+    ("kPostVertexShaderSrc", "kGtaoMarkFragmentShaderSrc", ()),
     ("kPostVertexShaderSrc", "kGtaoFragmentShaderSrc", ()),
     ("kPostVertexShaderSrc", "kGtaoBlurFragmentShaderSrc", ()),
     ("kPostVertexShaderSrc", "kGtaoApplyFragmentShaderSrc", ()),
@@ -61,6 +72,14 @@ def main() -> int:
     for name, raw in decls:
         parts = re.findall(r'R"GLSL\((.*?)\)GLSL"', raw, re.S)
         shaders[name] = "".join(parts).lstrip("\n")
+        sizes = [len(p.encode("utf-8")) for p in parts]
+        if max(sizes) > MSVC_MAX_LITERAL or sum(sizes) > MSVC_MAX_STRING:
+            print(
+                f"FAIL: {name} is too long for MSVC: parts of {sizes} bytes, at most {MSVC_MAX_LITERAL} "
+                f"each (C2026) and {MSVC_MAX_STRING} in all (C1091). Split it with ')GLSL\" R\"GLSL('.",
+                file=sys.stderr,
+            )
+            return 1
 
     if len(shaders) < 6:
         print(f"FAIL: expected at least 6 GLSL shaders in {shader_cpp}, found {len(shaders)}", file=sys.stderr)

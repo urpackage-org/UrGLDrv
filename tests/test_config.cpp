@@ -30,6 +30,9 @@ const char* FakeEnv(const char* name) {
     return it == gEnv.end() ? nullptr : it->second.c_str();
 }
 
+std::string gLogged;
+void Keep(const char* line) { gLogged.append(line).push_back('\n'); }
+
 void TestParse() {
     Config c;
     CHECK(c.msaa == 0 && !c.bloom && !c.vsync && c.anisotropy == 8 && c.sidecarPbr &&
@@ -42,7 +45,7 @@ void TestParse() {
           c.gtaoRadius < 24.1f && !c.ssr && c.ssrStrength > 0.99f && c.ssrStrength < 1.01f &&
           !c.fxaa && c.sharpen == 0.0f && c.bloomThreshold > 0.79f && c.bloomThreshold < 0.81f &&
           c.bloomIntensity > 0.49f && c.bloomIntensity < 0.51f && !c.oneXBlending &&
-          c.detailMax == 2);
+          c.detailMax == 2 && !c.shaderAlphaHud.has_value());
 
     ParseConfigIni("\xEF\xBB\xBF[Engine.Engine]\r\nMSAA=8\r\n[ urgldrv.URGLRENDERDEVICE ]\r\n"
                    "; comment\r\nMSAA = 4\r\nBloom=True\r\nBloomThreshold=1.25\r\n"
@@ -54,7 +57,7 @@ void TestParse() {
                    "SoftParticles=true\r\nSoftParticleDepth=48.5\r\n"
                    "GTAO=true\r\nGTAOStrength=1.2\r\nGTAORadius=36.0\r\n"
                    "SSR=1\r\nSSRStrength=0.65\r\nFXAA=true\r\nSharpen=0.45\r\n"
-                   "OneXBlending=true\r\nDetailMax=3\r\n"
+                   "OneXBlending=true\r\nDetailMax=3\r\nShaderAlphaHUD=False\r\n"
                    "[Other]\r\nMSAA=2\r\n",
                    c);
     CHECK(c.msaa == 4 && c.bloom && c.bloomThreshold > 1.24f && c.bloomThreshold < 1.26f &&
@@ -66,7 +69,8 @@ void TestParse() {
           c.softParticles && c.softParticleDepth > 48.4f && c.softParticleDepth < 48.6f &&
           c.gtao && c.gtaoStrength > 1.19f && c.gtaoStrength < 1.21f && c.gtaoRadius > 35.9f &&
           c.gtaoRadius < 36.1f && c.ssr && c.ssrStrength > 0.64f && c.ssrStrength < 0.66f &&
-          c.fxaa && c.sharpen > 0.44f && c.sharpen < 0.46f && c.oneXBlending && c.detailMax == 3);
+          c.fxaa && c.sharpen > 0.44f && c.sharpen < 0.46f && c.oneXBlending &&
+          c.detailMax == 3 && c.shaderAlphaHud == false);
 
     // Invalid values leave the current setting alone; out-of-range floats clamp to bounds.
     ParseConfigIni("[UrGLDrv.UrGLRenderDevice]\nMSAA=3\nBloom=maybe\n"
@@ -79,7 +83,7 @@ void TestParse() {
                    "GTAO=maybe\nGTAOStrength=nan\nGTAOStrength=5.0\nGTAORadius=bad\n"
                    "GTAORadius=999.0\nSSR=nope\nSSRStrength=inf\nSSRStrength=-2.0\n"
                    "FXAA=maybe\nSharpen=nan\nSharpen=3.0\n"
-                   "OneXBlending=maybe\nDetailMax=0\nDetailMax=bad\n",
+                   "OneXBlending=maybe\nDetailMax=0\nDetailMax=bad\nShaderAlphaHUD=maybe\n",
                    c);
     CHECK(c.msaa == 4 && c.bloom && !c.menuPreviewPbr &&
           c.bloomThreshold >= 15.99f && c.bloomThreshold <= 16.01f &&
@@ -89,7 +93,7 @@ void TestParse() {
           c.softParticleDepth <= 1.001f && c.gtao && c.gtaoStrength >= 1.499f &&
           c.gtaoStrength <= 1.501f && c.gtaoRadius >= 255.9f && c.gtaoRadius <= 256.1f &&
           c.ssr && c.ssrStrength == 0.0f && c.fxaa && c.sharpen >= 0.999f && c.sharpen <= 1.001f &&
-          c.oneXBlending && c.detailMax == 1);
+          c.oneXBlending && c.detailMax == 1 && c.shaderAlphaHud == false);
 
     std::string wide = "\xFF\xFE";
     for (const char ch : std::string("[UrGLDrv.UrGLRenderDevice]\r\nMSAA=8\r\n")) {
@@ -98,6 +102,33 @@ void TestParse() {
     }
     ParseConfigIni(wide, c);
     CHECK(c.msaa == 8);
+}
+
+void TestIniValues() {
+    Config c;
+    ParseConfigIni("[UrGLDrv.UrGLRenderDevice]\nBloom= YeS ; comment\nUseVSync=oN\n"
+                   "SidecarPBR=nO\nSidecarDiffuse=OfF\n",
+                   c);
+    CHECK(c.bloom && c.vsync && !c.sidecarPbr && !c.sidecarDiffuse);
+
+    ParseConfigIni("[UrGLDrv.UrGLRenderDevice]\nBloom=no\nBloom=unknown\nBloom=\n"
+                   "SidecarPBR=maybe\nSidecarPBR=on\nSidecarDiffuse=maybe\n",
+                   c);
+    CHECK(!c.bloom && c.sidecarPbr && !c.sidecarDiffuse);
+
+    ParseConfigIni("[UrGLDrv.UrGLRenderDevice]\nShaderAlphaHUD=maybe\n", c);
+    CHECK(!c.shaderAlphaHud.has_value());
+    ParseConfigIni("[UrGLDrv.UrGLRenderDevice]\nShaderAlphaHUD=True\n", c);
+    CHECK(c.shaderAlphaHud == true);
+
+    for (const std::string value : {"4x", "", "nan", "inf", "+-0.5",
+                                    "9999999999999999999999999999999999999999"}) {
+        Config defaults;
+        ParseConfigIni("[UrGLDrv.UrGLRenderDevice]\nDetailMax=" + value + "\nExposure=" + value, defaults);
+        CHECK(defaults.detailMax == 2 && defaults.exposure == 1.0f);
+    }
+    ParseConfigIni("[UrGLDrv.UrGLRenderDevice]\nExposure=+1.5\n", c);
+    CHECK(c.exposure == 1.5f);
 }
 
 int SetEnv(const char* name, const char* value) {
@@ -201,24 +232,25 @@ void TestEnv() {
     CHECK(c.gtaoStrength == 0.0f && c.gtaoRadius >= 0.999f && c.gtaoRadius <= 1.001f &&
           c.ssrStrength >= 0.999f && c.sharpen == 0.0f);
 
-    // UE1 OneXBlending and DetailMax env overrides.
+    // UE1 OneXBlending, DetailMax and ShaderAlphaHUD env overrides.
     gEnv = {{"URGL_ONE_X_BLENDING", "1"}, {"URGL_DETAIL_MAX", "3"}, {"URGL_MENU_PREVIEW_PBR", "0"}};
     ApplyConfigEnv(c, &FakeEnv);
-    CHECK(c.oneXBlending && c.detailMax == 3 && !c.menuPreviewPbr);
+    CHECK(c.oneXBlending && c.detailMax == 3 && !c.menuPreviewPbr && !c.shaderAlphaHud.has_value());
     gEnv = {{"URGL_ONE_X_BLENDING", "off"}, {"URGL_DETAIL_MAX", "99"}, {"URGL_MENU_PREVIEW_PBR", "yes"}};
     ApplyConfigEnv(c, &FakeEnv);
     CHECK(!c.oneXBlending && c.detailMax == 3 && c.menuPreviewPbr);
-    gEnv = {{"URGL_DETAIL_MAX", "-5"}};
+    gEnv = {{"URGL_DETAIL_MAX", "-5"}, {"URGL_SHADER_ALPHA_HUD", "off"}};
     ApplyConfigEnv(c, &FakeEnv);
-    CHECK(c.detailMax == 1);
-    gEnv = {{"URGL_DETAIL_MAX", "bad"}};
+    CHECK(c.detailMax == 1 && c.shaderAlphaHud == false);
+    gEnv = {{"URGL_DETAIL_MAX", "bad"}, {"URGL_SHADER_ALPHA_HUD", "1"}};
     ApplyConfigEnv(c, &FakeEnv);
-    CHECK(c.detailMax == 1);
+    CHECK(c.detailMax == 1 && c.shaderAlphaHud == true);
 }
 
 void TestLoad(const fs::path& dir) {
-    std::ofstream(dir / "UT2004.ini") << "[UrGLDrv.UrGLRenderDevice]\nMSAA=2\nBloom=True\n";
-    std::ofstream(dir / "UrGLDrv.ini") << "[UrGLDrv.UrGLRenderDevice]\nMSAA=8\n";
+    std::ofstream(dir / "UT2004.ini")
+        << "[UrGLDrv.UrGLRenderDevice]\nMSAA=2\nBloom=True\nUseVSync=maybe\n";
+    std::ofstream(dir / "UrGLDrv.ini") << "[UrGLDrv.UrGLRenderDevice]\nMSAA=8\nusevsync=maybe\n";
     std::ofstream(dir / "Huge.ini")
         << "[UrGLDrv.UrGLRenderDevice]\nUseVSync=1\n" << std::string(1024 * 1024, ';');
 
@@ -227,6 +259,11 @@ void TestLoad(const fs::path& dir) {
                            dir / "missing.ini"},
                           &FakeEnv);
     CHECK(c.msaa == 8 && c.bloom && !c.vsync);
+
+    // A bad switch is reported once, in the game's log.
+    gLogged.clear();
+    LoadConfig({dir / "UT2004.ini", dir / "UrGLDrv.ini"}, &FakeEnv, &Keep);
+    CHECK(gLogged == "UrGLDrv: invalid INI boolean for usevsync; keeping previous value\n");
 
     gEnv = {{"URGL_MSAA", "4"}};
     c = LoadConfig({dir / "UT2004.ini", dir / "UrGLDrv.ini"}, &FakeEnv);
@@ -285,6 +322,12 @@ void TestHomeFallback(const fs::path& dir) {
     std::ofstream("System/UrGLDrv.ini") << "[UrGLDrv.UrGLRenderDevice]\nMSAA=2\nAnisotropy=4\n";
     const auto overlaid = LoadConfig();
     CHECK(overlaid.msaa == 8 && overlaid.anisotropy == 4);
+    // The same through a link to the home folder; a missing one leaves the shipped settings.
+    fs::create_directory_symlink(home, home / "link");
+    CHECK(SetEnv("HOME", (home / "link").c_str()) == 0);
+    CHECK(LoadConfig().msaa == 8);
+    CHECK(SetEnv("HOME", (home / "missing").c_str()) == 0);
+    CHECK(LoadConfig().msaa == 2);
 #endif
     fs::current_path(original);
 }
@@ -293,13 +336,10 @@ void TestHomeFallback(const fs::path& dir) {
 
 int main() {
     TestParse();
+    TestIniValues();
     TestEnv();
 
     const auto dir = MakeTestDir("urgl-config-");
-    if (dir.empty()) {
-        std::printf("FAIL: cannot create temp dir\n");
-        return 1;
-    }
     TestLoad(dir);
     TestHomeFallback(dir);
     std::error_code ec;

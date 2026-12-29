@@ -1,13 +1,17 @@
 // UT99 v469f ABI invariants (static_asserts) and headless fake-GL tests for UE1 extensions.
 #include <cstdio>
 #include <cstring>
+#include <iterator>
+#include <string>
 #include <type_traits>
 #include <unordered_map>
 #include <vector>
 
 #include "../include/ue1_abi_469_linux.h"
 #include "../src/abi/win32_3369/win32_mode_select.h"
+#include "../src/abi/win32_3369/win32_platform.h"
 #include "../src/gl/gl_backend.h"
+#include "fake_gl.h"
 
 // Exercise the adapter's actual draw rules without linking SDL or registering a UClass.
 #define URGL_UT99_DRAW_TEST
@@ -62,7 +66,6 @@ struct FakeGLState {
 
 FakeGLState gFake;
 
-void Noop() {}
 const GLubyte* FakeGetString(GLenum) { return reinterpret_cast<const GLubyte*>("fake"); }
 const GLubyte* FakeGetStringi(GLenum, GLuint) { return nullptr; }
 void FakeGetIntegerv(GLenum name, GLint* out) {
@@ -165,7 +168,8 @@ void* FakeGetProc(const char* name) {
     if (std::strcmp(name, "glTexSubImage2D") == 0)
         return reinterpret_cast<void*>(&FakeTexSubImage2D);
     if (std::strcmp(name, "glGetError") == 0) return reinterpret_cast<void*>(&FakeGetError);
-    return reinterpret_cast<void*>(&Noop);
+    static const GLApi others = FakeGL();
+    return FindGLProc(others, name);
 }
 
 void TestAbiInvariants() {
@@ -208,13 +212,16 @@ void TestPolyFlags() {
     static_assert((retail::PF_NoOcclude & 0x10020000u) == 0);
     static_assert(SLOT_Draw3DLine == 36 && SLOT_Draw2DClippedLine == 37);
 
+    static_assert(OneBlendMode(kBlendMask | PF_Masked | PF_Unlit) ==
+                  (PF_Translucent | PF_Masked | PF_Unlit));
+    static_assert(OneBlendMode(PF_Modulated | PF_AlphaBlend) == (PF_Modulated | PF_AlphaBlend));
+    static_assert(SurfaceFlags(PF_Selected | PF_FlatShaded | PF_Masked, false) == PF_Masked);
+    static_assert(SurfaceFlags(PF_Selected | PF_FlatShaded, true) == (PF_Selected | PF_FlatShaded));
+    static_assert(SurfaceFlags(PF_Translucent | PF_Modulated, true) == PF_Translucent);
+
     FTextureInfo texture{};
     texture.CacheID = 123;
     texture.Format = TEXF_P8;
-    FSurfaceInfo surface{};
-    CHECK(!UseMacro(surface) && !UseDetail(surface, true));
-    surface.MacroTexture = surface.DetailTexture = &texture;
-    CHECK(UseMacro(surface) && UseDetail(surface, true) && !UseDetail(surface, false));
     CHECK(WritesDepth(PF_None) && WritesDepth(PF_Masked) && !WritesDepth(PF_Invisible));
     MaterialDesc masked{};
     ConfigureBlendFromPolyFlags(PF_Masked, masked);
@@ -224,32 +231,31 @@ void TestPolyFlags() {
     struct BlendCase {
         DWORD flags;
         BlendMode mode;
-        bool macro;
+        bool cutOut; // with PF_Masked
         bool paletteAlpha;
     };
     constexpr BlendCase cases[] = {
-        {PF_Translucent, BlendMode::Translucent, true, false},
-        {PF_Modulated, BlendMode::Modulate, false, false},
-        {PF_Highlighted, BlendMode::Premultiplied, true, true},
-        {PF_AlphaBlend, BlendMode::AlphaBlend, true, true},
-        {PF_Translucent | PF_Highlighted, BlendMode::Translucent, true, false},
+        {PF_Translucent, BlendMode::Translucent, false, false},
+        {PF_Modulated, BlendMode::Modulate, true, false},
+        {PF_Highlighted, BlendMode::Premultiplied, false, true},
+        {PF_AlphaBlend, BlendMode::AlphaBlend, false, true},
+        {PF_Translucent | PF_Highlighted, BlendMode::Translucent, false, false},
         {PF_Modulated | PF_AlphaBlend, BlendMode::Modulate, false, false},
-        {PF_AlphaBlend | PF_Highlighted, BlendMode::Premultiplied, true, true},
+        {PF_AlphaBlend | PF_Highlighted, BlendMode::Premultiplied, false, true},
     };
     for (const auto& c : cases) {
         const DWORD flags = c.flags | PF_Masked;
         MaterialDesc mat{};
         ConfigureBlendFromPolyFlags(flags, mat);
-        CHECK(mat.blendMode == c.mode && !mat.alphaTest);
+        CHECK(mat.blendMode == c.mode && mat.alphaTest == c.cutOut);
+        CHECK(!c.cutOut || mat.alphaRef == 127);
         CHECK(!WritesDepth(flags) && WritesDepth(flags | PF_Occlude));
-        CHECK(!UsesMask(flags) && UsesPaletteAlpha(flags) == c.paletteAlpha);
+        CHECK(UsesMask(flags) == c.cutOut && UsesPaletteAlpha(flags) == c.paletteAlpha);
         for (bool clamp : {false, true}) {
-            CHECK(MakeTextureKey(texture, flags, clamp) == MakeTextureKey(texture, c.flags, clamp));
-            CHECK((MakeTextureKey(texture, flags, clamp) != MakeTextureKey(texture, 0, clamp)) ==
-                  c.paletteAlpha);
+            const auto key = [&](DWORD f) { return MakeTextureKey(texture, f, clamp); };
+            CHECK(key(flags) == key(c.cutOut ? DWORD(PF_Masked) : c.flags));
+            CHECK((key(c.flags) != key(PF_None)) == c.paletteAlpha);
         }
-        surface.PolyFlags = flags;
-        CHECK(UseMacro(surface) == c.macro && !UseDetail(surface, true));
     }
     FColor palette[256]{};
     CHECK(!HasPaletteAlpha(palette));
@@ -259,9 +265,24 @@ void TestPolyFlags() {
     BYTE pixels[8]{};
     P8Palette(palette, false, true).Expand(indices, pixels, 2);
     CHECK(pixels[3] == 0 && pixels[4] == 60 && pixels[7] == 255);
-    const DWORD modulated = PF_Modulated | PF_Masked;
-    P8Palette(palette, UsesMask(modulated), UsesPaletteAlpha(modulated)).Expand(indices, pixels, 2);
-    CHECK(pixels[0] == 30 && pixels[2] == 10 && pixels[3] == 255);
+
+    // Masked see-through pictures: palette entry 0 turns black, unless it is black already.
+    const DWORD glass = PF_Translucent | PF_Masked;
+    texture.Palette = palette;
+    CHECK(UsesBlackKey(texture, glass) && !UsesBlackKey(texture, PF_Translucent));
+    CHECK(!UsesBlackKey(texture, PF_Masked) && !UsesBlackKey(texture, PF_Modulated | PF_Masked));
+    for (DWORD flags : {PF_None, PF_Masked, PF_Highlighted}) {
+        CHECK(MakeTextureKey(texture, glass, false) != MakeTextureKey(texture, flags, false));
+    }
+    std::memset(pixels, 0xff, sizeof(pixels));
+    P8Palette(palette, false, false, true).Expand2D(indices, pixels, 2, 1);
+    CHECK(pixels[0] == 0 && pixels[1] == 0 && pixels[2] == 0 && pixels[4] == 60);
+    const FColor first = palette[0];
+    palette[0] = {0, 0, 0, 255};
+    CHECK(MakeTextureKey(texture, glass, false) == MakeTextureKey(texture, PF_None, false));
+    palette[0] = first;
+    texture.Format = TEXF_BGRA8;
+    CHECK(!UsesBlackKey(texture, glass));
     palette[255].A = 255;
     CHECK(HasPaletteAlpha(palette));
     for (auto& color : palette) color.A = 255;
@@ -411,7 +432,7 @@ void TestBackendUe1Extensions() {
 
     const GLuint nearestSampler = gFake.boundSampler[0];
     CHECK(nearestSampler != 0);
-    CHECK(gFake.samplerMinFilter[nearestSampler] == GL_NEAREST);
+    CHECK(gFake.samplerMinFilter[nearestSampler] == GL_NEAREST_MIPMAP_LINEAR);
     CHECK(gFake.samplerMagFilter[nearestSampler] == GL_NEAREST);
     // PF_NoSmooth only affects stage 0 diffuse; macro/fog layers stay smooth.
     CHECK(gFake.boundSampler[2] != 0 && gFake.samplerMinFilter[gFake.boundSampler[2]] == GL_LINEAR_MIPMAP_LINEAR);
@@ -497,25 +518,7 @@ void TestBatch2Helpers() {
     }
     CHECK(NdcZToDepth(-2.0f) == 0.5f && NdcZToDepth(2.0f) == 131072.0f);
 
-    // 4. PF_FlatShaded premultiplied alpha packing (M7).
-    {
-        const FColor fc{200, 100, 50, 128};
-        const std::uint32_t hl = PackFlatDiffuse(fc, PF_FlatShaded | PF_Highlighted);
-        CHECK((hl & 0xFFu) == 25u && ((hl >> 8) & 0xFFu) == 50u &&
-              ((hl >> 16) & 0xFFu) == 100u && ((hl >> 24) & 0xFFu) == 128u);
-        const std::uint32_t ab = PackFlatDiffuse(fc, PF_FlatShaded | PF_AlphaBlend);
-        CHECK((ab & 0xFFu) == 50u && ((ab >> 8) & 0xFFu) == 100u &&
-              ((ab >> 16) & 0xFFu) == 200u && ((ab >> 24) & 0xFFu) == 128u);
-        const std::uint32_t tr =
-            PackFlatDiffuse(fc, PF_FlatShaded | PF_Translucent | PF_Highlighted);
-        CHECK((tr & 0xFFu) == 50u && ((tr >> 16) & 0xFFu) == 200u && ((tr >> 24) & 0xFFu) == 255u);
-        const std::uint32_t mod =
-            PackFlatDiffuse(fc, PF_FlatShaded | PF_Modulated | PF_Highlighted);
-        CHECK((mod & 0xFFu) == 50u && ((mod >> 16) & 0xFFu) == 200u &&
-              ((mod >> 24) & 0xFFu) == 255u);
-    }
-
-    // 5. HitTester H1: oversized hit rejection preserves prior valid hit, bestZ, and canary.
+    // 4. HitTester H1: oversized hit rejection preserves prior valid hit, bestZ, and canary.
     {
         FSceneNode node{};
         node.XB = 0;
@@ -570,7 +573,7 @@ void TestBatch2Helpers() {
         CHECK(!ht.active && ht.hitData == nullptr && ht.hitSize == nullptr);
     }
 
-    // 6. HitTester H2: 3D vertical orientation with nonzero frame.XB/YB (no Y mirror!).
+    // 5. HitTester H2: 3D vertical orientation with nonzero frame.XB/YB (no Y mirror!).
     {
         FSceneNode node{};
         node.XB = 40;
@@ -614,7 +617,7 @@ void TestBatch2Helpers() {
         CHECK(hitSize == 0);
     }
 
-    // 7. HitTester M1: corner-overlap triangle uses exact clipped overlap depth, not center extrapolation.
+    // 6. HitTester M1: corner-overlap triangle uses exact clipped overlap depth, not center extrapolation.
     {
         FSceneNode node{};
         node.XB = 0;
@@ -649,7 +652,7 @@ void TestBatch2Helpers() {
         CHECK(std::fabs(ht.bestZ - 60.0f) < 1e-2f);
     }
 
-    // 8. HitTester M2: far plane, NearClip plane, and viewport scissor rejection.
+    // 7. HitTester M2: far plane, NearClip plane, and viewport scissor rejection.
     {
         FSceneNode node{};
         node.XB = 50;
@@ -701,7 +704,7 @@ void TestBatch2Helpers() {
         CHECK(hitSize == 0);
     }
 
-    // 9. HitTester M3: depth-cued 2D line perspective NDC depth interpolation and +0.5f offset.
+    // 8. HitTester M3: depth-cued 2D line perspective NDC depth interpolation.
     {
         FSceneNode node{};
         node.XB = 0;
@@ -722,37 +725,36 @@ void TestBatch2Helpers() {
         ht.Pop(4, 0);
         CHECK(hitSize == 4 && buf[0] == 0x01);
 
-        // Depth-cued line from (0,10, Z=1.0) to (100,10, Z=1000.0):
+        // Depth-cued line from (0,10.5, Z=1.0) to (100,10.5, Z=1000.0):
         // At midpoint t~0.5, linear Z would be ~500 (>10, would lose!),
         // but NDC-interpolated depth is ~2.0 (<10, MUST win!).
         ht.Push(recLine, 4);
-        ht.TestSegment(node, 0.0f, 10.0f, 100.0f, 10.0f, 1.0f, 1000.0f, true);
+        ht.TestSegment(node, 0.0f, 10.5f, 100.0f, 10.5f, 1.0f, 1000.0f, true);
         ht.Pop(4, 0);
         CHECK(hitSize == 4 && buf[0] == 0x02);
         CHECK(ht.bestZ > 1.5f && ht.bestZ < 2.5f);
 
-        // +0.5f pixel-center bias: vertical line at x=10 (shifted to 10.5) hits [10,11]
-        // and misses adjacent [9,10] and [11,12].
+        // A vertical line at x=10.5 hits [10,11] and misses adjacent [9,10] and [11,12].
         ht.Begin(buf, &hitSize, 8, 10, 10, 1, 1);
         ht.Push(recLine, 4);
-        ht.TestSegment(node, 10.0f, 0.0f, 10.0f, 20.0f, 10.0f, 10.0f, false);
+        ht.TestSegment(node, 10.5f, 0.0f, 10.5f, 20.0f, 10.0f, 10.0f, false);
         ht.Pop(4, 0);
         CHECK(hitSize == 4 && buf[0] == 0x02);
 
         ht.Begin(buf, &hitSize, 8, 9, 10, 1, 1);
         ht.Push(recLine, 4);
-        ht.TestSegment(node, 10.0f, 0.0f, 10.0f, 20.0f, 10.0f, 10.0f, false);
+        ht.TestSegment(node, 10.5f, 0.0f, 10.5f, 20.0f, 10.0f, 10.0f, false);
         ht.Pop(4, 0);
         CHECK(hitSize == 0);
 
         ht.Begin(buf, &hitSize, 8, 11, 10, 1, 1);
         ht.Push(recLine, 4);
-        ht.TestSegment(node, 10.0f, 0.0f, 10.0f, 20.0f, 10.0f, 10.0f, false);
+        ht.TestSegment(node, 10.5f, 0.0f, 10.5f, 20.0f, 10.0f, 10.0f, false);
         ht.Pop(4, 0);
         CHECK(hitSize == 0);
     }
 
-    // 10. HitTester M4: ClearZ commits pending hit, resets depth, and preserves stack.
+    // 9. HitTester M4: ClearZ commits pending hit, resets depth, and preserves stack.
     {
         FSceneNode node{};
         node.XB = 0;
@@ -782,7 +784,7 @@ void TestBatch2Helpers() {
         CHECK(hitSize == 8 && buf[4] == 0xB1);
     }
 
-    // 11. HitTester L1 & L2: rejected >1MiB push balanced by pop + positive-area rect overlap.
+    // 10. HitTester L1 & L2: rejected >1MiB push balanced by pop + positive-area rect overlap.
     {
         FSceneNode node{};
         node.XB = 0;
@@ -823,6 +825,201 @@ void TestBatch2Helpers() {
         CHECK(hitSize == 4 && buf[0] == 0xC1 && buf[3] == 0xC4);
         CHECK(ht.stack.empty());
     }
+}
+
+void TestFullscreenRefreshRoundTrip() {
+    using namespace urgl_win32;
+    const DisplayModeInfo modes[] = {
+        {640, 480, 32, 60},    {640, 480, 32, 75},    {2560, 1440, 32, 60},
+        {2560, 1440, 32, 120}, {2560, 1440, 32, 144}, {2560, 1440, 32, 165},
+    };
+    const auto low = SelectClosestDisplayMode(modes, std::size(modes), 640, 480, 32,
+                                              PreferredRefreshHz(165, 165));
+    CHECK(low.refreshHz == 75);
+    const auto native = SelectClosestDisplayMode(modes, std::size(modes), 2560, 1440, 32,
+                                                 PreferredRefreshHz(165, low.refreshHz));
+    CHECK(native.refreshHz == 165);
+    CHECK(PreferredRefreshHz(165, 75, 120) == 120);
+    CHECK(PreferredRefreshHz(165, 75, 0) == 0);
+    CHECK(PreferredRefreshHz(0, 75) == 75);
+    CHECK(PreferredRefreshHz(1, 75) == 75);
+}
+
+void TestViewportRollback() {
+    urgl_win32::ViewportRollback previous{1280, 720, true, true, 1};
+    int width = 1920, height = 1080, saved = 0;
+    bool fullscreen = false;
+    int calls = 0;
+    const auto resize = [&](bool full, int x, int y, int save) {
+        ++calls;
+        width = x;
+        height = y;
+        fullscreen = full;
+        saved = save;
+        return true;
+    };
+    // A failed ResizeViewport needs no second resize. A later context failure does.
+    bool device = true; // what the driver remembers for the next failure
+    CHECK(previous.Restore(true, resize, device));
+    CHECK(calls == 0 && device);
+    previous.resized = true;
+    CHECK(previous.Restore(true, resize, device));
+    CHECK(width == 1280 && height == 720 && fullscreen && saved == 1);
+    CHECK(calls == 1 && device);
+
+    CHECK(!previous.Restore(false, [](bool, int, int, int) { return false; }, device));
+    CHECK(device);
+    CHECK(previous.Restore(false, resize, device));
+    CHECK(!fullscreen && saved == 0 && !device);
+    previous.hasMode = false;
+    CHECK(previous.Restore(true, resize, device));
+    CHECK(!fullscreen && saved == 0);
+    previous.hasMode = true;
+    previous.fullscreen = false;
+    previous.saveSize = 0;
+    CHECK(previous.Restore(true, resize, device));
+    CHECK(!fullscreen && saved == 0 && calls == 4);
+    previous.width = 0;
+    CHECK(previous.Restore(true, resize, device));
+    CHECK(calls == 4);
+}
+
+void TestOpenGLFlags() {
+    int isOpenGL = 0, isPixomatic = 1; // as another driver left them
+    {
+        urgl_win32::OpenGLFlags flags(&isOpenGL, &isPixomatic);
+        CHECK(isOpenGL == 1 && isPixomatic == 0);
+    }
+    CHECK(isOpenGL == 0 && isPixomatic == 1); // SetRes failed
+    {
+        urgl_win32::OpenGLFlags flags(&isOpenGL, &isPixomatic);
+        flags.Keep();
+    }
+    CHECK(isOpenGL == 1 && isPixomatic == 0);
+    int* const missing = nullptr; // GIsPixomatic is optional
+    {
+        urgl_win32::OpenGLFlags flags(&isOpenGL, missing);
+        CHECK(isOpenGL == 1);
+    }
+    CHECK(isOpenGL == 1);
+}
+
+void TestDisplayModeFallback() {
+    bool allowPosition = true, allowRefresh = true;
+    std::string tries;
+    const auto change = [&](bool position, bool refresh) {
+        tries += position ? (refresh ? "PR " : "P ") : (refresh ? "R " : "- ");
+        return (position && !allowPosition) || (refresh && !allowRefresh) ? -2L : 0L;
+    };
+    const auto run = [&](bool hasRefresh, bool exact) {
+        tries.clear();
+        return urgl_win32::ChangeDisplayMode(hasRefresh, exact, change);
+    };
+    CHECK(run(true, false) == 0 && tries == "PR ");
+    CHECK(run(false, false) == 0 && tries == "P ");
+    // A display that refuses a position still gets the chosen refresh rate.
+    allowPosition = false;
+    CHECK(run(true, false) == 0 && tries == "PR R ");
+    CHECK(run(false, false) == 0 && tries == "P - ");
+    allowRefresh = false;
+    CHECK(run(true, false) == 0 && tries == "PR R P - ");
+    allowPosition = true;
+    CHECK(run(true, false) == 0 && tries == "PR R P ");
+    // Going back to an earlier mode takes its exact rate or fails.
+    CHECK(run(true, true) == -2 && tries == "PR R ");
+}
+
+void TestLockContextRecovery() {
+    using Recovery = urgl_win32::ContextRecovery;
+    Recovery recovery;
+    Recovery::Clock::time_point now{};
+    bool hasMode = false, context = false, caps = false;
+    int attempts = 0;
+    bool canCreate = false;
+    const auto lock = [&] {
+        return recovery.TryLock(hasMode, context, now, [&] {
+            ++attempts;
+            // Binding and rebinding failed. Only a replacement context can work.
+            context = canCreate;
+            return context;
+        }, [&](bool ready) { caps = ready; });
+    };
+    CHECK(!lock() && attempts == 0);
+    hasMode = context = caps = true;
+    CHECK(!lock() && !context && !caps);
+    canCreate = true;
+    CHECK(lock() && context && caps && attempts == 2);
+
+    canCreate = false;
+    CHECK(!lock() && !caps);
+    CHECK(!lock() && attempts == 4);
+    now += std::chrono::milliseconds(999);
+    CHECK(!lock() && attempts == 4);
+    now += std::chrono::milliseconds(1);
+    CHECK(!lock() && attempts == 5);
+    CHECK(!lock() && attempts == 5);
+    canCreate = true;
+    now += std::chrono::seconds(1);
+    CHECK(lock() && caps && attempts == 6);
+
+    // A failed SetRes can also leave an established mode without a context.
+    context = caps = false;
+    CHECK(lock() && caps && attempts == 7);
+    hasMode = context = caps = false;
+    CHECK(!lock() && attempts == 7);
+}
+
+void TestDesktopSizeSelection() {
+    using namespace urgl_win32;
+    const DisplayModeInfo active{1280, 720}, saved{1920, 1080}, metrics{800, 600};
+    // After a failed switch, another owner may still control the active display.
+    const auto fallback = SelectDesktopMode(active, saved, metrics, {});
+    CHECK(fallback.width == 1280 && fallback.height == 720);
+    // A request for desktop resolution should ignore our own temporary mode.
+    const auto desktop = SelectDesktopMode(active, saved, metrics, active);
+    CHECK(desktop.width == 1920 && desktop.height == 1080);
+    const auto changed = SelectDesktopMode({2560, 1440}, saved, metrics, active);
+    CHECK(changed.width == 2560 && changed.height == 1440);
+    CHECK(SelectDesktopMode(active, {}, metrics, active).width == 1280);
+    CHECK(SelectDesktopMode({1280, 0}, saved, metrics, {}).width == 1920);
+    CHECK(SelectDesktopMode({}, {}, metrics, {}).width == 800);
+}
+
+void TestMissingExportDiagnostic() {
+    char output[256]{};
+    std::FILE* errors = fmemopen(output, sizeof(output), "w");
+    CHECK(errors != nullptr);
+    if (!errors) return;
+    urgl_win32::ReportMissingExport("MissingSymbol", [](const char*) {}, errors);
+    std::fclose(errors);
+    CHECK(std::strstr(output, "UrGLDrv: missing engine export: MissingSymbol") != nullptr);
+}
+
+void TestWrongGameMessage() {
+    static std::string said;
+    urgl_win32::ReportWrongGame("UT99 v469f (64-bit)", [](const char* line) { said = line; });
+    CHECK(said.find("made for UT99 v469f (64-bit) and does not fit") != std::string::npos);
+    CHECK(said.back() == '.'); // not cut off
+}
+
+void TestDeviceDeletion() {
+    struct Device {
+        bool live = true;
+        int releases = 0;
+    };
+    const auto cleanup = [](Device* device) {
+        if (device->live) ++device->releases;
+        device->live = false;
+    };
+    const auto destroy = [](Device* device, unsigned flags) -> void* {
+        CHECK(!device->live && device->releases == 1);
+        CHECK(flags == 1);
+        return device;
+    };
+    Device failedInit, afterExit;
+    CHECK(urgl_win32::DeleteRenderDevice(&failedInit, 1, cleanup, destroy) == &failedInit);
+    cleanup(&afterExit);
+    CHECK(urgl_win32::DeleteRenderDevice(&afterExit, 1, cleanup, destroy) == &afterExit);
 }
 
 void TestWin32ModeSelectionAndBlitParity() {
@@ -896,6 +1093,15 @@ int main() {
     TestPolyFlags();
     TestBackendUe1Extensions();
     TestBatch2Helpers();
+    TestFullscreenRefreshRoundTrip();
+    TestViewportRollback();
+    TestOpenGLFlags();
+    TestDisplayModeFallback();
+    TestLockContextRecovery();
+    TestDesktopSizeSelection();
+    TestMissingExportDiagnostic();
+    TestWrongGameMessage();
+    TestDeviceDeletion();
     TestWin32ModeSelectionAndBlitParity();
     if (failures) {
         std::printf("%d failure(s)\n", failures);

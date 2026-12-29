@@ -9,7 +9,11 @@
  *   - AB_DUMP_DIR:    directory to write frame_NNNN.ppm via glReadPixels(FBO 0)
  *   - AB_DUMP_FRAMES: comma-separated 1-based frame numbers to dump (e.g. "30,60")
  *   - AB_EXIT_FRAME:  1-based frame number after which to send SIGINT for clean exit
+ *   - AB_EXIT_MARKER: path to write the frame number before sending SIGINT
  *   - AB_WIDTH / AB_HEIGHT: fallback capture dimensions if viewport query fails
+ *
+ * UT2004 keeps its log in memory until it exits. The shim writes it out while the
+ * game runs, so that the harness can wait for a log line.
  */
 #define _GNU_SOURCE
 #include <dlfcn.h>
@@ -31,6 +35,7 @@ typedef void (*GlReadPixelsFn)(GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, v
 typedef void* (*SdlGlGetProcAddressFn)(const char*);
 typedef int (*SdlGlSwapWindowFn)(void*);
 typedef int (*SdlGetWindowSizeInPixelsFn)(void*, int*, int*);
+typedef void (*FlushLogFn)(void*);
 
 #define GL_VIEWPORT 0x0BA2
 #define GL_PACK_ALIGNMENT 0x0D05
@@ -53,6 +58,8 @@ static GlBindFramebufferFn g_glBindFramebuffer = NULL;
 static GlReadBufferFn g_glReadBuffer = NULL;
 static GlPixelStoreiFn g_glPixelStorei = NULL;
 static GlReadPixelsFn g_glReadPixels = NULL;
+static FlushLogFn g_flush_log = NULL;
+static void** g_log = NULL;
 
 static FILE* g_timing_fp = NULL;
 static FILE* g_mem_fp = NULL;
@@ -66,6 +73,7 @@ static int g_fallback_h = 720;
 
 static uint64_t g_frame = 0;
 static uint64_t g_last_ns = 0;
+static uint64_t g_last_flush_ns = 0;
 static int g_sent_sigint = 0;
 
 static uint64_t now_ns(void) {
@@ -124,6 +132,9 @@ static void init_shim(void) {
     if (!g_get_proc) g_get_proc = (SdlGlGetProcAddressFn)dlsym(RTLD_NEXT, "SDL_GL_GetProcAddress");
     g_get_win_size = (SdlGetWindowSizeInPixelsFn)dlvsym(RTLD_NEXT, "SDL_GetWindowSizeInPixels", "SDL3_0.0.0");
     if (!g_get_win_size) g_get_win_size = (SdlGetWindowSizeInPixelsFn)dlsym(RTLD_NEXT, "SDL_GetWindowSizeInPixels");
+
+    g_flush_log = (FlushLogFn)dlsym(RTLD_DEFAULT, "_Z11appFlushLogP13FOutputDevice");
+    g_log = (void**)dlsym(RTLD_DEFAULT, "GLog");
 
     const char* timing_path = getenv("AB_TIMING_CSV");
     if (timing_path && *timing_path) {
@@ -257,6 +268,11 @@ int SDL_GL_SwapWindow(void* window) {
     }
     g_last_ns = t;
 
+    if (g_flush_log && g_log && *g_log && t - g_last_flush_ns >= 100000000ULL) {
+        g_flush_log(*g_log);
+        g_last_flush_ns = t;
+    }
+
     if (g_mem_fp && (g_frame == 1 || (g_frame % (uint64_t)g_mem_every) == 0)) {
         log_memory(g_frame);
     }
@@ -265,6 +281,14 @@ int SDL_GL_SwapWindow(void* window) {
         g_sent_sigint = 1;
         if (g_timing_fp) fflush(g_timing_fp);
         if (g_mem_fp) fflush(g_mem_fp);
+        const char* marker = getenv("AB_EXIT_MARKER");
+        if (marker && *marker) {
+            FILE* f = fopen(marker, "w");
+            if (f) {
+                fprintf(f, "%llu\n", (unsigned long long)g_frame);
+                fclose(f);
+            }
+        }
         raise(SIGINT);
     }
     return rc;

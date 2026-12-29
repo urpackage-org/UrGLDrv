@@ -1,4 +1,4 @@
-// Platform-independent OpenGL 4.5 Core backend. State is tracked even without a
+// Platform-independent OpenGL 4.3 Core backend. State is tracked even without a
 // context, so the logic can be unit tested headless.
 #pragma once
 
@@ -27,6 +27,7 @@ struct RenderState {
     int cullMode = 0;
     int zBias = 0;
     std::uint32_t globalColor = 0xffffffffu;
+    bool globalColorAfterMaterial = false; // set since SetMaterial: replaces a ColorModifier's tint
     bool offscreenTarget = false;
 
     Mat4 model = Mat4::Identity();
@@ -42,6 +43,7 @@ struct RenderState {
     std::uint64_t lightmapCacheId = 0;
     float lightmapBounds[4]{0.0f, 0.0f, 1.0f, 1.0f};
     std::array<LightDesc, kMaxLights> lights{};
+    LitSphere litSphere{}; // for the adapters: stock keeps it in the state it pushes and pops
 
     FogDesc fog{};
     bool clipPlaneEnabled = false;
@@ -77,6 +79,8 @@ public:
     bool Ready() const { return ready_; }
     bool TracingDraws() const { return traceDraws_ && frameCounter_ == traceFrame_; }
     void TraceNote(const char* note) const;
+    // To the LogFn of the constructor, or stderr without one.
+    void Log(const char* fmt, ...) const;
 
     // Post-processing settings. They survive Init() and take effect at the next BeginFrame().
     // Stock UT2004 identity is brightness 0.5, contrast 0.5, gamma 1.0.
@@ -91,6 +95,9 @@ public:
     void SetSharpen(float amount);
     // Clamped to 1..16 and the driver limit; takes effect at the next Init().
     void SetAnisotropy(int level);
+    // Mip bias of the mipmapped samplers. Stock UT2004 uses -0.5 (the default), stock UT99 uses 0.
+    // Takes effect at the next Init().
+    void SetLodBias(float bias) { lodBias_ = bias; }
     void SetSidecarPbr(bool enable) { sidecarPbr_ = enable; }
     bool SidecarPbrEnabled() const { return sidecarPbr_; }
     void SetSidecarDiffuse(bool enable) { sidecarDiffuse_ = enable; }
@@ -201,14 +208,27 @@ public:
     int Width() const { return width_; }
     int Height() const { return height_; }
     bool BicubicLightmaps() const { return bicubicLightmaps_; }
-    GLuint ShaderHandle() const { return shader_.Handle(); }
-    GLuint StockSsrShaderHandle() const { return stockSsrShader_.Handle(); }
-    GLuint PbrShaderHandle() const { return pbrShader_.Handle(); }
-    GLuint PbrSsrShaderHandle() const { return pbrSsrShader_.Handle(); }
-    GLuint SoftShaderHandle() const { return softShader_.Handle(); }
+    GLuint ShaderHandle(bool mixing = false) const { return stockShader_.For(mixing); }
+    GLuint StockSsrShaderHandle(bool mixing = false) const { return stockSsrShader_.For(mixing); }
+    GLuint PbrShaderHandle(bool mixing = false) const { return pbrShader_.For(mixing); }
+    GLuint PbrSsrShaderHandle(bool mixing = false) const { return pbrSsrShader_.For(mixing); }
+    GLuint SoftShaderHandle(bool mixing = false) const { return softShader_.For(mixing); }
     GLuint ActiveProgramHandle() const { return glState_.program; }
 
 private:
+    // The surface program comes in five kinds. Each has a twin for materials that mix pictures
+    // (NeedsMixing), which is too big to draw everything with. Twins are built together, so that
+    // the first mixed material never holds up a running game.
+    struct ShaderPair {
+        ShaderProgram plain;
+        ShaderProgram mixing;
+        bool attempted = false;
+
+        GLuint For(bool mixed) const {
+            return (mixed && mixing.Handle()) ? mixing.Handle() : plain.Handle();
+        }
+    };
+
     struct BufferEntry {
         GLuint handle = 0;
         std::int32_t revision = -1;
@@ -226,6 +246,7 @@ private:
         TexClamp vClamp = TexClamp::Wrap;
         TexFormat format = TexFormat::RGBA8;
         int numMips = 0;
+        std::uint64_t retryFrame = 0; // no handle: the driver refused it, wait for this frame
     };
 
     struct RenderTargetEntry {
@@ -320,12 +341,21 @@ private:
         int height = 0;
     };
 
-    // Half-res RG16F ping-pong targets (AO + linear depth) for GTAO + bilateral blur.
+    // Half-res RG16F ping-pong targets (AO + linear depth) for GTAO + bilateral blur, and two maps
+    // of the screen, by blocks and by tiles, that say where a later pass has work to do.
     struct GtaoTargets {
         GLuint fbo[2]{};
         GLuint tex[2]{};
         int width = 0;
         int height = 0;
+        GLuint blockFbo = 0;
+        GLuint blockTex = 0;
+        int blockWidth = 0;
+        int blockHeight = 0;
+        GLuint markFbo = 0;
+        GLuint markTex = 0;
+        int markWidth = 0;
+        int markHeight = 0;
     };
 
     // Half-res RGBA16F reflection hit target for SSR.
@@ -355,6 +385,14 @@ private:
         GLuint tex = 0;
     };
 
+    // GTAO/SSR work left for the current depth segment.
+    struct SegmentPasses {
+        bool gtao = false;
+        bool ssr = false;
+        bool lateOnly = false; // skip pixels that got GTAO in an earlier pass
+        explicit operator bool() const { return gtao || ssr; }
+    };
+
     // Lazily allocated scratch targets for non-destructive mid-frame ReadPixels().
     struct ReadbackTargets {
         GLuint hdrFbo = 0;
@@ -366,9 +404,11 @@ private:
 
     static constexpr std::size_t kDynVboInitialCapacity = 8u * 1024u * 1024u;
     static constexpr std::size_t kDynIboInitialCapacity = 2u * 1024u * 1024u;
-    static constexpr std::size_t kSamplerCount = 9; // 0..3 trilinear, 4 linearClamp, 5..8 nearest WW/WC/CW/CC
+    // 0..3 trilinear, 4 linearClamp, 5..8 nearest texel but mipmapped, 9 nearestClamp.
+    // 0..3 and 5..8 are ordered by wrap mode: WW/WC/CW/CC.
+    static constexpr std::size_t kSamplerCount = 10;
+    static constexpr std::uint64_t kUploadRetryFrames = 60;
 
-    void Log(const char* fmt, ...) const;
     bool HasGLExtension(const char* name) const;
     bool InitPipelineObjects();
     void DestroyPipelineObjects();
@@ -383,11 +423,15 @@ private:
     void ClearSceneGbuf();
     void ResolveSceneDepth();
     void RunSegmentPostPasses(GLuint applyFbo, GLuint traceColorTex, bool resolveColorBeforeSsr,
-                              bool runGtao, bool runSsr, const Mat4& proj,
+                              const SegmentPasses& passes, const Mat4& proj,
                               bool depthAlreadyResolved = false);
     bool EnsureReadbackHdrTarget(GLenum format);
     bool EnsureReadbackLdrTarget();
     void FlushSegmentEffects(bool endingInDepthClear);
+    void ResetSegment();
+    bool SegmentEligible() const;
+    SegmentPasses PendingSegmentPasses() const;
+    void ApplyEffectsBeforeForeground(bool sprites);
     void RunFxaa(GLuint dstFbo, GLuint srcTex);
     void RunCas(GLuint dstFbo, GLuint srcTex);
     void CompositeFromScene(GLuint dstFbo, bool applyGrade, GLuint srcColorTex = 0,
@@ -395,12 +439,22 @@ private:
     void GradeTexture(GLuint dstFbo, GLuint srcTex);
     void CheckUiPhaseTransition();
     bool HasValidVertexLayout(const StreamLayout& layout) const;
+    bool EnsureShaderPair(ShaderPair& pair, bool pbr, bool soft, bool ssr, const char* failure);
     bool EnsureStockSsrShader();
     bool EnsurePbrShader();
     bool EnsurePbrSsrShader();
     bool EnsureSoftShader();
-    void CheckGLErrors(const char* stage);
+    bool CheckGLErrors(const char* stage); // logs pending errors, true when there were any
     bool WillUsePbr();
+    bool HasWorldScene() const;
+    bool DrawsHdrScene() const;
+    bool StateDrawsFrom(GLuint buffer) const;
+    bool RotateDynamicRing(std::vector<GLuint>& ring, std::vector<std::size_t>& slotSizes,
+                           std::size_t& index, std::size_t& capacity, std::size_t sizeBytes);
+    bool FillStaticBuffer(BufferEntry& entry, std::int32_t revision, const void* data,
+                          std::size_t sizeBytes);
+    bool UploadDeferred(const TextureEntry& entry) const;
+    bool RejectFailedTexture(std::uint64_t cacheId, GLuint tex, bool isCubemap);
     bool IsSoftParticleEligible(bool wantPbr) const;
     void PrepareSoftDepth();
     void DestroyRenderTarget(RenderTargetEntry& rt);
@@ -415,6 +469,10 @@ private:
     bool BindVertexLayout(const StreamLayout& layout, bool* outHasColor, bool* outHasUV1,
                           bool* outHasUV0Z = nullptr);
     bool BindTexturesAndUniforms(bool hasColor, bool hasUV1, bool hasUV0Z = false);
+    std::uint32_t ReadableStages(const MaterialDesc& mat) const;
+    template <typename Draw>
+    void DrawPasses(const char* kind, int count, bool hasColor, bool hasUV1, bool hasUV0Z,
+                    const Draw& draw);
     void BindElementArray(GLuint ibo);
     static void URGL_APIENTRY DebugCallback(GLenum, GLenum, GLuint, GLenum, GLsizei,
                                             const GLchar*, const void*);
@@ -450,6 +508,7 @@ private:
     void TraceDraw(const char* kind, int count);
 
     int anisotropy_ = 8;
+    float lodBias_ = -0.5f;
     bool sidecarPbr_ = true;
     bool sidecarDiffuse_ = true;
     bool menuPreviewPbr_ = true;
@@ -497,6 +556,8 @@ private:
     LdrTarget ldr_{};
     UiTarget ui_{};
     DepthResolveTarget depthResolve_{};
+    DepthResolveTarget appliedDepth_{}; // scene depth at the latest early GTAO pass
+    bool keepResolvedDepth_ = false;    // depthResolve_ becomes appliedDepth_ at the next resolve
     ReadbackTargets readback_{};
     PostPrograms post_{};
     GLuint postVao_ = 0;
@@ -519,6 +580,9 @@ private:
     bool segmentHasIneligible_ = false;
     bool segmentProjMismatch_ = false;
     bool segmentHasSsrCandidate_ = false;
+    bool segmentPendingSolid_ = false; // solid draws since the latest early pass
+    int segmentEarlyPasses_ = 0;       // passes run before see-through draws
+    Vec3 segmentDrawEye_{};            // camera of the latest perspective draw
     bool gbufDirty_ = false;
     bool sceneColorResolved_ = false;
     Mat4 segmentProj_ = Mat4::Identity();
@@ -532,25 +596,25 @@ private:
     bool sceneFailed_ = false;
     SceneTargetConfig failedConfig_{};
 
-    ShaderProgram shader_;
-    ShaderProgram stockSsrShader_;
-    ShaderProgram pbrShader_;
-    ShaderProgram pbrSsrShader_;
-    ShaderProgram softShader_;
-    bool stockSsrShaderAttempted_ = false;
-    bool pbrShaderAttempted_ = false;
-    bool pbrSsrShaderAttempted_ = false;
-    bool softShaderAttempted_ = false;
+    ShaderPair stockShader_;
+    ShaderPair stockSsrShader_;
+    ShaderPair pbrShader_;
+    ShaderPair pbrSsrShader_;
+    ShaderPair softShader_;
     GLuint vao_ = 0;
+    // Dynamic ring slots: kRingSlots to start with, plus one whenever saved states pin them all.
+    // SlotSizes is the storage behind each one, 0 after a failed upload.
     static constexpr int kRingSlots = 3;
-    GLuint dynVbo_[kRingSlots]{};
-    int dynVboIndex_ = 0;
+    std::vector<GLuint> dynVbo_;
+    std::vector<std::size_t> dynVboSlotSizes_;
+    std::size_t dynVboIndex_ = 0;
     std::size_t dynVboCapacity_ = 0;
     std::size_t dynVboOffset_ = 0;
     std::int32_t lastDynVboOffset_ = 0;
     bool dynVboLegacyPending_ = false;
-    GLuint dynIbo_[kRingSlots]{};
-    int dynIboIndex_ = 0;
+    std::vector<GLuint> dynIbo_;
+    std::vector<std::size_t> dynIboSlotSizes_;
+    std::size_t dynIboIndex_ = 0;
     std::size_t dynIboCapacity_ = 0;
     std::size_t dynIboOffset_ = 0;
     std::int32_t lastDynIboOffset_ = 0;
@@ -566,6 +630,9 @@ private:
     bool viewFogDirty_ = true;
     bool objectLightDirty_ = true;
     bool materialDirty_ = true;
+    // Which part of a Shader with an Opacity the current draw puts on screen (DrawPasses).
+    enum class ShaderPass : std::uint8_t { Surface, SelfIllum, Specular };
+    ShaderPass shaderPass_ = ShaderPass::Surface;
     bool viewFogUploaded_ = false;
     bool objectLightUploaded_ = false;
     bool materialUploaded_ = false;

@@ -115,6 +115,20 @@ else()
     target_link_libraries(test_ut99_abi_layout PRIVATE urgl_core)
     add_test(NAME ut99_abi_layout COMMAND test_ut99_abi_layout)
 
+    add_executable(test_ut99_draw tests/test_ut99_draw.cpp)
+    target_compile_options(test_ut99_draw PRIVATE -fno-rtti)
+    # The adapter checks the size of the engine class symbol with dladdr1.
+    target_link_options(test_ut99_draw PRIVATE -rdynamic)
+    target_link_libraries(test_ut99_draw PRIVATE urgl_core)
+    add_test(NAME ut99_draw COMMAND test_ut99_draw)
+
+    add_executable(test_ut2004_device tests/test_ut2004_device.cpp
+        src/abi/linux_3374/material_translate.cpp)
+    target_compile_options(test_ut2004_device PRIVATE -fno-rtti)
+    target_link_options(test_ut2004_device PRIVATE -rdynamic) # for dladdr1, as above
+    target_link_libraries(test_ut2004_device PRIVATE urgl_core)
+    add_test(NAME ut2004_device COMMAND test_ut2004_device)
+
     add_executable(test_sidecar_pbr tests/test_sidecar_pbr.cpp)
     target_link_libraries(test_sidecar_pbr PRIVATE urgl_core)
     add_test(NAME sidecar_pbr COMMAND test_sidecar_pbr)
@@ -136,4 +150,17 @@ else()
     add_executable(test_gl_backend_headless tests/test_gl_backend_headless.cpp)
     target_link_libraries(test_gl_backend_headless PRIVATE urgl_core ${CMAKE_DL_LIBS})
     add_test(NAME gl_backend_headless COMMAND test_gl_backend_headless)
+    set_tests_properties(gl_backend_headless PROPERTIES SKIP_RETURN_CODE 77)
+
+    # The scripts run with the python3 on PATH. FindPython3 may pick another install.
+    find_program(URGL_PYTHON3 python3)
+    if(URGL_PYTHON3)
+        add_test(NAME script_results COMMAND "${URGL_PYTHON3}" -B
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_scripts.py")
+        add_test(NAME pack_upbr COMMAND "${URGL_PYTHON3}" -B
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_pack_upbr.py")
+        add_test(NAME package_release COMMAND "${URGL_PYTHON3}" -B
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_package_release.py")
+        set_tests_properties(script_results pack_upbr PROPERTIES SKIP_RETURN_CODE 77)
+    endif()
 endif()

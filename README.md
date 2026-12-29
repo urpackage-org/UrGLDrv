@@ -1,6 +1,6 @@
 # UrGLDrv
 
-[![Release v0.3.6](https://img.shields.io/badge/release-v0.3.6-FFB61C?style=flat-square&labelColor=111111)](https://github.com/urpackage-org/UrGLDrv/releases)
+[![Release v0.3.7](https://img.shields.io/badge/release-v0.3.7-FFB61C?style=flat-square&labelColor=111111)](https://github.com/urpackage-org/UrGLDrv/releases)
 [![ModDB](https://img.shields.io/badge/ModDB-UrGLDrv-FFB61C?style=flat-square&labelColor=111111)](https://www.moddb.com/games/unreal-tournament-2004/downloads/urgldrv-v036-opengl-43-pbrhdr-renderer-ut2004-ut99)
 [![Bug Audit CI](https://github.com/urpackage-org/UrGLDrv/actions/workflows/bug-audit-ci.yml/badge.svg)](https://github.com/urpackage-org/UrGLDrv/actions/workflows/bug-audit-ci.yml)
 ![OpenGL 4.3+ Core](https://img.shields.io/badge/OpenGL-4.3%2B%20Core-26D9B8?style=flat-square&labelColor=111111)
@@ -11,10 +11,10 @@ An open-source OpenGL 4.3+ Core render device (`UrGLDrv.UrGLRenderDevice`) for U
 
 UrGLDrv drops in next to stock `OpenGLDrv` with zero external libraries and zero vendor-specific GL extensions. It keeps stock visual parity across maps and mods while adding optional modern rendering: split stock and PBR shaders, drop-in `.zip` and `.upbr` PBR texture packs, Parallax Occlusion Mapping, `GL_RGBA16F` HDR with Neutral/ACES/AgX tone mapping, tunable linear bloom, and clean HUD separation, soft particles, GTAO contact shadows, screen-space reflections, FXAA, and AMD FidelityFX CAS sharpening. Original `.utx` and `.u` packages stay untouched, so online checksums remain valid.
 
-> **Status (v0.3.4):**
-> - UT2004: live-verified with 0 GL errors across all 3 targets: Linux x86_64 (OldUnreal v3374), Windows x86_64 (OldUnreal v3374), and Windows x86 (Retail / Steam v3369).
-> - UT99: live-verified with 0 GL errors across all 4 targets: OldUnreal v469f (Linux x86_64, Windows x86_64, Windows x86) and Classic Retail v436 (Windows x86), with measured stock renderer parity (`0.9999` SSIM on UWindow, `0.9836–0.9927` SSIM across 3D demo scenes; `OneXBlending`, multi-octave `DetailMax`, `MacroTexture` 1X, v469f `RealtimeChangeCount` / v436 `bRealtimeChanged`, `Brightness * 2.0` gamma, `TEXF_BC4`/`BC5`/`BC7`/`R8`/`RG8`/`RGBA8_`, `Draw2DLine`/`Draw2DPoint`, UnrealEd viewport/hit-picking), UWindow menus, WarpZone portals, mirrors, F9 screenshots, and `TexturesPBR/` baked-light PBR with `_E` emissive maps.
-> - GPU support: requires OpenGL 4.3+ Core (AMD GCN+, NVIDIA GTX 400+, Intel Haswell HD 4200+ / Iris Xe / Arc). Uses standard OpenGL with zero vendor extensions and Khronos `glslangValidator`-verified GLSL 430 Core shaders (19 stages, 17 linked programs). Live-tested on AMD GPUs (Linux and Windows) and Mesa `llvmpipe`; NVIDIA and Intel feedback is welcome.
+> **Status (v0.3.7):**
+> - UT2004: live-verified with 0 GL errors across all 3 targets: Linux x86_64 (OldUnreal v3374), Windows x86_64 (OldUnreal v3374), and Windows x86 (Retail / Steam v3369). Replayed next to stock `OpenGLDrv`, 11 scenes reach `0.978–0.999` SSIM (v0.3.6: `0.915–0.991`).
+> - UT99: live-verified with 0 GL errors across all 4 targets: OldUnreal v469f (Linux x86_64, Windows x86_64, Windows x86) and Classic Retail v436 (Windows x86), with measured stock renderer parity (`0.9999` SSIM on UWindow, `0.997–0.9996` SSIM across 7 replayed 3D scenes, v0.3.6: `0.971–0.995`; `OneXBlending`, multi-octave `DetailMax`, `MacroTexture` 1X, v469f `RealtimeChangeCount` / v436 `bRealtimeChanged`, `Brightness * 2.0` gamma, `TEXF_BC4`/`BC5`/`BC7`/`R8`/`RG8`/`RGBA8_`, `Draw2DLine`/`Draw2DPoint`, UnrealEd viewport/hit-picking), UWindow menus, WarpZone portals, mirrors, F9 screenshots, and `TexturesPBR/` baked-light PBR with `_E` emissive maps.
+> - GPU support: requires OpenGL 4.3+ Core (AMD GCN+, NVIDIA GTX 400+, Intel Haswell HD 4200+ / Iris Xe / Arc). Uses standard OpenGL with zero vendor extensions and Khronos `glslangValidator`-verified GLSL 430 Core shaders (26 stages, 24 linked programs). Live-tested on AMD GPUs (Linux and Windows) and Mesa `llvmpipe`; NVIDIA and Intel feedback is welcome.
 
 ## Screenshots
 
@@ -61,33 +61,40 @@ All shots below were captured live at native **4K (`3840x2160`)** on Linux x86_6
 
 - Full material translation for `UShader`, `UCombiner` (including nested combiner trees), `UFinalBlend`, `UTexModifier` (panners, rotators, oscillated/projected coords, envmaps), `UColorModifier`, `UOpacityModifier`, `UTexture`, `UCubemap`, `UTerrainMaterial`, `UParticleMaterial`, and `UProjectorMaterial`.
 - UT2004 parity for `CT_Color` vertex streams, sequential multi-stream static mesh UVs, `OB_Translucent`/`OB_Brighten` and `bMasked` blend state, and `LE_Sunlight`, `LE_QuadraticNonIncidence`, and `LE_Negative` dynamic lights.
-- Distance-faded `Detail` textures (`UTexture::Detail` and `UShader::Detail`), distance fog, lightmaps, dynamic lights, stencil shadows and portals, WarpZone clip planes, and FBO-backed `ReadPixels` screenshots.
-- OpenGL 4.3+ Core pipeline with 3 `std140` uniform buffers, dirty-flagged state shadowing, double-buffered dynamic ring buffers, and configurable anisotropic filtering (8x default with `-0.5` LOD bias).
+- `Detail` textures (`UTexture::Detail` and `UShader::Detail`; UT99 fades them out with distance like its stock renderers, UT2004 does not), distance fog, lightmaps, dynamic lights, stencil shadows and portals, UT99 WarpZone clip planes, and FBO-backed `ReadPixels` screenshots.
+- OpenGL 4.3+ Core pipeline with 3 `std140` uniform buffers, dirty-flagged state shadowing, triple-buffered dynamic ring buffers, and configurable anisotropic filtering (8x default; LOD bias `-0.5` on UT2004 and `0` on UT99, like stock).
 
 ### Modern rendering and sidecar PBR (v0.3.0+)
 
 - Split stock vs PBR shaders: stock geometry runs on a lean stock program, and neutral settings (`0.5 / 0.5 / 1.0` with post-processing off) bypass offscreen FBOs entirely.
 - Drop-in `.zip` and `.upbr` PBR texture packs with GPU compression: self-contained archive loader (built-in RFC 1951 Inflate + IEEE CRC-32, zero external dependencies) scans `TexturesPBR/` for `.zip`/`.upbr` packs with per-archive `UrGLDrv_Materials.ini`, single-file `_ORM`/`_ORMH` maps, and direct GPU compressed DDS upload (`BC4`/`BC5`/`BC7` and multi-mip `DXT1`/`DXT3`/`DXT5` with full mip chains and BC5 normal Z-reconstruction). Packs load alphabetically so later packs override earlier ones, while loose files and loose `UrGLDrv_Materials.ini` always override packs.
-- Surface and lighting upgrades: screen-space cotangent normal mapping, Cook-Torrance GGX specular, steep Parallax Occlusion Mapping (`POM`, `POMScale`), Kaplanyan-Hill geometric specular antialiasing (`SpecularAA`), soft skin wrap lighting on `BareSkinMatte=1` materials (`SkinScatter`), hemisphere ambient IBL fallback (`AmbientIBL`), 4-tap cubic B-spline lightmap filtering on single-chart lightmaps (`BicubicLightmaps`), normal-perturbed cubemap reflections, and alpha hair cutout.
+- Surface and lighting upgrades: screen-space cotangent normal mapping, Cook-Torrance GGX specular, steep Parallax Occlusion Mapping (`POM`, `POMScale`), Kaplanyan-Hill geometric specular antialiasing (`SpecularAA`), soft skin wrap lighting on `BareSkinMatte=1` materials (`SkinScatter`), hemisphere ambient IBL fallback (`AmbientIBL`), smooth 4-tap cubic B-spline lightmaps on UT99 (`BicubicLightmaps`), normal-perturbed cubemap reflections, and alpha hair cutout.
 - True `GL_RGBA16F` HDR and clean HUD separation: unclamped 3D scene rendering, linear-space half-res Gaussian bloom (`Bloom`, `BloomThreshold`, `BloomIntensity`), selectable Neutral HDR (`ToneMap=3`), ACES (`ToneMap=1`), and AgX (`ToneMap=2`) tone mapping with `Exposure`, and a separate LDR UI/HUD phase so menus, crosshairs, and HUD text never get bloomed, tone-mapped, or blurred.
 - Depth effects, reflections, and post-process AA: configurable MSAA (`0`/`2`/`4`/`8`), depth-faded `SoftParticles` (`SoftParticleDepth`), half-res depth-based `GTAO` contact shadows (`GTAOStrength`, `GTAORadius`), half-res Screen-Space Reflections on low-roughness PBR surfaces (`SSR`, `SSRStrength`), HUD-protected `FXAA`, AMD FidelityFX CAS sharpening (`Sharpen`), and live Brightness/Contrast/Gamma grading.
 - Portable drop-in binaries: static C/C++ runtime on Windows (`/MT`, no Visual C++ Redistributable needed) and Linux (`-static-libstdc++ -static-libgcc`), reproducible stripped builds, and zero network or telemetry code.
 
 ## Performance benchmarks
 
-### Linux x86_64, AMD Radeon RX 9070 XT (`UseVSync=False`, `URGL_GL_DEBUG=0`)
+### Linux x86_64, v0.3.7
 
-Measured head-to-head with an identical `SDL_GL_SwapWindow` frame counter on OldUnreal UT2004 v3374 and UT99 v469f:
+Milliseconds per picture, so less is better. The test stands at five fixed spots of each map without bots and takes the time at every buffer swap, without vsync and without the game's frame cap. Each number is the median of the quieter run. Stock is the `OpenGLDrv` of OldUnreal UT2004 v3374 and UT99 v469f. "All effects" means 4x MSAA, ACES HDR, bloom, GTAO, SSR, soft particles, sharpening and 16x anisotropic filtering, without a texture pack.
 
-| Workload | Stock `OpenGLDrv.so` | `UrGLDrv v0.3.3` (Fast-Path) | `UrGLDrv v0.3.3` (Modern Visuals / PBR) |
-| :--- | :---: | :---: | :---: |
-| UT2004 `ONS-Torlan` (32 bots, 1080p) | 964.2 FPS | **991.3 FPS** (+2.8%) | **994.7 FPS** (+3.2%) |
-| UT2004 `AS-MotherShip` (16 bots, 1080p) | 608.5 FPS | **801.9 FPS** (+31.8%) | **792.4 FPS** (+30.2%) |
-| UT2004 `DM-Rankin` (1080p) | 998.6 FPS | **999.7 FPS** | **999.5 FPS** |
-| UT2004 `DM-Rankin` (4K `3840x2160`, 2,500–2,886 PBR sidecars) | 412 FPS | **425+ FPS** | **~172–216 FPS** (4x MSAA + HDR + Bloom + GTAO + SSR) |
-| UT99 `DM-Deck16][` (draw-call batching, 1080p) | 1.0x baseline | **4.4x faster** (1000+ FPS tick cap) | **1000+ FPS** |
+AMD Radeon 610M, the small graphics part inside a desktop Ryzen processor, at 1280x720:
 
-Both fast-path and modern visuals stay at or above stock across GPU-bound and CPU-bound scenes, with 0 memory/GL leaks across a 20-map endurance soak.
+| Map | Stock `OpenGLDrv` | v0.3.6 | v0.3.7 | v0.3.7, all effects |
+| :--- | :---: | :---: | :---: | :---: |
+| UT2004 `DM-Rankin` | 1.29 | 4.86 | 4.60 | 10.8 |
+| UT2004 `ONS-Torlan` | 1.33 | 5.96 | 5.25 | 10.4 |
+| UT2004 `DM-Antalus` | 1.18 | 4.98 | 4.52 | 10.3 |
+| UT99 `DM-Deck16][` | 1.50 | 2.05 | 1.98 | 6.62 |
+| UT99 `CTF-Coret` | 1.66 | 1.56 | 1.56 | 6.29 |
+| UT99 `DM-Gothic` | 1.58 | 1.50 | 1.49 | 6.39 |
+
+- On a weak card the stock renderer of UT2004 is still much quicker. v0.3.7 needs 5 to 12 % less time than v0.3.6 there, and up to 6 % more with all effects.
+- In matches with 16 bots on that card, the normal picture needs 2 to 13 % less time than in v0.3.6. All effects together take as long as before on `ONS-Torlan`, 8 to 13 % more on `DM-Antalus` and `DM-Rankin`, and 21 % more on `DM-Deck17`. Smoke and glass between moving players split the contact shadows into up to four rounds per picture there.
+- In UT99, UrGLDrv is about 6 % quicker than stock on two of the three maps and about a third slower on `DM-Deck16][`.
+- On a Radeon RX 9070 XT at 4K, the three UT2004 maps take the same time as in v0.3.6 or up to 6 % less. With all effects they run at 260 to 280 pictures per second. That is 12 to 13 % slower than v0.3.6 on two maps and 3 % quicker on the third: contact shadows and reflections no longer darken or cover smoke and glass, and that takes extra work.
+- Per picture, the game's main thread has 6 to 22 % less work than with the stock renderer in UT2004, and 21 to 45 % more in UT99.
 
 ### Windows x86_64, AMD Radeon Integrated Graphics (1280x720, `UseVSync=False`)
 
@@ -110,7 +117,7 @@ cmake --build build -j
 ctest --test-dir build --output-on-failure
 ```
 
-This builds `build/UrGLDrv.so` (UT2004 v3374), `build/ut99/UrGLDrv.so` (UT99 v469f), and runs the ABI layout, sidecar PBR, config, material translation, parser fuzz, and headless GL backend unit tests.
+This builds `build/UrGLDrv.so` (UT2004 v3374), `build/ut99/UrGLDrv.so` (UT99 v469f), and runs the unit tests: ABI layouts, both render devices against a fake OpenGL, texture packs, settings, material translation, damaged files, real pictures from the OpenGL backend, and the scripts (these need Python with Pillow and NumPy).
 
 ### Windows x64 and Windows x86 (UT2004 and UT99)
 
@@ -137,15 +144,20 @@ This outputs `build_win64\UrGLDrv.dll`, `build_win32\UrGLDrv.dll`, `build_ut99_w
 
 ## Quick start
 
-1. Pick the driver for your install:
-   - UT2004 Windows (OldUnreal v3374 64-bit): `build_win64\UrGLDrv.dll` + `System/UrGLDrv.int`
-   - UT2004 Windows (Classic Retail / Steam v3369 32-bit): `build_win32\UrGLDrv.dll` + `System/UrGLDrv.int`
-   - UT2004 Linux (OldUnreal v3374 64-bit): `build/UrGLDrv.so` + `System/UrGLDrv.int`
-   - UT99 Windows (OldUnreal v469f 64-bit): `build_ut99_win64\UrGLDrv.dll` + `System/ut99/UrGLDrv.int`
-   - UT99 Windows (OldUnreal v469f 32-bit): `build_ut99_win32\UrGLDrv.dll` + `System/ut99/UrGLDrv.int`
-   - UT99 Windows (Classic Retail v436 32-bit): `build_ut99_436_win32\UrGLDrv.dll` + `System/ut99/UrGLDrv.int`
-   - UT99 Linux (OldUnreal v469f 64-bit): `build/ut99/UrGLDrv.so` + `System/ut99/UrGLDrv.int`
-2. Copy both files into your game's `System/` folder.
+1. Get the file for your game from the [releases page](https://github.com/urpackage-org/UrGLDrv/releases). Every download holds a driver with the same name, but each one only works in its own game:
+
+   | Your game | Download ends in | If you build it yourself |
+   | :--- | :--- | :--- |
+   | UT2004 v3374 (OldUnreal), 64-bit Windows | `ut2004-win64-v3374.zip` | `build_win64\UrGLDrv.dll` |
+   | UT2004 v3369 (retail, Steam), 32-bit Windows | `ut2004-win32-v3369.zip` | `build_win32\UrGLDrv.dll` |
+   | UT2004 v3374 (OldUnreal), 64-bit Linux | `ut2004-linux-x64-v3374.tar.gz` | `build/UrGLDrv.so` |
+   | UT99 v469f (OldUnreal), 64-bit Windows | `ut99-win64-v469f.zip` | `build_ut99_win64\UrGLDrv.dll` |
+   | UT99 v469f (OldUnreal), 32-bit Windows | `ut99-win32-v469f.zip` | `build_ut99_win32\UrGLDrv.dll` |
+   | UT99 v436 (retail, Steam), 32-bit Windows | `ut99-win32-v436.zip` | `build_ut99_436_win32\UrGLDrv.dll` |
+   | UT99 v469f (OldUnreal), 64-bit Linux | `ut99-linux-x64-v469f.tar.gz` | `build/ut99/UrGLDrv.so` |
+
+   Not sure which one you have? Start the game once and open `UT2004.log` or `UnrealTournament.log` in its `System` folder. The line `Init: Version:` shows the version. UT99 v469f exists as a 32-bit and a 64-bit Windows game, and both use the `System` folder. The line `Init: Memory total:` tells them apart: `Virt=4095M` or less means 32-bit, and a much longer number such as `Virt=134217727M` means 64-bit.
+2. Copy the driver and `UrGLDrv.int` into your game's `System/` folder. If you built the driver yourself, take `System/UrGLDrv.int` for UT2004 and `System/ut99/UrGLDrv.int` for UT99.
 3. Enable the driver in your game INI:
    - UT2004 (`UT2004.ini`): under `[Engine.Engine]`, set `RenderDevice=UrGLDrv.UrGLRenderDevice`
    - UT99 (`UnrealTournament.ini`): under `[Engine.Engine]`, set `GameRenderDevice=UrGLDrv.UrGLRenderDevice` and `WindowedRenderDevice=UrGLDrv.UrGLRenderDevice`
@@ -159,7 +171,14 @@ RenderDevice=UrGLDrv.UrGLRenderDevice
 ; WindowedRenderDevice=UrGLDrv.UrGLRenderDevice
 ```
 
-4. Launch the game. To revert later, change `RenderDevice=` back to `D3DDrv.D3DRenderDevice` or `OpenGLDrv.OpenGLRenderDevice`.
+4. Launch the game. To go back later, restore the old value, for example `D3DDrv.D3DRenderDevice` or `OpenGLDrv.OpenGLRenderDevice`.
+
+### If UrGLDrv does not load
+
+UT99 v469f then starts with its software renderer. UT99 v436 and UT2004 stop with an error message. Search the game's log for `UrGLDrv`:
+
+- `Can't find file for package UrGLDrv` or `Load failed: 193` (`not a valid Win32 application`): the driver is not in the `System` folder, the download was damaged, or a 32-bit driver sits in a 64-bit game or the other way round. Compare your game with the table above and download the matching file again.
+- `this UrGLDrv.dll is made for ... and does not fit this game`: the driver belongs to another game or another version. Take the one from the table.
 
 > **Multiplayer, menu, and hybrid laptop notes:**
 > - UT2004's in-game Video menu uses a hardcoded renderer list in `GUI2K4.u`, so editing `RenderDevice=` in `UT2004.ini` is the reliable way to enable UrGLDrv. Because UrGLDrv modifies no `.u` packages, it works on standard and OldUnreal v3374 multiplayer servers (legacy 2004 AntiTCC servers that enforce a hardcoded renderer whitelist may still require a stock renderer).
@@ -167,13 +186,22 @@ RenderDevice=UrGLDrv.UrGLRenderDevice
 
 ## Configuration
 
-Settings live under `[UrGLDrv.UrGLRenderDevice]` in `UrGLDrv.ini` (or `UT2004.ini`). Load order from lowest to highest priority:
+Settings live under `[UrGLDrv.UrGLRenderDevice]` in `UrGLDrv.ini` (or the game's own `UT2004.ini` / `UnrealTournament.ini`). Load order from lowest to highest priority:
+
+**UT2004**
 
 1. `System/UT2004.ini` (next to the driver or working directory)
 2. `~/.ut2004/System/UT2004.ini` (Linux only)
 3. `System/UrGLDrv.ini` (next to the driver or working directory)
 4. `~/.ut2004/System/UrGLDrv.ini` (Linux only)
 5. `URGL_*` environment variables
+
+**UT99**
+
+1. `System/UnrealTournament.ini`, then `System/UrGLDrv.ini` (next to the driver)
+2. The same two files in the working directory, if that is a different folder
+3. `~/.utpg/System/UnrealTournament.ini`, then `~/.utpg/System/UrGLDrv.ini` (Linux only)
+4. `URGL_*` environment variables
 
 ### Recommended Modern Visuals preset
 
@@ -207,7 +235,7 @@ FXAA=False
 Sharpen=0.25
 ```
 
-`ToneMap=3` (Neutral HDR) is the recommended HDR default for stock-matched midtones with smooth highlight rolloff; use `ToneMap=1` (ACES) or `ToneMap=2` (AgX) for filmic curves, or set `MSAA=0` and `FXAA=True` on lighter GPUs. Engine-level keys such as `HighDetailActors=True`, `SuperHighDetailActors=True`, and `DetailTextures=True` belong under `[UrGLDrv.UrGLRenderDevice]` in `UT2004.ini` (UE2 reads them there and `UrGLDrv.ini` ignores them).
+`ToneMap=3` (Neutral HDR) is the recommended HDR default for stock-matched midtones with smooth highlight rolloff; use `ToneMap=1` (ACES) or `ToneMap=2` (AgX) for filmic curves, or set `MSAA=0` and `FXAA=True` on lighter GPUs.
 
 ### All configuration keys (`src/gl/urgl_config.h`)
 
@@ -221,13 +249,13 @@ Sharpen=0.25
 | `Anisotropy` | `URGL_ANISOTROPY` | `8` | `1` to `16` (anisotropic filtering, clamped to driver max). |
 | `SidecarPBR` | `URGL_SIDECAR_PBR` | `True` | `True`/`False` (load `TexturesPBR/` sidecars, `.zip`/`.upbr` packs, and `UrGLDrv_Materials.ini`). |
 | `SidecarDiffuse` | `URGL_SIDECAR_DIFFUSE` | `True` | `True`/`False` (enable `_D` high-resolution diffuse replacement; preserves stock alpha/mask). |
-| `MenuPreviewPBR` | `URGL_MENU_PREVIEW_PBR` | `True` | `True`/`False` (camera-relative 3-point studio PBR lighting for 3D UI/menu previews such as Character Select). |
+| `MenuPreviewPBR` | `URGL_MENU_PREVIEW_PBR` | `True` | `True`/`False` (UT2004: camera-relative 3-point studio PBR lighting for 3D UI/menu previews such as Character Select; UT99 previews keep the engine's own vertex lighting). |
 | `POM` | `URGL_POM` | `False` | `True`/`False` (Parallax Occlusion Mapping from `_H` height maps). |
 | `POMScale` | `URGL_POM_SCALE` | `0.035` | `0.0` to `0.1` (parallax depth scale). |
 | `SpecularAA` | `URGL_SPECULAR_AA` | `True` | `True`/`False` (Kaplanyan-Hill geometric specular antialiasing). |
 | `SkinScatter` | `URGL_SKIN_SCATTER` | `True` | `True`/`False` (soft skin wrap lighting on `BareSkinMatte=1` surfaces). |
 | `AmbientIBL` | `URGL_AMBIENT_IBL` | `False` | `True`/`False` (hemisphere ambient IBL fallback on lit PBR surfaces without cubemaps). |
-| `BicubicLightmaps` | `URGL_BICUBIC_LIGHTMAPS` | `True` | `True`/`False` (4-tap cubic B-spline lightmap filtering on single-chart lightmaps). |
+| `BicubicLightmaps` | `URGL_BICUBIC_LIGHTMAPS` | `True` | `True`/`False` (UT99 only: 4-tap cubic B-spline lightmap filtering. UT2004 keeps many lightmaps on one page, so it stays off there). |
 | `ToneMap` | `URGL_TONEMAP` | `0` | `0` (off), `1` (ACES filmic), `2` (AgX minimal fit), `3` (Neutral HDR; recommended default for HDR). Enables `GL_RGBA16F` HDR scene + clean HUD separation. |
 | `Exposure` | `URGL_EXPOSURE` | `1.0` | `0.1` to `8.0` (linear exposure multiplier when `ToneMap` > 0). |
 | `SoftParticles` | `URGL_SOFT_PARTICLES` | `False` | `True`/`False` (depth-faded soft particle intersections). |
@@ -241,8 +269,14 @@ Sharpen=0.25
 | `Sharpen` | `URGL_SHARPEN` | `0.0` | `0.0` to `1.0` (AMD FidelityFX CAS strength; `0.0` = off). |
 | `OneXBlending` | `URGL_ONE_X_BLENDING` | `False` | `True`/`False` (UT99 1X lightmap/Gouraud blending without 2X overbright). |
 | `DetailMax` | `URGL_DETAIL_MAX` | `2` | `1` to `3` (UT99 multi-octave `DetailTexture` cascade depth). |
+| `ShaderAlphaHUD` | `URGL_SHADER_ALPHA_HUD` | v469: `True`, v436: `False` | `True`/`False` (UT99: see-through HUD pictures cover the scenery behind them instead of washing out over bright places, like the v469 OpenGL renderer). |
 
-Engine-level keys such as `HighDetailActors=True`, `SuperHighDetailActors=True`, and `DetailTextures=True` are read by Unreal Engine itself under `[UrGLDrv.UrGLRenderDevice]` in `UT2004.ini` (not `UrGLDrv.ini`).
+The games also read a few renderer options themselves. Those go under `[UrGLDrv.UrGLRenderDevice]` in the game's own INI (not `UrGLDrv.ini`) and are on unless you set them to `False`:
+
+- UT2004 (`UT2004.ini`): `HighDetailActors`, `SuperHighDetailActors`, `DetailTextures`
+- UT99 (`UnrealTournament.ini`): `VolumetricLighting`, `ShinySurfaces`, `Coronas`, `HighDetailActors`, `DetailTextures`
+
+Up to v0.3.6, UT99 and the Linux version of UT2004 kept them in `UrGLDrv.ini`. If you had changed them there, set them once more after the update.
 
 ### Diagnostic and path environment variables
 
@@ -251,7 +285,8 @@ Engine-level keys such as `HighDetailActors=True`, `SuperHighDetailActors=True`,
 | `URGL_SIDECAR_DIR` | `../TexturesPBR` | Override path to the `TexturesPBR/` sidecar directory. |
 | `URGL_GL_DEBUG` | `0` | Enable OpenGL `KHR_debug` error logging in the game log (`1`/`0`). |
 | `URGL_FPS_LOG` | `0` | Log an FPS summary when the renderer shuts down (`1`/`0`). |
-| `URGL_DUMP_FRAME` | `0` | Frame index to dump via `ReadPixels` (pair with `URGL_DUMP_PATH`). |
+| `URGL_DUMP_PATH` | unset | Write one frame to this file as a PPM picture. Nothing is dumped while it is unset. |
+| `URGL_DUMP_FRAME` | `90` | Which frame `URGL_DUMP_PATH` saves, counted from the start of the game. |
 | `URGL_TRACE_DRAWS` | `0` | Log draw calls on frame `URGL_TRACE_FRAME` (default `30`) for debugging (`1`/`0`). |
 
 ## Sidecar `TexturesPBR/` format and packs
@@ -274,6 +309,8 @@ Packs load in alphabetical order so later packs override earlier ones. Each pack
 | `_E` | Emissive map (BC7 uses alpha mask; DXT/TGA derive mask from RGB peak) | `.dds` (BC7, DXT1/3/5, raw), `.tga` |
 
 Compressed DDS files (`BC4`/`BC5`/`BC7` and multi-mip `DXT1`/`DXT3`/`DXT5`, legacy FourCC or `DX10` extended headers) upload directly to the GPU with their full mip chain, cutting `.upbr` archive sizes by 80–97% and GPU VRAM usage by 4x–8x. Use `python3 scripts/pack_upbr.py <TexturesPBR_dir> -o <pack.upbr>` to convert a loose PBR folder into a compressed `.upbr` pack with BC5 normals and packed `_ORM`/`_ORMH` maps.
+
+The packer writes DXT1 for opaque diffuse and RGB `_ORM` maps, and DXT5 for alpha-bearing diffuse, emissive, and `_ORMH` maps. Supply height as a separate `_H` map or as alpha in an explicit `_ORMH` source. For a skin mask in `_ORM` alpha, set `SkinMaskInOrmAlpha=True` in the input folder's `UrGLDrv_Materials.ini`. Use `[TexName]` for flat input or `[Package.TexName]` for a package-specific override in its subfolder. The packer preserves that alpha using DXT5. It scales high-depth grayscale samples from 0–65535 to 0–255.
 
 > **Why base `.utx` files still need real textures:** `.upbr` packs are optional sidecars, not replacements for `.utx` contents. Unreal Engine 1 and 2 cannot reference `.upbr` packs directly; the game loads `.utx` packages first and UrGLDrv swaps textures by `Package.TexName` at render time. Keeping real, DXT-compressed textures in `.utx` keeps a single network-compatible `.utx` package build for stock and UrGLDrv players on multiplayer servers (`ServerPackages`), keeps characters looking right on stock renderers (`OpenGLDrv`/`D3DDrv`/`D3D9Drv`) and when `SidecarDiffuse=False` (or both `SidecarPBR=False` and `SidecarDiffuse=False` for full fallback), and supplies engine-loaded portraits, material trees, clamp modes, matching aspect ratios (recommended; `AspectMismatch` logs a warning), and original cutout/alpha masks whenever an opaque `_D` sidecar has no alpha channel. Shrunk stub `.utx` textures only make sense in a private UrGLDrv+PBR-only setup (stock-renderer clients would see the poor stubs) and still need valid names, material trees, portraits, and alpha masks.
 
@@ -301,7 +338,7 @@ RimPower=3.0
 ```
 
 Material override keys added in v0.3.2:
-- `SkinMaskInOrmAlpha`: treats the alpha channel of a packed `_ORM` map as a per-pixel skin mask for `BareSkinMatte` and `SkinScatter`, so armor, visors, and eyes on the same atlas stay glossy (automatically disabled when `_ORMH`, `_H`, or split maps are present).
+- `SkinMaskInOrmAlpha` uses the alpha channel of a packed `_ORM` map as a per-pixel skin mask for `BareSkinMatte` and `SkinScatter`, so armor, visors, and eyes on the same atlas stay glossy. `SkinMaskInOrmAlpha=True` takes priority over a separate `_H` map. Both use the same alpha channel. `_ORMH` and split maps cannot supply a skin mask.
 - `PBRReplaceCombiner`: lets sidecar PBR replace safe untinted UE2 combiners while keeping tinted or vertex-colored combiners intact.
 - `EmissiveOverride` and `EmissiveScale`: override emissive output (`0`/`1`) and scale `_E` glow intensity (`0.0` to `16.0`).
 - `RimColor`, `RimStrength`, and `RimPower`: Fresnel rim lighting (`R,G,B` floats `0.0` to `4.0`, strength `0.0` to `4.0`, power `0.5` to `16.0`).
@@ -321,6 +358,9 @@ UrGLDrv separates its platform-independent OpenGL 4.3+ Core backend (`src/gl/`) 
 - [x] v0.3.2: Per-pixel skin mask in packed `_ORM` alpha (`SkinMaskInOrmAlpha`), guarded UE2 combiner replacement (`PBRReplaceCombiner`), emissive override and scaling (`EmissiveOverride`, `EmissiveScale`), Fresnel rim lighting (`RimColor`, `RimStrength`, `RimPower`), and cross-texture `_N`/`_ORM` map aliasing (`NormalFrom`, `OrmFrom`).
 - [x] v0.3.3: Neutral HDR tone mapping (`ToneMap=3`, recommended HDR default), configurable bloom (`BloomThreshold`, `BloomIntensity`), real-time `ShadowBitmapMaterial` + `BlobShadow` projector fixes across all UT2004 ABIs (`URenderDevice` render-target capabilities, projective `coord.z` UV division, unlit `UProjectorMaterial` gradient/static fading, and 3D `TexCoord0` streams), and PBR overlay shader preservation (`PlayerShieldSh`, `LightningHit`, `LinkHit`, `WeaponUDamageShader`, `PlayerTrans*`) with `invariant gl_Position` (Linux x64 and all 5 Windows MSVC DLLs built and verified).
 - [x] v0.3.4: UT99 stock renderer parity (`0.9999` UWindow SSIM, `0.9836–0.9927` 3D demo SSIM) and UT2004 material/PBR parity — added `OneXBlending` (`URGL_ONE_X_BLENDING`), `DetailMax` (`URGL_DETAIL_MAX`, 1–3 octave `DetailTexture` cascade) and `_E` emissive sidecar support on UT99, `MacroTexture` 1X modulation, v469f `RealtimeChangeCount` (v436 `bRealtimeChanged`) dynamic/procedural texture refresh, `TEXF_P8` masked edge dilation, `TEXF_BGRA8_LM` bit-7 mask, `TEXF_BC4`/`BC5`/`BC7`/`R8`/`RG8`/`RGBA8_` texture format support, `PF_Unlit`/`PF_FlatShaded`/`PF_Selected` poly flags, `SyncViewportBrightness` stock `Brightness * 2.0` gamma curve, `Draw2DLine`/`Draw2DPoint` and sub-viewport sync, UnrealEd hit-picking (`PushHit`/`PopHit`), and expanded UT2004 runtime overlay `UShader` detection (`IsOverlayShader` for `Transient` and `UFinalBlend`-fallback `Opacity`/`SelfIllumination` overlays). All 7 Linux and Windows targets verified with 0 GL errors.
+- [x] v0.3.5: `MenuPreviewPBR` studio lighting for the character previews in UT2004's menus.
+- [x] v0.3.6: no more blank white start in UT99 v469f-rc7, the nearest display mode when the wanted one does not exist, and a safer start and shutdown on Windows.
+- [x] v0.3.7: a bug hunt through the whole renderer in both games, with more than 90 fixes: lamp light, material order, terrain, projectors and dynamic lightmaps in UT2004, detail textures, light and engine options in UT99, fullscreen mode and lost contexts on Windows, and texture packs. See [docs/findings.md](docs/findings.md).
 
 ## License
 

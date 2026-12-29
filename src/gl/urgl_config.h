@@ -3,6 +3,7 @@
 #pragma once
 
 #include <filesystem>
+#include <optional>
 #include <string_view>
 #include <vector>
 
@@ -37,16 +38,24 @@ struct Config {
     float bloomIntensity = 0.5f;     // 0.0..4.0
     bool oneXBlending = false;       // UE1 1X lightmap blending (no 2X boost)
     int detailMax = 2;               // 1..3 UE1 detail texture cascade octaves
+    // UE1 see-through HUD pictures cover what is behind them instead of only adding light.
+    // Unset: what the game's own OpenGL renderer does (on for v469, off for v436).
+    std::optional<bool> shaderAlphaHud{};
 };
 
 // Same contract as std::getenv; replaceable so tests need not touch the process environment.
 using EnvFn = const char* (*)(const char*);
+// Receives warnings about bad values; stderr when null.
+using ConfigLogFn = void (*)(const char*);
 
 // Reads a process switch using EnvValueEnables.
 bool EnvFlagSet(const char* name);
 
 // How URGL_* switches are read: trim whitespace, then reject empty values, "0", "false", "off" or "no".
 bool EnvValueEnables(std::string_view value);
+
+// Parses a trimmed boolean in either INI file. Invalid values leave out unchanged.
+bool ParseIniBool(std::string_view s, bool& out);
 
 // Applies the keys of the [UrGLDrv.UrGLRenderDevice] section; invalid values are ignored.
 // Accepts ANSI, UTF-8 and UTF-16LE (with BOM) text.
@@ -56,10 +65,16 @@ void ParseConfigIni(std::string_view text, Config& config);
 void ApplyConfigEnv(Config& config, EnvFn env = nullptr);
 
 // Reads the INI files in order (missing or over 1 MB: skipped), then the environment.
-Config LoadConfig(const std::vector<std::filesystem::path>& iniFiles, EnvFn env = nullptr);
+Config LoadConfig(const std::vector<std::filesystem::path>& iniFiles, EnvFn env = nullptr,
+                  ConfigLogFn log = nullptr);
 
 // Searches next to this library, then the working directory and its System/ folder,
 // then ~/.ut2004/System/ on Linux.
-Config LoadConfig();
+Config LoadConfig(ConfigLogFn log = nullptr);
+
+#ifndef _WIN32
+// The player's home folder by its real path; empty when there is none.
+std::filesystem::path HomeDir();
+#endif
 
 } // namespace urgl

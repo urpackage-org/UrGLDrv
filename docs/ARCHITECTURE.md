@@ -7,7 +7,7 @@ src/
 ├── gl/          # Platform/version-independent C++20 + OpenGL 4.3+ Core
 │   ├── gl_loader.{h,cpp}      # Minimal GL 4.3+ proc loader (SDL_GL_GetProcAddress / wglGetProcAddress)
 │   ├── gl_types.h             # Shared draw, material, light, and vertex descriptors
-│   ├── gl_shaders.{h,cpp}     # GLSL 430 Core shaders (19 stages, 17 linked programs)
+│   ├── gl_shaders.{h,cpp}     # GLSL 430 Core shaders (26 stages, 24 linked programs)
 │   ├── gl_backend.{h,cpp}     # FBO/MRT targets, MSAA, HDR/tone map, bloom, GTAO, SSR, FXAA/CAS, UBOs, ring buffers
 │   ├── sidecar_pbr.{h,cpp}    # TexturesPBR/ loose + .zip/.upbr loader (RFC 1951 Inflate + CRC-32) + UrGLDrv_Materials.ini
 │   └── urgl_config.{h,cpp}    # INI + URGL_* environment override parser
@@ -35,7 +35,10 @@ When any offscreen stage is active, `CreateSceneTargets()` allocates only the ta
 | `scene_.colorOnlyFbo` | `COLOR_ATTACHMENT0` only (`colorRbo` or `colorTex`) | Target for GTAO and SSR apply passes so `gbufTex` can be sampled with zero framebuffer feedback loops. |
 | `scene_.resolveFbo`, `scene_.gbufResolveFbo` | Single-sample `colorTex`, single-sample `gbufTex` (`GL_RGB10_A2`) | MSAA resolve targets (color via `BlitFramebuffer`, gbuf exact sample 0 via `post_.ssrResolve`). |
 | `depthResolve_` | Single-sample `GL_DEPTH24_STENCIL8` texture (`GL_NONE` color) | Resolved scene depth read by soft particles, GTAO, and SSR (`post_.depthResolve` exact sample 0 on MSAA; `BlitFramebuffer` when single-sampled). |
+| `appliedDepth_` | Same as `depthResolve_`, only with GTAO | Scene depth at the previous GTAO pass of the segment. A later pass shades only the pixels whose depth changed since. |
 | `gtao_[2]` | Half-res `GL_RG16F` ping-pong (AO + linear depth, nearest) | GTAO horizon trace and 2-pass separable bilateral blur. |
+| `gtao_.blockFbo` | `GL_R8`, one pixel per 8x8 screen block | Blocks with a changed depth. A later GTAO pass applies its result only there. |
+| `gtao_.markFbo` | `GL_R8`, one pixel per 32x32 screen tile | The same for tiles. A later GTAO pass traces and blurs only in and around them. |
 | `ssr_` | Half-res `GL_RGBA16F` | Screen-space reflection ray-march hit buffer. |
 | `bloomTargets_[2]` | Half-res `GL_RGBA16F` ping-pong | Bright-pass extraction and separable H/V Gaussian blur (linear HDR when `ToneMap` > 0). |
 | `ldr_` | Full-res `GL_RGBA8` | Scratch LDR buffer used between `composite`, `FXAA`, and `CAS`. |
@@ -43,20 +46,22 @@ When any offscreen stage is active, `CreateSceneTargets()` allocates only the ta
 | `readback_` (`hdrFbo`, `ldrFbo`) | Lazily allocated full-res `GL_RGBA16F`/`GL_RGBA8` | Non-destructive mid-frame `ReadPixels()` compositing without mutating live scene or segment state. |
 | `copyFbo_` | Full-res color RBO | Saved post-composite copy so `ReadPixels()` works reliably after `SwapBuffers`. |
 
-### Shader stages and linked programs (19 stages, 17 programs)
+### Shader stages and linked programs (26 stages, 24 programs)
 
 All shaders compile as strict `#version 430 core` with zero `#extension` directives and are verified offline by `scripts/validate_shaders.py` via Khronos `glslangValidator`.
 
-5 scene programs built from `kVertexShaderSrc` + `kFragmentShaderSrc` with compile-time preprocessor variants:
+5 kinds of scene program built from `kVertexShaderSrc` + `kFragmentShaderSrc` with compile-time preprocessor variants:
 1. Stock (no defines): lean stock UE1/UE2 shading, combiners, fog, lightmaps, detail maps.
 2. Stock + `URGL_SSR`: stock shading with `COLOR_ATTACHMENT1` gbuf zero/mask output for SSR.
 3. `URGL_PBR`: screen-space cotangent normals, Cook-Torrance GGX specular, steep POM (`_H`), Kaplanyan-Hill Specular AA, Skin Scatter wrap lighting, Ambient Hemisphere IBL, and normal-perturbed cubemaps.
 4. `URGL_PBR` + `URGL_SSR`: PBR shading plus view-space normal/roughness packing into `RGB10_A2` gbuf.
 5. `URGL_SOFT`: depth-faded soft particles sampling `depthResolve_.tex`.
 
-12 fullscreen-triangle post-process programs sharing `kPostVertexShaderSrc`:
+Each kind is linked twice (`ShaderPair`). The twin with `URGL_MIX` also evaluates a material's combiner nodes and expression references, and `NeedsMixing()` picks it per draw. That code needs so many registers that one program for everything cost weak GPUs about a quarter of their speed, although only a few materials use it.
+
+14 fullscreen-triangle post-process programs sharing `kPostVertexShaderSrc`:
 - `composite`, `bright`, `blur`
-- `gtao`, `gtaoBlur`, `gtaoApply`
+- `gtao`, `gtaoBlur`, `gtaoApply`, `gtaoBlock`, `gtaoMark`
 - `depthResolve`
 - `ssrResolve`, `ssrTrace`, `ssrApply`
 - `fxaa`, `cas`
@@ -66,7 +71,7 @@ All shaders compile as strict `#version 430 core` with zero `#extension` directi
 All three UBOs are checked with `static_assert` at compile time and uploaded only when dirty:
 
 - `ViewFogUBO` (224 bytes): `view`, `proj`, `camWorldPos`, `fogParams`, `fogColor`, `viewFlags` (`flipY`, `fogEnabled`, `clipPlaneEnabled`, `hdrScene`), `clipPlane`, and `upDir` (offset 208; `xyz` = lighting-space up vector, `w` = SSR max roughness `0.35`).
-- `ObjectLightUBO` (592 bytes): `model`, `ambientColor`, `globalColor`, `lightFlags`, `objectFlags` (offset 112; `x` = lightmap UV slot, `y` = `bicubicLightmaps`), 8 dynamic lights (`lightPos`, `lightDir`, `lightColor`, `lightEnabled`, `lightDirectional`), and `lightmapBounds` (offset 576; atlas chart `minUV`/`maxUV` clamp).
+- `ObjectLightUBO` (592 bytes): `model`, `ambientColor`, `globalColor`, `lightFlags`, `objectFlags` (offset 112; `x` = lightmap UV slot, `y` = `bicubicLightmaps`), 8 dynamic lights (`lightPos` with the fade constant in `w`, `lightDir` with the spot cutoff in `w`, `lightColor` with the fade slope in `w`, `lightEnabled`, `lightDirectional`), and `lightmapBounds` (offset 576; atlas chart `minUV`/`maxUV` clamp).
 - `MaterialUBO` (1168 bytes): 8 texture stage matrices and constant colors, `constantColor`, `colorModTint`, `matParams` (`alphaRef`, `detailScale`, `alphaCutout`, `flipNormalY`), stage metadata flags, `matFlags0..3` (`matFlags3` at offset 736), `pbrParams`, nested combiner AST (`combineOps`, `combineArgs`, `extraConstColors`, `exprRefs`, `combineInfo` at offset 1104), `fxParams` (offset 1120; `POMScale`, UT99 `detailScaleV`, skin wrap, IBL strength), `fxParams2` (offset 1136; `softParticleDepth`, `emissiveScale`), and `rimParams` (offset 1152; `rimColor * rimStrength`, `rimPower`).
 
 ### Zero-dependency `.zip` / `.upbr` pack loader (`src/gl/sidecar_pbr.{h,cpp}`)
@@ -82,7 +87,7 @@ All three UBOs are checked with `static_assert` at compile time and uploaded onl
 ### Per-frame pass order and fallback cascade
 
 1. `BeginFrame()`: runs `PrepareSceneTargets()`. On neutral fast-path frames, binds FBO 0 and skips steps 3 to 5.
-2. 3D scene rendering: perspective draws run into `scene_.fbo` using the stock, PBR, SSR MRT, or soft-particle shader. Before a soft-particle draw, `PrepareSoftDepth()` lazily calls `ResolveSceneDepth()`.
+2. 3D scene rendering: perspective draws run into `scene_.fbo` using the stock, PBR, SSR MRT, or soft-particle shader. Before a soft-particle draw, `PrepareSoftDepth()` lazily calls `ResolveSceneDepth()`. Before a see-through draw that follows solid geometry, `ApplyEffectsBeforeForeground()` runs the GTAO and SSR passes of step 3 early, so that smoke, glass and coronas are neither darkened nor covered by reflections. Solid geometry after that gets a pass of its own that touches only the pixels it changed (at most three early passes per segment).
 3. Segment boundary (`Clear` with depth clear, or `BeginUiPhase()`): `FlushSegmentEffects()` checks viewport/projection eligibility (skipping skyboxes, child portals, and partial viewports) and runs `RunSegmentPostPasses()`:
    - `ResolveSceneDepth()` -> single-sample `depthResolve_.tex`.
    - Half-res GTAO trace -> horizontal and vertical bilateral blur in `gtao_[2]` -> full-res multiplicative apply into `scene_.colorOnlyFbo`.
@@ -139,6 +144,8 @@ full -> drop SSR -> drop GTAO -> drop soft particles -> drop FXAA/CAS -> drop MS
 - `[19..25]`: `SetPrecacheMode`, `SetZBias`, `SetVertexStreams`, `SetDynamicStream`, `SetIndexBuffer`, `SetDynamicIndexBuffer`, `DrawPrimitive`
 - `[26..34]`: `PixoSetHint`, `PixoResetHint`, `PixoCreateTexture`, `LockDynBuffer`, `UnlockDynBuffer`, `DrawDynQuads`, `DrawQuads`, `IsLightmapping`, `ResolveRenderTarget`
 
+`EnableLighting` gets an `FSphere` by value. On Linux that is a hidden pointer (the engine's class has a copy constructor), on Windows x64 a pointer to a copy, and on Windows x86 the 16 bytes lie on the stack. The sphere belongs to the state that `PushState` and `PopState` save.
+
 ## Verified UT2004 Windows ABIs (`win64_3374` and `win32_3369`)
 
 - Layouts and slot numbers are defined in `include/ue2_abi_3374_win64.h`, `include/ue2_abi_3369_win32.h`, and verified by `tests/test_win_abi_layout.cpp`.
@@ -154,7 +161,7 @@ full -> drop SSR -> drop GTAO -> drop soft particles -> drop FXAA/CAS -> drop MS
 
 ## Verification and automated testing
 
-- Unit and ABI tests (`ctest`, 7/7 on Linux + Windows MSVC x64/x86): `abi_layout`, `ut99_abi_layout`, `sidecar_pbr`, `config`, `material_translate`, `parser_fuzz`, `gl_backend_headless`, and `test_win_abi_layout`.
-- Shader compliance: `scripts/validate_shaders.py` validates all 19 embedded GLSL 430 Core shader stages and all 17 linked programs with Khronos `glslangValidator`.
+- Unit and ABI tests: `ctest` runs 12 tests on Linux (`abi_layout`, `ut99_abi_layout`, `ut99_draw`, `ut2004_device`, `sidecar_pbr`, `config`, `material_translate`, `parser_fuzz`, `gl_backend_headless`, `script_results`, `pack_upbr`, `package_release`). `scripts/test_win.bat` builds and runs the portable ones on Windows with MSVC x64 and x86, plus `test_win_abi_layout`, `test_win_wgl` against the real driver, `test_win_window` and `test_win_setres` for fullscreen switches with stand-in game windows, `test_win_load`, which loads the finished DLLs without a game, and `test_win_imports`, which checks that the v436 driver refuses the v469f engine.
+- Shader compliance: `scripts/validate_shaders.py` validates all 26 embedded GLSL 430 Core shader stages and all 24 linked programs with Khronos `glslangValidator`.
 - Static and dynamic analysis: GitHub Actions CI runs ASan + UBSan + LSan, Mesa `llvmpipe` headless OpenGL + UBSan, parallel `clang-tidy`, CodeQL, and Windows MSVC x64/x86 builds and tests on every push.
 - Live offscreen smoke suite: `scripts/smoke_test_linux.sh` tests UT2004 (`DM-Rankin`, `ONS-Torlan`) and UT99 (`DM-Deck16][`, `CTF-Coret`, `DM-Fractal`) inside `bwrap` read-only sandboxes under `gamescope --backend headless` with `URGL_GL_DEBUG=1`.

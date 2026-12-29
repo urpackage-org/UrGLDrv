@@ -1,7 +1,8 @@
-// libFuzzer target for the image, INI and texture-name parsers. The first byte picks the
-// parser. Build from the repository root:
+// libFuzzer target for the image, INI, texture-name and .upbr/.zip pack parsers. The first
+// byte picks the parser. Build from the repository root:
 //   clang++ -std=c++20 -g -O1 -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=all
 //     tests/fuzz_parsers.cpp src/gl/sidecar_pbr.cpp src/gl/urgl_config.cpp -ldl -o fuzz_parsers
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -9,6 +10,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "../src/gl/sidecar_pbr.h"
 #include "../src/gl/urgl_config.h"
@@ -35,11 +37,26 @@ void CheckDecode(bool ok, const urgl::Image& img) {
     }
 }
 
+// Names in a pack become lookup keys: no way out of the pack, one kind of separator.
+bool IsPlainEntryName(std::string_view name) {
+    if (name.empty() || name.front() == '/') return false;
+    if (name.find('\\') != std::string_view::npos) return false;
+    if (name.find('\0') != std::string_view::npos) return false;
+    for (std::size_t start = 0; start <= name.size();) {
+        const std::size_t end = std::min(name.find('/', start), name.size());
+        if (name.substr(start, end - start) == "..") return false;
+        start = end + 1;
+    }
+    return true;
+}
+
+constexpr std::size_t kMaxUnpacked = 1u << 16;
+
 } // namespace
 
 extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size) {
     if (size == 0) return 0;
-    const unsigned which = data[0] % 6u;
+    const unsigned which = data[0] % 8u;
     const std::uint8_t* body = data + 1;
     const std::size_t length = size - 1;
     const std::string_view text(reinterpret_cast<const char*>(body), length);
@@ -84,7 +101,7 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
         Require(config.anisotropy >= 1 && config.anisotropy <= 16);
         break;
     }
-    default: {
+    case 5: {
         const std::string name(text); // null-terminated copy
         std::string pkg;
         std::string tex;
@@ -94,6 +111,24 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
             Require(tex.find_first_of(" /\\.") == std::string::npos);
         } else {
             Require(pkg.empty() && tex.empty());
+        }
+        break;
+    }
+    case 6: {
+        std::vector<std::uint8_t> out;
+        (void)urgl::InflateRaw(body, length, kMaxUnpacked, out);
+        Require(out.size() <= kMaxUnpacked);
+        break;
+    }
+    default: {
+        std::vector<urgl::ZipEntryInfo> entries;
+        if (!urgl::ParseZipCentralDirectory(body, length, entries)) break;
+        for (const urgl::ZipEntryInfo& entry : entries) {
+            Require(IsPlainEntryName(entry.name));
+            std::vector<std::uint8_t> out;
+            if (urgl::ExtractZipEntryFromMemory(body, length, entry, kMaxUnpacked, out)) {
+                Require(out.size() == entry.uncompSize && out.size() <= kMaxUnpacked);
+            }
         }
         break;
     }

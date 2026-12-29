@@ -8,6 +8,7 @@
 
 #include "../include/ue2_abi_3374_linux.h"
 #include "../src/gl/gl_backend.h"
+#include "fake_gl.h"
 
 static int failures = 0;
 #define CHECK(x)                                                          \
@@ -117,7 +118,6 @@ struct FakeGLState {
 
 FakeGLState gFake;
 
-void Noop() {}
 const GLubyte* FakeGetString(GLenum) { return reinterpret_cast<const GLubyte*>("fake"); }
 const GLubyte* FakeGetStringi(GLenum name, GLuint index) {
     if (name == GL_EXTENSIONS && index == 0) {
@@ -431,7 +431,8 @@ void* FakeProc(const char* name) {
         static auto fakeGetError = +[]() -> urgl::GLenum { return 0; };
         return reinterpret_cast<void*>(fakeGetError);
     }
-    return reinterpret_cast<void*>(&Noop);
+    static const GLApi others = FakeGL();
+    return FindGLProc(others, name);
 }
 
 void* MissingProc(const char*) { return nullptr; }
@@ -448,6 +449,9 @@ static_assert(kUTextureDetailOffset == 0x90);
 static_assert(kUTextureDetailScaleOffset == 0x98);
 
 // URenderDevice capability flags and material/actor offsets (v3374 Linux x86_64).
+static_assert(kRenderDeviceHighDetailActorsOffset == 0x64);
+static_assert(kRenderDeviceSuperHighDetailActorsOffset == 0x68);
+static_assert(kRenderDeviceDetailTexturesOffset == 0x70);
 static_assert(kRenderDeviceSupportsCubemapsOffset == 0x78);
 static_assert(kRenderDeviceSupportsZTrickOffset == 0x7c);
 static_assert(kRenderDeviceSupportsRenderTargetsOffset == 0x80);
@@ -740,37 +744,45 @@ void TestPostProcess() {
     sl.streams[0].attribs[0] = {static_cast<std::uint8_t>(VertexAttribFunc::Position),
                                 static_cast<std::uint8_t>(VertexAttribType::Float3), 0};
 
-    // Bloom (3D perspective frame): HDR buffers, UI FBO, bright + two blur + HDR->UI + UI->FBO0.
+    // Bloom (3D perspective frame): UI FBO, bright + two blur + scene->UI + UI->FBO0.
     p.SetMsaaSamples(0);
     p.SetBloom(true, 0.8f, 0.5f);
-    const int hdrBefore = gFake.colorTex16FCalls;
-    p.BeginFrame(80, 40);
-    CHECK(gFake.colorTex16FCalls == hdrBefore + 3);
-    p.SetTransform(TransformType::CameraToScreen, perspProj);
-    p.BindVertexStreams(sl);
-    p.SetMaterial(MaterialDesc{});
-    p.DrawPrimitive(PrimitiveType::TriangleList, 0, 1, 0, 2);
-    CHECK(p.HasPerspectiveDraw());
-    // BlendMode::Translucent in active HDR scene uses additive (GL_ONE, GL_ONE), and switches
-    // back to screen blend (GL_ONE, GL_ONE_MINUS_SRC_COLOR) on offscreen RT / UI phase.
-    MaterialDesc trMat{};
-    trMat.blendMode = BlendMode::Translucent;
-    p.SetMaterial(trMat);
-    p.DrawPrimitive(PrimitiveType::TriangleList, 0, 1, 0, 2);
-    CHECK(gFake.lastBlendSrcRGB == GL_ONE && gFake.lastBlendDstRGB == GL_ONE);
-    CHECK(p.SetRenderTarget(0x2, 16, 16));
-    p.DrawPrimitive(PrimitiveType::TriangleList, 0, 1, 0, 2);
-    CHECK(gFake.lastBlendSrcRGB == GL_ONE && gFake.lastBlendDstRGB == GL_ONE_MINUS_SRC_COLOR);
-    CHECK(p.SetRenderTarget(0, 0, 0));
-    p.DrawPrimitive(PrimitiveType::TriangleList, 0, 1, 0, 2);
-    CHECK(gFake.lastBlendSrcRGB == GL_ONE && gFake.lastBlendDstRGB == GL_ONE);
-    int draws = gFake.drawArraysCalls;
-    int endBlits = gFake.blitCalls;
-    gFake.compositeUniformCalls = 0;
-    p.EndFrame();
-    // Identity grade fast-blits ui_.fbo -> FBO 0 (4 fullscreen draws: bright + 2 blur + HDR->UI).
-    CHECK(gFake.drawArraysCalls == draws + 4 && gFake.blitCalls == endBlits + 2);
-    CHECK(Near(gFake.firstCompositeParams[3], 0.5f)); // bloomIntensity active for 3D scene
+    int draws = 0;
+    int endBlits = 0;
+    for (const int toneMap : {0, 1}) {
+        p.SetToneMap(toneMap, 1.0f);
+        const int hdrBefore = gFake.colorTex16FCalls;
+        p.BeginFrame(80, 40);
+        // Two blur buffers; the scene itself is only HDR for tone mapping.
+        CHECK(gFake.colorTex16FCalls == hdrBefore + (toneMap ? 3 : 2));
+        p.SetTransform(TransformType::CameraToScreen, perspProj);
+        p.BindVertexStreams(sl);
+        p.SetMaterial(MaterialDesc{});
+        p.DrawPrimitive(PrimitiveType::TriangleList, 0, 1, 0, 2);
+        CHECK(p.HasPerspectiveDraw());
+        // BlendMode::Translucent in an active HDR scene uses additive (GL_ONE, GL_ONE), and
+        // screen blend (GL_ONE, GL_ONE_MINUS_SRC_COLOR) in a 0..1 scene, offscreen RT / UI phase.
+        const GLenum sceneDst = toneMap ? GL_ONE : GL_ONE_MINUS_SRC_COLOR;
+        MaterialDesc trMat{};
+        trMat.blendMode = BlendMode::Translucent;
+        p.SetMaterial(trMat);
+        p.DrawPrimitive(PrimitiveType::TriangleList, 0, 1, 0, 2);
+        CHECK(gFake.lastBlendSrcRGB == GL_ONE && gFake.lastBlendDstRGB == sceneDst);
+        CHECK(p.SetRenderTarget(0x2, 16, 16));
+        p.DrawPrimitive(PrimitiveType::TriangleList, 0, 1, 0, 2);
+        CHECK(gFake.lastBlendSrcRGB == GL_ONE && gFake.lastBlendDstRGB == GL_ONE_MINUS_SRC_COLOR);
+        CHECK(p.SetRenderTarget(0, 0, 0));
+        p.DrawPrimitive(PrimitiveType::TriangleList, 0, 1, 0, 2);
+        CHECK(gFake.lastBlendSrcRGB == GL_ONE && gFake.lastBlendDstRGB == sceneDst);
+        draws = gFake.drawArraysCalls;
+        endBlits = gFake.blitCalls;
+        gFake.compositeUniformCalls = 0;
+        p.EndFrame();
+        // Identity grade fast-blits ui_.fbo -> FBO 0 (4 fullscreen draws: bright + 2 blur + scene->UI).
+        CHECK(gFake.drawArraysCalls == draws + 4 && gFake.blitCalls == endBlits + 2);
+        CHECK(Near(gFake.firstCompositeParams[3], 0.5f)); // bloomIntensity active for 3D scene
+        CHECK(Near(gFake.firstCompositeParams[4], static_cast<float>(toneMap)));
+    }
 
     // Menu-only frame (0 perspective draws): skips bloom and tone mapping completely.
     p.SetToneMap(1, 1.5f);
@@ -913,14 +925,6 @@ void TestPostProcess() {
         CHECK(p.ActiveProgramHandle() == p.StockSsrShaderHandle());
         CHECK(gFake.lastColorMask1 == GL_TRUE);
 
-        // Transparent draw disables ColorMaski(1).
-        MaterialDesc trMat = opMat;
-        trMat.blendMode = BlendMode::AlphaBlend;
-        trMat.zWrite = false;
-        p.SetMaterial(trMat);
-        p.DrawPrimitive(PrimitiveType::TriangleList, 0, 1, 0, 2);
-        CHECK(gFake.lastColorMask1 == GL_FALSE);
-
         // Invisible depth-writing portal keeps ColorMaski(1) enabled so stale gbuf is cleared.
         MaterialDesc invMat = opMat;
         invMat.blendMode = BlendMode::Invisible;
@@ -929,6 +933,20 @@ void TestPostProcess() {
         p.DrawPrimitive(PrimitiveType::TriangleList, 0, 1, 0, 2);
         CHECK(p.ActiveProgramHandle() == p.StockSsrShaderHandle());
         CHECK(gFake.lastColorMask1 == GL_TRUE);
+
+        // Transparent draw disables ColorMaski(1).
+        MaterialDesc trMat = opMat;
+        trMat.blendMode = BlendMode::AlphaBlend;
+        trMat.zWrite = false;
+        p.SetMaterial(trMat);
+        p.DrawPrimitive(PrimitiveType::TriangleList, 0, 1, 0, 2);
+        CHECK(gFake.lastColorMask1 == GL_FALSE);
+
+        // It also applied the reflections and cleared the gbuf: stock draws are lean again.
+        p.SetMaterial(opMat);
+        p.DrawPrimitive(PrimitiveType::TriangleList, 0, 1, 0, 2);
+        CHECK(p.ActiveProgramHandle() == p.ShaderHandle());
+        CHECK(gFake.lastColorMask1 == GL_FALSE);
 
         // In-world affine sprite pushed deeper than perspective scope must NOT open UI phase early.
         p.PushState();
@@ -955,16 +973,16 @@ void TestPostProcess() {
     const int progs = gFake.deleteProgramCalls;
     const int vaos = gFake.deleteVaoCalls;
     p.Shutdown();
-    // FBOs: scene, colorOnly, resolve, gbufResolve, 2 bloom, 2 gtao, ssr, ldr, ui, depthResolve,
-    // copy, 2 RTs = 15
-    CHECK(gFake.deleteFboCalls == fbos + 15);
+    // FBOs: scene, colorOnly, resolve, gbufResolve, 2 bloom, 2 gtao, gtaoBlock,
+    // gtaoMark, ssr, ldr, ui, depthResolve, appliedDepth, copy, 2 RTs = 18
+    CHECK(gFake.deleteFboCalls == fbos + 18);
     // RBOs: MS color, ui depth, copy, 2 RT depths = 5 (MS depth uses depthTexMs)
     CHECK(gFake.deleteRboCalls == rbos + 5);
-    // Texs: color, msaaGbuf, gbuf, depthTexMs, 2 bloom, 2 gtao, ssr, ldr, ui, depthResolve,
-    // 2 RTs, white, black cube = 16
-    CHECK(gFake.deleteTexturesCalls == texs + 16);
-    // Programs: 5 scene (stock, stockSsr, pbr, pbrSsr, soft) + 12 post = 17
-    CHECK(gFake.deleteProgramCalls == progs + 17 && gFake.deleteVaoCalls == vaos + 2);
+    // Texs: color, msaaGbuf, gbuf, depthTexMs, 2 bloom, 2 gtao, gtaoBlock,
+    // gtaoMark, ssr, ldr, ui, depthResolve, appliedDepth, 2 RTs, white, black cube = 19
+    CHECK(gFake.deleteTexturesCalls == texs + 19);
+    // Programs: 5 scene (stock, stockSsr, pbr, pbrSsr, soft), each with a twin, + 14 post = 24
+    CHECK(gFake.deleteProgramCalls == progs + 24 && gFake.deleteVaoCalls == vaos + 2);
 
     // Environment variables (including Phase 3.3 & 3.4), fallback to FBO 0 when buffers fail, and
     // re-evaluation of failedConfig_ when color-grading requirement changes.
@@ -1070,6 +1088,9 @@ int main() {
     CHECK(sizeof(UObject) == 0x50);
     CHECK(sizeof(URenderDevice) == 0xe8);
     CHECK(sizeof(FRenderCaps) == 16);
+    // Terrain layers are drawn one by one with their alpha maps, never as summed weights.
+    CHECK(offsetof(FRenderCaps, TerrainWeightMaps) == 0xc);
+    CHECK(kRenderCaps.TerrainWeightMaps == 0);
     CHECK(sizeof(FVertexComponent) == 8);
     CHECK(offsetof(FVertexComponent, Type) == 0);
     CHECK(offsetof(FVertexComponent, Function) == 4);
@@ -1138,7 +1159,8 @@ int main() {
     CHECK(b.ShaderHandle() != 0);
     CHECK(b.QuadIndexBuffer() != 0);
     CHECK(gFake.debugCallbackCalls == 0); // P-7: debug output gated on URGL_GL_DEBUG
-    CHECK(gFake.genSamplersCalls == 9);   // V10: 4 trilinear + lightmap/RT + 4 nearest (noSmooth)
+    // V10: 4 trilinear + lightmap/RT + 4 nearest (noSmooth) + nearest clamp
+    CHECK(gFake.genSamplersCalls == 10);
     CHECK(Near(gFake.samplerLodBias[gFake.samplerIds[0]], -0.5f));
     CHECK(Near(gFake.samplerLodBias[gFake.samplerIds[3]], -0.5f));
     CHECK(Near(gFake.samplerLodBias[gFake.samplerIds[4]], 0.0f));
@@ -1354,14 +1376,13 @@ int main() {
     // P-1 + V7: changing only MaterialDesc specular flags uploads only MaterialBlock.
     MaterialDesc specMat = b.State().material;
     specMat.mode = MaterialMode::Shader;
-    specMat.performLightingOnSpecular = true;
     specMat.modulateSpecular2X = true;
     b.SetMaterial(specMat);
     b.DrawPrimitive(PrimitiveType::TriangleList, 0, 1, 0, 2);
     CHECK(gFake.uboSubDataCalls == uboBefore + 1);
     CHECK(gFake.lastUboSubDataSize == static_cast<int>(sizeof(MaterialUBO)));
     CHECK(gFake.lastMaterial.matFlags0[0] == static_cast<std::int32_t>(MaterialMode::Shader));
-    CHECK(gFake.lastMaterial.matFlags2[2] == 1 && gFake.lastMaterial.matFlags2[3] == 1);
+    CHECK(gFake.lastMaterial.matFlags2[3] == 1);
 
     // P2: zTest=false && zWrite=true keeps GL_DEPTH_TEST enabled with GL_ALWAYS.
     MaterialDesc zwMat = specMat;
@@ -1618,7 +1639,7 @@ int main() {
     const int shDelSamp = gFake.deleteSamplersCalls;
     b.Shutdown();
     CHECK(!b.Ready());
-    CHECK(gFake.deleteSamplersCalls == shDelSamp + 9);
+    CHECK(gFake.deleteSamplersCalls == shDelSamp + 10);
 
     TestPostProcess();
     TestDetailAndNormalMap();

@@ -98,8 +98,8 @@ layout(location = 1) out vec3 vRelWorldPos; // camera-relative, so screen deriva
 layout(location = 2) out vec3 vWorldNormal;
 layout(location = 3) out vec4 vColor;
 layout(location = 4) out vec4 vSpecular;
-layout(location = 5) out vec2 vLightUV;
-layout(location = 6) out vec2 vBaseUV;
+layout(location = 5) out vec4 vLightBaseUV; // xy = light picture, zw = first texture coordinate
+layout(location = 6) out vec3 vCornerLight;
 layout(location = 7) out float vFogDepth;
 layout(location = 8) out vec4 vStageUV[6];
 
@@ -131,6 +131,44 @@ vec2 getUV(int idx) {
     return aTexCoord0.xy;
 }
 
+// Generated coordinates g for one stage. Cubemaps, projected pictures and terrain layers (which may
+// be mapped from the side) use the whole vector. Any other flat picture takes the raw x and y
+// (OpenGLDrv SetMaterialBlending); UE2 keeps 2D shifts in matrix row 2, which stock counts once,
+// and 3D coordinates add z on top.
+vec4 generatedCoord(int idx, bool isCube, vec3 g) {
+    if (isCube || uMatFlags0.x == 4 || (uTexProjected.x & (1 << idx)) != 0) return vec4(g, 1.0);
+    bool has3 = ((uTexProjected.y >> (4 * idx)) & 15) != 0;
+    return vec4(g.xy, has3 ? g.z + 1.0 : 1.0, 0.0);
+}
+
+// Fade of a lamp at a distance: 1 / (constant + slope * distance), with the distance squared for a
+// quadratic one (type 2). Like GL's own lights it never ends. A spotlight fades inside its cone too.
+float lampFade(int i, int lightType, float dist, vec3 ldir) {
+    float d = (lightType == 2) ? dist * dist : dist;
+    float fade = 1.0 / max(uLightPos[i].w + uLightColor[i].w * d, 1e-12);
+    if (uLightDir[i].w > 0.0) {
+        float spotDot = dot(-ldir, safeNormalize(uLightDir[i].xyz, vec3(0.0, 0.0, 1.0)));
+        fade *= (spotDot >= uLightDir[i].w) ? spotDot * spotDot : 0.0;
+    }
+    return fade;
+}
+
+// All lamps at one corner. The stock renderers leave this to fixed-function GL, which lights the
+// corners and blends between them. Surfaces with a PBR pack do it per pixel (computePbrLighting).
+vec3 lampLight(vec3 pos, vec3 n) {
+    vec3 light = vec3(0.0);
+    for (int i = 0; i < 8; ++i) {
+        if (getPackedInt(uLightEnabled[0], uLightEnabled[1], i) == 0) continue;
+        int lightType = getPackedInt(uLightDirectional[0], uLightDirectional[1], i);
+        vec3 toLight = (lightType == 1) ? -uLightDir[i].xyz : uLightPos[i].xyz - pos;
+        vec3 ldir = safeNormalize(toLight, vec3(0.0, 0.0, 1.0));
+        float amount = max(dot(n, ldir), 0.0);
+        if (lightType != 1) amount *= lampFade(i, lightType, length(toLight), ldir);
+        light += uLightColor[i].rgb * amount;
+    }
+    return light;
+}
+
 void main() {
     vec4 worldPos = uModel * vec4(aPos, 1.0);
     vec4 camPos = uView * worldPos;
@@ -154,7 +192,7 @@ void main() {
 
     for (int i = 0; i < 6; ++i) {
         int src = getPackedInt(uTexCoordSource[0], uTexCoordSource[1], i);
-        int isCube = getPackedInt(uTexIsCube[0], uTexIsCube[1], i);
+        bool isCube = getPackedInt(uTexIsCube[0], uTexIsCube[1], i) != 0;
         vec4 coord;
         if (src == 0 && uObjectFlags.z != 0 && uMatFlags0.x == 5) {
             // 3D TexCoord0 stream on MaterialMode::Projector (static projector U,V,Q): preserve .z divisor.
@@ -163,21 +201,13 @@ void main() {
             // UE2 2D TexModifiers put translations in row 2 (M[2][0..1]), so place homogeneous 1 in z.
             coord = vec4(getUV(src), 1.0, 0.0);
         } else if (src == 8) {
-            // TCS_WorldCoords
-            coord = vec4(worldPos.xyz, 1.0);
+            coord = generatedCoord(i, isCube, worldPos.xyz); // TCS_WorldCoords
         } else if (src == 9) {
-            // TCS_CameraCoords
-            coord = vec4(camPos.xyz, 1.0);
+            coord = generatedCoord(i, isCube, camPos.xyz); // TCS_CameraCoords
         } else if (src == 10) {
-            // TCS_WorldEnvMapCoords
-            coord = (isCube != 0)
-                ? vec4(worldRefl, 1.0)
-                : vec4(worldRefl.x * 0.5 + 0.5, worldRefl.y * 0.5 + 0.5, 1.0, 0.0);
+            coord = generatedCoord(i, isCube, worldRefl); // TCS_WorldEnvMapCoords
         } else if (src == 11) {
-            // TCS_CameraEnvMapCoords
-            coord = (isCube != 0)
-                ? vec4(camRefl, 1.0)
-                : vec4(camRefl.x * 0.5 + 0.5, camRefl.y * 0.5 + 0.5, 1.0, 0.0);
+            coord = generatedCoord(i, isCube, camRefl); // TCS_CameraEnvMapCoords
         } else if (src == 12) {
             // TCS_ProjectorCoords (transformed by projector matrix in uTexMatrix[i])
             coord = vec4(worldPos.xyz, 1.0);
@@ -195,9 +225,20 @@ void main() {
     vWorldNormal = worldNormal;
     vColor = aColor;
     vSpecular = aSpecular;
-    vLightUV = (uObjectFlags.x != 0) ? aTexCoord1 : aTexCoord0.xy;
-    vBaseUV = aTexCoord0.xy;
-    vFogDepth = abs(camPos.z);
+    vLightBaseUV = vec4((uObjectFlags.x != 0) ? aTexCoord1 : aTexCoord0.xy, aTexCoord0.xy);
+    vCornerLight = vec3(0.0);
+    if (uLightFlags.y != 0) {
+        vCornerLight = lampLight(worldPos.xyz, worldNormal);
+        if (uLightFlags.w == 0) {
+            vCornerLight += uAmbientColor.rgb;
+            // UE2 static meshes store baked static lighting in vertex color (GL_EMISSION).
+            if (uLightFlags.x != 0 && uMatFlags0.w != 0) vCornerLight += aColor.rgb;
+        }
+        vCornerLight = clamp(vCornerLight, vec3(0.0), vec3(1.0));
+    }
+    // Signed: a triangle that passes behind the camera interpolates wrongly when each vertex
+    // takes the absolute value. The fragment shader takes it per pixel instead.
+    vFogDepth = camPos.z;
 }
 )GLSL";
 
@@ -209,8 +250,8 @@ layout(location = 1) in vec3 vRelWorldPos;
 layout(location = 2) in vec3 vWorldNormal;
 layout(location = 3) in vec4 vColor;
 layout(location = 4) in vec4 vSpecular;
-layout(location = 5) in vec2 vLightUV;
-layout(location = 6) in vec2 vBaseUV;
+layout(location = 5) in vec4 vLightBaseUV;
+layout(location = 6) in vec3 vCornerLight;
 layout(location = 7) in float vFogDepth;
 layout(location = 8) in vec4 vStageUV[6];
 
@@ -277,12 +318,27 @@ layout(std140, binding = 2) uniform MaterialBlock {
     vec4 uRimParams;    // xyz = rimColor * rimStrength, w = rimPower
 };
 
-#define uNumCombineNodes uCombineInfo.x
 #define uLegacySlotMask uCombineInfo.y
+#ifdef URGL_MIX
+#define uNumCombineNodes uCombineInfo.x
 #define uDiffuseExprRef uExprRefs.x
 #define uSpecularExprRef uExprRefs.y
 #define uSelfIllumExprRef uExprRefs.z
 #define uCombinerExprRef uExprRefs.w
+#define uSpecMaskExprRef uExprRefs2.x
+#define uGlowMaskExprRef uExprRefs2.y
+#define uAlphaExprRef uExprRefs2.z
+#else
+// Materials that mix pictures have a program of their own (UrGLBackend::NeedsMixing). It takes so
+// many registers that every other surface would be drawn slower with it.
+#define uDiffuseExprRef (-1)
+#define uSpecularExprRef (-1)
+#define uSelfIllumExprRef (-1)
+#define uCombinerExprRef (-1)
+#define uSpecMaskExprRef (-1)
+#define uGlowMaskExprRef (-1)
+#define uAlphaExprRef (-1)
+#endif
 
 layout(location = 0) out vec4 fragColor;
 #ifdef URGL_SSR
@@ -321,8 +377,11 @@ vec4 sampleStageLiteral(sampler2D s2d, samplerCube scube, int valid, int hasCons
                         int isCube, int idx, vec4 coord, float uvScale) {
     if (valid == 0) return (hasConst != 0) ? constCol : vec4(1.0);
     if (isCube != 0) {
-        vec3 dir = coord.xyz;
-        return (dot(dir, dir) > 1e-8) ? texture(scube, dir) : vec4(0.0, 0.0, 0.0, 1.0);
+        // Read for every pixel, or its neighbours have no defined mip. That needs a real direction.
+        float lenSq = dot(coord.xyz, coord.xyz);
+        bool hasDir = lenSq > 1e-8 && !isinf(lenSq);
+        vec4 c = texture(scube, hasDir ? coord.xyz : vec3(0.0, 0.0, 1.0));
+        return hasDir ? c : vec4(0.0, 0.0, 0.0, 1.0);
     }
     vec2 uv = coord.xy / projectiveDivisor(idx, coord);
     return texture(s2d, uv * uvScale);
@@ -353,8 +412,12 @@ vec4 stageCoord(int idx, vec4 interpolated) {
                 vec3 camNormal = safeNormalize(mat3(uView) * gNormal, vec3(0.0, 0.0, 1.0));
                 dir = reflect(safeNormalize(camPos, vec3(0.0, 0.0, 1.0)), camNormal);
             }
-            vec4 coord = (STAGE_IS_CUBE(idx) != 0) ? vec4(dir, 1.0)
-                                                   : vec4(dir.xy * 0.5 + 0.5, 1.0, 0.0);
+            // Same rule as generatedCoord() in the vertex shader.
+            vec4 coord = vec4(dir, 1.0);
+            if (STAGE_IS_CUBE(idx) == 0 && STAGE_PROJECTED(idx) == 0) {
+                bool has3 = ((uTexProjected.y >> (4 * idx)) & 15) != 0;
+                coord = vec4(dir.xy, has3 ? dir.z + 1.0 : 1.0, 0.0);
+            }
             return uTexMatrix[idx] * coord;
         }
     }
@@ -384,9 +447,20 @@ vec4 stageCoord(int idx, vec4 interpolated) {
                        uTexConstColor[idx], STAGE_IS_CUBE(idx), (idx), \
                        stageCoord((idx), vStageUV[idx]), (scale))
 
-// UT2004 UCombiner math, shared by Combiner mode and the node list.
+// Light and vertex alpha of the picture a bare Combiner draws first, and the brightest value a
+// combine step may put out (fixed-function stages saturate).
+vec4 gFirstLight = vec4(1.0);
+vec4 gCombineMax = vec4(1.0);
+
+// UT2004 UCombiner math (OpenGLDrv HandleCombinedMaterial), shared by Combiner mode and the node
+// list. flags: 1 invert mask, 2 Modulate2X, 4 Modulate4X, then the CombineMark bits from 8 up.
 vec4 combineMaterials(int op, int aop, int flags, vec4 m1, vec4 m2, vec4 msk) {
-    float maskVal = ((flags & 1) != 0) ? (1.0 - msk.a) : msk.a;
+    if ((flags & 1) != 0) msk.a = 1.0 - msk.a;
+    if ((flags & 64) != 0) m1.a = 1.0 - m1.a;
+    if ((flags & 128) != 0) m2.a = 1.0 - m2.a;
+    if ((flags & 8) != 0) m1 = clamp(m1 * gFirstLight, vec4(0.0), gCombineMax);
+    if ((flags & 16) != 0) m2 = clamp(m2 * gFirstLight, vec4(0.0), gCombineMax);
+    if ((flags & 32) != 0) msk = clamp(msk * gFirstLight, vec4(0.0), gCombineMax);
 
     vec3 rgb;
     if (op == 0) rgb = m1.rgb;
@@ -394,8 +468,8 @@ vec4 combineMaterials(int op, int aop, int flags, vec4 m1, vec4 m2, vec4 msk) {
     else if (op == 2) rgb = m1.rgb * m2.rgb;
     else if (op == 3) rgb = m1.rgb + m2.rgb;
     else if (op == 4) rgb = m2.rgb - m1.rgb;
-    else if (op == 5) rgb = mix(m1.rgb, m2.rgb, maskVal);
-    else if (op == 6) rgb = m1.rgb * maskVal + m2.rgb;
+    else if (op == 5) rgb = mix(m1.rgb, m2.rgb, msk.a);
+    else if (op == 6) rgb = m1.rgb * m2.a + m2.rgb; // stock never reads the mask here
     else rgb = msk.rgb;
 
     if (op == 2) {
@@ -404,7 +478,7 @@ vec4 combineMaterials(int op, int aop, int flags, vec4 m1, vec4 m2, vec4 msk) {
     }
 
     float a;
-    if (aop == 0) a = maskVal;
+    if (aop == 0) a = msk.a;
     else if (aop == 1) a = m1.a * m2.a;
     else if (aop == 2) a = m1.a + m2.a;
     else if (aop == 3) a = m1.a;
@@ -413,23 +487,35 @@ vec4 combineMaterials(int op, int aop, int flags, vec4 m1, vec4 m2, vec4 msk) {
     return vec4(rgb, a);
 }
 
+#ifdef URGL_MIX
 vec4 gReg[8];
+vec4 gStage[6];
+#define STAGE(idx) gStage[idx]
 
-// Constant sampler indices on purpose: one branch per stage.
 vec4 EvalOperand(int ref) {
     if (ref >= 16 && ref < 24) return gReg[ref - 16];
-    if (ref == 0) return SAMPLE_STAGE(0, 1.0);
-    if (ref == 1) return SAMPLE_STAGE(1, 1.0);
-    if (ref == 2) return SAMPLE_STAGE(2, 1.0);
-    if (ref == 3) return SAMPLE_STAGE(3, 1.0);
-    if (ref == 4) return SAMPLE_STAGE(4, 1.0);
-    if (ref == 5) return SAMPLE_STAGE(5, 1.0);
+    if (ref == 0) return gStage[0];
+    if (ref == 1) return gStage[1];
+    if (ref == 2) return gStage[2];
+    if (ref == 3) return gStage[3];
+    if (ref == 4) return gStage[4];
+    if (ref == 5) return gStage[5];
     if (ref >= 8 && ref < 12) return uExtraConstColors[ref - 8];
     if (ref == 12) return vColor;
     return vec4(1.0);
 }
 
-// Call after any normal perturbation, so environment maps see it.
+// Reads each picture once, whatever uses it. Call after any normal perturbation, so environment
+// maps see it. Constant sampler indices on purpose.
+void sampleStages() {
+    gStage[0] = SAMPLE_STAGE(0, 1.0);
+    gStage[1] = SAMPLE_STAGE(1, 1.0);
+    gStage[2] = SAMPLE_STAGE(2, 1.0);
+    gStage[3] = SAMPLE_STAGE(3, 1.0);
+    gStage[4] = SAMPLE_STAGE(4, 1.0);
+    gStage[5] = SAMPLE_STAGE(5, 1.0);
+}
+
 void runCombineNodes() {
     int count = min(uNumCombineNodes, 8);
     for (int i = 0; i < count; ++i) {
@@ -437,9 +523,15 @@ void runCombineNodes() {
         ivec4 args = uCombineArgs[i];
         vec4 result = combineMaterials(op.x, op.y, op.z, EvalOperand(args.x),
                                        EvalOperand(args.y), EvalOperand(args.z));
-        gReg[i] = clamp(result, 0.0, 1.0); // fixed-function stages saturate
+        gReg[i] = clamp(result, vec4(0.0), gCombineMax);
     }
 }
+#else
+#define STAGE(idx) SAMPLE_STAGE(idx, 1.0)
+vec4 EvalOperand(int ref) { return vec4(1.0); }
+void sampleStages() {}
+void runCombineNodes() {}
+#endif
 
 // True when a fixed Shader slot is in use (and not just borrowed by a combiner leaf).
 bool hasSlot(int idx) {
@@ -450,47 +542,77 @@ bool hasSlot(int idx) {
 vec4 shaderDiffuse() {
     if (uDiffuseExprRef >= 0) return EvalOperand(uDiffuseExprRef);
     if ((uLegacySlotMask & 1) == 0) return vec4(1.0);
-    return SAMPLE_STAGE(0, 1.0);
+    return STAGE(0);
 }
 
-// Stock Modulate2X detail texture, fading out by 380 units of view depth.
-// UE1 (detailUsesTexCoord) supports up to 3 cascading octaves (scale/maxDist *= 4.223).
+// Constant indices: old drivers mishandle a varying array indexed by a uniform.
+vec4 stageUV(int idx) {
+    if (idx == 1) return vStageUV[1];
+    if (idx == 2) return vStageUV[2];
+    if (idx == 3) return vStageUV[3];
+    if (idx == 4) return vStageUV[4];
+    if (idx == 5) return vStageUV[5];
+    return vStageUV[0];
+}
+
+// Stock Modulate2X detail texture. UT2004 draws it at every distance (OpenGLDrv HandleDetail has
+// no depth term). It repeats uMatParams.y times over stage 0, or uses the coordinates kept in
+// stage (uCombineInfo.w >> 9) - 1, where the scale is already part of the matrix. UE1
+// (detailUsesTexCoord) fades it out by 380 units of view depth and supports up to 3 cascading
+// octaves (scale *= 4.223, maxDist /= 4.223).
 vec3 applyDetail(vec3 rgb) {
     if (uMatFlags3.x == 0) return rgb;
+    float viewDepth = abs(vFogDepth);
     vec2 detailUv;
     if ((uCombineInfo.w & 8) != 0) {
         detailUv = vStageUV[5].xy;
 #ifdef URGL_PBR
         detailUv += gPomDelta * vec2(uMatParams.y, uFxParams.y);
 #endif
-        if (uMatFlags3.x > 1) {
-            int octaves = clamp(uMatFlags3.x, 1, 3);
-            float scale = 1.0;
-            float maxDist = 380.0;
-            for (int i = 0; i < octaves; ++i) {
-                float fade = clamp(1.0 - vFogDepth / maxDist, 0.0, 1.0);
-                if (fade > 0.0) {
-                    vec3 detail = texture(uDetailTex, detailUv * scale).rgb;
-                    rgb *= mix(vec3(1.0), detail * 2.0039, fade);
-                }
-                scale *= 4.223;
-                maxDist /= 4.223;
-            }
-            return rgb;
+        // Far surfaces skip the fetch. A branch has no implicit mip selection, so the gradients are
+        // taken before it. Each octave ends nearer than the one before.
+        vec2 dx = dFdx(detailUv);
+        vec2 dy = dFdy(detailUv);
+        int octaves = min(uMatFlags3.x, 3);
+        float gain = octaves > 1 ? 2.0039 : 2.0;
+        float scale = 1.0;
+        float maxDist = 380.0;
+        for (int i = 0; i < octaves && viewDepth < maxDist; ++i) {
+            vec3 detail = textureGrad(uDetailTex, detailUv * scale, dx * scale, dy * scale).rgb;
+            rgb *= mix(vec3(1.0), detail * gain, 1.0 - viewDepth / maxDist);
+            scale *= 4.223;
+            maxDist /= 4.223;
         }
+        return rgb;
     } else {
-        vec4 coord = vStageUV[0];
-        vec2 uv = coord.xy / projectiveDivisor(0, coord);
-        detailUv = uv * uMatParams.y;
+        int own = (uCombineInfo.w >> 9) & 7;
+        int idx = max(own - 1, 0);
+        vec4 coord = stageUV(idx);
+        detailUv = coord.xy / projectiveDivisor(idx, coord);
+        if (own == 0) detailUv *= uMatParams.y;
 #ifdef URGL_PBR
-        detailUv += gPomDelta * uMatParams.y;
+        if (own == 0) {
+            detailUv += gPomDelta * uMatParams.y;
+        } else if (getPackedInt(uTexCoordSource[0], uTexCoordSource[1], idx) == uTexCoordSource[0].x) {
+            // Undo stage 0's matrix to get the parallax shift in the shared UV set.
+            mat2 base = mat2(uTexMatrix[0]);
+            if (abs(determinant(base)) > 1e-8)
+                detailUv += mat2(uTexMatrix[idx]) * (inverse(base) * gPomDelta);
+        }
 #endif
     }
-    vec3 detail = texture(uDetailTex, detailUv).rgb;
-    float fade = clamp(1.0 - vFogDepth / 380.0, 0.0, 1.0);
-    return rgb * mix(vec3(1.0), detail * 2.0, fade);
+    // The +0.5 cancels UT2004's -0.5 sampler LOD bias: stock's DetailTexMipBias default is 0.
+    return rgb * texture(uDetailTex, detailUv, 0.5).rgb * 2.0;
 }
 
+// Stock UT2004 builds a surface in texture stages, and each one stops at full brightness (top). An
+// HDR scene and the menu preview keep strong light and roll it off later.
+vec3 capStage(vec3 rgb, vec3 top) {
+    bool keep = uViewFlags.w == 1 || (uViewFlags.w == 0 && (uCombineInfo.w & 256) != 0);
+    return keep ? rgb : clamp(rgb, vec3(0.0), top);
+}
+
+)GLSL" R"GLSL(
 // 4-tap cubic B-spline lightmap filtering (smooth C1, zero ringing/overshoot).
 vec3 sampleLightmap(vec2 uv) {
     if (uObjectFlags.y == 0) {
@@ -501,8 +623,11 @@ vec3 sampleLightmap(vec2 uv) {
         return texture(uLightmap, uv).rgb;
     }
     vec2 invSize = 1.0 / texSize;
-    vec2 tc = uv * texSize - 0.5;
-    vec2 base = floor(tc);
+    // First and last dot of this surface's part of the page.
+    vec2 lo = clamp(round(uLightmapBounds.xy * texSize), vec2(0.0), texSize - 1.0);
+    vec2 hi = clamp(round(uLightmapBounds.zw * texSize) - 1.0, lo, texSize - 1.0);
+    vec2 tc = clamp(uv * texSize - 0.5, lo, hi);
+    vec2 base = clamp(floor(tc), lo, max(hi - 1.0, lo));
     vec2 f = tc - base;
     vec2 f2 = f * f;
     vec2 f3 = f2 * f;
@@ -513,22 +638,27 @@ vec3 sampleLightmap(vec2 uv) {
     vec2 w2 = (-3.0 * f3 + 3.0 * f2 + 3.0 * f + 1.0) * (1.0 / 6.0);
     vec2 w3 = f3 * (1.0 / 6.0);
 
+    // Beyond the edge dots the light goes on in a straight line, so the edge keeps its own dot's
+    // light and neighbours in one plane, which share that dot, meet without a step.
+    vec2 pastLo = w0 * vec2(lessThan(base - 0.5, lo));
+    vec2 pastHi = w3 * vec2(greaterThan(base + 1.5, hi));
+    w0 -= pastLo;
+    w1 += 2.0 * pastLo - pastHi;
+    w2 += 2.0 * pastHi - pastLo;
+    w3 -= pastHi;
+
     vec2 s0 = w0 + w1;
     vec2 s1 = w2 + w3;
-    vec2 t0 = clamp((base - 0.5 + w1 / s0) * invSize, uLightmapBounds.xy, uLightmapBounds.zw);
-    vec2 t1 = clamp((base + 1.5 + w3 / s1) * invSize, uLightmapBounds.xy, uLightmapBounds.zw);
+    vec2 first = (lo + 0.5) * invSize;
+    vec2 last = (hi + 0.5) * invSize;
+    vec2 t0 = clamp((base - 0.5 + w1 / max(s0, vec2(1e-5))) * invSize, first, last);
+    vec2 t1 = clamp((base + 1.5 + w3 / max(s1, vec2(1e-5))) * invSize, first, last);
 
     vec3 c00 = texture(uLightmap, vec2(t0.x, t0.y)).rgb;
     vec3 c10 = texture(uLightmap, vec2(t1.x, t0.y)).rgb;
     vec3 c01 = texture(uLightmap, vec2(t0.x, t1.y)).rgb;
     vec3 c11 = texture(uLightmap, vec2(t1.x, t1.y)).rgb;
     return mix(mix(c00, c10, s1.x), mix(c01, c11, s1.x), s1.y);
-}
-
-float spotAttenuation(int i, vec3 ldir) {
-    if (!(uLightDir[i].w > 0.0)) return 1.0;
-    float spotDot = dot(-ldir, safeNormalize(uLightDir[i].xyz, vec3(0.0, 0.0, 1.0)));
-    return (spotDot >= uLightDir[i].w) ? pow(max(spotDot, 0.0), 2.0) : 0.0;
 }
 
 vec3 computeLighting() {
@@ -546,45 +676,18 @@ vec3 computeLighting() {
 
     vec3 lighting = vec3(0.0);
     if (hasLightmap != 0) {
-        lighting = sampleLightmap(vLightUV);
+        lighting = sampleLightmap(vLightBaseUV.xy);
         if (useStaticLighting != 0 && useVertexColor != 0) {
             lighting *= vColor.rgb;
         }
+        lighting += vCornerLight;
+    } else if (useDynamicLighting != 0) {
+        lighting = vCornerLight;
     } else {
-        lighting = uAmbientColor.rgb;
-        if (useStaticLighting != 0 && useVertexColor != 0) {
-            // UE2 static meshes store baked static lighting in vertex color (GL_EMISSION).
-            lighting += vColor.rgb;
-        }
-    }
-
-    if (useDynamicLighting != 0) {
-        vec3 n = safeNormalize(vWorldNormal, vec3(0.0, 0.0, 1.0));
-        for (int i = 0; i < 8; ++i) {
-            if (getPackedInt(uLightEnabled[0], uLightEnabled[1], i) == 0) continue;
-            int lightType = getPackedInt(uLightDirectional[0], uLightDirectional[1], i);
-            if (lightType == 1) {
-                vec3 d = uLightDir[i].xyz;
-                vec3 ldir = safeNormalize(-d, vec3(0.0, 0.0, 1.0));
-                float ndl = max(dot(n, ldir), 0.0);
-                lighting += uLightColor[i].rgb * ndl;
-            } else {
-                vec3 toLight = uLightPos[i].xyz - vWorldPos;
-                float dist = length(toLight);
-                if (isnan(dist) || isinf(dist)) continue;
-                float radius = uLightPos[i].w;
-                if (radius > 0.0 && (lightType == 2 || dist < radius)) {
-                    vec3 ldir = (dist > 1e-5) ? (toLight / dist) : vec3(0.0, 0.0, 1.0);
-                    float ndl = max(dot(n, ldir), 0.0);
-                    float t = dist / radius;
-                    float atten = (lightType == 2)
-                        ? (1.0 / (1.0 + 8.0 * t * t))
-                        : (2.0 * (1.0 - 3.0 * t * t + 2.0 * t * t * t));
-                    atten *= spotAttenuation(i, ldir);
-                    lighting += uLightColor[i].rgb * (ndl * atten);
-                }
-            }
-        }
+        // Stock switches GL lighting off here, and ambient light with it. What is left is the
+        // vertex color, or plain white for a mesh without any.
+        lighting = (useVertexColor == 0) ? vec3(1.0)
+                                         : ((useStaticLighting != 0) ? vColor.rgb : vec3(0.0));
     }
 
     lighting = clamp(lighting, vec3(0.0), vec3(1.0));
@@ -694,6 +797,17 @@ vec3 envBrdf(vec3 f0, float r, float nv, vec3 albedo, float metallic) {
     return max(f0 * ab.x + abYColor * ab.y, vec3(0.0));
 }
 
+// As in the vertex shader, but this light is not cut at full brightness, so it needs a lower top.
+float lampFade(int i, int lightType, float dist, vec3 ldir) {
+    float d = (lightType == 2) ? dist * dist : dist;
+    float fade = 1.0 / max(uLightPos[i].w + uLightColor[i].w * d, 1e-4);
+    if (uLightDir[i].w > 0.0) {
+        float spotDot = dot(-ldir, safeNormalize(uLightDir[i].xyz, vec3(0.0, 0.0, 1.0)));
+        fade *= (spotDot >= uLightDir[i].w) ? spotDot * spotDot : 0.0;
+    }
+    return fade;
+}
+
 // Same light model as computeLighting(), plus GGX specular, skin wrap, and energy conservation.
 vec3 computePbrLighting(vec3 n, vec3 nGeo, vec3 albedo, float roughness, float metallic,
                         float skinMask, out vec3 specular) {
@@ -709,16 +823,21 @@ vec3 computePbrLighting(vec3 n, vec3 nGeo, vec3 albedo, float roughness, float m
     bool useLights = (useStaticLighting != 0 || useDynamicLighting != 0 || hasLightmap != 0 || mode == 3);
     vec3 lighting = vec3(0.0);
     if (hasLightmap != 0) {
-        lighting = sampleLightmap(vLightUV);
+        lighting = sampleLightmap(vLightBaseUV.xy);
         if (useStaticLighting != 0 && useVertexColor != 0) {
             lighting *= vColor.rgb;
         }
-    } else {
+    } else if (useDynamicLighting != 0) {
         lighting = uAmbientColor.rgb;
         if (useStaticLighting != 0 && useVertexColor != 0) {
             // UE2 static meshes store baked static lighting in vertex color (GL_EMISSION).
             lighting += vColor.rgb;
         }
+    } else {
+        // Stock switches GL lighting off here, and ambient light with it. What is left is the
+        // vertex color, or plain white for a mesh without any.
+        lighting = (useVertexColor == 0) ? vec3(1.0)
+                                         : ((useStaticLighting != 0) ? vColor.rgb : vec3(0.0));
     }
 
     // UE1 CPU-lit surfaces/meshes with TexturesPBR/ sidecars: derive normal relief and
@@ -847,14 +966,8 @@ vec3 computePbrLighting(vec3 n, vec3 nGeo, vec3 albedo, float roughness, float m
                 vec3 toLight = uLightPos[i].xyz - vWorldPos;
                 float dist = length(toLight);
                 if (isnan(dist) || isinf(dist)) continue;
-                float radius = uLightPos[i].w;
-                if (!(radius > 0.0 && (lightType == 2 || dist < radius))) continue;
                 ldir = (dist > 1e-5) ? (toLight / dist) : vec3(0.0, 0.0, 1.0);
-                float t = dist / radius;
-                atten = (lightType == 2)
-                    ? (1.0 / (1.0 + 8.0 * t * t))
-                    : (2.0 * (1.0 - 3.0 * t * t + 2.0 * t * t * t));
-                atten *= spotAttenuation(i, ldir);
+                atten = lampFade(i, lightType, dist, ldir);
             }
             float ndl = dot(n, ldir);
             float nl = max(ndl, 0.0);
@@ -927,7 +1040,7 @@ float softFade() {
     float denom = ndc * uProj[2][3] - uProj[2][2];
     if (abs(denom) <= 1e-7) return 1.0;
     float z = (uProj[3][2] - ndc * uProj[3][3]) / denom;
-    return smoothstep(0.0, 1.0, clamp((abs(z) - vFogDepth) / softDepth, 0.0, 1.0));
+    return smoothstep(0.0, 1.0, clamp((abs(z) - abs(vFogDepth)) / softDepth, 0.0, 1.0));
 }
 #endif
 
@@ -940,16 +1053,17 @@ void main() {
     int useConstantColor = uMatFlags1.x;
     int combineOp = uMatFlags1.y;
     int alphaOp = uMatFlags1.z;
-    int invertMask = uMatFlags1.w;
+    int combineFlags = uMatFlags1.w; // invert mask and CombineMark bits
     int modulate2X = uMatFlags2.x;
     int modulate4X = uMatFlags2.y;
-    int performLightingOnSpecular = uMatFlags2.z;
     int modulateSpecular2X = uMatFlags2.w;
     float alphaRef = uMatParams.x;
     int fogEnabled = uViewFlags.y;
     float fogStart = uFogParams.x;
     float fogEnd = uFogParams.y;
 
+    // Stock multiplies only the first picture of a bare Combiner by the light.
+    bool lightsFirst = (uCombineInfo.z & 256) != 0;
     vec3 lighting;
     float reflDamp = 1.0;
 #ifdef URGL_SSR
@@ -960,8 +1074,9 @@ void main() {
     vec3 pbrSpecExtra = vec3(0.0);
     bool pbr = (uMatFlags3.y != 0 || uMatFlags3.z != 0) && (mode <= 2 || mode == 4);
     if (!pbr) {
-        runCombineNodes();
-        lighting = (mode == 5) ? vec3(1.0) : computeLighting();
+        sampleStages();
+        if (!lightsFirst) runCombineNodes();
+        lighting = (mode >= 5) ? vec3(1.0) : computeLighting();
     } else {
         vec3 nVert = safeNormalize(vWorldNormal, vec3(0.0, 0.0, 1.0));
         // Compute all screen-space derivatives unconditionally in uniform control flow.
@@ -1017,6 +1132,7 @@ void main() {
             gNormal = n;
             gPerturbReflect = true;
         }
+        sampleStages();
         runCombineNodes();
         float ao = 1.0;
         float roughness = uPbrParams.x;
@@ -1058,9 +1174,9 @@ void main() {
         if (useConstantColor != 0 && mode != 2) albedo = uConstantColor.rgb;
         else if (mode == 1) albedo = shaderDiffuse().rgb;
         else if (mode == 2 && uCombinerExprRef >= 0) albedo = EvalOperand(uCombinerExprRef).rgb;
-        else albedo = SAMPLE_STAGE(0, 1.0).rgb;
-        if (mode == 0 && (uCombineInfo.w & 1) != 0) {
-            albedo = clamp(albedo * SAMPLE_STAGE(2, 1.0).rgb, 0.0, 1.0);
+        else albedo = STAGE(0).rgb;
+        if ((mode == 0 || mode == 1) && (uCombineInfo.w & 1) != 0) {
+            albedo = clamp(albedo * STAGE(2).rgb, 0.0, 1.0);
         }
         lighting = computePbrLighting(n, nGeo, albedo, roughness, metallic, skinMask, pbrSpec) * ao;
         bool hasCube = any(notEqual(uTexValid[0] * uTexIsCube[0], ivec4(0))) ||
@@ -1134,91 +1250,176 @@ void main() {
         }
     }
 #else
-    runCombineNodes();
-    lighting = (mode == 5) ? vec3(1.0) : computeLighting();
+    sampleStages();
+    if (!lightsFirst) runCombineNodes();
+    lighting = (mode >= 5) ? vec3(1.0) : computeLighting();
 #endif
 )GLSL" R"GLSL(
     float vertAlpha = (useVertexColor != 0 && (uCombineInfo.z & 2) == 0) ? vColor.a : 1.0;
+    if (lightsFirst) {
+        gFirstLight = vec4(lighting, vertAlpha);
+        if (uViewFlags.w == 1 && (blendMode == 0 || blendMode == 2)) gCombineMax.rgb = vec3(16.0);
+        runCombineNodes();
+        lighting = vec3(1.0);
+        vertAlpha = 1.0;
+    }
     vec4 outColor = vec4(1.0);
     float cutAlpha = 1.0; // texture/opacity alpha only, so fading or tinting never cuts hair away
+    bool hole = false;    // discarded at the end: fetches after a discard have no defined mip
+    // Stock keeps one constant color per material: the ColorModifier's, or the global color when
+    // that was set after it. Materials without a ColorModifier ignore the global color.
+    vec4 colorMod = (uObjectFlags.w != 0) ? uGlobalColor : uColorModTint;
+    // What this draw leaves to the other passes of a Shader: 1 surface, 2 specular, 4 glow.
+    int leaveOut = (uCombineInfo.z >> 9) & 7;
+    if ((uCombineInfo.z & 4) != 0 && uLightFlags.z != 0 && mode < 5 && (leaveOut & 1) == 0) {
+        colorMod.rgb *= 2.0;
+    }
+    bool ue1Detail = (uCombineInfo.w & 8) != 0;
+    // Full brightness, PBR specular aside. Only a glow with an EmissiveScale goes above white.
+    const vec3 white = vec3(1.0);
+    vec3 top = white;
 
     if (mode == 0) {
-        vec4 base = (useConstantColor != 0) ? uConstantColor : SAMPLE_STAGE(0, 1.0);
+        vec4 base = (useConstantColor != 0) ? uConstantColor : STAGE(0);
         if ((uCombineInfo.w & 1) != 0) {
-            base.rgb *= SAMPLE_STAGE(2, 1.0).rgb;
+            base.rgb *= STAGE(2).rgb;
         }
-        float alpha = (STAGE_VALID(1) != 0 || STAGE_HAS_CONST(1) != 0) ? SAMPLE_STAGE(1, 1.0).a : base.a;
+        float alpha = (STAGE_VALID(1) != 0 || STAGE_HAS_CONST(1) != 0) ? STAGE(1).a : base.a;
         cutAlpha = alpha;
-        vec3 diffLit = applyDetail(base.rgb) * lighting;
-        if (uViewFlags.w == 2) diffLit = clamp(diffLit, 0.0, 1.0);
+        vec3 diffLit = base.rgb * lighting;
+        // Stock tints before the detail. The tint comes later here, so the light stops where the
+        // tinted color does. UE1 multiplies everything first.
+        vec3 k = max(colorMod.rgb, vec3(1.0));
+        if (!ue1Detail) diffLit = capStage(diffLit * k, white) / k;
+        diffLit = applyDetail(diffLit);
         outColor = vec4(diffLit, alpha * vertAlpha);
+        if ((uCombineInfo.w & 4096) != 0) {
+            // UE1 ShaderAlphaHUD: more contrast, and bright parts cover what is behind them.
+            hole = base.a < 0.01;
+            outColor.rgb = pow(base.rgb, vec3(1.3)) * 1.3 * vColor.rgb;
+            outColor.a = min(max(max(base.r, base.g), base.b) * 1.25, 1.0) *
+                         max(max(vColor.r, vColor.g), vColor.b);
+        }
     } else if (mode == 1) {
         vec4 diff = (useConstantColor != 0) ? uConstantColor : shaderDiffuse();
-        float opac = hasSlot(1) ? SAMPLE_STAGE(1, 1.0).a : diff.a;
+        // UE1 uses Shader mode for emissive sidecars. Stage 2 is still the macro texture.
+        if ((uCombineInfo.w & 1) != 0) {
+            diff.rgb *= STAGE(2).rgb;
+        }
+        float opac = hasSlot(1) ? STAGE(1).a : diff.a;
+        if (uAlphaExprRef >= 0) opac = clamp(EvalOperand(uAlphaExprRef).a, 0.0, 1.0);
         vec3 spec = vec3(0.0);
         if (uSpecularExprRef >= 0) spec = EvalOperand(uSpecularExprRef).rgb;
-        else if (hasSlot(2)) spec = SAMPLE_STAGE(2, 1.0).rgb;
-        float specMask = hasSlot(3) ? SAMPLE_STAGE(3, 1.0).a : 1.0;
-        if (uExprRefs2.x >= 0) specMask = EvalOperand(uExprRefs2.x).a;
+        else if (hasSlot(2)) spec = STAGE(2).rgb;
+        float specMask = hasSlot(3) ? STAGE(3).a : 1.0;
+        if (uSpecMaskExprRef >= 0) specMask = EvalOperand(uSpecMaskExprRef).a;
         bool lit4 = uSelfIllumExprRef >= 0 || hasSlot(4);
         vec3 selfIllum = vec3(0.0);
         if (uSelfIllumExprRef >= 0) selfIllum = EvalOperand(uSelfIllumExprRef).rgb;
-        else if (hasSlot(4)) selfIllum = SAMPLE_STAGE(4, 1.0).rgb;
-        float selfIllumMask = lit4 ? (hasSlot(5) ? SAMPLE_STAGE(5, 1.0).a : 1.0) : 0.0;
-        if (uExprRefs2.y >= 0) selfIllumMask = EvalOperand(uExprRefs2.y).a;
-        vec3 base = applyDetail(diff.rgb);
-        vec3 specTerm = spec * specMask
-            * ((modulateSpecular2X != 0) ? 2.0 : 1.0)
-            * ((performLightingOnSpecular != 0) ? lighting : vec3(1.0))
-            * reflDamp;
-        vec3 diffLit = base * lighting;
-        if (uViewFlags.w == 2) diffLit = clamp(diffLit, 0.0, 1.0);
-        vec3 lit = diffLit + specTerm;
-        cutAlpha = opac;
+        else if (hasSlot(4)) selfIllum = STAGE(4).rgb;
+        float selfIllumMask = lit4 ? (hasSlot(5) ? STAGE(5).a : 1.0) : 0.0;
+        if (lit4 && uGlowMaskExprRef >= 0) selfIllumMask = EvalOperand(uGlowMaskExprRef).a;
         float emMask = (uFxParams2.y > 0.0) ? clamp(selfIllumMask, 0.0, 1.0) : 0.0;
         if (emMask > 0.0) {
             selfIllum *= uFxParams2.y;
         }
-        outColor = vec4(mix(lit, selfIllum, emMask), opac * vertAlpha);
+        vec3 glowTop = vec3(max(uFxParams2.y, 1.0));
+        // Stock lays these over each other: lit surface, glow, detail, specular. A glow that needs
+        // a pass of its own is the only one to get the detail. UE1's detail belongs to the surface.
+        vec3 detail = applyDetail(white); // a factor, wherever it goes
+        vec3 lit = diff.rgb * lighting;
+        if (ue1Detail) lit *= detail;
+        lit = capStage(lit, white);
+        bool detailOnGlow = (uCombineInfo.z & 4096) != 0;
+        bool detailOnTop = !ue1Detail && !detailOnGlow;
+        if (detailOnGlow) selfIllum = capStage(selfIllum * detail, glowTop);
+        if ((leaveOut & 4) == 0) {
+            lit = mix(lit, selfIllum, emMask);
+            // The room a boosted glow has above white follows the detail on top of it.
+            vec3 glow = detailOnTop ? clamp(selfIllum * detail, vec3(0.0), glowTop) : selfIllum;
+            top = max(mix(white, glow, emMask), white);
+        }
+        if (detailOnTop) lit = capStage(lit * detail, top);
+        if ((leaveOut & 2) == 0) {
+            if (modulateSpecular2X != 0 && (uSpecularExprRef >= 0 || hasSlot(2))) {
+                // Stock ModulateSpecular2X multiplies all of that by the specular input at 2X
+                // (OpenGLDrv SetShaderMaterial: GL_MODULATE, RGB scale 2), without its mask.
+                if (uViewFlags.w != 1) lit = clamp(lit, vec3(0.0), top);
+                lit *= mix(vec3(1.0), spec * 2.0, reflDamp);
+            } else {
+                // Never lit: stock does not read PerformLightingOnSpecularPass.
+                lit += spec * specMask * reflDamp;
+            }
+        }
+        lit = capStage(lit, top);
+        cutAlpha = opac;
+        if ((leaveOut & 1) == 0) {
+            outColor = vec4(lit, opac * vertAlpha);
+        } else {
+            colorMod = vec4(1.0);
+            if ((leaveOut & 4) == 0) {
+                top = glowTop;
+                outColor = vec4(selfIllum, emMask * opac);
+            } else if (modulateSpecular2X != 0) {
+                outColor = vec4(mix(vec3(0.5), spec, reflDamp), 1.0); // the blend doubles it
+            } else {
+                outColor = vec4(spec * specMask * reflDamp, 1.0);
+            }
+        }
     } else if (mode == 2) {
         vec4 c;
         if (uCombinerExprRef >= 0) {
             c = EvalOperand(uCombinerExprRef);
         } else {
-            int flags = (invertMask != 0 ? 1 : 0) | (modulate2X != 0 ? 2 : 0)
-                      | (modulate4X != 0 ? 4 : 0);
-            c = clamp(combineMaterials(combineOp, alphaOp, flags, SAMPLE_STAGE(0, 1.0),
-                                       SAMPLE_STAGE(1, 1.0), SAMPLE_STAGE(2, 1.0)),
-                      0.0, 1.0);
+            int flags = combineFlags | (modulate2X != 0 ? 2 : 0) | (modulate4X != 0 ? 4 : 0);
+            c = clamp(combineMaterials(combineOp, alphaOp, flags, STAGE(0), STAGE(1), STAGE(2)),
+                      vec4(0.0), gCombineMax);
         }
 
         cutAlpha = c.a;
-        vec3 diffLit = c.rgb * lighting;
-        if (uViewFlags.w == 2) diffLit = clamp(diffLit, 0.0, 1.0);
-        outColor = vec4(diffLit, c.a * vertAlpha);
+        outColor = vec4(capStage(c.rgb * lighting, white), c.a * vertAlpha);
     } else if (mode == 3) {
         outColor = vec4(lighting, 1.0);
     } else if (mode == 4) {
         // Terrain: stage[0] diffuse with vStageUV[0], stage[1] alpha weight with aTexCoord0.
-        vec4 diff = SAMPLE_STAGE(0, 1.0);
-        float alpha = (STAGE_VALID(1) != 0 && STAGE_IS_CUBE(1) == 0) ? texture(uTex2D[1], vBaseUV).a : diff.a;
-        vec3 terrainRgb = diff.rgb * lighting;
-        if (uViewFlags.w == 2) terrainRgb = clamp(terrainRgb, 0.0, 1.0);
+        vec4 diff = STAGE(0);
+        float alpha = (STAGE_VALID(1) != 0 && STAGE_IS_CUBE(1) == 0) ? texture(uTex2D[1], vLightBaseUV.zw).a : diff.a;
+        vec3 terrainRgb = capStage(diff.rgb * lighting, white);
         if (STAGE_VALID(4) != 0 && uFxParams2.y > 0.0) {
-            terrainRgb += SAMPLE_STAGE(4, 1.0).rgb * uFxParams2.y;
+            vec3 glow = STAGE(4).rgb * uFxParams2.y;
+            terrainRgb += glow;
+            top += glow;
         }
         cutAlpha = alpha;
         outColor = vec4(terrainRgb, alpha);
     } else if (mode == 5) {
-        // UProjectorMaterial: unlit projected texture (stage 0) with optional
-        // Gradient texture alpha (stage 1) and/or vertex alpha fade (useVertexColor).
-        vec4 proj = SAMPLE_STAGE(0, 1.0);
+        // UProjectorMaterial: unlit projected picture (stage 0, or an expression), mixed with the
+        // surface's own picture if asked for. Fades by Gradient alpha (stage 1), the surface's
+        // mask (stage 2), vertex alpha (static batches) and how much the surface faces it.
+        vec4 proj = (uCombinerExprRef >= 0) ? EvalOperand(uCombinerExprRef) : STAGE(0);
+        if ((uCombineInfo.z & (64 | 128)) != 0) {
+            vec3 surface = EvalOperand(uDiffuseExprRef).rgb;
+            proj.rgb = ((uCombineInfo.z & 64) != 0)
+                ? clamp(2.0 * surface * proj.rgb, 0.0, 1.0)
+                : mix(surface, proj.rgb, proj.a);
+        }
         float fade = (useVertexColor != 0) ? vColor.a : 1.0;
         if (STAGE_VALID(0) == 0 && STAGE_HAS_CONST(0) == 0) {
             fade = 0.0;
         }
         if (STAGE_VALID(1) != 0) {
-            fade *= SAMPLE_STAGE(1, 1.0).a;
+            fade *= STAGE(1).a;
+        }
+        if (STAGE_VALID(2) != 0) {
+            fade *= STAGE(2).a;
+        }
+        if ((uCombineInfo.z & 32) != 0) {
+            // The projector looks along column 2 of its matrix, which 2D texture movers in the
+            // picture leave alone.
+            vec3 axis = vec3(uTexMatrix[0][0][2], uTexMatrix[0][1][2], uTexMatrix[0][2][2]);
+            float axisLenSq = dot(axis, axis);
+            if (axisLenSq >= 1e-8) axis *= inversesqrt(axisLenSq);
+            fade *= clamp(-dot(safeNormalize(vWorldNormal, vec3(0.0, 0.0, 1.0)), axis), 0.0, 1.0);
         }
         if (STAGE_PROJECTED(0) != 0) {
             float q = projectiveRawQ(0, vStageUV[0]);
@@ -1226,22 +1427,40 @@ void main() {
         }
         fade = clamp(fade, 0.0, 1.0);
         if (blendMode == 1) {
-            outColor = vec4(mix(vec3(0.5), proj.rgb * uColorModTint.rgb * uGlobalColor.rgb, fade), 1.0);
+            outColor = vec4(mix(vec3(0.5), proj.rgb * colorMod.rgb, fade), 1.0);
         } else if (blendMode == 2) {
             outColor = vec4(proj.rgb, proj.a * fade);
         } else {
             outColor = vec4(proj.rgb * fade, 1.0);
         }
         cutAlpha = outColor.a;
+    } else if (mode == 6) {
+        // UParticleMaterial as OpenGLDrv SetParticleMaterial combines it: never lit, tinted by the
+        // vertex color or, for mesh particles (UseTFactor), by the global color.
+        float vertMix = (useVertexColor != 0) ? vColor.a : 1.0;
+        vec4 tint = (useVertexColor != 0) ? vColor : vec4(1.0);
+        if ((uCombineInfo.z & 16) != 0) tint = uGlobalColor;
+        outColor = STAGE(0);
+        if ((uCombineInfo.z & 8) != 0) {
+            // Vertex alpha blends this frame of the sheet into the next one; it is not the opacity.
+            outColor = mix(outColor, STAGE(1), vertMix);
+            outColor.rgb *= tint.rgb;
+        } else if (blendMode == 1) {
+            outColor = mix(tint, outColor, vertMix); // fades to the color, which is neutral gray
+        } else {
+            outColor *= tint;
+        }
+        colorMod = vec4(1.0);
     } else {
         outColor = vec4(lighting, 1.0);
     }
 
 #ifdef URGL_PBR
-    if (blendMode == 1 || blendMode == 4 || blendMode == 5 || blendMode == 7 || blendMode == 9) {
+    if ((leaveOut & 1) != 0 || blendMode == 1 || blendMode == 4 || blendMode == 5 ||
+        blendMode == 7 || blendMode == 9) {
         pbrSpec = vec3(0.0);
         pbrSpecExtra = vec3(0.0);
-    } else if (blendMode == 8) {
+    } else if (blendMode == 8 || blendMode == 3) {
         float premulA = clamp(outColor.a, 0.0, 1.0);
         // ue1BakedPbr (uCombineInfo.w & 16) with no dynamic/baked lights takes baseLight from
         // vColor.rgb, which is already premultiplied by vertex alpha on UT99 PF_Highlighted draws;
@@ -1252,24 +1471,24 @@ void main() {
         pbrSpec *= bakedFromVertexColor ? clamp(cutAlpha, 0.0, 1.0) : premulA;
         pbrSpecExtra *= premulA;
     }
-    outColor.rgb += pbrSpec + pbrSpecExtra;
 #endif
-    vec4 colorMod = uColorModTint * uGlobalColor;
-    if ((uCombineInfo.z & 4) != 0 && uLightFlags.z != 0 && mode != 5) {
-        colorMod.rgb *= 2.0;
-    }
     if (mode == 5 && blendMode == 1) {
         outColor.a *= colorMod.a;
     } else {
         outColor *= colorMod;
     }
+    // The Neutral tone map starts from the colors stock shows, and those stop at white.
+    if (uViewFlags.w == 2) outColor.rgb = min(outColor.rgb, top);
+#ifdef URGL_PBR
+    outColor.rgb += (pbrSpec + pbrSpecExtra) * colorMod.rgb;
+#endif
 
     if (alphaTest != 0 && (isnan(outColor.a) || outColor.a <= alphaRef)) { // stock: glAlphaFunc(GL_GREATER)
-        discard;
+        hole = true;
     }
     float alphaCutout = uMatParams.z;
     if (alphaCutout > 0.0 && (isnan(cutAlpha) || cutAlpha <= alphaCutout)) {
-        discard;
+        hole = true;
     }
 
 #ifdef URGL_PBR
@@ -1285,7 +1504,7 @@ void main() {
 
     // UE1 per-surface FogMap (stage 3) and per-vertex Gouraud/Tile fog (vSpecular).
     if ((uCombineInfo.w & 2) != 0) {
-        vec4 fm = SAMPLE_STAGE(3, 1.0);
+        vec4 fm = STAGE(3);
         outColor.rgb = applyLayeredFog(outColor.rgb, outColor.a, blendMode, fm, hi);
     }
     if ((uCombineInfo.w & 4) != 0) {
@@ -1294,7 +1513,7 @@ void main() {
 
     if (fogEnabled != 0) {
         float denom = max(fogEnd - fogStart, 1e-4);
-        float fogFactor = clamp((vFogDepth - fogStart) / denom, 0.0, 1.0);
+        float fogFactor = clamp((abs(vFogDepth) - fogStart) / denom, 0.0, 1.0);
         vec3 fogRgb = uFogColor.rgb;
         if (blendMode == 4 || blendMode == 5 || blendMode == 6 || blendMode == 9) {
             fogRgb = vec3(0.0);
@@ -1315,6 +1534,7 @@ void main() {
     }
 #endif
 
+    if (hole) discard;
     fragColor = outColor;
 #ifdef URGL_SSR
     gbuf = ssrGbuf;
@@ -1497,6 +1717,50 @@ void main() {
 }
 )GLSL";
 
+// Where a later GTAO pass of the same frame has work to do: one pixel per block of 8x8, not 0 if the
+// depth of any pixel in it changed since the pass before. The blocks are small on purpose. One big
+// loop over a whole tile read memory in such a scattered way that it cost more than it saved.
+const char* kGtaoBlockFragmentShaderSrc = R"GLSL(
+#version 430 core
+
+layout(location = 0) out vec4 fragColor;
+layout(binding = 0) uniform sampler2D uDepth;
+layout(binding = 1) uniform sampler2D uAppliedDepth; // scene depth at the previous pass
+
+void main() {
+    vec2 texel = 1.0 / vec2(max(textureSize(uDepth, 0), ivec2(1)));
+    ivec2 block = ivec2(gl_FragCoord.xy) * 8;
+    vec4 change = vec4(0.0);
+    for (int y = 1; y < 8; y += 2) {
+        for (int x = 1; x < 8; x += 2) {
+            vec2 uv = vec2(block + ivec2(x, y)) * texel; // where four pixels meet
+            vec4 now = textureGather(uDepth, uv);
+            vec4 before = textureGather(uAppliedDepth, uv);
+            change = max(change, abs(now - before));
+        }
+    }
+    fragColor = vec4(any(greaterThan(change, vec4(0.0))) ? 1.0 : 0.0);
+}
+)GLSL";
+
+// The same for tiles of 4x4 blocks, 32x32 pixels.
+const char* kGtaoMarkFragmentShaderSrc = R"GLSL(
+#version 430 core
+
+layout(location = 0) out vec4 fragColor;
+layout(binding = 0) uniform sampler2D uBlocks;
+
+void main() {
+    vec2 texel = 1.0 / vec2(max(textureSize(uBlocks, 0), ivec2(1)));
+    ivec2 tile = ivec2(gl_FragCoord.xy) * 4;
+    vec4 low = max(textureGather(uBlocks, vec2(tile + ivec2(1, 1)) * texel),
+                   textureGather(uBlocks, vec2(tile + ivec2(3, 1)) * texel));
+    vec4 high = max(textureGather(uBlocks, vec2(tile + ivec2(1, 3)) * texel),
+                    textureGather(uBlocks, vec2(tile + ivec2(3, 3)) * texel));
+    fragColor = vec4(any(greaterThan(max(low, high), vec4(0.0))) ? 1.0 : 0.0);
+}
+)GLSL";
+
 // Half-res depth-based Ground-Truth Ambient Occlusion (GTAO): 2 slices x 4 steps per side,
 // 4x4 spatial rotation, nearest-depth neighbour normal reconstruction. Outputs RG = (ao, linZ).
 const char* kGtaoFragmentShaderSrc = R"GLSL(
@@ -1505,8 +1769,10 @@ const char* kGtaoFragmentShaderSrc = R"GLSL(
 layout(location = 0) in vec2 vUV;
 layout(location = 0) out vec4 fragColor;
 layout(binding = 0) uniform sampler2D uDepth;
+layout(binding = 1) uniform sampler2D uMark;
 layout(location = 0) uniform mat4 uP;
 layout(location = 4) uniform vec4 uParams; // x = radius, y = fullW, z = fullH
+layout(location = 5) uniform vec4 uMarkUv; // xy = scale from vUV to uMark, 0 = whole screen
 
 const float kPi = 3.14159265359;
 const float kHalfPi = 1.57079632679;
@@ -1532,7 +1798,24 @@ vec3 viewPosFromDepth(vec2 uv, float d, vec2 invPxy) {
     return vec3(xy, z);
 }
 
+// Cosine between the view direction and a depth sample as seen from pos, -1 if it does not count.
+float horizonCos(vec2 uv, float d, vec3 pos, vec3 V, float R, vec2 invPxy) {
+    vec3 diff = viewPosFromDepth(uv, d, invPxy) - pos;
+    float lenSq = dot(diff, diff);
+    bool onScreen = uv.x >= 0.0 && uv.x <= 1.0 && uv.y >= 0.0 && uv.y <= 1.0;
+    if (!(onScreen && d < 0.999999 && lenSq > 1e-6 && lenSq < R * R)) return -1.0;
+    float dist = sqrt(lenSq);
+    return mix(dot(diff, V) / dist - 0.015, -1.0, smoothstep(R * 0.7, R, dist));
+}
+
 void main() {
+    // Smooth filtering makes a marked tile reach 16 pixels further. The blur and the upsampling
+    // after it need less than 12.
+    if (uMarkUv.x > 0.0 && textureLod(uMark, vUV * uMarkUv.xy, 0.0).r == 0.0) {
+        fragColor = vec4(1.0, 60000.0, 0.0, 1.0);
+        return;
+    }
+
     vec2 fullSize = max(uParams.yz, vec2(1.0));
     vec2 texel = 1.0 / fullSize;
     // Snap to an exact full-res texel center so neighbour taps never alias onto the same texel.
@@ -1597,7 +1880,6 @@ void main() {
     if (dot(n, pos) > 0.0) n = -n;
 
     float R = max(uParams.x, 1.0);
-    float R2 = R * R;
     float screenR = min(R * abs(uP[0][0]) * 0.5 * fullSize.x / max(linZ, 1e-3), 64.0);
     if (screenR < 1.5) {
         fragColor = vec4(1.0, linZ, 0.0, 1.0);
@@ -1612,11 +1894,25 @@ void main() {
     float angleNoise = (1.0 / 16.0) * float((((pix.x + pix.y) & 3) << 2) + (pix.x & 3));
     float stepNoise = 0.25 * float((pix.y - pix.x) & 3);
 
+    // Read all depths first. Mixed with the maths below, every read would wait for the one before.
+    vec4 stepPx = max(screenR * ((vec4(0.0, 1.0, 2.0, 3.0) + stepNoise + 0.25) * 0.25), vec4(1.5));
+    vec2 omegas[2];
+    vec4 tapsBack[2];
+    vec4 tapsAhead[2];
+    for (int slice = 0; slice < 2; ++slice) {
+        float phi = (float(slice) + angleNoise) * kHalfPi;
+        omegas[slice] = vec2(cos(phi), sin(phi));
+        for (int j = 0; j < 4; ++j) {
+            vec2 off = omegas[slice] * stepPx[j] * texel;
+            tapsBack[slice][j] = textureLod(uDepth, baseUv - off, 0.0).r;
+            tapsAhead[slice][j] = textureLod(uDepth, baseUv + off, 0.0).r;
+        }
+    }
+
     float aoSum = 0.0;
     float flatSum = 0.0;
     for (int slice = 0; slice < 2; ++slice) {
-        float phi = (float(slice) + angleNoise) * kHalfPi;
-        vec2 omega = vec2(cos(phi), sin(phi));
+        vec2 omega = omegas[slice];
         vec3 sliceDir = vec3(omega.x * signX, omega.y * signY, 0.0);
         vec3 orthoDir = sliceDir - dot(sliceDir, V) * V;
         float orthoLenSq = dot(orthoDir, orthoDir);
@@ -1640,40 +1936,10 @@ void main() {
 
         float maxCos1 = -1.0; // -omega side
         float maxCos2 = -1.0; // +omega side
-        for (int j = 1; j <= 4; ++j) {
-            float frac = (float(j - 1) + stepNoise + 0.25) * 0.25;
-            float distPx = max(screenR * frac, 1.5);
-            vec2 off = omega * distPx * texel;
-
-            vec2 uv1 = baseUv - off;
-            if (uv1.x >= 0.0 && uv1.x <= 1.0 && uv1.y >= 0.0 && uv1.y <= 1.0) {
-                float sd1 = textureLod(uDepth, uv1, 0.0).r;
-                if (sd1 < 0.999999) {
-                    vec3 diff = viewPosFromDepth(uv1, sd1, invPxy) - pos;
-                    float lenSq = dot(diff, diff);
-                    if (lenSq > 1e-6 && lenSq < R2) {
-                        float dist = sqrt(lenSq);
-                        float falloff = smoothstep(R * 0.7, R, dist);
-                        float c = dot(diff, V) / dist - 0.015;
-                        maxCos1 = max(maxCos1, mix(c, -1.0, falloff));
-                    }
-                }
-            }
-
-            vec2 uv2 = baseUv + off;
-            if (uv2.x >= 0.0 && uv2.x <= 1.0 && uv2.y >= 0.0 && uv2.y <= 1.0) {
-                float sd2 = textureLod(uDepth, uv2, 0.0).r;
-                if (sd2 < 0.999999) {
-                    vec3 diff = viewPosFromDepth(uv2, sd2, invPxy) - pos;
-                    float lenSq = dot(diff, diff);
-                    if (lenSq > 1e-6 && lenSq < R2) {
-                        float dist = sqrt(lenSq);
-                        float falloff = smoothstep(R * 0.7, R, dist);
-                        float c = dot(diff, V) / dist - 0.015;
-                        maxCos2 = max(maxCos2, mix(c, -1.0, falloff));
-                    }
-                }
-            }
+        for (int j = 0; j < 4; ++j) {
+            vec2 off = omega * stepPx[j] * texel;
+            maxCos1 = max(maxCos1, horizonCos(baseUv - off, tapsBack[slice][j], pos, V, R, invPxy));
+            maxCos2 = max(maxCos2, horizonCos(baseUv + off, tapsAhead[slice][j], pos, V, R, invPxy));
         }
 
         float h1 = clamp(-fastAcos(clamp(maxCos1, -1.0, 1.0)), gamma - kHalfPi, gamma + kHalfPi);
@@ -1699,9 +1965,16 @@ const char* kGtaoBlurFragmentShaderSrc = R"GLSL(
 layout(location = 0) in vec2 vUV;
 layout(location = 0) out vec4 fragColor;
 layout(binding = 0) uniform sampler2D uSource;
+layout(binding = 1) uniform sampler2D uMark;
 layout(location = 0) uniform vec4 uParams; // xy = texel step along blur axis
+layout(location = 1) uniform vec4 uMarkUv; // xy = scale from vUV to uMark, 0 = whole screen
 
 void main() {
+    if (uMarkUv.x > 0.0 && textureLod(uMark, vUV * uMarkUv.xy, 0.0).r == 0.0) {
+        fragColor = vec4(1.0, 60000.0, 0.0, 1.0);
+        return;
+    }
+
     ivec2 top = max(textureSize(uSource, 0) - ivec2(1), ivec2(0));
     ivec2 p = clamp(ivec2(gl_FragCoord.xy), ivec2(0), top);
     vec2 center = texelFetch(uSource, p, 0).rg;
@@ -1748,14 +2021,19 @@ layout(location = 0) in vec2 vUV;
 layout(location = 0) out vec4 fragColor;
 layout(binding = 0) uniform sampler2D uAo;
 layout(binding = 1) uniform sampler2D uDepth;
+layout(binding = 2) uniform sampler2D uAppliedDepth; // scene depth at the previous pass
+layout(binding = 3) uniform sampler2D uBlocks;       // 0 where no depth in a block of 8x8 changed
 layout(location = 0) uniform mat4 uP;
-layout(location = 4) uniform vec4 uParams; // x = strength
+// x = strength, y = 1: only where the depth changed, z = 1: uBlocks says roughly where that is
+layout(location = 4) uniform vec4 uParams;
 
 void main() {
     ivec2 fullSize = max(textureSize(uDepth, 0), ivec2(1));
     ivec2 fullPix = clamp(ivec2(gl_FragCoord.xy), ivec2(0), fullSize - ivec2(1));
+    if (uParams.z > 0.5 && texelFetch(uBlocks, fullPix / 8, 0).r == 0.0) discard;
     float d = texelFetch(uDepth, fullPix, 0).r;
-    if (d >= 0.999999) {
+    bool applied = uParams.y > 0.5 && texelFetch(uAppliedDepth, fullPix, 0).r == d;
+    if (d >= 0.999999 || applied) {
         fragColor = vec4(1.0);
         return;
     }
@@ -1769,27 +2047,20 @@ void main() {
         return;
     }
 
-    ivec2 halfSize = max(textureSize(uAo, 0), ivec2(1));
-    vec2 halfCoord = vUV * vec2(halfSize) - 0.5;
-    ivec2 base = ivec2(floor(halfCoord));
-    vec2 frac = clamp(halfCoord - vec2(base), 0.0, 1.0);
-
-    float aoSum = 0.0;
-    float wSum = 0.0;
-    float depthScale = max(fullDepth * 0.05, 1.0);
-    for (int dy = 0; dy <= 1; ++dy) {
-        float wy = (dy == 0) ? (1.0 - frac.y) : frac.y;
-        for (int dx = 0; dx <= 1; ++dx) {
-            float wx = (dx == 0) ? (1.0 - frac.x) : frac.x;
-            ivec2 tc = clamp(base + ivec2(dx, dy), ivec2(0), halfSize - ivec2(1));
-            vec2 tap = texelFetch(uAo, tc, 0).rg;
-            if (tap.g >= 59000.0) continue;
-            float wd = 1.0 / (1.0 + abs(tap.g - fullDepth) / depthScale);
-            float w = wx * wy * wd;
-            aoSum += clamp(tap.r, 0.0, 1.0) * w;
-            wSum += w;
-        }
-    }
+    vec2 halfSize = vec2(max(textureSize(uAo, 0), ivec2(1)));
+    vec2 halfCoord = vUV * halfSize - 0.5;
+    vec2 base = floor(halfCoord);
+    vec2 frac = halfCoord - base;
+    vec2 corner = (base + 1.0) / halfSize; // where the four texels meet
+    vec4 aos = clamp(textureGather(uAo, corner, 0), 0.0, 1.0);
+    vec4 depths = textureGather(uAo, corner, 1);
+    // Order of a gather: upper left, upper right, lower right, lower left.
+    vec4 w = vec4(1.0 - frac.x, frac.x, frac.x, 1.0 - frac.x) *
+             vec4(frac.y, frac.y, 1.0 - frac.y, 1.0 - frac.y);
+    w /= 1.0 + abs(depths - fullDepth) / max(fullDepth * 0.05, 1.0);
+    w = mix(w, vec4(0.0), greaterThanEqual(depths, vec4(59000.0)));
+    float aoSum = dot(aos, w);
+    float wSum = dot(w, vec4(1.0));
 
     float ao = (wSum >= 1e-4) ? clamp(aoSum / wSum, 0.0, 1.0) : 1.0;
     float vis = clamp(1.0 - (1.0 - ao) * max(uParams.x, 0.0), 0.0, 1.0);
@@ -2120,6 +2391,8 @@ void PostPrograms::Ensure(const GLApi& gl, ShaderProgram::LogFn log, Feature fea
         gtao = build(kGtaoFragmentShaderSrc);
         if (gtao) gtaoBlur = build(kGtaoBlurFragmentShaderSrc);
         if (gtaoBlur) gtaoApply = build(kGtaoApplyFragmentShaderSrc);
+        if (gtaoApply) gtaoBlock = build(kGtaoBlockFragmentShaderSrc);
+        if (gtaoBlock) gtaoMark = build(kGtaoMarkFragmentShaderSrc);
         break;
     case Feature::Ssr:
         ssrTrace = build(kSsrTraceFragmentShaderSrc);
@@ -2134,19 +2407,20 @@ void PostPrograms::Ensure(const GLApi& gl, ShaderProgram::LogFn log, Feature fea
 
 void PostPrograms::Destroy(const GLApi& gl) {
     attempted = 0;
-    for (GLuint* prog : {&composite, &bright, &blur, &gtao, &gtaoBlur, &gtaoApply, &depthResolve,
-                         &ssrResolve, &ssrTrace, &ssrApply, &fxaa, &cas}) {
+    for (GLuint* prog :
+         {&composite, &bright, &blur, &gtao, &gtaoBlur, &gtaoApply, &gtaoBlock, &gtaoMark,
+          &depthResolve, &ssrResolve, &ssrTrace, &ssrApply, &fxaa, &cas}) {
         if (*prog) gl.DeleteProgram(*prog);
         *prog = 0;
     }
 }
 
-bool ShaderProgram::Init(const GLApi& gl, LogFn log, bool pbr, bool soft, bool ssr) {
+bool ShaderProgram::Init(const GLApi& gl, LogFn log, bool pbr, bool soft, bool ssr, bool mixing) {
     Destroy(gl);
 
     std::string fsPatched;
     const char* fsSource = kFragmentShaderSrc;
-    if (pbr || soft || ssr) {
+    if (pbr || soft || ssr || mixing) {
         const char* nl = std::strchr(kFragmentShaderSrc, '\n');
         // Skip any leading newline before #version, then find the end of the #version line.
         const char* ver = std::strstr(kFragmentShaderSrc, "#version");
@@ -2158,6 +2432,7 @@ bool ShaderProgram::Init(const GLApi& gl, LogFn log, bool pbr, bool soft, bool s
             if (pbr) fsPatched.append("#define URGL_PBR 1\n");
             else if (soft) fsPatched.append("#define URGL_SOFT 1\n");
             if (ssr && !soft) fsPatched.append("#define URGL_SSR 1\n");
+            if (mixing) fsPatched.append("#define URGL_MIX 1\n");
             fsPatched.append(kFragmentShaderSrc + prefixLen);
             fsSource = fsPatched.c_str();
         }

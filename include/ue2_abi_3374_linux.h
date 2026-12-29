@@ -35,8 +35,15 @@ struct FRenderCaps {
     INT MaxSimultaneousTerrainLayers;
     INT PixelShaderVersion;
     INT Reserved0;
-    INT Reserved1;
+    INT TerrainWeightMaps;
 };
+
+// What we tell the engine we can do. With TerrainWeightMaps the terrain layers come as
+// weights that add up to one and must be summed. Without it (stock OpenGLDrv) each layer
+// comes with its own alpha map and is blended over the ones below, which is how
+// MaterialMode::Terrain draws. No pixel shaders, so UHardwareShader uses its
+// FallbackMaterial instead of drawing vertex color.
+inline constexpr FRenderCaps kRenderCaps{1, 0, 1, 0};
 
 // Only the non-virtual Logf symbol from Core.so is used.
 struct FOutputDevice {
@@ -175,6 +182,8 @@ enum EDynBufferComponent : DWORD {
 };
 
 enum ELightEffect : BYTE {
+    LE_StaticSpot = 8,             // 0x08
+    LE_Spotlight = 12,             // 0x0c
     LE_Negative = 19,              // 0x13
     LE_Sunlight = 20,              // 0x14
     LE_QuadraticNonIncidence = 21, // 0x15
@@ -236,6 +245,11 @@ struct FTexture : FBaseTexture {
     virtual UBOOL IsValidMip(INT MipIndex) = 0;          // [18] +0x90
 };
 
+struct FCompositeTexture : FBaseTexture {
+    virtual INT GetNumChildren() = 0; // [14]
+    virtual FTexture* GetChild(INT index, INT* x, INT* y) = 0; // [15]
+};
+
 struct FCubemap : FBaseTexture {
     virtual FTexture* GetFace(INT FaceIndex) = 0; // [14] +0x70
 };
@@ -261,6 +275,9 @@ constexpr std::size_t kRenderDeviceSize = 0xe8;
 
 // URenderDevice capability flags verified against OpenGLDrv.so Init/SetRes and
 // Engine.so UShadowBitmapMaterial::Get (+0x80 enables dynamic shadow render targets).
+constexpr std::size_t kRenderDeviceHighDetailActorsOffset = 0x64;       // UBOOL, config
+constexpr std::size_t kRenderDeviceSuperHighDetailActorsOffset = 0x68;  // UBOOL, config
+constexpr std::size_t kRenderDeviceDetailTexturesOffset = 0x70;         // UBOOL, config
 constexpr std::size_t kRenderDeviceSupportsCubemapsOffset = 0x78;       // UBOOL
 constexpr std::size_t kRenderDeviceSupportsZTrickOffset = 0x7c;         // UBOOL
 constexpr std::size_t kRenderDeviceSupportsRenderTargetsOffset = 0x80;  // UBOOL
@@ -349,6 +366,9 @@ constexpr std::size_t kUTextureDetailOffset = 0x90;      // UMaterial*
 constexpr std::size_t kUTextureDetailScaleOffset = 0x98; // FLOAT
 // Verified against Engine.so UTexture::IsTransparent/RequiresSorting and OpenGLDrv.so 0x2e383.
 constexpr std::size_t kUTextureFlagsOffset = 0xc8; // bit 0 bMasked, 1 bAlphaTexture, 2 bTwoSided
+constexpr std::size_t kUTextureMipsOffset = 0x100;
+constexpr std::size_t kMipmapStride = 0x40;
+constexpr std::size_t kMipmapDataOffset = 0x30; // FArray in the lazy byte array
 
 // UObject / UClass / UMaterial verified v3374 Linux x86_64 RTTI & field offsets.
 constexpr std::size_t kUObjectClassOffset = 0x48;
@@ -415,7 +435,9 @@ constexpr std::size_t kUTerrainMaterialFlagsOffset = 0x84;        // bit 0: Firs
 
 // UParticleMaterial verified against OpenGLDrv.so SetParticleMaterial.
 constexpr std::size_t kUParticleMaterialBlendingOffset = 0x70;       // INT EParticleDrawStyle (0..6)
+constexpr std::size_t kUParticleMaterialBlendFramesOffset = 0x74;    // UBOOL BlendBetweenSubdivisions
 constexpr std::size_t kUParticleMaterialRenderTwoSidedOffset = 0x78; // UBOOL
+constexpr std::size_t kUParticleMaterialUseTFactorOffset = 0x7c;     // UBOOL
 constexpr std::size_t kUParticleMaterialBitmapMaterialOffset = 0x80; // UBitmapMaterial*
 constexpr std::size_t kUParticleMaterialAlphaTestOffset = 0x88;      // UBOOL
 constexpr std::size_t kUParticleMaterialAlphaRefOffset = 0x8c;       // BYTE
@@ -432,7 +454,14 @@ constexpr std::size_t kUProjectorMaterialMaterialBlendingOffset = 0x88;
 constexpr std::size_t kUProjectorMaterialFrameBufferBlendingOffset = 0x89;
 constexpr std::size_t kUProjectorMaterialMatrixOffset = 0x8c;
 constexpr std::size_t kUProjectorMaterialGradientMatrixOffset = 0xcc;
-// bit 0: bProjected, bit 2: bGradient, bit 3: bBaseMaterial, bit 4: bNoFade, bit 5: bStaticProjector, bit 6: bTwoSided
+// UProjectorMaterial flags. Bits 1 to 4 are the Projector properties of the same name; the names of
+// the others describe what the engine sets them for.
+constexpr DWORD kProjectorFlagProjected = 0x01;     // FOV != 0: divide the coordinates by q
+constexpr DWORD kProjectorFlagGradient = 0x04;      // bGradient
+constexpr DWORD kProjectorFlagOnAlpha = 0x08;       // bProjectOnAlpha: use the surface's mask
+constexpr DWORD kProjectorFlagOnBackfaces = 0x10;   // bProjectOnBackfaces: no fade by facing
+constexpr DWORD kProjectorFlagStatic = 0x20;        // batch with ready-made UVs and vertex fade
+constexpr DWORD kProjectorFlagTwoSided = 0x40;      // the surface is two-sided
 constexpr std::size_t kUProjectorMaterialFlagsOffset = 0x10c;
 
 template <typename T>
@@ -529,9 +558,11 @@ struct FRenderInterface {
     virtual void PopHit(INT Count, UBOOL Force) = 0;
     virtual void SetCullMode(ECullMode CullMode) = 0;
     virtual void SetAmbientLight(FColor Color) = 0;
+    // The engine passes LitSphere by value, but its FSphere has a copy constructor, so what arrives
+    // is a pointer to a copy. A plain struct by value would be read from the SSE registers.
     virtual void EnableLighting(UBOOL UseDynamic, UBOOL UseStatic, UBOOL Modulate2X,
                                 FBaseTexture* LightmapTexture, UBOOL LightingOnly,
-                                FSphere LitSphere) = 0;
+                                const FSphere& LitSphere) = 0;
     virtual void SetLight(INT LightIndex, FDynamicLight* Light, FLOAT Scale) = 0;
     virtual void SetNPatchTesselation(FLOAT Tesselation) = 0;
     virtual void SetDistanceFog(UBOOL Enable, FLOAT FogStart, FLOAT FogEnd, FColor Color) = 0;

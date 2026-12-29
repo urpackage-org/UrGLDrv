@@ -1,4 +1,4 @@
-// Platform-independent draw/material/light types for the UrGLDrv OpenGL 4.5 backend.
+// Platform-independent draw/material/light types for the UrGLDrv OpenGL 4.3 backend.
 #pragma once
 
 #include <cstddef>
@@ -180,6 +180,7 @@ struct TextureUploadDesc {
     TexClamp uClamp = TexClamp::Wrap;
     TexClamp vClamp = TexClamp::Wrap;
     MipData mips[kMaxCubemapFaces][kMaxTexMips]{};
+    bool rectsUpdated = false; // Commit a new revision after UpdateTextureRect calls.
 };
 
 constexpr std::size_t kMaxLights = 8;
@@ -187,17 +188,26 @@ constexpr std::size_t kMaxLights = 8;
 struct LightDesc {
     bool enabled = false;
     bool directional = false;
-    bool quadratic = false; // LE_QuadraticNonIncidence: 1/(1 + 8*(d/r)^2)
+    bool quadratic = false; // the fade grows with the square of the distance
     Vec3 position{};
     Vec3 direction{0.0f, 0.0f, -1.0f};
     Vec3 color{};
-    float radius = 0.0f;
+    // Fade at distance d, as in fixed-function GL: 1 / (fadeConstant + fadeSlope * d), with d * d
+    // for a quadratic light.
+    float fadeConstant = 1.0f;
+    float fadeSlope = 0.0f;
     float spotCosCutoff = 0.0f;
+};
+
+// Bounding sphere of the mesh being lit, as the engine passes it. A radius of -1 means none.
+struct LitSphere {
+    Vec3 center{};
+    float radius = -1.0f;
 };
 
 constexpr std::size_t kMaxTexStages = 6;
 
-// Fragment texture units; all fit in the 16 that GL 4.5 guarantees.
+// Fragment texture units; all fit in the 16 that GL 4.3 guarantees.
 // 2D stages use 0..5 and cubemap stages use kCubeTexUnitBase..13.
 constexpr std::uint32_t kDetailTexUnit = 6;
 constexpr std::uint32_t kLightmapTexUnit = 7;
@@ -226,6 +236,7 @@ enum class MaterialMode : std::uint8_t {
     LightingOnly = 3,
     Terrain = 4,
     Projector = 5,
+    Particle = 6,
 };
 
 enum class BlendMode : std::uint8_t {
@@ -271,12 +282,31 @@ constexpr std::int32_t kExprConstBase = 8;   // 8..11: extraConstColors[]
 constexpr std::int32_t kExprVertexColor = 12;
 constexpr std::int32_t kExprNodeBase = 16;   // 16..23: output of an earlier node
 
+// How MaterialMode::Projector mixes the picture of the surface into the projected one.
+enum ProjectorBaseBlend : std::uint8_t {
+    kProjectorBaseNone = 0,
+    kProjectorBaseModulate2X = 1, // 2 * surface * projected
+    kProjectorBaseAlphaBlend = 2, // surface to projected, by the projected alpha
+};
+
+// How a combine step reads its inputs, on top of the mask flags. "Lit" inputs show the picture
+// stock draws first; they get the light when MaterialDesc::combinerLightsFirst is on. "Invert"
+// turns an input's alpha around before anything reads it.
+enum CombineMark : std::uint8_t {
+    kCombineLitArg1 = 1,
+    kCombineLitArg2 = 2,
+    kCombineLitMask = 4,
+    kCombineInvertAlpha1 = 8,
+    kCombineInvertAlpha2 = 16,
+};
+
 struct CombineNode {
     CombineOp op = CombineOp::UseMat1;
     AlphaOp alphaOp = AlphaOp::UseAlphaMat1;
     bool invertMask = false;
     bool modulate2X = false;
     bool modulate4X = false;
+    std::uint8_t marks = 0; // CombineMark bits
     std::int32_t arg1 = kExprUnused;
     std::int32_t arg2 = kExprUnused;
     std::int32_t mask = kExprUnused;
@@ -295,12 +325,28 @@ struct MaterialDesc {
     bool hasMacro = false; // UE1 MacroTexture in stages[2] (multiplied 1x over diffuse)
     bool hasFogMap = false; // UE1 FogMap in stages[3]
     bool useVertexFog = false; // UE1 per-vertex fog in aSpecular
+    bool alphaHud = false; // UE1 see-through tile with an opacity taken from its brightness
     bool detailUsesTexCoord = false; // sample uDetailTex from vStageUV[5].xy instead of diffuseUV*detailScale
     bool ue1BakedPbr = false; // UE1 CPU-lit surface/mesh with sidecar normal/ORM PBR
     bool unlit = false; // explicitly unlit surface (suppresses Ambient IBL)
     bool softParticle = false; // eligible for depth-faded soft particle shader (URGL_SOFT)
+    // MaterialMode::Particle. Blended frames: stages 0 and 1 hold two frames of a sprite sheet and
+    // the vertex alpha is the mix between them. Tint from global: the global color takes the place
+    // of the vertex color (mesh particles).
+    bool particleBlendFrames = false;
+    bool particleTintFromGlobal = false;
+    // MaterialMode::Projector. Stage 0 is the projected picture (combinerExprRef when that is a
+    // combiner), stage 1 the gradient and stage 2 the mask of the surface it lands on; both fade by
+    // their alpha. diffuseExprRef is the surface's own picture, mixed in by projectorBaseBlend
+    // (ProjectorBaseBlend). Facing fade: also fade on faces turned away from the projector.
+    std::uint8_t projectorBaseBlend = 0;
+    bool projectorFacingFade = false;
     bool modulateLighting2X = true;
     bool useVertexColor = true;
+    // UT2004: vertex colors are baked light. Without static lighting they do not count at all, and
+    // under dynamic lights their alpha does not (GL lighting puts out alpha 1).
+    bool vertexColorIsLight = false;
+    bool ignoreVertexAlpha = false; // the opacity comes from the pictures alone
     bool exprUsesVertexColorRgb = false;
     bool exprUsesVertexColorAlpha = false;
     bool useConstantColor = false;
@@ -312,13 +358,30 @@ struct MaterialDesc {
     bool invertMask = false;
     bool modulate2X = false;
     bool modulate4X = false;
-    bool performLightingOnSpecular = false;
+    std::uint8_t combineMarks = 0; // CombineMark bits
+    // UT2004: a Combiner without a Shader around it lights only the picture it draws first. Walls
+    // with a lightmap still light the mix.
+    bool combinerLightsFirst = false;
     bool modulateSpecular2X = false;
-    // Stock distance-faded Modulate2X detail texture, tiled detailScale times over stage 0 UVs.
-    // When detailUsesTexCoord is true (UT99), detailScale/detailScaleV hold the detail/diffuse UV ratio for POM.
+    // UT2004 Shader with an Opacity: the masked self-illumination and the specular go over the
+    // finished surface in draws of their own (that order), so OutputBlending does not touch them.
+    // The glow covers mask * opacity of what is there; the specular does not fade at all. Both are
+    // unlit, untinted, test depth without writing it, have no alpha test, and are two-sided only
+    // if the Shader itself is.
+    bool selfIllumPass = false;
+    bool specularPass = false;
+    bool overlayPassTwoSided = false;
+    // Stock Modulate2X detail texture, tiled detailScale times over stage 0 UVs at every distance.
+    // detailCoordStage >= 0 names the stage that holds the detail's own texture coordinates
+    // instead (detailScale included); that stage carries no picture.
+    // When detailUsesTexCoord is true (UT99), it fades out by 380 units of view depth and
+    // detailScale/detailScaleV hold the detail/diffuse UV ratio for POM.
+    // detailOnGlow: only the self-illumination of a Shader has the detail, not the surface.
     float detailScale = 8.0f;
     float detailScaleV = 0.0f;
     bool hasDetail = false;
+    bool detailOnGlow = false;
+    std::int32_t detailCoordStage = -1;
     int detailOctaves = 1; // 1..3 (UE1 multi-octave detail cascade; 1 keeps stock UT2004 behavior)
     std::uint64_t detailCacheId = 0;
     // Tangent-space normal map: a sidecar _N, or the detail slot when DetailScale == 1.0.
@@ -363,6 +426,7 @@ struct MaterialDesc {
     std::int32_t combinerExprRef = kExprUnused;
     std::int32_t specMaskExpr = -1;
     std::int32_t selfIllumMaskExpr = -1;
+    std::int32_t alphaExpr = -1; // Shader: its alpha stands in for that of the surface
     std::uint32_t legacySlotMask = (1u << kMaxTexStages) - 1u;
 };
 

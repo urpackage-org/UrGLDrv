@@ -53,24 +53,35 @@ namespace {
 
 constexpr DWORD kBlendMask = PF_Translucent | PF_Modulated | PF_Highlighted | PF_AlphaBlend;
 
+// Stock keeps one blend mode per draw. Translucent wins, and takes the others' rules along.
+constexpr DWORD OneBlendMode(DWORD flags) {
+    return (flags & PF_Translucent) ? (flags & ~(kBlendMask & ~DWORD(PF_Translucent))) : flags;
+}
+
+// Only the editor shows selected and flat shaded walls. Some maps were saved with one.
+constexpr DWORD SurfaceFlags(DWORD flags, bool editor) {
+    return OneBlendMode(editor ? flags : (flags & ~DWORD(PF_Selected | PF_FlatShaded)));
+}
+
+// Cut-out pictures: alpha test, and palette entry 0 is clear. Modulated ones are cut out too.
 constexpr bool UsesMask(DWORD flags) {
-    return (flags & PF_Masked) && !(flags & kBlendMask);
+    return (flags & PF_Masked) && !(flags & (PF_Translucent | PF_Highlighted | PF_AlphaBlend));
+}
+
+// Masked see-through pictures have no cut-out, but palette entry 0 is black, so it adds nothing.
+bool UsesBlackKey(const FTextureInfo& info, DWORD flags) {
+    if (info.Format != TEXF_P8 || !info.Palette) return false;
+    const FColor& first = info.Palette[0];
+    return (flags & PF_Masked) && (flags & PF_Translucent) && (first.R | first.G | first.B) != 0;
 }
 
 constexpr bool WritesDepth(DWORD flags) {
-    return !(flags & PF_NoOcclude) || UsesMask(flags) || (flags & PF_Occlude);
+    return !(flags & PF_NoOcclude) || (UsesMask(flags) && !(flags & PF_Modulated)) ||
+           (flags & PF_Occlude);
 }
 
 constexpr bool UsesPaletteAlpha(DWORD flags) {
     return (flags & (PF_Highlighted | PF_AlphaBlend)) && !(flags & (PF_Translucent | PF_Modulated));
-}
-
-constexpr bool UseMacro(const FSurfaceInfo& surface) {
-    return surface.MacroTexture && !(surface.PolyFlags & PF_Modulated);
-}
-
-constexpr bool UseDetail(const FSurfaceInfo& surface, bool enabled) {
-    return enabled && surface.DetailTexture && !(surface.PolyFlags & kBlendMask);
 }
 
 // Legacy palettes can have every alpha byte set to zero or every byte set to 255.
@@ -129,9 +140,9 @@ struct P8Palette {
     bool zeroIndex0;
     bool dilateMasked;
 
-    P8Palette(const FColor* palette, bool masked, bool preserveAlpha)
+    P8Palette(const FColor* palette, bool masked, bool preserveAlpha, bool blackKey = false)
         : colors(palette), hasAlpha(preserveAlpha && HasPaletteAlpha(palette)),
-          zeroIndex0(masked || (preserveAlpha && !hasAlpha)), dilateMasked(masked) {}
+          zeroIndex0(masked || blackKey || (preserveAlpha && !hasAlpha)), dilateMasked(masked) {}
 
     void Expand(const BYTE* src, BYTE* dst, std::size_t pixels) const {
         for (std::size_t i = 0; i < pixels; ++i, dst += 4) {
@@ -186,6 +197,45 @@ inline float NdcZToDepth(float ndcZ) {
     if (denom >= -1e-12) return static_cast<float>(zFar);
     return static_cast<float>(std::clamp(C / denom, zNear, zFar));
 }
+
+// A Draw3DLine in view space, while the engine projects it. The engine clips it at depth 1 and hands
+// 1/z to Draw2DLine. Retail v436 then trims it to the screen and may swap its ends, but leaves the
+// depths as they were.
+struct Line3D {
+    float end[2][3];
+
+    template <typename Point>
+    Line3D(const FSceneNode& frame, const Point& p1, const Point& p2) {
+        const FVector* axes[3] = {&frame.Coords.XAxis, &frame.Coords.YAxis, &frame.Coords.ZAxis};
+        const FVector& o = frame.Coords.Origin;
+        for (int i = 0; i < 3; ++i) {
+            const FVector& a = *axes[i];
+            end[0][i] = (p1.X - o.X) * a.X + (p1.Y - o.Y) * a.Y + (p1.Z - o.Z) * a.Z;
+            end[1][i] = (p2.X - o.X) * a.X + (p2.Y - o.Y) * a.Y + (p2.Z - o.Z) * a.Z;
+        }
+    }
+
+    // Depth where the line crosses screen point p, which came with p.Z.
+    template <typename Point>
+    float Depth(const FSceneNode& frame, const Point& p) const {
+        const auto same = [](float a, float b) { return std::fabs(a - b) < 0.01f; };
+        const auto passed = [&](float z) { return same(p.Z * std::max(z, 1.0f), 1.0f); };
+        // The editor's flat views only divide by Zoom. Stock draws those lines at depth 1.
+        const auto flat = [&](const float(&e)[3]) {
+            return same(p.X, e[0] / frame.Zoom + frame.FX2) &&
+                   same(p.Y, e[1] / frame.Zoom + frame.FY2) && same(p.Z, e[2] / frame.Zoom);
+        };
+        if (flat(end[0]) || flat(end[1]) || (!passed(end[0][2]) && !passed(end[1][2]))) return 1.0f;
+        const float ray[2] = {(p.X - frame.FX2) / frame.Proj.Z, (p.Y - frame.FY2) / frame.Proj.Z};
+        const float dz = end[1][2] - end[0][2];
+        const float run[2] = {end[1][0] - end[0][0] - ray[0] * dz,
+                              end[1][1] - end[0][1] - ray[1] * dz};
+        const int i = std::fabs(run[0]) > std::fabs(run[1]) ? 0 : 1;
+        if (run[i] == 0) return 1 / p.Z; // seen end-on
+        const float t = std::clamp((ray[i] * end[0][2] - end[0][i]) / run[i], 0.0f, 1.0f);
+        return std::max(end[0][2] + t * dz, 1.0f);
+    }
+};
 
 bool ClipSegmentToBox(float x0, float y0, float x1, float y1, float bx0, float by0, float bx1,
                       float by1, float& outT0, float& outT1) {
@@ -436,10 +486,7 @@ struct HitTester {
         if (!EffectiveHitRect(frame, effMinX, effMinY, effMaxX, effMaxY)) return;
         float t0 = 0.0f;
         float t1 = 1.0f;
-        if (!ClipSegmentToBox(x0 + 0.5f, y0 + 0.5f, x1 + 0.5f, y1 + 0.5f, effMinX, effMinY,
-                              effMaxX, effMaxY, t0, t1)) {
-            return;
-        }
+        if (!ClipSegmentToBox(x0, y0, x1, y1, effMinX, effMinY, effMaxX, effMaxY, t0, t1)) return;
         float z = 0.0f;
         if (depthTested) {
             const float ndcZ0 = DepthToNdcZ(z0);
@@ -572,25 +619,27 @@ inline std::uint32_t PackBGRA(std::uint8_t b, std::uint8_t g, std::uint8_t r, st
            (static_cast<std::uint32_t>(r) << 16) | (static_cast<std::uint32_t>(a) << 24);
 }
 
-inline std::uint32_t PackFlatDiffuse(FColor color, DWORD polyFlags) {
-    const bool premultiplied =
-        ((polyFlags & PF_Highlighted) != 0) && !(polyFlags & (PF_Translucent | PF_Modulated));
-    if (premultiplied) {
-        const unsigned a = color.A;
-        const auto mul = [a](BYTE c) -> std::uint8_t {
-            return static_cast<std::uint8_t>((static_cast<unsigned>(c) * a + 127u) / 255u);
-        };
-        return PackBGRA(mul(color.B), mul(color.G), mul(color.R), color.A);
-    }
-    const bool alphaBlend =
-        ((polyFlags & PF_AlphaBlend) != 0) &&
-        !(polyFlags & (PF_Translucent | PF_Modulated | PF_Highlighted));
-    const std::uint8_t flatA = alphaBlend ? color.A : 255u;
-    return PackBGRA(color.B, color.G, color.R, flatA);
+#if defined(URGL_UT99_436)
+// Retail lays half a dark blue over selected walls, and draws flat shaded ones like any other.
+constexpr DWORD kEditorMarks = PF_Selected;
+inline FColor EditorMark(DWORD, FColor) { return {0, 0, 128, 128}; }
+#else
+constexpr DWORD kEditorMarks = PF_Selected | PF_FlatShaded;
+
+// The color the editor lays over a marked wall. The wall shows through by 1 - alpha.
+inline FColor EditorMark(DWORD flags, FColor color) {
+    const bool selected = (flags & PF_Selected) != 0;
+    if (!(flags & PF_FlatShaded)) return {0, 0, 31, 31};
+    const auto level = [selected](BYTE c) {
+        return static_cast<BYTE>(selected ? std::min(c * 3 / 2, 255) : c);
+    };
+    return {level(color.R), level(color.G), level(color.B), BYTE(selected ? 255 : 216)};
 }
+#endif
 
 constexpr std::uint64_t kMaskedP8Salt = 0x9e3779b97f4a7c15ULL;
 constexpr std::uint64_t kAlphaP8Salt = 0x517cc1b727220a95ULL;
+constexpr std::uint64_t kBlackKeyP8Salt = 0x6a09e667f3bcc909ULL;  // hash salt, sqrt(2) bits, not a secret (gitleaks:allow)
 constexpr std::uint64_t kClampTileSalt = 0x2545f4914f6cdd1dULL;
 
 std::uint64_t MakeTextureKey(const FTextureInfo& info, DWORD polyFlags, bool clampTile) {
@@ -598,6 +647,7 @@ std::uint64_t MakeTextureKey(const FTextureInfo& info, DWORD polyFlags, bool cla
     if (info.Format == TEXF_P8) {
         if (UsesMask(polyFlags)) key ^= kMaskedP8Salt;
         if (UsesPaletteAlpha(polyFlags)) key ^= kAlphaP8Salt;
+        if (UsesBlackKey(info, polyFlags)) key ^= kBlackKeyP8Salt;
     }
     if (clampTile) key ^= kClampTileSalt;
     return key;
@@ -612,7 +662,8 @@ void ConfigureBlendFromPolyFlags(DWORD polyFlags, urgl::MaterialDesc& mat) {
         mat.blendMode = urgl::BlendMode::Premultiplied;
     } else if (polyFlags & PF_AlphaBlend) {
         mat.blendMode = urgl::BlendMode::AlphaBlend;
-    } else if (polyFlags & PF_Masked) {
+    }
+    if (UsesMask(polyFlags)) {
         mat.alphaTest = true;
         mat.alphaRef = 127;
     }
@@ -672,6 +723,7 @@ struct Imports {
     void(URGL_CDECL* logf)(FOutputDevice*, const TCHAR*, ...) = nullptr;
     const TCHAR*(URGL_CALL_THIS* getFullName)(const UObject*, TCHAR*) = nullptr;
     void(URGL_CDECL* uobjectDelete)(void*, std::size_t) = nullptr;
+    const UBOOL* isEditor = nullptr; // optional; missing means a game
 
     UClass* renderDeviceStaticClass = nullptr;
     void*(URGL_CALL_THIS* renderDeviceCtor)(void*) = nullptr;
@@ -707,6 +759,7 @@ struct TexMeta {
     std::int32_t height = 0;
     bool masked = false;
     bool preserveAlpha = false;
+    bool blackKey = false;
     bool isLightmap = false;
     bool isFogMap = false;
     bool clamped = false;
@@ -818,7 +871,7 @@ urgl::Config LoadUt99Config(const fs::path& libDir, const fs::path& cwd) {
         inis.push_back(cwd / "UnrealTournament.ini");
         inis.push_back(cwd / "UrGLDrv.ini");
     }
-    return urgl::LoadConfig(inis);
+    return urgl::LoadConfig(inis, nullptr, &Log);
 }
 
 void ConfigureUt99Sidecars(urgl::SidecarStore& sidecars, const fs::path& libDir,
@@ -882,10 +935,16 @@ struct DeviceState {
         const fs::path cwd = fs::current_path(ec);
         config = LoadUt99Config(libDir, ec ? fs::path{} : cwd);
         backend.ApplyConfig(config);
+        backend.SetLodBias(0.0f); // stock UT99 ships LODBias=0
         ConfigureUt99Sidecars(sidecars, libDir, ec ? fs::path{} : cwd);
         sidecars.SetPbrEnabled(config.sidecarPbr);
         sidecars.SetDiffuseEnabled(config.sidecarDiffuse);
         sidecars.SetHeightEnabled(config.pom);
+#if defined(URGL_UT99_436)
+        shaderAlphaHud = config.shaderAlphaHud.value_or(false);
+#else
+        shaderAlphaHud = config.shaderAlphaHud.value_or(true);
+#endif
     }
 
     urgl::Config config{};
@@ -894,7 +953,10 @@ struct DeviceState {
     urgl_win32::WglContext gl;
     bool frameActive = false;
     bool flashPending = false;
+    bool shaderAlphaHud = true; // ShaderAlphaHUD
+    bool alphaHudTiles = false; // ShaderAlphaHUD, from EndFlash until the next Lock
     bool isFullscreen = false;
+    urgl_win32::ContextRecovery recovery;
     unsigned lockContextFailures = 0;
     unsigned lockExceptions = 0;
     unsigned unlockExceptions = 0;
@@ -907,6 +969,7 @@ struct DeviceState {
     std::unordered_set<std::uint64_t> warnedAspectIds;
     std::unordered_set<std::uint64_t> realtimeChangedKeys;
     HitTester hit;
+    const Line3D* line3D = nullptr; // set during a Draw3DLine
     std::vector<UrGLVertex> vertScratch;
     std::vector<std::uint8_t> rectScratch;
     std::vector<std::vector<std::uint8_t>> mipScratch;
@@ -932,10 +995,7 @@ struct DeviceState {
         INT frameY = 0;
         float detailScale = 0.0f;
         float detailScaleV = 0.0f;
-        bool hasLmBounds = false;
-        float lmMinU = 0.0f;
-        float lmMinV = 0.0f;
-        float lmMaxU = 1.0f;
+        float lmMaxU = 1.0f; // the surface's share of its light page
         float lmMaxV = 1.0f;
         urgl::MaterialDesc mat{};
         std::vector<UrGLVertex> verts;
@@ -1037,15 +1097,14 @@ bool NeedsRealtimeUpdate(const FTextureInfo& info, const TexMeta* existing) {
     return false;
 }
 
-int CollectSiblingKeys(const FTextureInfo& info, std::uint64_t (&out)[6]) {
+int CollectSiblingKeys(const FTextureInfo& info, std::uint64_t (&out)[8]) {
     const std::uint64_t baseKey = static_cast<std::uint64_t>(info.CacheID);
-    // Masking and palette alpha are mutually exclusive.
-    const int variants = (info.Format == TEXF_P8) ? 3 : 1;
+    // MakeTextureKey uses at most one of the palette variants at a time.
+    constexpr std::uint64_t kSalts[] = {0, kMaskedP8Salt, kAlphaP8Salt, kBlackKeyP8Salt};
+    const int variants = (info.Format == TEXF_P8) ? 4 : 1;
     int n = 0;
     for (int v = 0; v < variants; ++v) {
-        std::uint64_t k = baseKey;
-        if (v & 1) k ^= kMaskedP8Salt;
-        if (v & 2) k ^= kAlphaP8Salt;
+        const std::uint64_t k = baseKey ^ kSalts[v];
         out[n++] = k;
         out[n++] = k ^ kClampTileSalt;
     }
@@ -1061,8 +1120,10 @@ std::uint64_t EnsureTexture(DeviceState& s, const FTextureInfo& infoConst, DWORD
     auto& info = const_cast<FTextureInfo&>(infoConst);
     if (!info.CacheID || info.NumMips <= 0 || !info.Mips[0]) return 0;
 
-    const bool masked = !isLightmap && !isFogMap && UsesMask(polyFlags);
-    const bool preserveAlpha = !isLightmap && !isFogMap && UsesPaletteAlpha(polyFlags);
+    const bool paletteTexture = info.Format == TEXF_P8 && !isLightmap && !isFogMap;
+    const bool masked = paletteTexture && UsesMask(polyFlags);
+    const bool preserveAlpha = paletteTexture && UsesPaletteAlpha(polyFlags);
+    const bool blackKey = paletteTexture && UsesBlackKey(info, polyFlags);
     const bool clamp = isLightmap || isFogMap || clampTile;
     const bool saltClamp = !isLightmap && !isFogMap && clampTile;
     const std::uint64_t glKey =
@@ -1084,7 +1145,8 @@ std::uint64_t EnsureTexture(DeviceState& s, const FTextureInfo& infoConst, DWORD
         (existing->format != info.Format || existing->width != mip0Width ||
          existing->height != mip0Height || existing->isFogMap != isFogMap ||
          existing->isLightmap != isLightmap || existing->masked != masked ||
-         existing->preserveAlpha != preserveAlpha || existing->clamped != clamp);
+         existing->preserveAlpha != preserveAlpha || existing->blackKey != blackKey ||
+         existing->clamped != clamp);
 
     if (existing && !realtimeDirty && !paletteDirty && !roleDirty && !existing->stale &&
         prevRevision > 0 && s.backend.IsTextureCached(glKey, prevRevision)) {
@@ -1117,7 +1179,8 @@ std::uint64_t EnsureTexture(DeviceState& s, const FTextureInfo& infoConst, DWORD
         s.mipScratch.resize(static_cast<std::size_t>(maxMips));
     }
 
-    const P8Palette palette(info.Format == TEXF_P8 ? info.Palette : nullptr, masked, preserveAlpha);
+    const P8Palette palette(info.Format == TEXF_P8 ? info.Palette : nullptr, masked, preserveAlpha,
+                            blackKey);
     int uploadedMips = 0;
     for (int m = 0; m < maxMips; ++m) {
         const FMipmapBase* mip = info.Mips[m];
@@ -1226,13 +1289,14 @@ std::uint64_t EnsureTexture(DeviceState& s, const FTextureInfo& infoConst, DWORD
     meta.height = desc.height;
     meta.masked = masked;
     meta.preserveAlpha = preserveAlpha;
+    meta.blackKey = blackKey;
     meta.isLightmap = isLightmap;
     meta.isFogMap = isFogMap;
     meta.clamped = clamp;
     meta.stale = false;
     s.texMeta[glKey] = meta;
     if (realtimeDirty) {
-        std::uint64_t sibKeys[6];
+        std::uint64_t sibKeys[8];
         const int numSibs = CollectSiblingKeys(info, sibKeys);
         for (int i = 0; i < numSibs; ++i) {
             s.realtimeChangedKeys.insert(sibKeys[i]);
@@ -1287,14 +1351,18 @@ bool AspectMismatch(int origW, int origH, int newW, int newH) {
     return std::fabs(a0 - a1) / std::max(a0, 1e-6) > 0.01;
 }
 
-void ApplySidecar(DeviceState& s, const FTextureInfo& info, std::uint64_t glKey,
-                  DWORD polyFlags, urgl::MaterialDesc& mat, bool realtimeChanged,
-                  bool clamp = false) {
+struct ResolvedSidecar {
+    const urgl::SidecarLookupResult* maps;
+    bool isPlainTexture;
+};
+
+ResolvedSidecar ResolveSidecar(DeviceState& s, const FTextureInfo& info, std::uint64_t glKey,
+                               bool clamp) {
     const bool wantPbr = s.backend.SidecarPbrEnabled();
     const bool wantDiff = s.backend.SidecarDiffuseEnabled();
     if (!info.Texture || !gImports.getFullName || (!wantPbr && !wantDiff) ||
         !s.sidecars.Active()) {
-        return;
+        return {};
     }
 
     const urgl::TexClamp clampMode = clamp ? urgl::TexClamp::Clamp : urgl::TexClamp::Wrap;
@@ -1310,14 +1378,17 @@ void ApplySidecar(DeviceState& s, const FTextureInfo& info, std::uint64_t glKey,
             side = nullptr;
         }
     }
-    bool isPlainTexture = false;
+    if (side) {
+        const auto cls = s.plainTextureClass.find(glKey);
+        if (cls != s.plainTextureClass.end()) return {side, cls->second};
+    }
+    TCHAR wideName[1024]{};
+    const TCHAR* full =
+        gImports.getFullName(reinterpret_cast<const UObject*>(info.Texture), wideName);
+    const std::string fullUtf8 = full ? WideToUtf8(full) : std::string{};
+    const bool isPlainTexture = (fullUtf8.rfind("Texture ", 0) == 0);
+    s.plainTextureClass[glKey] = isPlainTexture;
     if (!side) {
-        TCHAR wideName[1024]{};
-        const TCHAR* full =
-            gImports.getFullName(reinterpret_cast<const UObject*>(info.Texture), wideName);
-        const std::string fullUtf8 = full ? WideToUtf8(full) : std::string{};
-        isPlainTexture = (fullUtf8.rfind("Texture ", 0) == 0);
-        s.plainTextureClass[glKey] = isPlainTexture;
         std::string pkg;
         std::string tex;
         if (!fullUtf8.empty()) urgl::ParseUTextureFullName(fullUtf8.c_str(), pkg, tex);
@@ -1327,20 +1398,17 @@ void ApplySidecar(DeviceState& s, const FTextureInfo& info, std::uint64_t glKey,
             [&s, clampMode](std::uint64_t id, const urgl::SidecarTextureData& data) {
                 return UploadSidecarTexture(s.backend, id, data, clampMode, clampMode);
             });
-    } else {
-        const auto clsIt = s.plainTextureClass.find(glKey);
-        if (clsIt != s.plainTextureClass.end()) {
-            isPlainTexture = clsIt->second;
-        } else {
-            TCHAR wideName[1024]{};
-            const TCHAR* full =
-                gImports.getFullName(reinterpret_cast<const UObject*>(info.Texture), wideName);
-            const std::string fullUtf8 = full ? WideToUtf8(full) : std::string{};
-            isPlainTexture = (fullUtf8.rfind("Texture ", 0) == 0);
-            s.plainTextureClass[glKey] = isPlainTexture;
-        }
     }
+    return {side, isPlainTexture};
+}
 
+void ApplySidecar(DeviceState& s, const FTextureInfo& info, std::uint64_t glKey,
+                  DWORD polyFlags, urgl::MaterialDesc& mat, bool realtimeChanged,
+                  bool clamp = false) {
+    const auto [side, isPlainTexture] = ResolveSidecar(s, info, glKey, clamp);
+    if (!side) return;
+    const bool wantPbr = s.backend.SidecarPbrEnabled();
+    const bool wantDiff = s.backend.SidecarDiffuseEnabled();
     const urgl::TexStageDesc origStage0 = mat.stages[0];
     if (wantPbr) {
         const urgl::MaterialOverrides& ini = side->ini;
@@ -1388,8 +1456,7 @@ void ApplySidecar(DeviceState& s, const FTextureInfo& info, std::uint64_t glKey,
         // Bind _E via Shader self-illumination stage 4 (mask from stage 4 alpha via
         // selfIllumMaskExpr) so stage 5 stays free for UE1 DetailTexture UVs (vStageUV[5]).
         if (side->emissiveId && (polyFlags & PF_Modulated) == 0 && origStage0.isValid &&
-            !origStage0.isCubemap && !mat.hasMacro &&
-            !mat.stages[4].isValid && !mat.stages[4].hasConstColor) {
+            !origStage0.isCubemap && !mat.stages[4].isValid && !mat.stages[4].hasConstColor) {
             mat.stages[4] = origStage0;
             mat.stages[4].texCacheId = side->emissiveId;
             mat.selfIllumMaskExpr = urgl::kExprStageBase + 4;
@@ -1400,10 +1467,12 @@ void ApplySidecar(DeviceState& s, const FTextureInfo& info, std::uint64_t glKey,
     }
 
     // High-res diffuse replacement (_D): require plain UTexture class and skip realtime/procedural
-    // textures (FireTexture/WaterTexture/WetTexture/IceTexture/WaveTexture/ScriptedTexture).
-    if (wantDiff && side->diffuseId && isPlainTexture && info.bRealtime == 0 &&
-        info.bParametric == 0 && !realtimeChanged && info.bRealtimeChanged == 0 &&
-        s.realtimeChangedKeys.count(glKey) == 0 && origStage0.isValid && !origStage0.isCubemap) {
+    // textures (FireTexture/WaterTexture/WetTexture/IceTexture/WaveTexture/ScriptedTexture). It
+    // cannot stand in for a see-through picture with a clear color either.
+    if (wantDiff && side->diffuseId && isPlainTexture && !UsesBlackKey(info, polyFlags) &&
+        info.bRealtime == 0 && info.bParametric == 0 && !realtimeChanged &&
+        info.bRealtimeChanged == 0 && s.realtimeChangedKeys.count(glKey) == 0 &&
+        origStage0.isValid && !origStage0.isCubemap) {
         if (AspectMismatch(info.USize, info.VSize, side->diffuseWidth, side->diffuseHeight) &&
             s.warnedAspectIds.insert(origStage0.texCacheId).second) {
             char msg[192];
@@ -1421,6 +1490,27 @@ void ApplySidecar(DeviceState& s, const FTextureInfo& info, std::uint64_t glKey,
         if (needsAlpha && !side->diffuseHasAlpha && !mat.stages[1].isValid &&
             !mat.stages[1].hasConstColor) {
             mat.stages[1] = origStage0;
+            if (mat.blendMode == urgl::BlendMode::Premultiplied) {
+                // Highlighted vertices already carry vertex alpha. Multiply replacement
+                // RGB only by the original texture opacity, including any emissive RGB.
+                mat.mode = urgl::MaterialMode::Shader;
+                mat.legacySlotMask &= ~((1u << 1) | (1u << 2) | (1u << 3) | (1u << 5));
+                mat.extraConstColors[0] = {0, 0, 0, 0};
+                auto& diffuse = mat.combineNodes[0];
+                diffuse.op = urgl::CombineOp::AlphaBlendWithMask;
+                diffuse.alphaOp = urgl::AlphaOp::UseMask;
+                diffuse.arg1 = urgl::kExprConstBase;
+                diffuse.arg2 = urgl::kExprStageBase;
+                diffuse.mask = urgl::kExprStageBase + 1;
+                mat.diffuseExprRef = urgl::kExprNodeBase;
+                mat.numCombineNodes = 1;
+                if (mat.stages[4].isValid) {
+                    mat.combineNodes[1] = diffuse;
+                    mat.combineNodes[1].arg2 = urgl::kExprStageBase + 4;
+                    mat.selfIllumExprRef = urgl::kExprNodeBase + 1;
+                    mat.numCombineNodes = 2;
+                }
+            }
         }
         mat.noSmooth = false;
     }
@@ -1458,7 +1548,7 @@ void FlushBatch(DeviceState& s) {
     b.kind = DeviceState::BatchKind::None;
     const std::size_t numVerts = b.verts.size();
     const std::int32_t numTris = static_cast<std::int32_t>(numVerts / 3u);
-    if (numTris <= 0 || !s.backend.Ready()) {
+    if (numTris <= 0 || !s.frameActive || !s.backend.Ready()) {
         b.verts.clear();
         return;
     }
@@ -1477,9 +1567,7 @@ void FlushBatch(DeviceState& s) {
         }
     } else if (kind == DeviceState::BatchKind::Complex) {
         s.backend.SetLighting(false, b.lmKey != 0, b.useOverbright, b.lmKey, false);
-        if (b.lmKey != 0 && b.hasLmBounds) {
-            s.backend.SetLightmapBounds(b.lmMinU, b.lmMinV, b.lmMaxU, b.lmMaxV);
-        }
+        if (b.lmKey != 0) s.backend.SetLightmapBounds(0.0f, 0.0f, b.lmMaxU, b.lmMaxV);
     }
     const int effZBias = (kind == DeviceState::BatchKind::Gouraud) ? static_cast<int>(b.zBias) : 0;
     s.backend.State().zBias = effZBias;
@@ -1510,6 +1598,15 @@ void* ViewportWindow(UViewport* viewport) {
     return reinterpret_cast<Fn>(ViewportSlot(viewport, kViewportGetWindowSlot))(viewport);
 }
 
+// Only logs a failure: a shifted picture is better than a game that does not start.
+void CoverScreen(UViewport* viewport) {
+    if (!urgl_win32::CoverScreen(ViewportWindow(viewport),
+                                 ViewportInt(viewport, kViewportSizeXOffset),
+                                 ViewportInt(viewport, kViewportSizeYOffset))) {
+        Log("UrGLDrv: the fullscreen window does not cover the screen");
+    }
+}
+
 void SyncViewportBrightness(UViewport* viewport, urgl::UrGLBackend& backend) {
     const void* client = ReadOffset<void*>(viewport, kUObjectOuterOffset);
     if (!client) return;
@@ -1522,7 +1619,11 @@ void SyncViewportBrightness(UViewport* viewport, urgl::UrGLBackend& backend) {
 
 void DestroyContext(DeviceState& s) {
     DiscardBatch(s);
-    if (!s.gl.HasContext()) return;
+    s.width = s.height = 0;
+    if (!s.gl.HasContext()) {
+        s.gl.Destroy(); // a set-up that was cut short may still hold the window
+        return;
+    }
     if (s.gl.MakeCurrent()) {
         s.backend.Shutdown();
     } else {
@@ -1530,9 +1631,8 @@ void DestroyContext(DeviceState& s) {
         s.backend.Init(nullptr);
     }
     s.sidecars.Clear();
-    s.texMeta.clear();
+    s.texMeta.clear(); // but the game's changes to its pictures stay: keep realtimeChangedKeys
     s.plainTextureClass.clear();
-    s.realtimeChangedKeys.clear();
     s.warnedAspectIds.clear();
     s.hit.Reset();
     s.frameActive = false;
@@ -1550,13 +1650,12 @@ bool EnsureContext(DeviceState& s, void* hwnd) {
     }
     // UT99 does not use default-framebuffer stencil, so allow stencil-less existing pixel formats
     // (such as a window previously configured by stock OpenGLDrv) while still preferring stencil=8.
-    if (!s.gl.Create(hwnd, &Log, /*requireStencil=*/false)) return false;
     bool ok = false;
     try {
-        ok = s.backend.Init(&urgl_win32::GetGLProc);
-    } catch (...) {
-        Log("UrGLDrv: exception during OpenGL backend Init");
-        ok = false;
+        ok = s.gl.Create(hwnd, &Log, /*requireStencil=*/false) &&
+             s.backend.Init(&urgl_win32::GetGLProc);
+    } catch (...) { // most likely out of memory
+        Log("UrGLDrv: exception while setting up OpenGL");
     }
     if (!ok) {
         DestroyContext(s);
@@ -1642,15 +1741,10 @@ void ApplyDeviceCaps(UUrGLRenderDevice* self) {
     self->FullscreenOnly = 0;
     self->SupportsFogMaps = 1;
     self->SupportsDistanceFog = 0;
-    self->VolumetricLighting = 1;
-    self->ShinySurfaces = 1;
-    self->Coronas = 1;
-    self->HighDetailActors = 1;
     self->SupportsTC = 1;
     self->PrecacheOnFlip = 0;
     self->SupportsLazyTextures = 0;
     self->PrefersDeferredLoad = 0;
-    self->DetailTextures = 1;
 
 #if !defined(URGL_UT99_436)
     self->NeedsMaskedFonts = 0;
@@ -1676,8 +1770,19 @@ UBOOL URGL_HOOK DeviceSetRes(UUrGLRenderDevice* self URGL_EDX_COMMA INT newX, IN
     int prevY = 0;
     int prevColorBytes = 4;
     bool prevFullscreen = false;
-    using ResizeFn = UBOOL(URGL_CALL_THIS*)(UViewport*, DWORD, INT, INT, INT);
-    ResizeFn resizeViewport = nullptr;
+    const auto resizeViewport = [viewport, &viewportResized](bool full, int x, int y,
+                                                             int colorBytes) {
+        using ResizeFn = UBOOL(URGL_CALL_THIS*)(UViewport*, DWORD, INT, INT, INT);
+        const DWORD blitFlags = urgl_win32::MakeUt99BlitFlags(full, BLIT_Fullscreen, BLIT_OpenGL,
+                                                              BLIT_HardwarePaint);
+        if (!reinterpret_cast<ResizeFn>(ViewportSlot(viewport, kViewportResizeSlot))(
+                viewport, blitFlags, x, y, colorBytes)) {
+            return false;
+        }
+        viewportResized = true;
+        if (full) CoverScreen(viewport);
+        return true;
+    };
     try {
         if (!viewport) return 0;
         DeviceState& s = StateOf(self);
@@ -1693,7 +1798,7 @@ UBOOL URGL_HOOK DeviceSetRes(UUrGLRenderDevice* self URGL_EDX_COMMA INT newX, IN
         int reqY = newY;
         if (reqX <= 0 || reqY <= 0) {
             if (fullscreen) {
-                urgl_win32::DesktopSize(&reqX, &reqY);
+                urgl_win32::DesktopSize(&reqX, &reqY, self);
             } else {
                 reqX = prevX;
                 reqY = prevY;
@@ -1719,17 +1824,12 @@ UBOOL URGL_HOOK DeviceSetRes(UUrGLRenderDevice* self URGL_EDX_COMMA INT newX, IN
             displayChanged = (prevMode.owner == self);
         }
 
-        const DWORD blitFlags = urgl_win32::MakeUt99BlitFlags(
-            fullscreen != 0, BLIT_Fullscreen, BLIT_OpenGL, BLIT_HardwarePaint);
-        resizeViewport =
-            reinterpret_cast<ResizeFn>(ViewportSlot(viewport, kViewportResizeSlot));
-        if (!resizeViewport(viewport, blitFlags, reqX, reqY, colorBytes)) {
+        if (!resizeViewport(fullscreen != 0, reqX, reqY, colorBytes)) {
             (void)urgl_win32::RollbackFullscreenState(self, prevMode, &Log);
             displayChanged = false;
             Log("UrGLDrv: ResizeViewport returned 0");
             return 0;
         }
-        viewportResized = true;
 
         void* hwnd = ViewportWindow(viewport);
         const bool hadContext = s.gl.HasContext();
@@ -1738,9 +1838,7 @@ UBOOL URGL_HOOK DeviceSetRes(UUrGLRenderDevice* self URGL_EDX_COMMA INT newX, IN
             displayChanged = false;
             if (prevX > 0 && prevY > 0) {
                 const bool restoreFullscreen = prevFullscreen && rolledBackDisplay;
-                const DWORD prevBlit = urgl_win32::MakeUt99BlitFlags(
-                    restoreFullscreen, BLIT_Fullscreen, BLIT_OpenGL, BLIT_HardwarePaint);
-                if (resizeViewport(viewport, prevBlit, prevX, prevY,
+                if (resizeViewport(restoreFullscreen, prevX, prevY,
                                    prevColorBytes > 0 ? prevColorBytes : 4)) {
                     s.isFullscreen = restoreFullscreen;
                 }
@@ -1761,6 +1859,7 @@ UBOOL URGL_HOOK DeviceSetRes(UUrGLRenderDevice* self URGL_EDX_COMMA INT newX, IN
         s.height = curH;
         s.isFullscreen = (fullscreen != 0);
         s.backend.Resize(s.width, s.height);
+        s.recovery = {};
         if (!hadContext) {
             // Paint the new window black immediately so Windows never displays an unpainted
             // white client rectangle while the engine finishes loading.
@@ -1780,12 +1879,10 @@ UBOOL URGL_HOOK DeviceSetRes(UUrGLRenderDevice* self URGL_EDX_COMMA INT newX, IN
         if (displayChanged && self) {
             rolledBackDisplay = urgl_win32::RollbackFullscreenState(self, prevMode, &Log);
         }
-        if (viewportResized && viewport && resizeViewport && prevX > 0 && prevY > 0) {
+        if (viewportResized && viewport && prevX > 0 && prevY > 0) {
             const bool restoreFullscreen = prevFullscreen && rolledBackDisplay;
-            const DWORD prevBlit = urgl_win32::MakeUt99BlitFlags(
-                restoreFullscreen, BLIT_Fullscreen, BLIT_OpenGL, BLIT_HardwarePaint);
             try {
-                if (resizeViewport(viewport, prevBlit, prevX, prevY,
+                if (resizeViewport(restoreFullscreen, prevX, prevY,
                                    prevColorBytes > 0 ? prevColorBytes : 4) &&
                     self && self->Device) {
                     self->Device->isFullscreen = restoreFullscreen;
@@ -1795,6 +1892,17 @@ UBOOL URGL_HOOK DeviceSetRes(UUrGLRenderDevice* self URGL_EDX_COMMA INT newX, IN
         }
         return 0;
     }
+}
+
+// Options the engine itself reads from this device; they come from the game's own INI.
+void LogEngineOptions(const UUrGLRenderDevice* self) {
+    char line[160];
+    std::snprintf(line, sizeof(line),
+                  "UrGLDrv: VolumetricLighting=%d ShinySurfaces=%d Coronas=%d "
+                  "HighDetailActors=%d DetailTextures=%d",
+                  self->VolumetricLighting != 0, self->ShinySurfaces != 0, self->Coronas != 0,
+                  self->HighDetailActors != 0, self->DetailTextures != 0);
+    Log(line);
 }
 
 UBOOL URGL_HOOK DeviceInit(UUrGLRenderDevice* self URGL_EDX_COMMA UViewport* inViewport, INT newX,
@@ -1811,6 +1919,7 @@ UBOOL URGL_HOOK DeviceInit(UUrGLRenderDevice* self URGL_EDX_COMMA UViewport* inV
 #else
         Log("UrGLDrv: Init (UT99 v469f Win32, OpenGL 4.3+ Core)");
 #endif
+        LogEngineOptions(self);
         return DeviceSetRes(self
 #if !defined(_WIN64)
                             ,
@@ -1912,7 +2021,7 @@ void URGL_HOOK DeviceSetSceneNode(UUrGLRenderDevice* self URGL_EDX_COMMA FSceneN
         }
         DeviceState& s = *self->Device;
         if (s.hit.active) return;
-        if (!s.backend.Ready()) return;
+        if (!s.frameActive || !s.backend.Ready()) return;
         FlushBatch(s);
         if (s.backend.TracingDraws()) {
             char buf[192];
@@ -1974,9 +2083,17 @@ void URGL_HOOK DeviceLock(UUrGLRenderDevice* self URGL_EDX_COMMA FPlaneParam fla
     const INT hitCap = hitSize ? *hitSize : 0;
     if (hitSize) *hitSize = 0;
     try {
-        if (!self || !self->Viewport) return;
+        if (!self) return;
+        // UViewport::Lock reports success even when the device skips this frame.
+        if (self->Device) {
+            self->Device->frameActive = false;
+            self->Device->flashPending = false;
+            self->Device->alphaHudTiles = false;
+            self->Device->hit.Reset();
+            DiscardBatch(*self->Device);
+        }
+        if (!self->Viewport) return;
         DeviceState& s = StateOf(self);
-
         const bool hitTesting =
             (hitData != nullptr && hitSize != nullptr && hitCap > 0 &&
              ViewportInt(self->Viewport, kViewportHitTestingOffset) != 0);
@@ -1987,35 +2104,30 @@ void URGL_HOOK DeviceLock(UUrGLRenderDevice* self URGL_EDX_COMMA FPlaneParam fla
                         ViewportInt(self->Viewport, kViewportHitXLOffset),
                         ViewportInt(self->Viewport, kViewportHitYLOffset));
             s.frameActive = true;
-            s.flashPending = false;
-            DiscardBatch(s);
             return;
         }
-        s.hit.Reset();
 
         SyncViewportBrightness(self->Viewport, s.backend);
         void* hwnd = ViewportWindow(self->Viewport);
-        if (!hwnd || !EnsureContext(s, hwnd) || !s.backend.Ready()) {
-            if (++s.lockContextFailures <= 5) {
-                Log("UrGLDrv: Lock skipped (OpenGL context not ready)");
-            }
+        if (!s.recovery.TryLock(hwnd != nullptr, s.gl.HasContext(),
+                                urgl_win32::ContextRecovery::Clock::now(),
+                                [&] { return EnsureContext(s, hwnd) && s.backend.Ready(); },
+                                [&](bool ready) {
+                                    if (!ready && ++s.lockContextFailures <= 5) {
+                                        Log("UrGLDrv: Lock skipped (OpenGL context not ready)");
+                                    }
+                                })) {
             return;
         }
-
         const int vpW = ViewportInt(self->Viewport, kViewportSizeXOffset);
         const int vpH = ViewportInt(self->Viewport, kViewportSizeYOffset);
-        if (vpW <= 0 || vpH <= 0) {
-            s.frameActive = false;
-            s.flashPending = false;
-            return;
-        }
+        if (vpW <= 0 || vpH <= 0) return;
         s.width = vpW;
         s.height = vpH;
         s.flashScale = ToPlane(flashScale);
         s.flashFog = ToPlane(flashFog);
         s.flashPending = true;
         s.frameActive = true;
-        DiscardBatch(s);
         s.backend.BeginFrame(s.width, s.height);
         const bool clearColor = (renderLockFlags & LOCKR_ClearScreen) != 0;
         s.backend.Clear(clearColor, Clamp01(screenClear.X), Clamp01(screenClear.Y),
@@ -2037,15 +2149,15 @@ void DoEndFlash(DeviceState& s) {
     if (!s.frameActive || !s.flashPending) return;
     FlushBatch(s);
     s.flashPending = false;
+    s.alphaHudTiles = s.shaderAlphaHud;
     s.backend.TraceNote("UT99 EndFlash");
     s.backend.BeginUiPhase();
 
-    const bool doScale = std::fabs(s.flashScale.X - 0.5f) > 1e-3f ||
-                         std::fabs(s.flashScale.Y - 0.5f) > 1e-3f ||
-                         std::fabs(s.flashScale.Z - 0.5f) > 1e-3f;
-    const bool doFog = std::fabs(s.flashFog.X) > 1e-3f || std::fabs(s.flashFog.Y) > 1e-3f ||
-                       std::fabs(s.flashFog.Z) > 1e-3f;
-    if (!doScale && !doFog) return;
+    // Stock OpenGLDrv::EndFlash compares both full planes before drawing.
+    const FPlane& scale = s.flashScale;
+    const FPlane& fog = s.flashFog;
+    if (scale.X == 0.5f && scale.Y == 0.5f && scale.Z == 0.5f && scale.W == 0.0f &&
+        fog.X == 0.0f && fog.Y == 0.0f && fog.Z == 0.0f && fog.W == 0.0f) return;
 
     s.vertScratch.resize(6);
     ScopedDrawState saved(s.backend);
@@ -2073,28 +2185,24 @@ void DoEndFlash(DeviceState& s) {
     setPos(4, 1.0f, 1.0f);
     setPos(5, -1.0f, 1.0f);
 
-    const auto drawPass = [&](urgl::BlendMode mode, const FPlane& c) {
-        urgl::MaterialDesc mat{};
-        mat.mode = urgl::MaterialMode::Simple;
-        mat.blendMode = mode;
-        mat.useConstantColor = true;
-        mat.constantColor = {Clamp01(c.X), Clamp01(c.Y), Clamp01(c.Z), 1.0f};
-        mat.useVertexColor = false;
-        mat.zTest = false;
-        mat.zWrite = false;
-        mat.twoSided = true;
-        s.backend.SetMaterial(mat);
-        EmitDynamicAndDraw(s, urgl::PrimitiveType::TriangleList, 2);
-    };
-
-    if (doScale) drawPass(urgl::BlendMode::Modulate, s.flashScale);
-    if (doFog) drawPass(urgl::BlendMode::Translucent, s.flashFog);
+    urgl::MaterialDesc mat{};
+    mat.mode = urgl::MaterialMode::Simple;
+    mat.blendMode = urgl::BlendMode::Premultiplied;
+    mat.useConstantColor = true;
+    mat.constantColor = {fog.X, fog.Y, fog.Z, 1.0f - std::min(2.0f * scale.X, 1.0f)};
+    mat.useVertexColor = false;
+    mat.zTest = false;
+    mat.zWrite = false;
+    mat.twoSided = true;
+    s.backend.SetMaterial(mat);
+    EmitDynamicAndDraw(s, urgl::PrimitiveType::TriangleList, 2);
 }
 
 void URGL_HOOK DeviceEndFlash(UUrGLRenderDevice* self URGL_EDX) {
     try {
         if (!self || !self->Device) return;
         DeviceState& s = *self->Device;
+        if (s.hit.active || !s.frameActive) return;
         if (s.backend.Ready() && s.gl.MakeCurrent()) DoEndFlash(s);
     } catch (...) {
     }
@@ -2144,6 +2252,7 @@ void URGL_HOOK DeviceClearZ(UUrGLRenderDevice* self URGL_EDX_COMMA FSceneNode* f
             self->Device->hit.ClearZ();
             return;
         }
+        if (!self->Device->frameActive) return;
         if (!self->Device->backend.Ready() || !self->Device->gl.MakeCurrent()) {
             return;
         }
@@ -2161,7 +2270,8 @@ void URGL_HOOK DeviceDrawComplexSurface(UUrGLRenderDevice* self URGL_EDX_COMMA F
     try {
         if (!self || !self->Device || !frame || !facet.Polys) return;
         DeviceState& s = *self->Device;
-        const DWORD polyFlags = surface.PolyFlags;
+        const bool editor = gImports.isEditor && *gImports.isEditor != 0;
+        const DWORD polyFlags = SurfaceFlags(surface.PolyFlags, editor);
         if (polyFlags & PF_Invisible) return;
         if (s.hit.active) {
             for (FSavedPoly* poly = facet.Polys; poly; poly = poly->Next) {
@@ -2173,44 +2283,31 @@ void URGL_HOOK DeviceDrawComplexSurface(UUrGLRenderDevice* self URGL_EDX_COMMA F
             }
             return;
         }
-        if (!s.backend.Ready()) return;
+        if (!s.frameActive || !s.backend.Ready()) return;
 
-        const bool flatShaded = (polyFlags & PF_FlatShaded) != 0;
-        const bool selected = (polyFlags & PF_Selected) != 0;
-        if (!surface.Texture && !flatShaded) return;
+        if (!surface.Texture) return;
+        const bool marked = (polyFlags & kEditorMarks) != 0;
 
         bool realtimeChanged = false;
-        std::uint64_t texKey = 0;
-        if (!flatShaded) {
-            texKey = EnsureTexture(s, *surface.Texture, polyFlags, false, false, false,
-                                   &realtimeChanged);
-            if (!texKey) return;
-        }
+        const std::uint64_t texKey = EnsureTexture(s, *surface.Texture, polyFlags, false, false,
+                                                   false, &realtimeChanged);
+        if (!texKey) return;
 
-        const bool useLightmap = surface.LightMap && !(polyFlags & (PF_Unlit | PF_Modulated));
         const std::uint64_t lmKey =
-            useLightmap ? EnsureTexture(s, *surface.LightMap, 0u, true, false) : 0u;
+            surface.LightMap ? EnsureTexture(s, *surface.LightMap, 0u, true, false) : 0u;
         const std::uint64_t macroKey =
-            (!flatShaded && UseMacro(surface))
-                ? EnsureTexture(s, *surface.MacroTexture, 0u, false, false)
-                : 0u;
+            surface.MacroTexture ? EnsureTexture(s, *surface.MacroTexture, 0u, false, false) : 0u;
         // Allow FogMap on PF_Modulated so applyLayeredFog fades modulated surfaces toward 0.5.
         const bool useFogMap = surface.FogMap != nullptr;
         const std::uint64_t fogKey =
             useFogMap ? EnsureTexture(s, *surface.FogMap, 0u, false, true) : 0u;
         const std::uint64_t detKey =
-            (!flatShaded && UseDetail(surface, self->DetailTextures != 0))
+            (surface.DetailTexture && self->DetailTextures)
                 ? EnsureTexture(s, *surface.DetailTexture, 0u, false, false)
                 : 0u;
 
-        const float invDiffU =
-            (!flatShaded && surface.Texture)
-                ? SafeInvScale(surface.Texture->UScale, surface.Texture->USize)
-                : 0.0f;
-        const float invDiffV =
-            (!flatShaded && surface.Texture)
-                ? SafeInvScale(surface.Texture->VScale, surface.Texture->VSize)
-                : 0.0f;
+        const float invDiffU = SafeInvScale(surface.Texture->UScale, surface.Texture->USize);
+        const float invDiffV = SafeInvScale(surface.Texture->VScale, surface.Texture->VSize);
         const float invLmU =
             lmKey ? SafeInvScale(surface.LightMap->UScale, surface.LightMap->USize) : 0.0f;
         const float invLmV =
@@ -2228,12 +2325,6 @@ void URGL_HOOK DeviceDrawComplexSurface(UUrGLRenderDevice* self URGL_EDX_COMMA F
         const float invDetV =
             detKey ? SafeInvScale(surface.DetailTexture->VScale, surface.DetailTexture->VSize) : 0.0f;
 
-        const std::uint32_t flatDiffuse = PackFlatDiffuse(surface.FlatColor, polyFlags);
-
-        float lmMinU = std::numeric_limits<float>::infinity();
-        float lmMinV = std::numeric_limits<float>::infinity();
-        float lmMaxU = -std::numeric_limits<float>::infinity();
-        float lmMaxV = -std::numeric_limits<float>::infinity();
         const auto makeVert = [&](const FTransform* pt) -> UrGLVertex {
             UrGLVertex v{};
             v.pos[0] = pt->Point.X;
@@ -2242,27 +2333,19 @@ void URGL_HOOK DeviceDrawComplexSurface(UUrGLRenderDevice* self URGL_EDX_COMMA F
             v.norm[0] = facet.MapCoords.ZAxis.X;
             v.norm[1] = facet.MapCoords.ZAxis.Y;
             v.norm[2] = facet.MapCoords.ZAxis.Z;
-            v.diffuse = flatShaded ? flatDiffuse : 0xffffffffu;
+            v.diffuse = 0xffffffffu;
             v.specular = 0u;
 
             const FVector rel = SubVec(pt->Point, facet.MapCoords.Origin);
             const float u = DotVec(rel, facet.MapCoords.XAxis);
             const float vv = DotVec(rel, facet.MapCoords.YAxis);
-            if (!flatShaded && surface.Texture) {
-                const FTextureInfo& tex = *surface.Texture;
-                v.uv0[0] = (u - tex.Pan.X) * invDiffU;
-                v.uv0[1] = (vv - tex.Pan.Y) * invDiffV;
-            }
+            const FTextureInfo& tex = *surface.Texture;
+            v.uv0[0] = (u - tex.Pan.X) * invDiffU;
+            v.uv0[1] = (vv - tex.Pan.Y) * invDiffV;
             if (lmKey) {
                 const FTextureInfo& lm = *surface.LightMap;
                 v.uv1[0] = (u - lm.Pan.X + 0.5f * lm.UScale) * invLmU;
                 v.uv1[1] = (vv - lm.Pan.Y + 0.5f * lm.VScale) * invLmV;
-                if (std::isfinite(v.uv1[0]) && std::isfinite(v.uv1[1])) {
-                    lmMinU = std::min(lmMinU, v.uv1[0]);
-                    lmMinV = std::min(lmMinV, v.uv1[1]);
-                    lmMaxU = std::max(lmMaxU, v.uv1[0]);
-                    lmMaxV = std::max(lmMaxV, v.uv1[1]);
-                }
             }
             if (macroKey) {
                 const FTextureInfo& macro = *surface.MacroTexture;
@@ -2296,10 +2379,7 @@ void URGL_HOOK DeviceDrawComplexSurface(UUrGLRenderDevice* self URGL_EDX_COMMA F
         if (addVerts == 0) return;
 
         const bool useOverbright = !s.backend.OneXBlending();
-        // Each surface has its own lightmap atlas sub-chart bounds for bicubic clamping, so
-        // lightmapped surfaces flush per-surface when BicubicLightmaps is enabled.
-        const bool allowComplexBatch =
-            !realtimeChanged && !selected && (!lmKey || !s.backend.BicubicLightmaps());
+        const bool allowComplexBatch = !realtimeChanged && !marked;
         auto& b = s.batch;
         const bool canAppend =
             allowComplexBatch && b.kind == DeviceState::BatchKind::Complex &&
@@ -2314,20 +2394,16 @@ void URGL_HOOK DeviceDrawComplexSurface(UUrGLRenderDevice* self URGL_EDX_COMMA F
             FlushBatch(s);
             urgl::MaterialDesc mat{};
             mat.mode = urgl::MaterialMode::Simple;
-            mat.useVertexColor = flatShaded;
-            mat.useConstantColor = flatShaded;
-            mat.constantColor = {1.0f, 1.0f, 1.0f, 1.0f};
+            mat.useVertexColor = false;
             mat.modulateLighting2X = useOverbright;
             mat.zTest = true;
             mat.zWrite = WritesDepth(polyFlags);
             ConfigureBlendFromPolyFlags(polyFlags, mat);
+            if (lmKey) mat.unlit = false;
 
-            if (!flatShaded) {
-                mat.stages[0].texCacheId = texKey;
-                mat.stages[0].isValid = true;
-                mat.stages[0].coordSource = 0;
-            }
-
+            mat.stages[0].texCacheId = texKey;
+            mat.stages[0].isValid = true;
+            mat.stages[0].coordSource = 0;
             if (macroKey) {
                 mat.hasMacro = true;
                 mat.stages[2].texCacheId = macroKey;
@@ -2349,9 +2425,7 @@ void URGL_HOOK DeviceDrawComplexSurface(UUrGLRenderDevice* self URGL_EDX_COMMA F
                 mat.detailScaleV = effDetScaleV;
                 mat.stages[5].coordSource = 4;
             }
-            if (!flatShaded && surface.Texture) {
-                ApplySidecar(s, *surface.Texture, texKey, polyFlags, mat, realtimeChanged);
-            }
+            ApplySidecar(s, *surface.Texture, texKey, polyFlags, mat, realtimeChanged);
 
             b.kind = DeviceState::BatchKind::Complex;
             b.texKey = texKey;
@@ -2368,7 +2442,13 @@ void URGL_HOOK DeviceDrawComplexSurface(UUrGLRenderDevice* self URGL_EDX_COMMA F
             b.frameY = frame->Y;
             b.detailScale = effDetScale;
             b.detailScaleV = effDetScaleV;
-            b.hasLmBounds = false;
+            // The engine may cut the polygon, but the light picture is always the whole wall's.
+            const auto share = [](INT dots, INT size) {
+                return dots > 0 && dots < size ? static_cast<float>(dots) / static_cast<float>(size)
+                                               : 1.0f;
+            };
+            b.lmMaxU = lmKey ? share(surface.LightMap->UClamp, surface.LightMap->USize) : 1.0f;
+            b.lmMaxV = lmKey ? share(surface.LightMap->VClamp, surface.LightMap->VSize) : 1.0f;
             b.mat = mat;
             b.verts.clear();
         }
@@ -2383,34 +2463,24 @@ void URGL_HOOK DeviceDrawComplexSurface(UUrGLRenderDevice* self URGL_EDX_COMMA F
                 b.verts.push_back(makeVert(poly->Pts[i + 1]));
             }
         }
-        if (selected) {
-            s.vertScratch.assign(b.verts.begin(), b.verts.end());
-        }
-        if (!allowComplexBatch) {
-            if (lmKey != 0 && lmMinU <= lmMaxU && lmMinV <= lmMaxV) {
-                b.hasLmBounds = true;
-                b.lmMinU = lmMinU;
-                b.lmMinV = lmMinV;
-                b.lmMaxU = lmMaxU;
-                b.lmMaxV = lmMaxV;
-            }
-            FlushBatch(s);
-        }
-        if (selected && s.vertScratch.size() >= 3u) {
+        if (marked) s.vertScratch.assign(b.verts.begin(), b.verts.end());
+        if (!allowComplexBatch) FlushBatch(s);
+        if (marked && s.vertScratch.size() >= 3u) {
             ScopedDrawState saved(s.backend);
             SyncViewport(s.backend, frame->XB, frame->YB, frame->X, frame->Y);
             s.backend.SetLighting(false, false, false, 0, false);
             s.backend.State().zBias = 1;
-            urgl::MaterialDesc selMat{};
-            selMat.mode = urgl::MaterialMode::Simple;
-            selMat.blendMode = urgl::BlendMode::AlphaBlend;
-            selMat.useConstantColor = true;
-            selMat.constantColor = {0.0f, 0.15f, 0.65f, 0.40f};
-            selMat.useVertexColor = false;
-            selMat.zTest = true;
-            selMat.zWrite = false;
-            selMat.twoSided = true;
-            s.backend.SetMaterial(selMat);
+            const FColor c = EditorMark(polyFlags, surface.FlatColor);
+            urgl::MaterialDesc mark{};
+            mark.mode = urgl::MaterialMode::Simple;
+            mark.blendMode = urgl::BlendMode::Premultiplied;
+            mark.useConstantColor = true;
+            mark.constantColor = {c.R / 255.0f, c.G / 255.0f, c.B / 255.0f, c.A / 255.0f};
+            mark.useVertexColor = false;
+            mark.zTest = true;
+            mark.zWrite = false;
+            mark.twoSided = true;
+            s.backend.SetMaterial(mark);
             EmitDynamicAndDraw(s, urgl::PrimitiveType::TriangleList,
                                static_cast<std::int32_t>(s.vertScratch.size() / 3u));
         }
@@ -2432,7 +2502,8 @@ void URGL_HOOK DeviceDrawGouraudPolygon(UUrGLRenderDevice* self URGL_EDX_COMMA F
             }
             return;
         }
-        if (!s.backend.Ready()) return;
+        if (!s.frameActive || !s.backend.Ready()) return;
+        polyFlags = OneBlendMode(polyFlags);
 
         bool realtimeChanged = false;
         const std::uint64_t texKey =
@@ -2449,7 +2520,8 @@ void URGL_HOOK DeviceDrawGouraudPolygon(UUrGLRenderDevice* self URGL_EDX_COMMA F
             ((polyFlags & PF_AlphaBlend) != 0) &&
             !(polyFlags & (PF_Translucent | PF_Modulated | PF_Highlighted));
         // Allow VertexFog on PF_Modulated so applyLayeredFog fades modulated surfaces toward 0.5.
-        const bool hasFog = (polyFlags & PF_RenderFog) != 0;
+        // Stock leaves see-through polygons out of the fog.
+        const bool hasFog = (polyFlags & PF_RenderFog) && !(polyFlags & PF_Translucent);
 
         const bool useOverbright = !modulated && !unlit && !s.backend.OneXBlending();
         const bool zWrite = WritesDepth(polyFlags);
@@ -2565,8 +2637,8 @@ void EmitTileRun(DeviceState& s, const FSceneNode* frame, const FTextureInfo& in
                              ? frame->RProj.Z
                              : 1.0f;
     const float rz = z * rprojZ;
-    const float invUSize = (info.USize > 0) ? (1.0f / static_cast<float>(info.USize)) : 0.0f;
-    const float invVSize = (info.VSize > 0) ? (1.0f / static_cast<float>(info.VSize)) : 0.0f;
+    const float invUSize = SafeInvScale(info.UScale, info.USize);
+    const float invVSize = SafeInvScale(info.VScale, info.VSize);
     const bool hasFog = (polyFlags & PF_RenderFog) != 0;
 
     std::uint32_t diffuse = 0xffffffffu;
@@ -2578,8 +2650,7 @@ void EmitTileRun(DeviceState& s, const FSceneNode* frame, const FTextureInfo& in
                            FloatToByte(color.X * a), FloatToByte(a));
     } else if ((polyFlags & PF_AlphaBlend) &&
                !(polyFlags & (PF_Translucent | PF_Modulated | PF_Highlighted))) {
-        const float a = (color.W > 0.0f) ? Clamp01(color.W) : 1.0f;
-        diffuse = PackPlaneBGRA(color, a);
+        diffuse = PackPlaneBGRA(color, Clamp01(color.W));
     } else {
         diffuse = PackPlaneBGRA(color, 1.0f);
     }
@@ -2601,9 +2672,15 @@ void EmitTileRun(DeviceState& s, const FSceneNode* frame, const FTextureInfo& in
         mat.useVertexColor = true;
         mat.useVertexFog = hasFog;
         mat.zTest = (Z > 1.01f);
-        mat.zWrite = false;
-        mat.softParticle = (Z > 1.01f);
+        // Stock ExecDraw_Quad_GLSL3 adds PF_Occlude unless translucent, modulated
+        // or highlighted. Also leave depth untouched for straight-alpha fades.
+        mat.zWrite = mat.zTest && !(polyFlags & kBlendMask);
+        mat.softParticle = mat.zTest && !mat.zWrite;
         ConfigureBlendFromPolyFlags(polyFlags, mat);
+        if (s.alphaHudTiles && (polyFlags & PF_Translucent)) {
+            mat.blendMode = urgl::BlendMode::Premultiplied;
+            mat.alphaHud = true;
+        }
         mat.stages[0].texCacheId = texKey;
         mat.stages[0].isValid = true;
         mat.stages[0].coordSource = 0;
@@ -2689,12 +2766,13 @@ void EmitTileList(DeviceState& s, const FSceneNode* frame, const FTextureInfo& i
         }
         return;
     }
-    if (!s.backend.Ready()) return;
+    if (!s.frameActive || !s.backend.Ready()) return;
+    polyFlags = OneBlendMode(polyFlags);
     // Fallback UI transition when EndFlash is missing or late; coronas use PF_Translucent and
     // world sprites use Z > 1.01f.
     if (Z <= 1.01f && !(polyFlags & PF_Translucent) && !s.backend.InUiPhase()) {
         if (s.batch.kind != DeviceState::BatchKind::None &&
-            s.batch.kind != DeviceState::BatchKind::Tile) {
+            (s.batch.kind != DeviceState::BatchKind::Tile || !s.batch.hud)) {
             FlushBatch(s);
         }
         if (s.backend.HasPerspectiveDraw()) {
@@ -2703,9 +2781,9 @@ void EmitTileList(DeviceState& s, const FSceneNode* frame, const FTextureInfo& i
         }
     }
 
-    const bool canClamp = (info.USize > 0 && info.VSize > 0);
-    const float maxU = static_cast<float>(info.USize);
-    const float maxV = static_cast<float>(info.VSize);
+    const float maxU = info.UScale * static_cast<float>(info.USize);
+    const float maxV = info.VScale * static_cast<float>(info.VSize);
+    const bool canClamp = maxU > 0 && maxV > 0 && std::isfinite(maxU) && std::isfinite(maxV);
     for (INT start = 0; start < numTiles;) {
         const bool clampUV = canClamp && TileStaysInBounds(tiles[start], maxU, maxV);
         INT end = start + 1;
@@ -2751,36 +2829,38 @@ void URGL_HOOK DeviceDraw2DLine(UUrGLRenderDevice* self URGL_EDX_COMMA FSceneNod
         if (!self || !self->Device || !frame) return;
         DeviceState& s = *self->Device;
         const bool depthCued = (lineFlags & LINE_DepthCued) != 0;
+        const float z1 = s.line3D ? s.line3D->Depth(*frame, p1) : p1.Z;
+        const float z2 = s.line3D ? s.line3D->Depth(*frame, p2) : p2.Z;
+        const float center = s.line3D ? 0.0f : 0.5f; // 2D callers count whole pixels
         if (s.hit.active) {
-            const float xb = static_cast<float>(frame->XB);
-            const float yb = static_cast<float>(frame->YB);
-            s.hit.TestSegment(*frame, xb + p1.X, yb + p1.Y, xb + p2.X, yb + p2.Y, p1.Z, p2.Z,
+            const float xb = static_cast<float>(frame->XB) + center;
+            const float yb = static_cast<float>(frame->YB) + center;
+            s.hit.TestSegment(*frame, xb + p1.X, yb + p1.Y, xb + p2.X, yb + p2.Y, z1, z2,
                               depthCued);
             return;
         }
-        if (!s.backend.Ready()) return;
+        if (!s.frameActive || !s.backend.Ready()) return;
         FlushBatch(s);
         s.vertScratch.resize(2);
         auto& v0 = s.vertScratch[0] = {};
-        v0.pos[0] = p1.X + 0.5f;
-        v0.pos[1] = p1.Y + 0.5f;
-        v0.pos[2] = depthCued ? DepthToNdcZ(p1.Z) : 0.0f;
+        v0.pos[0] = p1.X + center;
+        v0.pos[1] = p1.Y + center;
+        v0.pos[2] = depthCued ? DepthToNdcZ(z1) : 0.0f;
         v0.diffuse = 0xffffffffu;
         auto& v1 = s.vertScratch[1] = {};
-        v1.pos[0] = p2.X + 0.5f;
-        v1.pos[1] = p2.Y + 0.5f;
-        v1.pos[2] = depthCued ? DepthToNdcZ(p2.Z) : 0.0f;
+        v1.pos[0] = p2.X + center;
+        v1.pos[1] = p2.Y + center;
+        v1.pos[2] = depthCued ? DepthToNdcZ(z2) : 0.0f;
         v1.diffuse = 0xffffffffu;
 
         urgl::MaterialDesc mat{};
         mat.mode = urgl::MaterialMode::Simple;
-        mat.blendMode = (lineFlags & LINE_Transparent) ? urgl::BlendMode::Translucent
-                                                       : urgl::BlendMode::Overwrite;
+        mat.blendMode = urgl::BlendMode::Overwrite; // stock ignores LINE_Transparent
         mat.useConstantColor = true;
         mat.constantColor = {Clamp01(color.X), Clamp01(color.Y), Clamp01(color.Z), 1.0f};
         mat.useVertexColor = false;
         mat.zTest = depthCued;
-        mat.zWrite = false;
+        mat.zWrite = depthCued;
         mat.twoSided = true;
 
         ScopedDrawState saved(s.backend);
@@ -2791,6 +2871,24 @@ void URGL_HOOK DeviceDraw2DLine(UUrGLRenderDevice* self URGL_EDX_COMMA FSceneNod
         EmitDynamicAndDraw(s, urgl::PrimitiveType::LineList, 1);
     } catch (...) {
     }
+}
+
+using Draw3DLineFn = void(URGL_CALL_THIS*)(UUrGLRenderDevice*, FSceneNode*, FPlaneParam, DWORD,
+                                           FVectorParam, FVectorParam);
+Draw3DLineFn gBaseDraw3DLine = nullptr;
+
+void URGL_HOOK DeviceDraw3DLine(UUrGLRenderDevice* self URGL_EDX_COMMA FSceneNode* frame,
+                                FPlaneParam color, DWORD lineFlags, FVectorParam p1,
+                                FVectorParam p2) {
+    if (!self || !self->Device || !frame || !gBaseDraw3DLine) return;
+    const Line3D line(*frame, p1, p2);
+    struct Restore {
+        const Line3D*& slot;
+        const Line3D* previous;
+        ~Restore() { slot = previous; }
+    } restore{self->Device->line3D, self->Device->line3D};
+    restore.slot = &line;
+    gBaseDraw3DLine(self, frame, color, lineFlags, p1, p2);
 }
 
 void URGL_HOOK DeviceDraw2DPoint(UUrGLRenderDevice* self URGL_EDX_COMMA FSceneNode* frame,
@@ -2810,7 +2908,7 @@ void URGL_HOOK DeviceDraw2DPoint(UUrGLRenderDevice* self URGL_EDX_COMMA FSceneNo
             s.hit.TestRect(*frame, xb + left, yb + top, xb + right, yb + bottom, Z, depthCued);
             return;
         }
-        if (!s.backend.Ready()) return;
+        if (!s.frameActive || !s.backend.Ready()) return;
         FlushBatch(s);
         const float ndcZ = depthCued ? DepthToNdcZ(Z) : 0.0f;
 
@@ -2830,13 +2928,12 @@ void URGL_HOOK DeviceDraw2DPoint(UUrGLRenderDevice* self URGL_EDX_COMMA FSceneNo
 
         urgl::MaterialDesc mat{};
         mat.mode = urgl::MaterialMode::Simple;
-        mat.blendMode = (lineFlags & LINE_Transparent) ? urgl::BlendMode::Translucent
-                                                       : urgl::BlendMode::Overwrite;
+        mat.blendMode = urgl::BlendMode::Overwrite; // stock ignores LINE_Transparent
         mat.useConstantColor = true;
         mat.constantColor = {Clamp01(color.X), Clamp01(color.Y), Clamp01(color.Z), 1.0f};
         mat.useVertexColor = false;
         mat.zTest = depthCued;
-        mat.zWrite = false;
+        mat.zWrite = depthCued;
         mat.twoSided = true;
 
         ScopedDrawState saved(s.backend);
@@ -2901,7 +2998,9 @@ void URGL_HOOK DevicePrecacheTexture(UUrGLRenderDevice* self URGL_EDX_COMMA FTex
             !self->Device->gl.MakeCurrent()) {
             return;
         }
-        (void)EnsureTexture(*self->Device, info, polyFlags, false, false);
+        DeviceState& s = *self->Device;
+        const auto key = EnsureTexture(s, info, polyFlags, false, false);
+        if (key) ResolveSidecar(s, info, key, false);
     } catch (...) {
     }
 }
@@ -2967,7 +3066,7 @@ bool UpdateOneTextureKey(DeviceState& s, const FTextureInfo& info, std::uint64_t
     if (rowPixels > (std::numeric_limits<std::size_t>::max() / 4u) / numRows) return false;
     s.rectScratch.resize(rowPixels * numRows * 4u);
     const P8Palette palette(info.Format == TEXF_P8 ? info.Palette : nullptr, meta.masked,
-                            meta.preserveAlpha);
+                            meta.preserveAlpha, meta.blackKey);
 
     for (INT y = 0; y < vl; ++y) {
         const std::size_t srcRowOffset =
@@ -3028,7 +3127,8 @@ void URGL_HOOK DeviceUpdateTextureRect(UUrGLRenderDevice* self URGL_EDX_COMMA FT
                                        INT u, INT v, INT ul, INT vl) {
     try {
         if (!self || !self->Device || !info.CacheID || !info.Mips[0]) return;
-        if (info.NumMips <= 0 || info.NumMips > 1) return;
+        if (info.NumMips <= 0) return;
+        bool fullUpload = info.NumMips > 1;
         switch (info.Format) {
         case TEXF_BGRA8_LM:
         case TEXF_BGRA8:
@@ -3040,7 +3140,8 @@ void URGL_HOOK DeviceUpdateTextureRect(UUrGLRenderDevice* self URGL_EDX_COMMA FT
         case TEXF_P8:
             break;
         default:
-            return;
+            fullUpload = true;
+            break;
         }
         const FMipmapBase* mip0 = info.Mips[0];
         if (!mip0 || mip0->USize <= 0 || mip0->VSize <= 0) return;
@@ -3050,21 +3151,22 @@ void URGL_HOOK DeviceUpdateTextureRect(UUrGLRenderDevice* self URGL_EDX_COMMA FT
         }
 
         DeviceState& s = *self->Device;
-        if (!s.backend.Ready() || !s.gl.MakeCurrent()) return;
-        FlushBatch(s);
+        const bool current = s.backend.Ready() && s.gl.MakeCurrent();
+        if (current) FlushBatch(s);
 
-        std::uint64_t keys[6];
+        std::uint64_t keys[8];
         const int numKeys = CollectSiblingKeys(info, keys);
         bool anyFound = false;
         for (int i = 0; i < numKeys; ++i) {
-            if (s.texMeta.find(keys[i]) != s.texMeta.end()) {
-                anyFound = true;
-                break;
-            }
+            const auto it = s.texMeta.find(keys[i]);
+            if (it == s.texMeta.end()) continue;
+            anyFound = true;
+            // A level-zero RGBA patch cannot refresh mip chains or compressed blocks.
+            if (fullUpload || !current) it->second.stale = true;
         }
         // Remember dynamic textures across frames and later clamp/alpha variants.
         s.realtimeChangedKeys.insert(keys, keys + numKeys);
-        if (!anyFound) return;
+        if (!anyFound || fullUpload || !current) return;
 
         TextureLoadGuard guard(info);
         if (!info.Mips[0] || !info.Mips[0]->DataPtr) return;
@@ -3096,8 +3198,11 @@ void URGL_HOOK DeviceUpdateTextureRect(UUrGLRenderDevice* self URGL_EDX_COMMA FT
 alignas(16) UClass gClassStorage;
 #if defined(URGL_UT99_436)
 constexpr int kVTableSlots = SLOT_V436_Count;
+constexpr const char* kMadeFor = "UT99 v436 (32-bit)";
 #else
 constexpr int kVTableSlots = SLOT_Count;
+constexpr const char* kMadeFor =
+    sizeof(void*) == 8 ? "UT99 v469f (64-bit)" : "UT99 v469f (32-bit)";
 #endif
 // Slot 0 holds MSVC's RTTI CompleteObjectLocator pointer (primary[-1]); slots 1..kVTableSlots hold virtual methods.
 void* gVTable[kVTableSlots + 1];
@@ -3111,6 +3216,7 @@ void BuildVTables() {
     gBaseDestroy = reinterpret_cast<VoidMethodFn>(gVTable[1 + SLOT_Destroy]);
     gBaseShutdownAfterError =
         reinterpret_cast<VoidMethodFn>(gVTable[1 + SLOT_ShutdownAfterError]);
+    gBaseDraw3DLine = reinterpret_cast<Draw3DLineFn>(gVTable[1 + SLOT_Draw3DLine]);
 
     set(SLOT_ScalarDeletingDtor, &DeviceScalarDeletingDtor);
     set(SLOT_Destroy, &DeviceDestroy);
@@ -3124,7 +3230,8 @@ void BuildVTables() {
     set(SLOT_DrawComplexSurface, &DeviceDrawComplexSurface);
     set(SLOT_DrawGouraudPolygon, &DeviceDrawGouraudPolygon);
     set(SLOT_DrawTile, &DeviceDrawTile);
-    // Draw3DLine and Draw2DClippedLine have verified slots only. Keep the engine implementations.
+    // Keep the engine's Draw2DClippedLine: it only calls Draw2DLine.
+    set(SLOT_Draw3DLine, &DeviceDraw3DLine);
     set(SLOT_Draw2DLine, &DeviceDraw2DLine);
     set(SLOT_Draw2DPoint, &DeviceDraw2DPoint);
     set(SLOT_ClearZ, &DeviceClearZ);
@@ -3156,15 +3263,19 @@ void URGL_CDECL InternalConstructor(void* X) {
     }
 }
 
-void URGL_HOOK StaticConstructor(void* URGL_EDX) {}
+// UClass::Register calls this on the class default object before LoadConfig.
+void URGL_HOOK StaticConstructor(UUrGLRenderDevice* self URGL_EDX) {
+    self->VolumetricLighting = 1;
+    self->ShinySurfaces = 1;
+    self->Coronas = 1;
+    self->HighDetailActors = 1;
+    self->DetailTextures = 1;
+}
 
 template <typename T>
 bool Resolve(T& out, const wchar_t* module, const char* name) {
     out = reinterpret_cast<T>(urgl_win32::FindExport(module, name));
-    if (!out) {
-        urgl_win32::DebugOut("UrGLDrv: missing engine export:");
-        urgl_win32::DebugOut(name);
-    }
+    if (!out) urgl_win32::ReportMissingExport(name);
     return out != nullptr;
 }
 
@@ -3207,6 +3318,8 @@ bool ResolveImports() {
     ok &= Resolve(i.renderDeviceDtor, engine, "??1URenderDevice@@UAE@XZ");
     ok &= Resolve(i.renderDeviceVTable, engine, "??_7URenderDevice@@6BUObject@@@");
     ok &= Resolve(i.renderDeviceExecVTable, engine, "??_7URenderDevice@@6BFExec@@@");
+    // v469 still has the retail class, but crashes at exit with a device made from it.
+    ok &= !urgl_win32::FindExport(engine, "??0URenderDeviceOldUnreal469@@QAE@XZ");
 #else
     ok &= Resolve(i.renderDeviceStaticClass, engine,
                   "?PrivateStaticClass@URenderDeviceOldUnreal469@@0VUClass@@A");
@@ -3218,6 +3331,7 @@ bool ResolveImports() {
     ok &= Resolve(i.texLoad, engine, "?Load@FTextureInfo@@QAEXXZ");
     ok &= Resolve(i.texUnload, engine, "?Unload@FTextureInfo@@QAEXXZ");
 #endif
+    i.isEditor = reinterpret_cast<const UBOOL*>(urgl_win32::FindExport(core, "?GIsEditor@@3HA"));
     return ok;
 }
 
@@ -3229,7 +3343,7 @@ void RegisterClassWithCore() {
         &gClassStorage, 0 /* EC_NativeConstructor */,
         static_cast<DWORD>(sizeof(UUrGLRenderDevice)), 0x4u /* CLASS_Config */,
         gImports.renderDeviceStaticClass, gImports.objectStaticClass, FGuid{0, 0, 0, 0},
-        L"UrGLRenderDevice", GPackage, L"UrGLDrv",
+        L"UrGLRenderDevice", GPackage, L"System" /* the game's own INI, like stock */,
         0x04084004u /* Public | Standalone | Transient | Native | Marked */,
         &InternalConstructor, reinterpret_cast<void*>(&StaticConstructor));
 }
@@ -3237,7 +3351,11 @@ void RegisterClassWithCore() {
 } // namespace
 
 void UrGLDrvProcessAttach() {
-    if (!ResolveImports()) return;
+    // On any failure the class stays unregistered and the engine reports the load error.
+    if (!ResolveImports()) {
+        urgl_win32::ReportWrongGame(kMadeFor, &Log);
+        return;
+    }
     BuildVTables();
     RegisterClassWithCore();
     autoclassUUrGLRenderDevice = &gClassStorage;

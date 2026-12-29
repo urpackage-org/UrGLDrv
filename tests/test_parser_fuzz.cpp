@@ -337,7 +337,11 @@ void TestDdsMalformed() {
              {0x1u, 0x80000000u, 0xffffffffu, 0x80000001u, 0x0000ff00u, 0xff000000u}) {
             m = good;
             for (std::size_t at = 92; at <= 104; at += 4) Put32(m, at, mask);
-            CHECK(Accepts(DecodeDDS, m));
+            if (bits < 32 && (mask >> bits) != 0) {
+                CHECK(Rejects(DecodeDDS, m));
+            } else {
+                CHECK(Accepts(DecodeDDS, m));
+            }
         }
     }
     for (const std::uint32_t bits : {0u, 1u, 16u, 64u, 0xffffffffu}) {
@@ -833,6 +837,15 @@ void TestZipAndDeflateMalformed() {
         std::vector<ZipEntryInfo> e;
         CHECK(!ParseZipCentralDirectory(goodZip.data(), n, e));
     }
+
+    // The extra field of the local header moves the data. The last three bytes end up outside.
+    Bytes moved = goodZip;
+    const std::size_t dataAt = moved.size() - 1;
+    Put16(moved, 28, static_cast<std::uint16_t>(dataAt - 30 - name.size()));
+    moved.resize(dataAt);
+    moved.insert(moved.end(), payload.begin(), payload.end());
+    CHECK(ExtractZipEntryFromMemory(moved.data(), moved.size(), entries[0], 64, out));
+    CHECK(!ExtractZipEntryFromMemory(moved.data(), moved.size() - 3, entries[0], 64, out));
 }
 
 void TestMutations() {
