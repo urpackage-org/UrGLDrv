@@ -521,8 +521,9 @@ vec4 stageUV(int idx) {
 
 // Stock Modulate2X detail texture. UT2004 draws it at every distance (OpenGLDrv HandleDetail has
 // no depth term). It repeats uMatParams.y times over stage 0, or uses the coordinates kept in
-// stage (uCombineInfo.w >> 9) - 1, where the scale is already part of the matrix. UE1 (detailUsesTexCoord) fades it out by 380 units of view depth and supports
-// up to 3 cascading octaves (scale *= 4.223, maxDist /= 4.223).
+// stage (uCombineInfo.w >> 9) - 1, where the scale is already part of the matrix. UE1
+// (detailUsesTexCoord) fades it out by 380 units of view depth and supports up to 3 cascading
+// octaves (scale *= 4.223, maxDist /= 4.223).
 vec3 applyDetail(vec3 rgb) {
     if (uMatFlags3.x == 0) return rgb;
     float viewDepth = abs(vFogDepth);
@@ -567,6 +568,13 @@ vec3 applyDetail(vec3 rgb) {
     }
     // The +0.5 cancels UT2004's -0.5 sampler LOD bias: stock's DetailTexMipBias default is 0.
     return rgb * texture(uDetailTex, detailUv, 0.5).rgb * 2.0;
+}
+
+// Stock UT2004 builds a surface in texture stages, and each one stops at full brightness (top). An
+// HDR scene and the menu preview keep strong light and roll it off later.
+vec3 capStage(vec3 rgb, vec3 top) {
+    bool keep = uViewFlags.w == 1 || (uViewFlags.w == 0 && (uCombineInfo.w & 256) != 0);
+    return keep ? rgb : clamp(rgb, vec3(0.0), top);
 }
 
 )GLSL" R"GLSL(
@@ -1013,7 +1021,6 @@ void main() {
     int combineFlags = uMatFlags1.w; // invert mask and CombineMark bits
     int modulate2X = uMatFlags2.x;
     int modulate4X = uMatFlags2.y;
-    int performLightingOnSpecular = uMatFlags2.z;
     int modulateSpecular2X = uMatFlags2.w;
     float alphaRef = uMatParams.x;
     int fogEnabled = uViewFlags.y;
@@ -1225,6 +1232,13 @@ void main() {
     vec4 colorMod = (uObjectFlags.w != 0) ? uGlobalColor : uColorModTint;
     // What this draw leaves to the other passes of a Shader: 1 surface, 2 specular, 4 glow.
     int leaveOut = (uCombineInfo.z >> 9) & 7;
+    if ((uCombineInfo.z & 4) != 0 && uLightFlags.z != 0 && mode < 5 && (leaveOut & 1) == 0) {
+        colorMod.rgb *= 2.0;
+    }
+    bool ue1Detail = (uCombineInfo.w & 8) != 0;
+    // Full brightness, PBR specular aside. Only a glow with an EmissiveScale goes above white.
+    const vec3 white = vec3(1.0);
+    vec3 top = white;
 
     if (mode == 0) {
         vec4 base = (useConstantColor != 0) ? uConstantColor : SAMPLE_STAGE(0, 1.0);
@@ -1233,8 +1247,12 @@ void main() {
         }
         float alpha = (STAGE_VALID(1) != 0 || STAGE_HAS_CONST(1) != 0) ? SAMPLE_STAGE(1, 1.0).a : base.a;
         cutAlpha = alpha;
-        vec3 diffLit = applyDetail(base.rgb) * lighting;
-        if (uViewFlags.w == 2) diffLit = clamp(diffLit, 0.0, 1.0);
+        vec3 diffLit = base.rgb * lighting;
+        // Stock tints before the detail. The tint comes later here, so the light stops where the
+        // tinted color does. UE1 multiplies everything first.
+        vec3 k = max(colorMod.rgb, vec3(1.0));
+        if (!ue1Detail) diffLit = capStage(diffLit * k, white) / k;
+        diffLit = applyDetail(diffLit);
         outColor = vec4(diffLit, alpha * vertAlpha);
         if ((uCombineInfo.w & 4096) != 0) {
             // UE1 ShaderAlphaHUD: more contrast, and bright parts cover what is behind them.
@@ -1250,6 +1268,7 @@ void main() {
             diff.rgb *= SAMPLE_STAGE(2, 1.0).rgb;
         }
         float opac = hasSlot(1) ? SAMPLE_STAGE(1, 1.0).a : diff.a;
+        if (uExprRefs2.z >= 0) opac = clamp(EvalOperand(uExprRefs2.z).a, 0.0, 1.0);
         vec3 spec = vec3(0.0);
         if (uSpecularExprRef >= 0) spec = EvalOperand(uSpecularExprRef).rgb;
         else if (hasSlot(2)) spec = SAMPLE_STAGE(2, 1.0).rgb;
@@ -1261,34 +1280,46 @@ void main() {
         else if (hasSlot(4)) selfIllum = SAMPLE_STAGE(4, 1.0).rgb;
         float selfIllumMask = lit4 ? (hasSlot(5) ? SAMPLE_STAGE(5, 1.0).a : 1.0) : 0.0;
         if (lit4 && uExprRefs2.y >= 0) selfIllumMask = EvalOperand(uExprRefs2.y).a;
-        vec3 base = applyDetail(diff.rgb);
-        vec3 diffLit = base * lighting;
-        if (uViewFlags.w == 2) diffLit = clamp(diffLit, 0.0, 1.0);
-        vec3 lit;
-        if ((leaveOut & 2) != 0) {
-            lit = diffLit;
-        } else if (modulateSpecular2X != 0 && (uSpecularExprRef >= 0 || hasSlot(2))) {
-            // Stock ModulateSpecular2X multiplies the lit surface by the specular input at 2X
-            // (OpenGLDrv SetShaderMaterial: GL_MODULATE, RGB scale 2). SpecularityMask and
-            // PerformLightingOnSpecularPass play no part in it.
-            if (uViewFlags.w != 1) diffLit = clamp(diffLit, 0.0, 1.0);
-            lit = diffLit * mix(vec3(1.0), spec * 2.0, reflDamp);
-        } else {
-            lit = diffLit + spec * specMask * reflDamp
-                * ((performLightingOnSpecular != 0) ? lighting : vec3(1.0));
-        }
-        cutAlpha = opac;
         float emMask = (uFxParams2.y > 0.0) ? clamp(selfIllumMask, 0.0, 1.0) : 0.0;
         if (emMask > 0.0) {
             selfIllum *= uFxParams2.y;
         }
-        if (leaveOut == 0 || leaveOut == 2) {
-            outColor = vec4(mix(lit, selfIllum, emMask), opac * vertAlpha);
-        } else if ((leaveOut & 1) == 0) {
+        vec3 glowTop = vec3(max(uFxParams2.y, 1.0));
+        // Stock lays these over each other: lit surface, glow, detail, specular. A glow that needs
+        // a pass of its own is the only one to get the detail. UE1's detail belongs to the surface.
+        vec3 detail = applyDetail(white); // a factor, wherever it goes
+        vec3 lit = diff.rgb * lighting;
+        if (ue1Detail) lit *= detail;
+        lit = capStage(lit, white);
+        bool detailOnGlow = (uCombineInfo.z & 4096) != 0;
+        bool detailOnTop = !ue1Detail && !detailOnGlow;
+        if (detailOnGlow) selfIllum = capStage(selfIllum * detail, glowTop);
+        if ((leaveOut & 4) == 0) {
+            lit = mix(lit, selfIllum, emMask);
+            // The room a boosted glow has above white follows the detail on top of it.
+            vec3 glow = detailOnTop ? clamp(selfIllum * detail, vec3(0.0), glowTop) : selfIllum;
+            top = max(mix(white, glow, emMask), white);
+        }
+        if (detailOnTop) lit = capStage(lit * detail, top);
+        if ((leaveOut & 2) == 0) {
+            if (modulateSpecular2X != 0 && (uSpecularExprRef >= 0 || hasSlot(2))) {
+                // Stock ModulateSpecular2X multiplies all of that by the specular input at 2X
+                // (OpenGLDrv SetShaderMaterial: GL_MODULATE, RGB scale 2), without its mask.
+                if (uViewFlags.w != 1) lit = clamp(lit, vec3(0.0), top);
+                lit *= mix(vec3(1.0), spec * 2.0, reflDamp);
+            } else {
+                // Never lit: stock does not read PerformLightingOnSpecularPass.
+                lit += spec * specMask * reflDamp;
+            }
+        }
+        lit = capStage(lit, top);
+        cutAlpha = opac;
+        if ((leaveOut & 1) == 0) {
             outColor = vec4(lit, opac * vertAlpha);
         } else {
             colorMod = vec4(1.0);
             if ((leaveOut & 4) == 0) {
+                top = glowTop;
                 outColor = vec4(selfIllum, emMask * opac);
             } else if (modulateSpecular2X != 0) {
                 outColor = vec4(mix(vec3(0.5), spec, reflDamp), 1.0); // the blend doubles it
@@ -1308,19 +1339,18 @@ void main() {
         }
 
         cutAlpha = c.a;
-        vec3 diffLit = c.rgb * lighting;
-        if (uViewFlags.w == 2) diffLit = clamp(diffLit, 0.0, 1.0);
-        outColor = vec4(diffLit, c.a * vertAlpha);
+        outColor = vec4(capStage(c.rgb * lighting, white), c.a * vertAlpha);
     } else if (mode == 3) {
         outColor = vec4(lighting, 1.0);
     } else if (mode == 4) {
         // Terrain: stage[0] diffuse with vStageUV[0], stage[1] alpha weight with aTexCoord0.
         vec4 diff = SAMPLE_STAGE(0, 1.0);
         float alpha = (STAGE_VALID(1) != 0 && STAGE_IS_CUBE(1) == 0) ? texture(uTex2D[1], vLightBaseUV.zw).a : diff.a;
-        vec3 terrainRgb = diff.rgb * lighting;
-        if (uViewFlags.w == 2) terrainRgb = clamp(terrainRgb, 0.0, 1.0);
+        vec3 terrainRgb = capStage(diff.rgb * lighting, white);
         if (STAGE_VALID(4) != 0 && uFxParams2.y > 0.0) {
-            terrainRgb += SAMPLE_STAGE(4, 1.0).rgb * uFxParams2.y;
+            vec3 glow = SAMPLE_STAGE(4, 1.0).rgb * uFxParams2.y;
+            terrainRgb += glow;
+            top += glow;
         }
         cutAlpha = alpha;
         outColor = vec4(terrainRgb, alpha);
@@ -1403,16 +1433,17 @@ void main() {
         pbrSpec *= bakedFromVertexColor ? clamp(cutAlpha, 0.0, 1.0) : premulA;
         pbrSpecExtra *= premulA;
     }
-    outColor.rgb += pbrSpec + pbrSpecExtra;
 #endif
-    if ((uCombineInfo.z & 4) != 0 && uLightFlags.z != 0 && mode < 5 && (leaveOut & 1) == 0) {
-        colorMod.rgb *= 2.0;
-    }
     if (mode == 5 && blendMode == 1) {
         outColor.a *= colorMod.a;
     } else {
         outColor *= colorMod;
     }
+    // The Neutral tone map starts from the colors stock shows, and those stop at white.
+    if (uViewFlags.w == 2) outColor.rgb = min(outColor.rgb, top);
+#ifdef URGL_PBR
+    outColor.rgb += (pbrSpec + pbrSpecExtra) * colorMod.rgb;
+#endif
 
     if (alphaTest != 0 && (isnan(outColor.a) || outColor.a <= alphaRef)) { // stock: glAlphaFunc(GL_GREATER)
         discard;

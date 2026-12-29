@@ -1078,8 +1078,82 @@ void TestShaderMaskExpressions(UrGLBackend& b) {
     m.selfIllumMaskExpr = kExprNodeBase + 1;
     b.SetMaterial(m);
     DrawQuad(b);
-    // Mix quarter-strength red specular halfway toward green self-illumination.
-    EXPECT_PIXEL(Read(b), 32, 32, 32, 128, 0, __LINE__);
+    // Half of the green self-illumination and a quarter of the red specular on top of it.
+    EXPECT_PIXEL(Read(b), 32, 32, 64, 128, 0, __LINE__);
+}
+
+// The alpha of a Shader may be that of another of its pictures or mixes.
+void TestShaderAlphaExpression(UrGLBackend& b) {
+    MaterialDesc m = Flat(BlendMode::AlphaBlend);
+    m.mode = MaterialMode::Shader;
+    m.useConstantColor = true;
+    m.constantColor = {1, 0, 0, 0.8f};
+    m.stages[3].hasConstColor = true;
+    m.stages[3].constColor = {0, 1, 0, 0.5f};
+    m.extraConstColors[0] = {0, 1, 0, 0.5f};
+    m.numCombineNodes = 1;
+    m.combineNodes[0].alphaOp = AlphaOp::Multiply;
+    m.combineNodes[0].arg1 = m.combineNodes[0].arg2 = kExprConstBase;
+    const auto draw = [&](std::int32_t alphaExpr, int red, int line) {
+        Begin(b, 0, 0, 255);
+        m.alphaExpr = alphaExpr;
+        b.SetMaterial(m);
+        DrawQuad(b);
+        EXPECT_PIXEL(Read(b), 32, 32, red, 0, 255 - red, line);
+    };
+    draw(kExprUnused, 204, __LINE__);
+    draw(kExprStageBase + 3, 128, __LINE__);
+    draw(kExprNodeBase, 64, __LINE__);
+    m.alphaTest = true;
+    m.alphaRef = 77;
+    draw(kExprStageBase + 3, 128, __LINE__);
+    draw(kExprNodeBase, 0, __LINE__);
+    m.alphaTest = false;
+    // Like the result of a mix it stops at 1, before a tint makes it less.
+    m.extraConstColors[0].a = 2.0f;
+    m.hasColorMod = true;
+    m.colorModTint.a = 0.5f;
+    draw(kExprNodeBase, 128, __LINE__);
+    draw(kExprConstBase, 128, __LINE__);
+    m.extraConstColors[0].a = 0.5f;
+    m.colorModTint.a = 1.0f;
+    m.hasColorMod = false;
+
+    // A picture that is not there would read as white. The surface keeps its own alpha instead,
+    // also when a step of a mix needs that picture.
+    m.stages[3] = TexStageDesc{};
+    m.stages[3].isValid = true;
+    m.stages[3].texCacheId = 19946; // never uploaded
+    draw(kExprStageBase + 3, 204, __LINE__);
+    CombineNode& mix = m.combineNodes[0];
+    mix.arg1 = kExprStageBase + 3;
+    draw(kExprNodeBase, 204, __LINE__);
+    mix.alphaOp = AlphaOp::Add;
+    draw(kExprNodeBase, 204, __LINE__);
+    mix.alphaOp = AlphaOp::UseAlphaMat1;
+    draw(kExprNodeBase, 204, __LINE__);
+    // Only the pictures that the alpha comes from count.
+    mix.alphaOp = AlphaOp::UseAlphaMat2;
+    draw(kExprNodeBase, 128, __LINE__);
+    std::swap(mix.arg1, mix.arg2);
+    draw(kExprNodeBase, 204, __LINE__);
+    mix.alphaOp = AlphaOp::UseAlphaMat1;
+    draw(kExprNodeBase, 128, __LINE__);
+    mix.alphaOp = AlphaOp::Multiply;
+    draw(kExprNodeBase, 204, __LINE__);
+    mix.alphaOp = AlphaOp::UseMask;
+    mix.mask = kExprStageBase + 3;
+    draw(kExprNodeBase, 204, __LINE__);
+    mix.mask = kExprConstBase;
+    draw(kExprNodeBase, 128, __LINE__);
+    // The same one step further on.
+    m.numCombineNodes = 2;
+    m.combineNodes[1].alphaOp = AlphaOp::UseAlphaMat1;
+    m.combineNodes[1].arg1 = kExprNodeBase;
+    m.combineNodes[1].arg2 = kExprStageBase + 3;
+    draw(kExprNodeBase + 1, 128, __LINE__);
+    mix.mask = kExprStageBase + 3;
+    draw(kExprNodeBase + 1, 204, __LINE__);
 }
 
 void TestCombinerTree(UrGLBackend& b) {
@@ -4767,6 +4841,46 @@ void TestMenuPreviewPbr(UrGLBackend& b) {
                                   {0.0f, 0.0f, 0.0f}, 0.0f, false, 1.0f, kDarkAlbedo);
     CHECK(Near(midOff.r, 100, 2));
 
+    // A surface twice as bright as white: the shoulder gets all of it (2.1 becomes 0.94), and only
+    // ModulateSpecular2X starts from a surface that stops at full brightness (100 / 255 * 2).
+    const auto strongLight = [&](bool modulateSpecular) {
+        b.SetMenuPreviewPbr(true);
+        b.SetSidecarPbr(true);
+        Begin(b, 0, 0, 0);
+        b.SetTransform(TransformType::LocalToWorld, Mat4::Identity());
+        b.SetTransform(TransformType::WorldToCamera, Mat4::Identity());
+        b.SetTransform(TransformType::CameraToScreen, persp);
+        b.BeginUiPhase();
+        b.SetLighting(false, false, false, 0, false);
+        MaterialDesc m = Textured(8810);
+        m.mode = MaterialMode::Shader;
+        m.zTest = false;
+        m.zWrite = true;
+        m.twoSided = true;
+        m.hasNormalMap = true;
+        m.normalMapCacheId = kFlatN;
+        m.specularScale = 0.0f;
+        m.hasDetail = true;
+        m.detailCacheId = 8810;
+        m.detailScale = 1.0f;
+        m.legacySlotMask = 1u << 0;
+        if (modulateSpecular) {
+            m.modulateSpecular2X = true;
+            m.stages[2].texCacheId = kDarkAlbedo;
+            m.stages[2].isValid = true;
+            m.legacySlotMask |= 1u << 2;
+        }
+        b.SetMaterial(m);
+        DrawQuad(b, {-1.5f, -1.5f, 1.5f, 1.5f, -2.0f});
+        return Read(b).At(32, 32);
+    };
+    const Rgb strong = strongLight(false), strongShine = strongLight(true);
+    std::printf("menuPreview strong light: (%d,%d,%d) with shine (%d,%d,%d)\n",
+                strong.r, strong.g, strong.b, strongShine.r, strongShine.g, strongShine.b);
+    CHECK(strong.r >= 234 && strong.g >= 234 && strong.b >= 234);
+    CHECK(Near(strongShine.r, 200, 3) && Near(strongShine.g, 200, 3) &&
+          Near(strongShine.b, 200, 3));
+
     // 7. Default UrGLDrv.ini path (scene_.fbo == 0: all FBO post/MSAA off, neutral grade):
     //    world !uiPhase_ bUnlit stays flat; 2D affine UI after a 3D draw opens uiPhase_
     //    without FBO overhead, activating MenuPreviewPBR on subsequent 3D menu previews.
@@ -5654,7 +5768,6 @@ void TestLightmapFilterEdges(UrGLBackend& b) {
     b.SetLighting(false, false, false, 0, false);
 }
 
-// A detail texture with its own coordinates ignores those of the surface.
 // v469 HUD tiles: the picture gets more contrast, and its brightness hides what is behind it.
 void TestUe1AlphaHud(UrGLBackend& b) {
     const auto put = [&](std::uint64_t id, std::uint8_t blue, std::uint8_t green, std::uint8_t red,
@@ -5702,6 +5815,400 @@ void TestUe1AlphaHud(UrGLBackend& b) {
                  64 + 102 * 191 / 255, 32 + 153 * 223 / 255, __LINE__);
 }
 
+// Stock UT2004 lights a surface, caps it at full brightness and lays the detail over the result, so
+// its grain still shows where the light is too strong for the picture.
+void TestDetailOverBrightSurface(UrGLBackend& b) {
+    ResetPostEffects(b);
+    constexpr std::uint64_t kBase = 19790, kDetail = 19791, kLight = 19792;
+    CHECK(UploadSolid(b, kBase, 160, 60, 20) != 0);
+    CHECK(UploadSolid(b, kDetail, 96, 96, 96) != 0);
+    CHECK(UploadSolid(b, kLight, 255, 255, 255) != 0);
+    const auto render = [&](MaterialMode mode, bool ue1, bool lightmap, int toneMap) {
+        b.SetToneMap(toneMap, 1.0f);
+        Begin(b, 0, 0, 0);
+        b.SetTransform(TransformType::WorldToCamera, Mat4::Identity());
+        b.SetTransform(TransformType::CameraToScreen, Mat4::Identity());
+        b.SetLighting(false, !lightmap, true, lightmap ? kLight : 0, false, false);
+        MaterialDesc m = Textured(kBase);
+        m.mode = mode;
+        m.zTest = m.zWrite = true;
+        m.useVertexColor = !lightmap;
+        m.vertexColorIsLight = !lightmap;
+        m.hasDetail = true;
+        m.detailCacheId = kDetail;
+        m.detailScale = 1.0f;
+        m.detailUsesTexCoord = ue1;
+        b.SetMaterial(m);
+        DrawQuad(b);
+        b.EndFrame();
+        return Read(b);
+    };
+    // Twice the light: 320, 120, 40, capped to 255, 120, 40. The detail takes that times 192/255.
+    for (const MaterialMode mode : {MaterialMode::Simple, MaterialMode::Shader}) {
+        for (const bool lightmap : {false, true}) {
+            EXPECT_PIXEL(render(mode, false, lightmap, 0), 32, 32, 192, 90, 30, __LINE__);
+            // UT99 multiplies everything and caps once.
+            EXPECT_PIXEL(render(mode, true, lightmap, 0), 32, 32, 241, 90, 30, __LINE__);
+        }
+    }
+    b.SetToneMap(0, 1.0f);
+    b.SetLighting(false, false, false, 0, false);
+}
+
+// The same cap comes before a tint, the glow and the shine of a surface.
+void TestLitColorStopsBeforeTint(UrGLBackend& b) {
+    ResetPostEffects(b);
+    constexpr std::uint64_t kBase = 19790, kDetail = 19791, kDark = 19793, kBright = 19794;
+    constexpr std::uint64_t kLightDetail = 19797;
+    CHECK(UploadSolid(b, kBase, 160, 60, 20) != 0);
+    CHECK(UploadSolid(b, kDetail, 96, 96, 96) != 0);
+    CHECK(UploadSolid(b, kLightDetail, 192, 192, 192) != 0);
+    CHECK(UploadSolid(b, kDark, 100, 30, 10) != 0);
+    CHECK(UploadSolid(b, kBright, 200, 200, 0) != 0);
+    const auto render = [&](const MaterialDesc& desc) {
+        Begin(b, 0, 0, 0);
+        b.SetTransform(TransformType::WorldToCamera, Mat4::Identity());
+        b.SetTransform(TransformType::CameraToScreen, Mat4::Identity());
+        b.SetLighting(false, true, true, 0, false, false);
+        b.SetMaterial(desc);
+        DrawQuad(b);
+        b.EndFrame();
+        return Read(b);
+    };
+    const auto lit = [](std::uint64_t id, MaterialMode mode) {
+        MaterialDesc m = Textured(id);
+        m.mode = mode;
+        m.zTest = m.zWrite = true;
+        m.useVertexColor = m.vertexColorIsLight = true;
+        return m;
+    };
+    const auto tint = [](MaterialDesc m, float value) {
+        m.hasColorMod = true; // doubled with the light
+        m.colorModTint = {value, value, value, 1.0f};
+        return m;
+    };
+    // 320, 120, 40 capped to 255, 120, 40, then a tint of twice a quarter.
+    for (const MaterialMode mode :
+         {MaterialMode::Simple, MaterialMode::Shader, MaterialMode::Combiner}) {
+        EXPECT_PIXEL(render(tint(lit(kBase, mode), 0.25f)), 32, 32, 128, 60, 20, __LINE__);
+    }
+    // A simple material gets its detail after the tint: 255, 120, 40 times 1/2 times 384/255.
+    MaterialDesc m = tint(lit(kBase, MaterialMode::Simple), 0.25f);
+    m.hasDetail = true;
+    m.detailCacheId = kLightDetail;
+    m.detailScale = 1.0f;
+    EXPECT_PIXEL(render(m), 32, 32, 192, 90, 30, __LINE__);
+    // Twice 100 and twice again stops at 255 before a detail of 192 / 255.
+    m = tint(lit(kDark, MaterialMode::Simple), 1.0f);
+    m.hasDetail = true;
+    m.detailCacheId = kDetail;
+    m.detailScale = 1.0f;
+    EXPECT_PIXEL(render(m), 32, 32, 192, 90, 30, __LINE__);
+    // A shader gets it before: 320 is capped to 255, the detail makes that 192, the tint 96.
+    m = tint(lit(kBase, MaterialMode::Shader), 0.25f);
+    m.hasDetail = true;
+    m.detailCacheId = kDetail;
+    m.detailScale = 1.0f;
+    EXPECT_PIXEL(render(m), 32, 32, 96, 45, 15, __LINE__);
+    // Shine on top of the light stops at 255 too, before the tint.
+    m = tint(lit(kDark, MaterialMode::Shader), 0.25f);
+    m.stages[2].texCacheId = kBright;
+    m.stages[2].isValid = true;
+    m.legacySlotMask = (1u << 0) | (1u << 2);
+    EXPECT_PIXEL(render(m), 32, 32, 128, 128, 10, __LINE__);
+    // So does the ground.
+    EXPECT_PIXEL(render(tint(lit(kBase, MaterialMode::Terrain), 0.25f)), 32, 32, 128, 60, 20,
+                 __LINE__);
+    // Black glow with a half mask leaves half of the capped light.
+    m = lit(kBase, MaterialMode::Shader);
+    const std::vector<std::uint8_t> black{0, 0, 0, 255};
+    const std::vector<std::uint8_t> half{0, 0, 0, 128};
+    CHECK(Upload(b, 19795, 1, 1, TexFormat::RGBA8, black.data(), black.size()) != 0);
+    CHECK(Upload(b, 19796, 1, 1, TexFormat::RGBA8, half.data(), half.size()) != 0);
+    m.stages[4].texCacheId = 19795;
+    m.stages[4].isValid = true;
+    m.stages[5].texCacheId = 19796;
+    m.stages[5].isValid = true;
+    m.legacySlotMask = (1u << 0) | (1u << 4) | (1u << 5);
+    EXPECT_PIXEL(render(m), 32, 32, 127, 60, 20, __LINE__);
+    b.SetLighting(false, false, false, 0, false);
+}
+
+// Stock UT2004 lays a shader's parts over each other: the lit surface, the glow, the detail and
+// then the shine. A glow that needs a pass of its own takes the detail along.
+void TestGlowDetailShineOrder(UrGLBackend& b) {
+    ResetPostEffects(b);
+    constexpr std::uint64_t kBase = 19790, kDetail = 19791, kDark = 19793, kHalf = 19796,
+                            kGlow = 19798;
+    const std::uint8_t half[4] = {0, 0, 0, 128};
+    CHECK(UploadSolid(b, kBase, 160, 60, 20) != 0);
+    CHECK(UploadSolid(b, kDetail, 96, 96, 96) != 0);
+    CHECK(UploadSolid(b, kDark, 100, 30, 10) != 0);
+    CHECK(UploadSolid(b, kGlow, 160, 160, 80) != 0);
+    CHECK(Upload(b, kHalf, 1, 1, TexFormat::RGBA8, half, sizeof(half)) != 0);
+    const auto render = [&](const MaterialDesc& desc) {
+        Begin(b, 0, 0, 0);
+        b.SetTransform(TransformType::WorldToCamera, Mat4::Identity());
+        b.SetTransform(TransformType::CameraToScreen, Mat4::Identity());
+        b.SetLighting(false, true, true, 0, false, false);
+        b.SetMaterial(desc);
+        DrawQuad(b);
+        b.EndFrame();
+        return Read(b);
+    };
+    // The lit surface is 320, 120, 40, capped to 255, 120, 40. The detail is times 192 / 255.
+    const auto shader = [](std::uint64_t mask, std::uint64_t shine, bool detail) {
+        MaterialDesc m = Textured(kBase);
+        m.mode = MaterialMode::Shader;
+        m.zTest = m.zWrite = true;
+        m.useVertexColor = m.vertexColorIsLight = true;
+        m.stages[4].texCacheId = kGlow;
+        m.stages[4].isValid = true;
+        m.legacySlotMask = (1u << 0) | (1u << 4);
+        const auto add = [&m](std::size_t slot, std::uint64_t id) {
+            if (!id) return;
+            m.stages[slot].texCacheId = id;
+            m.stages[slot].isValid = true;
+            m.legacySlotMask |= 1u << slot;
+        };
+        add(5, mask);
+        add(2, shine);
+        m.hasDetail = detail;
+        m.detailCacheId = kDetail;
+        m.detailScale = 1.0f;
+        return m;
+    };
+    // The detail lies over the glow, all of it or half of it.
+    EXPECT_PIXEL(render(shader(0, 0, true)), 32, 32, 120, 120, 60, __LINE__);
+    EXPECT_PIXEL(render(shader(kHalf, 0, true)), 32, 32, 156, 106, 45, __LINE__);
+    // The shine adds to both and is not hidden by the glow.
+    EXPECT_PIXEL(render(shader(0, kDark, false)), 32, 32, 255, 190, 90, __LINE__);
+    EXPECT_PIXEL(render(shader(0, kDark, true)), 32, 32, 220, 150, 70, __LINE__);
+    EXPECT_PIXEL(render(shader(kHalf, kDark, true)), 32, 32, 255, 136, 55, __LINE__);
+    // ModulateSpecular2X: times twice the shine.
+    MaterialDesc m = shader(0, kDark, true);
+    m.modulateSpecular2X = true;
+    EXPECT_PIXEL(render(m), 32, 32, 94, 28, 5, __LINE__);
+    // The tint comes last: twice a quarter of 220, 150, 70.
+    m = shader(0, kDark, true);
+    m.hasColorMod = true;
+    m.colorModTint = {0.25f, 0.25f, 0.25f, 1.0f};
+    EXPECT_PIXEL(render(m), 32, 32, 110, 75, 35, __LINE__);
+
+    // Only the glow has the detail when stock draws it in a pass of its own.
+    m = shader(kHalf, 0, true);
+    m.detailOnGlow = true;
+    EXPECT_PIXEL(render(m), 32, 32, 187, 120, 50, __LINE__);
+    m = shader(kHalf, kDark, true);
+    m.detailOnGlow = true;
+    EXPECT_PIXEL(render(m), 32, 32, 255, 150, 60, __LINE__);
+    m.detailOnGlow = false; // and the next material is not stuck with it
+    EXPECT_PIXEL(render(m), 32, 32, 255, 136, 55, __LINE__);
+
+    // UT99 has no such glow. The one of a texture pack covers the surface with its detail.
+    m = shader(kHalf, 0, true);
+    m.detailUsesTexCoord = true;
+    EXPECT_PIXEL(render(m), 32, 32, 200, 125, 55, __LINE__);
+
+    // A glow boosted by EmissiveScale may be brighter than the surface before the tint dims it.
+    m = shader(0, 0, false);
+    m.emissiveScale = 2.0f;
+    m.hasColorMod = true;
+    m.colorModTint = {0.25f, 0.25f, 0.25f, 1.0f};
+    EXPECT_PIXEL(render(m), 32, 32, 160, 160, 80, __LINE__);
+
+    b.SetLighting(false, false, false, 0, false);
+}
+
+// The Neutral tone map gets the colors stock shows: every step that stops at white there stops at
+// white here. Only a glow with an EmissiveScale and the specular of a PBR pack are brighter.
+void TestNeutralStopsLikeStock(UrGLBackend& b) {
+    ResetPostEffects(b);
+    constexpr std::uint64_t kBase = 19790, kDark = 19793, kDetail = 19797, kGlow = 19798,
+                            kWhite = 19799, kFlatNormal = 19801, kBlack = 19802, kQuarter = 19803,
+                            kFaint = 19804, kRed = 19805, kPink = 19806, kMost = 19807,
+                            kEmber = 19808, kFlame = 19809, kShine = 19810;
+    std::uint64_t nextId = 19900;
+    CHECK(UploadSolid(b, kBase, 160, 60, 20) != 0);
+    CHECK(UploadSolid(b, kDark, 100, 30, 10) != 0);
+    CHECK(UploadSolid(b, kDetail, 192, 192, 192) != 0);
+    CHECK(UploadSolid(b, kGlow, 160, 160, 80) != 0);
+    CHECK(UploadSolid(b, kWhite, 255, 255, 255) != 0);
+    CHECK(UploadSolid(b, kFlatNormal, 128, 128, 255) != 0);
+    const auto render = [&b](const MaterialDesc& m, int toneMap) {
+        b.SetToneMap(toneMap, 1.0f);
+        Begin(b, 0, 0, 0);
+        b.SetTransform(TransformType::CameraToScreen, MakePerspectiveZ(true, 1.0f, 100.0f));
+        b.SetLighting(false, m.vertexColorIsLight, m.vertexColorIsLight, 0, false, false);
+        b.SetMaterial(m);
+        DrawQuad(b, {-20.0f, -20.0f, 20.0f, 20.0f, 10.0f});
+        b.EndFrame();
+        return Read(b).At(32, 32);
+    };
+    const auto unlit = [](std::uint64_t id) {
+        MaterialDesc m = Textured(id);
+        m.useVertexColor = false;
+        return m;
+    };
+    const auto check = [&](const MaterialDesc& m, int line) {
+        const Rgb stock = render(m, 0);
+        CHECK(UploadSolid(b, nextId, stock.r, stock.g, stock.b) != 0);
+        const Rgb want = render(unlit(nextId++), 3), got = render(m, 3);
+        if (Near(got.r, want.r, 2) && Near(got.g, want.g, 2) && Near(got.b, want.b, 2)) return;
+        std::fprintf(stderr, "FAIL %s:%d: Neutral shows %d,%d,%d instead of %d,%d,%d\n", __FILE__,
+                     line, got.r, got.g, got.b, want.r, want.g, want.b);
+        ++g_failures;
+    };
+    // Twice the light, and a tint of twice its value.
+    const auto lit = [](std::uint64_t id, MaterialMode mode, float tint = 0.0f) {
+        MaterialDesc m = Textured(id);
+        m.mode = mode;
+        m.useVertexColor = m.vertexColorIsLight = true;
+        m.hasColorMod = tint > 0.0f;
+        if (m.hasColorMod) m.colorModTint = {tint, tint, tint, 1.0f};
+        m.legacySlotMask = 1u;
+        return m;
+    };
+    const auto add = [](MaterialDesc m, std::size_t slot, std::uint64_t id) {
+        m.stages[slot].texCacheId = id;
+        m.stages[slot].isValid = true;
+        m.legacySlotMask |= 1u << slot;
+        return m;
+    };
+    const auto detailed = [](MaterialDesc m, bool ue1 = false) {
+        m.hasDetail = true;
+        m.detailCacheId = kDetail;
+        m.detailScale = 1.0f;
+        m.detailUsesTexCoord = ue1;
+        return m;
+    };
+    for (const float tint : {0.0f, 0.25f, 1.0f}) {
+        check(lit(kBase, MaterialMode::Simple, tint), __LINE__);
+        check(detailed(lit(kBase, MaterialMode::Simple, tint)), __LINE__);
+        check(detailed(lit(kDark, MaterialMode::Simple, tint)), __LINE__);
+        check(lit(kBase, MaterialMode::Combiner, tint), __LINE__);
+        check(lit(kBase, MaterialMode::LightingOnly, tint), __LINE__);
+        check(lit(kBase, MaterialMode::Terrain, tint), __LINE__);
+        check(detailed(lit(kBase, MaterialMode::Shader, tint)), __LINE__);
+        MaterialDesc shiny = add(lit(kDark, MaterialMode::Shader, tint), 2, kBase);
+        check(shiny, __LINE__);
+        check(detailed(shiny), __LINE__);
+        check(detailed(add(shiny, 4, kGlow)), __LINE__);
+        check(detailed(add(shiny, 4, kWhite)), __LINE__);
+        shiny.modulateSpecular2X = true;
+        check(add(shiny, 2, kWhite), __LINE__);
+    }
+    for (const MaterialMode mode : {MaterialMode::Simple, MaterialMode::Shader}) {
+        check(detailed(lit(kBase, mode), true), __LINE__); // UT99
+    }
+    // Worked out by hand: full light, half the tint, 1.5 times the detail. Neutral leaves
+    // everything below 219 alone.
+    const Rgb dim = render(detailed(lit(kBase, MaterialMode::Simple, 0.25f)), 3);
+    CHECK(Near(dim.r, 192, 2) && Near(dim.g, 90, 2) && Near(dim.b, 30, 2));
+
+    // White itself is rolled off a little, so there is room above it.
+    const int white = render(unlit(kWhite), 3).r;
+    CHECK(white < 245);
+    for (const float tint : {0.0f, 0.25f}) {
+        MaterialDesc glow = add(lit(kDark, MaterialMode::Shader, tint), 4, kGlow);
+        glow.emissiveScale = 4.0f;
+        CHECK(render(glow, 3).r > white + 5);
+        glow.blendMode = BlendMode::AlphaBlend;
+        glow.selfIllumPass = glow.overlayPassTwoSided = true;
+        CHECK(render(glow, 3).r > white + 5);
+    }
+    // A faint mask does not dim a boosted glow of its own: a quarter of 1.5 over black.
+    CHECK(UploadSolid(b, kBlack, 0, 0, 0) != 0);
+    const std::uint8_t quarter[4] = {255, 255, 255, 64};
+    CHECK(Upload(b, kQuarter, 1, 1, TexFormat::RGBA8, quarter, sizeof(quarter)) != 0);
+    MaterialDesc faint = add(add(lit(kBlack, MaterialMode::Shader), 4, kWhite), 5, kQuarter);
+    faint.emissiveScale = 1.5f;
+    faint.blendMode = BlendMode::AlphaBlend;
+    faint.selfIllumPass = faint.overlayPassTwoSided = true;
+    CHECK(Near(render(faint, 3).r, 96, 2));
+
+    // The detail brightens a boosted glow before white stops it: 0.4 * 2 * 0.75 * 2 over black is
+    // 1.2, like twice the glow without a detail. Times twice a quarter of shine that is 0.6.
+    const std::uint8_t most[4] = {255, 255, 255, 191};
+    CHECK(Upload(b, kMost, 1, 1, TexFormat::RGBA8, most, sizeof(most)) != 0);
+    CHECK(UploadSolid(b, kEmber, 102, 102, 102) != 0);
+    CHECK(UploadSolid(b, kFlame, 204, 204, 204) != 0);
+    CHECK(UploadSolid(b, kShine, 64, 64, 64) != 0);
+    MaterialDesc ember = add(add(lit(kBlack, MaterialMode::Shader), 5, kMost), 4, kFlame);
+    ember.emissiveScale = 2.0f;
+    const int flame = render(ember, 3).r;
+    ember = detailed(add(ember, 4, kEmber));
+    ember.detailCacheId = kWhite;
+    CHECK(flame > white + 3 && Near(render(ember, 3).r, flame, 1));
+    ember = add(ember, 2, kShine);
+    ember.modulateSpecular2X = true;
+    CHECK(Near(render(ember, 0).r, 153, 2) && Near(render(ember, 3).r, 153, 2));
+    // A detail that takes the boost away leaves no room above white for the shine.
+    MaterialDesc dull = detailed(add(add(lit(kBlack, MaterialMode::Shader), 4, kWhite), 2, kWhite));
+    dull.emissiveScale = 2.0f;
+    dull.detailCacheId = kShine;
+    CHECK(Near(render(dull, 3).r, white, 1));
+    // A glow with a pass of its own has the detail in it already: 0.4 * 1.5 * 1.5 is below white.
+    dull = detailed(add(dull, 4, kEmber));
+    dull.emissiveScale = 1.5f;
+    dull.detailOnGlow = true;
+    CHECK(Near(render(dull, 3).r, white, 1));
+
+    // The glow of a terrain layer goes on top of the lit ground, which is white at most.
+    CHECK(UploadSolid(b, kFaint, 40, 40, 40) != 0);
+    const auto ground = [&](std::uint64_t id, std::uint64_t glow, float tint = 0.0f) {
+        return render(add(lit(id, MaterialMode::Terrain, tint), 4, glow), 3).r;
+    };
+    CHECK(ground(kBase, kGlow) > white + 5);
+    CHECK(Near(ground(kBase, kFaint), ground(kWhite, kFaint), 1));
+    CHECK(Near(ground(kBase, kFaint, 0.25f), ground(kWhite, kFaint, 0.25f), 1));
+
+    // Where a boosted glow is black, or has none of one color, a tint lifts nothing above white.
+    CHECK(UploadSolid(b, kRed, 255, 0, 0) != 0);
+    CHECK(UploadSolid(b, kPink, 255, 102, 102) != 0); // 2.5 times that: white, and more red
+    const auto boosted = [&](MaterialMode mode, std::uint64_t glow, float tint) {
+        MaterialDesc m = add(lit(kWhite, mode, tint), 4, glow);
+        if (mode == MaterialMode::Shader) m = add(m, 5, kQuarter);
+        m.emissiveScale = 2.5f;
+        return render(m, 3);
+    };
+    for (const MaterialMode mode : {MaterialMode::Shader, MaterialMode::Terrain}) {
+        const Rgb dark = boosted(mode, kBlack, 1.0f);
+        CHECK(Near(dark.r, white, 2) && Near(dark.g, white, 2) && Near(dark.b, white, 2));
+        const Rgb red = boosted(mode, kRed, 1.0f);
+        const Rgb want = boosted(mode, mode == MaterialMode::Shader ? kPink : kRed, 0.0f);
+        CHECK(red.r > white + 5);
+        CHECK(Near(red.r, want.r, 2) && Near(red.g, want.g, 2) && Near(red.b, want.b, 2));
+    }
+
+    const auto shine = [&](float tint) {
+        MaterialDesc metal = unlit(kWhite);
+        metal.hasNormalMap = metal.hasPbrOrm = metal.hasPbrRm = true;
+        metal.normalMapCacheId = kFlatNormal;
+        metal.roughness = 0.45f;
+        metal.metallic = 1.0f;
+        metal.hasColorMod = true;
+        metal.colorModTint = {tint, tint, tint, 1.0f};
+        LightDesc light;
+        light.enabled = light.directional = true;
+        light.direction = Vec3{0.0f, 0.0f, 1.0f};
+        light.color = Vec3{1.0f, 1.0f, 1.0f};
+        b.SetToneMap(3, 1.0f);
+        Begin(b, 0, 0, 0);
+        b.SetTransform(TransformType::CameraToScreen, MakePerspectiveZ(true, 1.0f, 100.0f));
+        b.SetLighting(true, false, false, 0, false);
+        b.SetLight(0, light);
+        b.SetMaterial(metal);
+        DrawQuad(b, {-20.0f, -20.0f, 20.0f, 20.0f, 10.0f});
+        b.EndFrame();
+        return Read(b).At(32, 32).r;
+    };
+    CHECK(shine(0.5f) > white + 5 && shine(0.05f) < white);
+    ResetPostEffects(b);
+    b.SetLighting(false, false, false, 0, false);
+}
+
+// A detail texture with its own coordinates ignores those of the surface.
 void TestDetailOwnCoordinates(UrGLBackend& b) {
     ResetPostEffects(b);
     constexpr std::uint64_t kBase = 19705, kDetail = 19706;
@@ -6151,7 +6658,6 @@ void TestSpecularModulate2X(UrGLBackend& b) {
 
     MaterialDesc expr = m;
     expr.specularExprRef = kExprStageBase + 2;
-    expr.performLightingOnSpecular = true;
     EXPECT_PIXEL(render(expr), 32, 32, 50, 100, 151, __LINE__);
 
     // Nothing to multiply by: the surface must not turn black.
@@ -6241,7 +6747,6 @@ void TestOverlayPasses(UrGLBackend& b) {
     MaterialDesc litSpec = glass;
     litSpec.useVertexColor = true;
     litSpec.vertexColorIsLight = true;
-    litSpec.performLightingOnSpecular = true;
     begin();
     b.SetLighting(false, true, false, 0, false);
     b.SetMaterial(litSpec);
@@ -6288,20 +6793,23 @@ void TestOverlayPasses(UrGLBackend& b) {
     onePass.selfIllumPass = onePass.specularPass = false;
     onePass.stages[1] = onePass.stages[2] = TexStageDesc{};
     onePass.blendMode = BlendMode::Overwrite;
-    const auto redTimes = [](MaterialDesc& m, std::int32_t picture) {
+    enum Place { kAlone, kAsMask, kFirst, kSecond };
+    const auto redMix = [](MaterialDesc& m, std::int32_t picture, Place place) {
         m.extraConstColors[0] = Color4f{1.0f, 0.0f, 0.0f, 1.0f};
         m.numCombineNodes = 2;
-        m.combineNodes[0].op = CombineOp::Multiply;
-        m.combineNodes[0].arg1 = kExprConstBase;
-        m.combineNodes[0].arg2 = picture;
+        CombineNode& mix = m.combineNodes[0];
+        mix.op = place == kAsMask ? CombineOp::AlphaBlendWithMask : CombineOp::Multiply;
+        mix.mask = place == kAsMask ? picture : kExprUnused;
+        mix.arg1 = place == kFirst ? picture : kExprConstBase;
+        mix.arg2 = place == kSecond ? picture : kExprConstBase;
         m.combineNodes[1].arg1 = kExprNodeBase;
         return kExprNodeBase + 1;
     };
-    for (const bool mixed : {false, true}) {
-        if (mixed) {
-            times.specularExprRef = redTimes(times, kExprStageBase + 2);
-            glow.selfIllumExprRef = redTimes(glow, kExprStageBase + 4);
-            onePass.selfIllumExprRef = redTimes(onePass, kExprStageBase + 4);
+    for (const Place place : {kAlone, kAsMask, kFirst, kSecond}) {
+        if (place != kAlone) {
+            times.specularExprRef = redMix(times, kExprStageBase + 2, place);
+            glow.selfIllumExprRef = redMix(glow, kExprStageBase + 4, place);
+            onePass.selfIllumExprRef = redMix(onePass, kExprStageBase + 4, place);
             onePass.specularExprRef = onePass.selfIllumExprRef;
         }
         EXPECT_PIXEL(render(times), 32, 32, 180, 140, 220, __LINE__);
@@ -6349,7 +6857,7 @@ void TestOverlayPasses(UrGLBackend& b) {
     mirror.stages[1] = TexStageDesc{};
     mirror.specularPass = false;
     stage(mirror, 2, kTarget);
-    mirror.specularExprRef = redTimes(mirror, kExprStageBase + 2);
+    mirror.specularExprRef = redMix(mirror, kExprStageBase + 2, kSecond);
     begin();
     CHECK(b.EnsureRenderTarget(kTarget, 64, 64) && b.SetRenderTarget(kTarget, 64, 64));
     b.SetMaterial(mirror);
@@ -7373,6 +7881,7 @@ int main() {
                           {"projector", TestProjector},
                           {"projector surface", TestProjectorSurface},
                           {"shader mask expressions", TestShaderMaskExpressions},
+                          {"shader alpha expression", TestShaderAlphaExpression},
                           {"spotlight and invalid light", TestSpotlightAndInvalidLight},
                           {"non-finite inputs", TestNonFiniteInputs},
                           {"degenerate and odd textures", TestDegenerateAndOddTextures},
@@ -7411,6 +7920,10 @@ int main() {
                           {"UE1 alpha HUD", TestUe1AlphaHud},
                           {"lightmap filter at surface edges", TestLightmapFilterEdges},
                           {"detail own coordinates", TestDetailOwnCoordinates},
+                          {"detail over a bright surface", TestDetailOverBrightSurface},
+                          {"lit color stops before tint", TestLitColorStopsBeforeTint},
+                          {"glow, detail and shine", TestGlowDetailShineOrder},
+                          {"Neutral stops like stock", TestNeutralStopsLikeStock},
                           {"specular modulate 2X", TestSpecularModulate2X},
                           {"glow and shine passes", TestOverlayPasses},
                           {"depth function after MSAA resolve", TestDepthFuncAfterMsaaResolve},

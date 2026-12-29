@@ -1376,14 +1376,13 @@ int main() {
     // P-1 + V7: changing only MaterialDesc specular flags uploads only MaterialBlock.
     MaterialDesc specMat = b.State().material;
     specMat.mode = MaterialMode::Shader;
-    specMat.performLightingOnSpecular = true;
     specMat.modulateSpecular2X = true;
     b.SetMaterial(specMat);
     b.DrawPrimitive(PrimitiveType::TriangleList, 0, 1, 0, 2);
     CHECK(gFake.uboSubDataCalls == uboBefore + 1);
     CHECK(gFake.lastUboSubDataSize == static_cast<int>(sizeof(MaterialUBO)));
     CHECK(gFake.lastMaterial.matFlags0[0] == static_cast<std::int32_t>(MaterialMode::Shader));
-    CHECK(gFake.lastMaterial.matFlags2[2] == 1 && gFake.lastMaterial.matFlags2[3] == 1);
+    CHECK(gFake.lastMaterial.matFlags2[3] == 1);
 
     // P2: zTest=false && zWrite=true keeps GL_DEPTH_TEST enabled with GL_ALWAYS.
     MaterialDesc zwMat = specMat;

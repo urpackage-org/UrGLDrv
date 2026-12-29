@@ -682,15 +682,15 @@ urgl::Mat4 DetailScaleMatrix(float scale) {
 
 struct DetailInputs {
     UMaterial* shader = nullptr;      // UShader whose Detail comes first
-    UMaterial* diffuse = nullptr;     // the diffuse material without its modifiers
+    UMaterial* surface = nullptr;     // the material stock draws first, without its modifiers
     UMaterial* primaryTex = nullptr;  // the texture that supplies the surface UVs
     const ModifierAccum* rootMod = nullptr;
-    bool enabled = true;              // URenderDevice.DetailTextures
+    bool enabled = true;              // may a detail be drawn? A normal map is not one.
 };
 
-// UShader::Detail wins over the diffuse UTexture::Detail. With SidecarPBR on, DetailScale == 1.0
+// UShader::Detail wins over the surface's UTexture::Detail. With SidecarPBR on, DetailScale == 1.0
 // marks a normal map, provided the pixels look like one. Baseline mode keeps it a stock detail map.
-// Stock (HandleDetail) looks for a texture's own detail only when the diffuse is that texture, not
+// Stock (HandleDetail) looks for a texture's own detail only when the surface is that texture, not
 // inside a combiner; a normal map is accepted there too. `coords` receives the coordinates stock
 // gives the detail: root modifiers, then DetailScale, then the detail's own modifiers.
 void ResolveDetail(urgl::UrGLBackend& backend, const DetailInputs& in, UViewport* viewport,
@@ -702,13 +702,15 @@ void ResolveDetail(urgl::UrGLBackend& backend, const DetailInputs& in, UViewport
         detailMat = ReadOffset<UMaterial*>(in.shader, kUShaderDetailOffset);
         scale = ReadOffset<FLOAT>(in.shader, kUShaderDetailScaleOffset);
     }
-    if (!detailMat) {
-        const bool plain = IsTexture(in.diffuse);
-        UMaterial* tex = plain ? in.diffuse : in.primaryTex;
+    const auto readOwn = [&](UMaterial* tex) {
         if (!IsTexture(tex)) return;
         detailMat = ReadOffset<UMaterial*>(tex, kUTextureDetailOffset);
         scale = ReadOffset<FLOAT>(tex, kUTextureDetailScaleOffset);
-        drawn = drawn && plain;
+    };
+    if (!detailMat && in.enabled) readOwn(in.surface);
+    if (!detailMat) {
+        readOwn(in.primaryTex);
+        drawn = false;
     }
     if (!detailMat || !std::isfinite(scale)) return;
     const bool unitScale = std::fabs(scale - 1.0f) < 0.001f;
@@ -1060,6 +1062,7 @@ int PrependRgbAlphaMergeNode(urgl::MaterialDesc& desc, int rgbStage, int alphaSt
     bump(desc.combinerExprRef);
     bump(desc.specMaskExpr);
     bump(desc.selfIllumMaskExpr);
+    bump(desc.alphaExpr);
 
     urgl::CombineNode merge{};
     merge.op = urgl::CombineOp::UseMat1;
@@ -1236,6 +1239,8 @@ void ApplySidecarDiffuse(const urgl::UrGLBackend& backend, const SidecarState& s
                     static_cast<int>(state.bitmap.baseTex->GetHeight()));
     }
     const bool needsAlpha = EffectiveNeedsAlpha(desc, rootMod, iniAlphaCutout);
+    const bool alphaOfDiffuseExpr =
+        desc.alphaExpr < 0 && (desc.legacySlotMask & (1u << 1)) == 0;
     const auto isProtectedMaskSlot = [&](std::size_t s) -> bool {
         if (desc.mode == urgl::MaterialMode::Terrain && s == 1) return true;
         if (side.diffuseHasAlpha) return false;
@@ -1266,7 +1271,7 @@ void ApplySidecarDiffuse(const urgl::UrGLBackend& backend, const SidecarState& s
     // Preserve original alpha for any combiner expression operand when _D lacks alpha.
     if (!side.diffuseHasAlpha &&
         (desc.numCombineNodes > 0 || desc.diffuseExprRef >= 0 || desc.combinerExprRef >= 0 ||
-         desc.specMaskExpr >= 0 || desc.selfIllumMaskExpr >= 0)) {
+         desc.specMaskExpr >= 0 || desc.selfIllumMaskExpr >= 0 || desc.alphaExpr >= 0)) {
         for (std::size_t s = 0; s < urgl::kMaxTexStages; ++s) {
             if (!willReplace[s]) continue;
             const std::int32_t stageRef = urgl::kExprStageBase + static_cast<std::int32_t>(s);
@@ -1289,13 +1294,13 @@ void ApplySidecarDiffuse(const urgl::UrGLBackend& backend, const SidecarState& s
                     else readsAlphaOnly = true;
                 }
             }
-            if (needsAlpha &&
-                ((desc.diffuseExprRef == stageRef && (desc.legacySlotMask & (1u << 1)) == 0) ||
-                 desc.combinerExprRef == stageRef)) {
+            if (needsAlpha && ((desc.diffuseExprRef == stageRef && alphaOfDiffuseExpr) ||
+                               desc.combinerExprRef == stageRef)) {
                 readsBoth = true;
             }
             // Mask expressions that reduce to a bare stage read its alpha.
-            if (desc.specMaskExpr == stageRef || desc.selfIllumMaskExpr == stageRef) {
+            if (desc.specMaskExpr == stageRef || desc.selfIllumMaskExpr == stageRef ||
+                desc.alphaExpr == stageRef) {
                 readsAlphaOnly = true;
             }
             if (!readsAlphaOnly && !readsBoth) continue;
@@ -1349,8 +1354,9 @@ void ApplySidecarDiffuse(const urgl::UrGLBackend& backend, const SidecarState& s
             }
             if (desc.specMaskExpr == stageRef) desc.specMaskExpr = alphaRef;
             if (desc.selfIllumMaskExpr == stageRef) desc.selfIllumMaskExpr = alphaRef;
+            if (desc.alphaExpr == stageRef) desc.alphaExpr = alphaRef;
             if (readsBoth && needsAlpha) {
-                if (desc.diffuseExprRef == stageRef && (desc.legacySlotMask & (1u << 1)) == 0) {
+                if (desc.diffuseExprRef == stageRef && alphaOfDiffuseExpr) {
                     desc.diffuseExprRef = mergeRef;
                 }
                 if (desc.combinerExprRef == stageRef) {
@@ -1362,7 +1368,7 @@ void ApplySidecarDiffuse(const urgl::UrGLBackend& backend, const SidecarState& s
 
     if (willReplace[0] && needsAlpha && !side.diffuseHasAlpha &&
         (desc.mode == urgl::MaterialMode::Simple || desc.mode == urgl::MaterialMode::Shader) &&
-        desc.diffuseExprRef < 0 && !hasExprOpacity) {
+        desc.diffuseExprRef < 0 && desc.alphaExpr < 0 && !hasExprOpacity) {
         const bool isShader = desc.mode == urgl::MaterialMode::Shader;
         if (!desc.stages[1].isValid && !desc.stages[1].hasConstColor) {
             desc.stages[1] = origStage0;
@@ -1613,13 +1619,24 @@ std::uint8_t LitMark(int ref, urgl::CombineMark mark) {
     return ref >= 0 && ref < urgl::kExprNodeBase ? mark : 0;
 }
 
+// The one input whose alpha a mix passes on as it is. Null when it makes a new one.
+UMaterial* PassedAlpha(const CombinerInputs& in) {
+    if (in.alphaOp == 0) return in.invertMask ? nullptr : in.mask;
+    if (in.alphaOp == 3) return (in.marks & urgl::kCombineInvertAlpha1) ? nullptr : in.m1;
+    if (in.alphaOp == 4) return (in.marks & urgl::kCombineInvertAlpha2) ? nullptr : in.m2;
+    return nullptr;
+}
+
 // Input tints and opacity modifiers belong to this subtree. Only the outer material uses
 // colorModTint. `lit` marks the picture that stock draws first and multiplies by the light.
+// With `alphaOnly` nobody reads the color, so an input that adds no more than that takes no room.
 int CompileMaterialExpr(ExprCompiler& c, UMaterial* mat, const ModifierAccum* outer,
-                        MaterialPath path = {}, bool lit = false) {
+                        MaterialPath path = {}, bool lit = false, bool alphaOnly = false) {
     if (!mat || path.depth >= kMaxExprDepth) return urgl::kExprUnused;
     ModifierAccum mod = InheritTexMod(outer);
     UMaterial* base = UnwrapModifiers(mat, c.timeSeconds, mod);
+    // Such a modifier is a step on top of the whole mix, the same step that the color has.
+    alphaOnly = alphaOnly && !mod.hasColorMod && !mod.opacityOverride;
     const MaterialPath parentPath = path;
     if (!path.Enter(base)) return urgl::kExprUnused;
 
@@ -1640,6 +1657,10 @@ int CompileMaterialExpr(ExprCompiler& c, UMaterial* mat, const ModifierAccum* ou
                                   path, lit);
     } else if (IsMat(base, MT_Combiner, &UCombinerClass)) {
         const CombinerInputs in = ReadCombiner(base, c.timeSeconds);
+        if (alphaOnly) {
+            ref = CompileMaterialExpr(c, PassedAlpha(in), &mod, path, false, true);
+            if (ref >= 0) return ref;
+        }
         urgl::CombineNode node{};
         node.op = static_cast<urgl::CombineOp>(in.op);
         node.alphaOp = static_cast<urgl::AlphaOp>(in.alphaOp);
@@ -2118,44 +2139,61 @@ urgl::MaterialDesc TranslateMaterial(urgl::UrGLBackend& backend, urgl::SidecarSt
         ModifierAccum diffMod{};
         UMaterial* diffBase =
             diffuseMat ? UnwrapModifiers(diffuseMat, timeSeconds, diffMod) : nullptr;
-        ResolveDetail(backend, {base, diffBase, diffuse.head, &rootMod, detailTextures}, viewport,
-                      timeSeconds, desc, detailCoords);
+        const auto unwrapped = [&](UMaterial* mat) {
+            ModifierAccum mod{};
+            return mat ? UnwrapModifiers(mat, timeSeconds, mod) : nullptr;
+        };
+        // Self-illumination without a mask takes the place of the diffuse, its detail and alpha
+        // included. Stock never puts a detail on a Shader with an Opacity.
+        const bool glowOnly = selfIllumMat && !selfIllumMaskMat;
+        // Stock mixes a masked glow into the surface's own pass only when it and its mask are
+        // pictures (0x2cbc6).
+        const bool glowInPass = IsBitmap(unwrapped(selfIllumMat)) &&
+                                IsBitmap(unwrapped(selfIllumMaskMat));
+        const auto resolveDetail = [&](UMaterial* surface) {
+            ResolveDetail(backend, {base, surface, diffuse.head, &rootMod,
+                                    detailTextures && !opacityMat},
+                          viewport, timeSeconds, desc, detailCoords);
+        };
+        resolveDetail(glowOnly ? unwrapped(selfIllumMat) : diffBase);
+        // A pass of its own takes the detail along.
+        desc.detailOnGlow = desc.hasDetail && selfIllumMat && selfIllumMaskMat && !glowInPass;
 
         const DWORD flags = ReadOffset<DWORD>(base, kUShaderFlagsOffset);
         desc.twoSided = desc.twoSided || ((flags & 0x01u) != 0) || ((flags & 0x20u) != 0);
         desc.wireframe = (flags & 0x02u) != 0;
         desc.modulateLighting2X = (flags & 0x04u) != 0;
-        desc.performLightingOnSpecular = (flags & 0x08u) != 0;
         desc.modulateSpecular2X = (flags & 0x10u) != 0;
 
         const BYTE outBlend = ReadOffset<BYTE>(base, kUShaderOutputBlendingOffset);
-        const bool hasOpacity = opacityExpr || desc.stages[1].isValid || desc.stages[1].hasConstColor;
+        const bool pictureOpacity = opacityExpr || desc.stages[1].isValid;
+        const bool hasOpacity = pictureOpacity || desc.stages[1].hasConstColor;
         ApplyShaderOutputBlending(outBlend, hasOpacity, desc);
         if (rootMod.colorModAlphaBlend && desc.blendMode == urgl::BlendMode::Overwrite) {
             desc.blendMode = urgl::BlendMode::AlphaBlend;
             desc.zWrite = false;
         }
-        // Self-illumination without a mask takes the place of the diffuse, alpha included. Stock
-        // also leaves the stored alpha out once an opacity map or a second stage sets it.
-        const bool glowOnly = selfIllumMat && !selfIllumMaskMat;
-        UMaterial* coverMat = opacityExpr ? opacityMat : nullptr; // an alpha that needs a mix
-        const ModifierAccum* coverOuter = opacityOuter;
-        if (glowOnly && !opacityMat && selfIllumMat != diffuseMat &&
-            EffectiveNeedsAlpha(desc, rootMod, false)) {
-            if (selfExpr) {
-                coverMat = selfIllumMat;
-                coverOuter = &rootMod;
-            } else if (desc.stages[4].isValid || desc.stages[4].hasConstColor) {
-                desc.stages[1] = desc.stages[4];
-            }
-        }
+        // Without an Opacity the blending sees the alpha that stock loaded last into the surface's
+        // own pass: the mask of the shine (0x2d32e), else that of the glow (0x2cc49), else the
+        // alpha of a glow in the diffuse's place. The diffuse as shine mask is not loaded again.
+        const bool shineInPass =
+            IsBitmap(unwrapped(specMat)) && (!selfIllumMat || glowOnly || glowInPass);
+        const bool alphaOfShineMask = !opacityMat && shineInPass &&
+                                      IsBitmap(unwrapped(specMaskMat)) &&
+                                      (glowInPass || specMaskMat != diffuseMat);
+        const bool alphaOfGlowMask = !opacityMat && glowInPass;
+        const bool alphaOfGlow = !opacityMat && glowOnly && selfIllumMat != diffuseMat;
+        const bool otherAlpha = (alphaOfShineMask || alphaOfGlowMask || alphaOfGlow) &&
+                                EffectiveNeedsAlpha(desc, rootMod, false);
+        // Stock also leaves the stored alpha out once an opacity map or a second stage sets it.
         UMaterial* ownOpacity = ReadOffset<UMaterial*>(base, kUShaderOpacityOffset);
-        desc.ignoreVertexAlpha = glowOnly || (ownOpacity && ownOpacity != diffuseMat) ||
+        desc.ignoreVertexAlpha = glowOnly || alphaOfShineMask || alphaOfGlowMask ||
+                                 (ownOpacity && ownOpacity != diffuseMat) ||
                                  IsMixOfTwo(diffuseMat, timeSeconds);
         // Checked before ApplySidecarPbr, so hasNormalMap means the shader's own detail normal map.
         const bool hairCutout =
             ReadOffset<UMaterial*>(base, kUShaderDetailOffset) != nullptr && desc.hasNormalMap &&
-            (desc.stages[1].isValid || opacityExpr) && !rootMod.opacityOverride &&
+            pictureOpacity && !rootMod.opacityOverride &&
             (outBlend == OB_Normal || outBlend == OB_Masked);
         const bool isOverlayShader =
             IsOverlayShader(base, diffuseMat,
@@ -2168,6 +2206,18 @@ urgl::MaterialDesc TranslateMaterial(urgl::UrGLBackend& backend, urgl::SidecarSt
             ApplySidecarPbr(backend, sidecars, diffuse, hairCutout, rootMod.colorModAlphaBlend,
                             desc, sideState, !selfExpr && !selfMaskNeedsExpr && !isOverlayShader,
                             !isOverlayShader);
+        // A sidecar _E brings its own mask, so the surface below shows again, with its detail.
+        const bool sidecarEmissive = sideState.side && sideState.side->emissiveId != 0 &&
+                                     desc.stages[4].texCacheId == sideState.side->emissiveId;
+        if (sidecarEmissive) desc.detailOnGlow = false;
+        if (sidecarEmissive && glowOnly) {
+            desc.hasDetail = desc.hasNormalMap = false;
+            resolveDetail(diffBase);
+            if (sideState.side->normalId) {
+                desc.hasNormalMap = true;
+                desc.normalMapCacheId = sideState.side->normalId;
+            }
+        }
         const bool hasSidecarDiff = sideState.wantDiff && sideState.side &&
                                     sideState.side->diffuseId != 0 &&
                                     IsPlainStaticTexture(sideState.bitmap);
@@ -2211,16 +2261,15 @@ urgl::MaterialDesc TranslateMaterial(urgl::UrGLBackend& backend, urgl::SidecarSt
             selfExpr && !(!isOverlayShader && desc.emissiveOverride && sideState.side &&
                           sideState.side->emissiveId);
         const bool effSpecMaskExpr = specMaskNeedsExpr && !replaceSpec;
-        // A sidecar _E brings its own mask; a mask without self-illumination would darken.
-        const bool sidecarEmissive = sideState.side && sideState.side->emissiveId != 0 &&
-                                     desc.stages[4].texCacheId == sideState.side->emissiveId;
+        // A mask without self-illumination would darken.
         const bool effSelfMaskExpr =
             selfMaskNeedsExpr && !sidecarEmissive &&
             (effSelfExpr || desc.stages[4].isValid || desc.stages[4].hasConstColor);
         const bool anyMaskExpr = effSpecMaskExpr || effSelfMaskExpr;
 
         // Reserve slot 1 before expression compilation when fixed diffuse needs original alpha.
-        if (!effDiffExpr && !coverMat && (effSpecExpr || effSelfExpr || anyMaskExpr) &&
+        if (!effDiffExpr && !opacityExpr && !otherAlpha &&
+            (effSpecExpr || effSelfExpr || anyMaskExpr) &&
             !desc.stages[1].isValid && !desc.stages[1].hasConstColor &&
             sideState.wantDiff && sideState.side && sideState.side->diffuseId &&
             !sideState.side->diffuseHasAlpha && IsPlainStaticTexture(sideState.bitmap) &&
@@ -2235,23 +2284,33 @@ urgl::MaterialDesc TranslateMaterial(urgl::UrGLBackend& backend, urgl::SidecarSt
                 if (desc.stages[i].isValid || desc.stages[i].hasConstColor) used |= 1u << i;
             }
             desc.legacySlotMask = used;
+            // The alpha goes first, because it shapes the surface. What gives it is a part of the
+            // material anyway, unless a pack has taken its place. A plain color has slot 4.
+            for (UMaterial* mat : {alphaOfShineMask ? specMaskMat : nullptr,
+                                   alphaOfGlowMask ? selfIllumMaskMat : nullptr,
+                                   alphaOfGlow ? selfIllumMat : nullptr}) {
+                if (!otherAlpha || desc.alphaExpr >= 0) break;
+                desc.alphaExpr = mat == selfIllumMat && desc.stages[4].hasConstColor
+                                     ? urgl::kExprStageBase + 4
+                                     : CompileMaterialExpr(expr, mat, &rootMod, {}, false, true);
+            }
             if (effDiffExpr) {
                 desc.diffuseExprRef = CompileMaterialExpr(expr, diffuseMat, &rootMod);
             }
-            if (coverMat) {
+            if (opacityExpr) {
                 // Fixed opacity takes precedence over diffuse alpha in the fragment shader.
                 int color = desc.diffuseExprRef;
                 if (color < 0 && hasConstDiff) {
                     color = AddExprConst(expr, constDiff);
                 }
                 if (color < 0 && (used & 1u)) color = urgl::kExprStageBase;
-                const int ref = WithOpacity(expr, color, coverMat, coverOuter);
+                const int ref = WithOpacity(expr, color, opacityMat, opacityOuter);
                 if (ref >= 0) {
                     desc.diffuseExprRef = ref;
                     desc.useConstantColor = false;
                     desc.legacySlotMask &= ~(1u << 1);
                 } else if (!desc.stages[1].isValid && !desc.stages[1].hasConstColor) {
-                    ResolveStage(backend, coverMat, viewport, timeSeconds, coverOuter,
+                    ResolveStage(backend, opacityMat, viewport, timeSeconds, opacityOuter,
                                  desc.stages[1], nullptr, nullptr, nullptr);
                     if (desc.stages[1].isValid || desc.stages[1].hasConstColor) {
                         desc.legacySlotMask |= (1u << 1);
@@ -2282,15 +2341,10 @@ urgl::MaterialDesc TranslateMaterial(urgl::UrGLBackend& backend, urgl::SidecarSt
             if (ExprUsesVertexColor(desc, desc.diffuseExprRef)) {
                 desc.exprUsesVertexColorRgb = true;
                 if (!(desc.legacySlotMask & (1u << 1))) desc.exprUsesVertexColorAlpha = true;
-            } else if (desc.performLightingOnSpecular && !hasOpacity &&
-                       ExprUsesVertexColor(desc, desc.specularExprRef)) {
-                // Specular is only multiplied by lighting when performLightingOnSpecular is set
-                // and it is not drawn in a pass of its own (specularPass).
-                // SelfIllumination replaces lit color via mix() and never feeds vertex color alpha.
-                desc.exprUsesVertexColorRgb = true;
-            }
+            } // Specular and SelfIllumination are never lit, so their vertex color is no light.
         };
-        if (effDiffExpr || coverMat || effSpecExpr || effSelfExpr || anyMaskExpr) {
+        if (effDiffExpr || opacityExpr || otherAlpha || effSpecExpr || effSelfExpr ||
+            anyMaskExpr) {
             const urgl::MaterialDesc before = desc;
             compileInputs();
             if (expr.lostPicture) {
@@ -2309,7 +2363,7 @@ urgl::MaterialDesc TranslateMaterial(urgl::UrGLBackend& backend, urgl::SidecarSt
             }
             WarnExprOverflow(expr);
         }
-        ApplySidecarDiffuse(backend, sideState, desc, rootMod, iniAlphaCutout, coverMat != nullptr);
+        ApplySidecarDiffuse(backend, sideState, desc, rootMod, iniAlphaCutout, opacityExpr);
 
         // See MaterialDesc::specularPass. A sidecar _E is ours, not stock's: it stays in the surface.
         const auto hasInput = [&desc](std::int32_t exprRef, std::size_t slot) {

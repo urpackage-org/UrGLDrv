@@ -438,6 +438,23 @@ StubMat MakeShader(UMaterial* diffuse, UMaterial* opacity = nullptr, UMaterial* 
     return m;
 }
 
+// The picture that a kExpr reference reads. 0 = none, or a mix.
+std::uint64_t PictureAt(const MaterialDesc& d, std::int32_t ref) {
+    const int stage = ref - kExprStageBase;
+    if (stage < 0 || stage >= static_cast<int>(kMaxTexStages)) return 0;
+    return d.stages[stage].isValid ? d.stages[stage].texCacheId : 0;
+}
+
+// The one whose alpha stands in for the surface's own.
+std::uint64_t AlphaPicture(const MaterialDesc& d) { return PictureAt(d, d.alphaExpr); }
+
+// True when a plain color without any alpha does.
+bool AlphaIsClearColor(const MaterialDesc& d) {
+    const int color = d.alphaExpr - kExprConstBase;
+    return color >= 0 && color < static_cast<int>(kMaxExtraConstColors) &&
+           d.extraConstColors[color].a == 0.0f;
+}
+
 void TestVertexColorDetection(UrGLBackend& backend, SidecarStore& sidecars) {
     FakeTexture tex1{};
     tex1.cacheId = 0x1001;
@@ -508,18 +525,14 @@ void TestVertexColorDetection(UrGLBackend& backend, SidecarStore& sidecars) {
     CHECK(!desc.exprUsesVertexColorRgb);
     CHECK(!desc.exprUsesVertexColorAlpha);
 
-    // Specular only multiplies by lighting when performLightingOnSpecular (bit 3) is set.
-    StubMat shSpecUnlit = MakeShader(t1.Ptr(), nullptr, vcol.Ptr(), nullptr, nullptr, 0);
-    desc = TranslateMaterial(backend, sidecars, shSpecUnlit.Ptr(), nullptr, 0.0f, false);
-    CHECK(desc.specularExprRef == kExprVertexColor);
-    CHECK(!desc.exprUsesVertexColorRgb);
-    CHECK(!desc.exprUsesVertexColorAlpha);
-
-    StubMat shSpecLit = MakeShader(t1.Ptr(), nullptr, vcol.Ptr(), nullptr, nullptr, 0x08u);
-    desc = TranslateMaterial(backend, sidecars, shSpecLit.Ptr(), nullptr, 0.0f, false);
-    CHECK(desc.specularExprRef == kExprVertexColor);
-    CHECK(desc.exprUsesVertexColorRgb);
-    CHECK(!desc.exprUsesVertexColorAlpha);
+    // Nor does Specular, PerformLightingOnSpecularPass (bit 3) or not: stock never reads that flag.
+    for (const DWORD flags : {0x00u, 0x08u}) {
+        StubMat shSpec = MakeShader(t1.Ptr(), nullptr, vcol.Ptr(), nullptr, nullptr, flags);
+        desc = TranslateMaterial(backend, sidecars, shSpec.Ptr(), nullptr, 0.0f, false);
+        CHECK(desc.specularExprRef == kExprVertexColor);
+        CHECK(!desc.exprUsesVertexColorRgb);
+        CHECK(!desc.exprUsesVertexColorAlpha);
+    }
 }
 
 void TestConstantDiffuseWithOpacityExpr(UrGLBackend& backend, SidecarStore& sidecars) {
@@ -971,6 +984,66 @@ void TestSidecarDiffuseAlphaAndMasks(UrGLBackend& backend) {
         }
     }
     CHECK(foundMaskStage);
+
+    // 4c2. Here the alpha is that of a mask, so _D needs no stage for the alpha of Wall. When Wall
+    //      itself is that mask, its original stays.
+    StubMat shShineMask = MakeShader(wall.Ptr(), nullptr, mask.Ptr(), mask.Ptr());
+    WriteOffset<BYTE>(shShineMask.mem, kUShaderOutputBlendingOffset, 1); // OB_Masked
+    desc = TranslateMaterial(backend, sidecars, shShineMask.Ptr(), nullptr, 0.0f, false);
+    CHECK(desc.stages[0].texCacheId >= kSidecarCacheIdBase);
+    CHECK(AlphaPicture(desc) == maskTex.cacheId && !desc.stages[1].isValid);
+    const auto hasWall = [&](const MaterialDesc& d) {
+        return std::any_of(std::begin(d.stages), std::end(d.stages), [&](const auto& stage) {
+            return stage.isValid && stage.texCacheId == wallTex.cacheId;
+        });
+    };
+    CHECK(!hasWall(desc));
+    //      A mix as mask: with Wall in it, a first step joins the colors of _D with that alpha.
+    for (StubMat* inner : {&mask, &wall}) {
+        StubMat tinted = MakeColorMod(inner->Ptr(), FColor{255, 255, 255, 128});
+        WriteOffset<UMaterial*>(shShineMask.mem, kUShaderSpecularityMaskOffset, tinted.Ptr());
+        desc = TranslateMaterial(backend, sidecars, shShineMask.Ptr(), nullptr, 0.0f, false);
+        CHECK(desc.stages[0].texCacheId >= kSidecarCacheIdBase);
+        const bool isWall = inner == &wall;
+        CHECK(hasWall(desc) == isWall && desc.alphaExpr == desc.specMaskExpr);
+        CHECK(desc.numCombineNodes == (isWall ? 2 : 1));
+        CHECK(desc.alphaExpr == kExprNodeBase + (isWall ? 1 : 0));
+        const CombineNode& tint = desc.combineNodes[isWall ? 1 : 0];
+        CHECK(tint.op == CombineOp::Multiply && tint.alphaOp == AlphaOp::Multiply);
+        CHECK(tint.arg2 == kExprConstBase && Near(desc.extraConstColors[0].a, 128.0f / 255.0f));
+        if (!isWall) {
+            CHECK(PictureAt(desc, tint.arg1) == maskTex.cacheId);
+            continue;
+        }
+        const CombineNode& merge = desc.combineNodes[0];
+        CHECK(tint.arg1 == kExprNodeBase && merge.op == CombineOp::UseMat1);
+        CHECK(merge.alphaOp == AlphaOp::UseAlphaMat2 && merge.arg1 == kExprStageBase);
+        CHECK(PictureAt(desc, merge.arg2) == wallTex.cacheId);
+    }
+    //      A mix without its second picture is just Wall. That needs no such step.
+    StubMat noPicture = MakeTexture(maskTex);
+    WriteOffset<FBaseTexture*>(noPicture.mem, kStubExtraPtrOffset, nullptr);
+    StubMat onlyWall = MakeCombiner(2 /* Multiply */, 2, wall.Ptr(), noPicture.Ptr());
+    StubMat shOnlyWall = MakeShader(onlyWall.Ptr(), nullptr, mask.Ptr(), mask.Ptr());
+    WriteOffset<BYTE>(shOnlyWall.mem, kUShaderOutputBlendingOffset, 1);
+    desc = TranslateMaterial(backend, sidecars, shOnlyWall.Ptr(), nullptr, 0.0f, false);
+    CHECK(desc.stages[0].texCacheId >= kSidecarCacheIdBase);
+    CHECK(desc.diffuseExprRef == kExprStageBase && desc.numCombineNodes == 0);
+    CHECK(AlphaPicture(desc) == maskTex.cacheId && !hasWall(desc));
+    WriteOffset<UMaterial*>(shShineMask.mem, kUShaderSpecularityMaskOffset, wall.Ptr());
+    WriteOffset<UMaterial*>(shShineMask.mem, kUShaderSelfIlluminationOffset, mask.Ptr());
+    WriteOffset<UMaterial*>(shShineMask.mem, kUShaderSelfIlluminationMaskOffset, mask.Ptr());
+    desc = TranslateMaterial(backend, sidecars, shShineMask.Ptr(), nullptr, 0.0f, false);
+    CHECK(desc.stages[0].texCacheId >= kSidecarCacheIdBase);
+    CHECK(AlphaPicture(desc) == wallTex.cacheId);
+    // Wall as an unmasked glow: _D takes the colors of both, the shape stays that of Wall.
+    StubMat sameWall = MakeColorMod(wall.Ptr(), FColor{128, 255, 255, 255});
+    StubMat shGlowWall = MakeShader(wall.Ptr(), nullptr, nullptr, nullptr, wall.Ptr());
+    WriteOffset<BYTE>(shGlowWall.mem, kUShaderOutputBlendingOffset, 1);
+    WriteOffset<UMaterial*>(shGlowWall.mem, kUShaderDiffuseOffset, sameWall.Ptr());
+    desc = TranslateMaterial(backend, sidecars, shGlowWall.Ptr(), nullptr, 0.0f, false);
+    CHECK(desc.stages[4].texCacheId >= kSidecarCacheIdBase);
+    CHECK(AlphaPicture(desc) == wallTex.cacheId);
 
     // 4d. UFinalBlend(FB_AlphaBlend + AlphaTest=1) over plain UTexture with opaque _D preserves
     //     original alpha in stage 1.
@@ -1744,17 +1817,33 @@ void TestDetailNormalMapNeedsSidecarPbr(UrGLBackend& backend, SidecarStore& side
 
     backend.SetSidecarPbr(false);
     MaterialDesc desc = TranslateMaterial(backend, sidecars, sh.Ptr(), nullptr, 0.0f, false);
+    CHECK(!desc.hasNormalMap && !desc.hasDetail); // stock: no detail with an Opacity
+    CHECK(desc.alphaCutout == 0.0f);
+    CHECK(desc.blendMode == BlendMode::AlphaBlend);
+    WriteOffset<UMaterial*>(sh.mem, kUShaderOpacityOffset, nullptr);
+    desc = TranslateMaterial(backend, sidecars, sh.Ptr(), nullptr, 0.0f, false);
     CHECK(!desc.hasNormalMap);
     CHECK(desc.hasDetail && desc.detailCacheId == normalTex.cacheId);
     CHECK(Near(desc.detailScale, 1.0f));
-    CHECK(desc.alphaCutout == 0.0f);
-    CHECK(desc.blendMode == BlendMode::AlphaBlend);
+    WriteOffset<UMaterial*>(sh.mem, kUShaderOpacityOffset, diff.Ptr());
 
     backend.SetSidecarPbr(true);
     desc = TranslateMaterial(backend, sidecars, sh.Ptr(), nullptr, 0.0f, false);
     CHECK(desc.hasNormalMap && desc.normalMapCacheId == normalTex.cacheId);
     CHECK(!desc.hasDetail);
     CHECK(Near(desc.alphaCutout, 0.5f));
+
+    // Hair has an Opacity of its own. The alpha of a mask or a glow makes no hair.
+    StubMat armor = MakeShader(diff.Ptr(), nullptr, normal.Ptr(), normal.Ptr());
+    StubMat lamp = MakeShader(diff.Ptr(), nullptr, nullptr, nullptr, normal.Ptr());
+    for (StubMat* solid : {&armor, &lamp}) {
+        WriteOffset<UMaterial*>(solid->mem, kUShaderDetailOffset, normal.Ptr());
+        WriteOffset<FLOAT>(solid->mem, kUShaderDetailScaleOffset, 1.0f);
+        WriteOffset<BYTE>(solid->mem, kUShaderOutputBlendingOffset, 1); // OB_Masked
+        desc = TranslateMaterial(backend, sidecars, solid->Ptr(), nullptr, 0.0f, false);
+        CHECK(desc.hasNormalMap && AlphaPicture(desc) == normalTex.cacheId);
+        CHECK(desc.alphaTest && desc.alphaCutout == 0.0f);
+    }
 
     // The engine decodes a DXT mip without looking at its length, so never ask for a short one.
     FakeDxt dxt;
@@ -1764,6 +1853,7 @@ void TestDetailNormalMapNeedsSidecarPbr(UrGLBackend& backend, SidecarStore& side
     dxt.sizes[0] = 40;
     dxt.sizes[1] = 24;
     StubMat packed = MakeTexture(dxt);
+    WriteOffset<UMaterial*>(sh.mem, kUShaderOpacityOffset, nullptr);
     WriteOffset<UMaterial*>(sh.mem, kUShaderDetailOffset, packed.Ptr());
     TranslateMaterial(backend, sidecars, sh.Ptr(), nullptr, 0.0f, false);
     CHECK(dxt.reads == 1); // the 10x2 mip is the first one small enough
@@ -1776,7 +1866,7 @@ void TestDetailNormalMapNeedsSidecarPbr(UrGLBackend& backend, SidecarStore& side
 // Stock places the detail texture by the modifiers around the whole material, then DetailScale,
 // then the detail's own modifiers. The modifiers of the diffuse texture do not count.
 void TestDetailCoordinates(UrGLBackend& backend, SidecarStore& sidecars) {
-    FakeTexture diffTex{}, detailTex{}, otherTex[4]{};
+    FakeTexture diffTex{}, detailTex{}, otherTex[5]{};
     diffTex.cacheId = 0x8011;
     detailTex.cacheId = 0x8012;
     StubMat diff = MakeTexture(diffTex), detail = MakeTexture(detailTex);
@@ -1845,15 +1935,17 @@ void TestDetailCoordinates(UrGLBackend& backend, SidecarStore& sidecars) {
     CHECK(own.coordSource == 1);
 
     // Without a free stage it falls back to the old way.
-    StubMat others[4] = {MakeTexture(otherTex[0]), MakeTexture(otherTex[1]),
-                         MakeTexture(otherTex[2]), MakeTexture(otherTex[3])};
-    for (int i = 0; i < 4; ++i) otherTex[i].cacheId = 0x8013 + static_cast<unsigned>(i);
+    StubMat others[5] = {MakeTexture(otherTex[0]), MakeTexture(otherTex[1]),
+                         MakeTexture(otherTex[2]), MakeTexture(otherTex[3]),
+                         MakeTexture(otherTex[4])};
+    for (int i = 0; i < 5; ++i) otherTex[i].cacheId = 0x8013 + static_cast<unsigned>(i);
+    StubMat shine = MakeCombiner(2, 3, others[0].Ptr(), others[1].Ptr()); // two pictures
     StubMat full = shader(scaledDiff.Ptr(), detail.Ptr());
-    const std::size_t slots[4] = {kUShaderOpacityOffset, kUShaderSpecularOffset,
-                                  kUShaderSpecularityMaskOffset, kUShaderSelfIlluminationOffset};
-    for (int i = 0; i < 4; ++i) WriteOffset<UMaterial*>(full.mem, slots[i], others[i].Ptr());
+    WriteOffset<UMaterial*>(full.mem, kUShaderSpecularOffset, shine.Ptr());
+    WriteOffset<UMaterial*>(full.mem, kUShaderSpecularityMaskOffset, others[2].Ptr());
+    WriteOffset<UMaterial*>(full.mem, kUShaderSelfIlluminationOffset, others[3].Ptr());
     CHECK(ownStage(translate(full)).isValid == false);
-    WriteOffset<UMaterial*>(full.mem, kUShaderSelfIlluminationMaskOffset, others[0].Ptr());
+    WriteOffset<UMaterial*>(full.mem, kUShaderSelfIlluminationMaskOffset, others[4].Ptr());
     CHECK(translate(full).detailCoordStage == -1);
 }
 
@@ -1904,6 +1996,227 @@ void TestDetailOfCombinedDiffuse(UrGLBackend& backend, SidecarStore& sidecars) {
     CHECK(translate(comb.Ptr(), detail.Ptr(), 8.0f, detail.Ptr()).hasDetail);
     const MaterialDesc d = translate(comb.Ptr(), normal.Ptr(), 1.0f, nullptr);
     CHECK(!d.hasDetail && d.hasNormalMap && d.normalMapCacheId == normalTex.cacheId);
+}
+
+// Stock SetShaderMaterial draws no detail on a Shader with an Opacity. Self-illumination without a
+// mask stands in for the diffuse, detail included. When it or its mask is no plain picture, it gets
+// a pass of its own (0x2cbcb), which takes the detail along: the surface has none.
+void TestDetailOfShaderInputs(UrGLBackend& backend, SidecarStore& sidecars) {
+    FakeTexture baseTex{}, glowTex{}, maskTex{}, detailTex{}, glowDetailTex{}, normalTex{};
+    baseTex.cacheId = 0x80E1;
+    glowTex.cacheId = 0x80E2;
+    maskTex.cacheId = 0x80E3;
+    detailTex.cacheId = 0x80E4;
+    glowDetailTex.cacheId = 0x80E5;
+    normalTex.cacheId = 0x80E6;
+    normalTex.bgra[0] = 255; // B
+    StubMat diff = MakeTexture(baseTex), glow = MakeTexture(glowTex), mask = MakeTexture(maskTex);
+    StubMat detail = MakeTexture(detailTex), glowDetail = MakeTexture(glowDetailTex);
+    StubMat normal = MakeTexture(normalTex);
+    const auto setDetail = [](StubMat& tex, UMaterial* picture, float scale) {
+        WriteOffset<UMaterial*>(tex.mem, kUTextureDetailOffset, picture);
+        WriteOffset<FLOAT>(tex.mem, kUTextureDetailScaleOffset, scale);
+    };
+    setDetail(diff, detail.Ptr(), 8.0f);
+    const auto translate = [&](StubMat& m) {
+        return TranslateMaterial(backend, sidecars, m.Ptr(), nullptr, 0.0f, false);
+    };
+    const auto detailOf = [&](StubMat& m) {
+        const MaterialDesc d = translate(m);
+        CHECK(!d.detailOnGlow || d.hasDetail);
+        return d.hasDetail ? d.detailCacheId : 0;
+    };
+
+    // An Opacity, the Shader's own or an OpacityModifier's.
+    StubMat solid = MakeShader(diff.Ptr());
+    StubMat grate = MakeShader(diff.Ptr(), diff.Ptr());
+    StubMat glass = MakeShader(diff.Ptr(), mask.Ptr());
+    StubMat faded = MakeOpacityMod(solid.Ptr(), mask.Ptr());
+    StubMat own = MakeShader(diff.Ptr(), mask.Ptr());
+    WriteOffset<UMaterial*>(own.mem, kUShaderDetailOffset, glowDetail.Ptr());
+    WriteOffset<FLOAT>(own.mem, kUShaderDetailScaleOffset, 4.0f);
+    CHECK(detailOf(solid) == detailTex.cacheId);
+    CHECK(detailOf(grate) == 0 && detailOf(glass) == 0 && detailOf(faded) == 0);
+    CHECK(detailOf(own) == 0);
+    setDetail(diff, normal.Ptr(), 1.0f); // a normal map kept in that slot is ours: it stays
+    MaterialDesc d = translate(glass);
+    CHECK(!d.hasDetail && d.hasNormalMap && d.normalMapCacheId == normalTex.cacheId);
+    setDetail(diff, detail.Ptr(), 8.0f);
+
+    // Self-illumination without a mask.
+    StubMat lamp = MakeShader(diff.Ptr(), nullptr, nullptr, nullptr, glow.Ptr());
+    CHECK(detailOf(lamp) == 0);
+    setDetail(glow, glowDetail.Ptr(), 5.0f);
+    d = translate(lamp);
+    CHECK(d.hasDetail && d.detailCacheId == glowDetailTex.cacheId && Near(d.detailScale, 5.0f));
+    CHECK(!d.detailOnGlow);
+    StubMat tinted = MakeColorMod(glow.Ptr(), FColor{255, 255, 255, 255});
+    WriteOffset<UMaterial*>(lamp.mem, kUShaderSelfIlluminationOffset, tinted.Ptr());
+    CHECK(detailOf(lamp) == glowDetailTex.cacheId);
+    StubMat onlyGlow = MakeShader(nullptr, nullptr, nullptr, nullptr, glow.Ptr());
+    CHECK(detailOf(onlyGlow) == glowDetailTex.cacheId);
+    StubMat mix = MakeCombiner(2, 3, glow.Ptr(), mask.Ptr());
+    WriteOffset<UMaterial*>(lamp.mem, kUShaderSelfIlluminationOffset, mix.Ptr());
+    CHECK(detailOf(lamp) == 0); // a mix does not hand on the detail of its pictures
+    WriteOffset<UMaterial*>(lamp.mem, kUShaderDetailOffset, detail.Ptr());
+    WriteOffset<FLOAT>(lamp.mem, kUShaderDetailScaleOffset, 4.0f);
+    CHECK(detailOf(lamp) == detailTex.cacheId && !translate(lamp).detailOnGlow);
+
+    // With a mask the diffuse keeps its detail, and a glow drawn alone takes it over.
+    StubMat screen = MakeShader(diff.Ptr(), nullptr, nullptr, nullptr, glow.Ptr());
+    const auto onGlow = [&](UMaterial* picture, UMaterial* glowMask) {
+        WriteOffset<UMaterial*>(screen.mem, kUShaderSelfIlluminationOffset, picture);
+        WriteOffset<UMaterial*>(screen.mem, kUShaderSelfIlluminationMaskOffset, glowMask);
+        CHECK(detailOf(screen) == detailTex.cacheId);
+        return translate(screen).detailOnGlow;
+    };
+    StubMat grey = MakeConstant(FColor{99, 99, 99, 128});
+    CHECK(!onGlow(glow.Ptr(), mask.Ptr()) && !onGlow(tinted.Ptr(), mask.Ptr()));
+    CHECK(onGlow(mix.Ptr(), mask.Ptr()) && onGlow(glow.Ptr(), mix.Ptr()));
+    CHECK(onGlow(grey.Ptr(), mask.Ptr()));
+    CHECK(!onGlow(nullptr, mix.Ptr()));
+    WriteOffset<UMaterial*>(screen.mem, kUShaderSelfIlluminationOffset, mix.Ptr());
+    WriteOffset<UMaterial*>(screen.mem, kUShaderOpacityOffset, mask.Ptr());
+    CHECK(detailOf(screen) == 0);
+
+    // No detail is drawn here, so the glow's does not hide a normal map kept with the diffuse.
+    setDetail(diff, normal.Ptr(), 1.0f);
+    StubMat sign = MakeShader(diff.Ptr(), mask.Ptr(), nullptr, nullptr, glow.Ptr());
+    d = translate(sign);
+    CHECK(!d.hasDetail && d.hasNormalMap && d.normalMapCacheId == normalTex.cacheId);
+}
+
+// A sidecar _E that replaces the material's glow is a picture with its own mask: the surface shows
+// again below it, with its own detail.
+void TestDetailUnderSidecarGlow(UrGLBackend& backend) {
+    const auto dir = MakeTestDir("urgl-mat-glow-");
+    WriteTga32(dir / "Pkg" / "Lamp_E.tga", 4, 4, 20, 180, 240, 255);
+    WriteTga24(dir / "Pkg" / "Lamp_N.tga", 4, 4, 128, 128, 255);
+    WriteTga32(dir / "Pkg" / "Bulb_E.tga", 4, 4, 20, 180, 240, 255);
+    const std::filesystem::path iniPath = dir / "UrGLDrv_Materials.ini";
+    if (std::FILE* f = std::fopen(iniPath.string().c_str(), "wb")) {
+        std::fputs("[Pkg.Lamp]\nEmissiveOverride=true\n[Pkg.Bulb]\nEmissiveOverride=true\n", f);
+        std::fclose(f);
+    }
+    FakeNameEntry entries[3]{};
+    const char* const texts[3] = {"Pkg", "Lamp", "Bulb"};
+    void* names[3] = {&entries[0], &entries[1], &entries[2]};
+    for (int n = 0; n < 3; ++n) {
+        for (std::size_t i = 0; texts[n][i] != '\0'; ++i) {
+            entries[n].text[i] = static_cast<TCHAR>(texts[n][i]);
+        }
+    }
+    const FArray savedNames = gStubFNameNames;
+    gStubFNameNames = {names, 3, 3};
+    alignas(16) BYTE package[kStubMatSize]{};
+    WriteOffset<INT>(package, kUObjectNameOffset, 0);
+
+    FakeTexture lampTex{}, glowTex{}, maskTex{}, detailTex{}, glowDetailTex{}, normalTex{};
+    FakeTexture glowNormalTex{}, bulbTex{};
+    lampTex.cacheId = 0x80F1;
+    glowTex.cacheId = 0x80F2;
+    maskTex.cacheId = 0x80F3;
+    detailTex.cacheId = 0x80F4;
+    glowDetailTex.cacheId = 0x80F5;
+    normalTex.cacheId = 0x80F6;
+    glowNormalTex.cacheId = 0x80F7;
+    bulbTex.cacheId = 0x80F8;
+    normalTex.bgra[0] = glowNormalTex.bgra[0] = 255; // B
+    StubMat lamp = MakeTexture(lampTex), glow = MakeTexture(glowTex), mask = MakeTexture(maskTex);
+    StubMat detail = MakeTexture(detailTex), glowDetail = MakeTexture(glowDetailTex);
+    StubMat normal = MakeTexture(normalTex), glowNormal = MakeTexture(glowNormalTex);
+    StubMat bulb = MakeTexture(bulbTex);
+    WriteOffset<void*>(lamp.mem, kUObjectOuterOffset, package);
+    WriteOffset<INT>(lamp.mem, kUObjectNameOffset, 1);
+    WriteOffset<void*>(bulb.mem, kUObjectOuterOffset, package);
+    WriteOffset<INT>(bulb.mem, kUObjectNameOffset, 2);
+    WriteOffset<UMaterial*>(lamp.mem, kUTextureDetailOffset, detail.Ptr());
+    WriteOffset<FLOAT>(lamp.mem, kUTextureDetailScaleOffset, 8.0f);
+    WriteOffset<UMaterial*>(glow.mem, kUTextureDetailOffset, glowDetail.Ptr());
+    WriteOffset<FLOAT>(glow.mem, kUTextureDetailScaleOffset, 5.0f);
+    StubMat mix = MakeCombiner(2, 3, glow.Ptr(), mask.Ptr());
+
+    SidecarStore sidecars;
+    sidecars.Configure(dir, {iniPath});
+    backend.SetSidecarPbr(true);
+    for (UMaterial* picture : {glow.Ptr(), mix.Ptr()}) {
+        for (UMaterial* glowMask : {static_cast<UMaterial*>(nullptr), mask.Ptr()}) {
+            StubMat sh = MakeShader(lamp.Ptr(), nullptr, nullptr, nullptr, picture);
+            WriteOffset<UMaterial*>(sh.mem, kUShaderSelfIlluminationMaskOffset, glowMask);
+            const MaterialDesc d =
+                TranslateMaterial(backend, sidecars, sh.Ptr(), nullptr, 0.0f, false);
+            CHECK(d.stages[4].isValid && d.stages[4].texCacheId >= kSidecarCacheIdBase);
+            CHECK(d.selfIllumExprRef == kExprUnused);
+            CHECK(d.hasDetail && d.detailCacheId == detailTex.cacheId);
+            CHECK(Near(d.detailScale, 8.0f) && !d.detailOnGlow);
+            CHECK(d.hasNormalMap && d.normalMapCacheId >= kSidecarCacheIdBase);
+        }
+    }
+    // The normal map of the pack stays, also next to one kept in the detail slot.
+    WriteOffset<UMaterial*>(lamp.mem, kUTextureDetailOffset, normal.Ptr());
+    WriteOffset<FLOAT>(lamp.mem, kUTextureDetailScaleOffset, 1.0f);
+    StubMat sh = MakeShader(lamp.Ptr(), nullptr, nullptr, nullptr, glow.Ptr());
+    const MaterialDesc d = TranslateMaterial(backend, sidecars, sh.Ptr(), nullptr, 0.0f, false);
+    CHECK(!d.hasDetail && d.hasNormalMap && d.normalMapCacheId >= kSidecarCacheIdBase);
+
+    // A pack without a normal map: that of the surface counts, never that of the old glow.
+    WriteOffset<UMaterial*>(glow.mem, kUTextureDetailOffset, glowNormal.Ptr());
+    WriteOffset<FLOAT>(glow.mem, kUTextureDetailScaleOffset, 1.0f);
+    WriteOffset<FLOAT>(bulb.mem, kUTextureDetailScaleOffset, 1.0f);
+    StubMat bare = MakeShader(bulb.Ptr(), nullptr, nullptr, nullptr, glow.Ptr());
+    for (UMaterial* own : {normal.Ptr(), detail.Ptr(), static_cast<UMaterial*>(nullptr)}) {
+        WriteOffset<UMaterial*>(bulb.mem, kUTextureDetailOffset, own);
+        const MaterialDesc e =
+            TranslateMaterial(backend, sidecars, bare.Ptr(), nullptr, 0.0f, false);
+        CHECK(e.stages[4].isValid && e.stages[4].texCacheId >= kSidecarCacheIdBase);
+        CHECK(e.hasNormalMap == (own == normal.Ptr()));
+        CHECK(!e.hasNormalMap || e.normalMapCacheId == normalTex.cacheId);
+        CHECK(e.hasDetail == (own == detail.Ptr()));
+    }
+
+    // The shape of a cut-out stays the original's: the alpha of the glow that the pack replaces.
+    StubMat fence = MakeShader(lamp.Ptr(), nullptr, nullptr, nullptr, glow.Ptr());
+    WriteOffset<BYTE>(fence.mem, kUShaderOutputBlendingOffset, 1); // OB_Masked
+    const MaterialDesc f = TranslateMaterial(backend, sidecars, fence.Ptr(), nullptr, 0.0f, false);
+    CHECK(f.stages[4].isValid && f.stages[4].texCacheId >= kSidecarCacheIdBase);
+    CHECK(AlphaPicture(f) == glowTex.cacheId);
+    CHECK(f.stages[0].texCacheId == lampTex.cacheId && f.ignoreVertexAlpha);
+    // Even when the colors below it ask for all the room there is.
+    std::array<FakeTexture, 4> moreTex{};
+    std::deque<StubMat> more;
+    UMaterial* rest = nullptr;
+    for (std::size_t i = 0; i < moreTex.size(); ++i) {
+        moreTex[i].cacheId = 0x8111 + i;
+        UMaterial* picture = more.emplace_back(MakeTexture(moreTex[i])).Ptr();
+        rest = rest ? more.emplace_back(MakeCombiner(2, 3, rest, picture)).Ptr() : picture;
+    }
+    StubMat five = MakeCombiner(2, 3, lamp.Ptr(), rest);
+    WriteOffset<UMaterial*>(fence.mem, kUShaderDiffuseOffset, five.Ptr());
+    const MaterialDesc g = TranslateMaterial(backend, sidecars, fence.Ptr(), nullptr, 0.0f, false);
+    CHECK(g.stages[4].isValid && g.stages[4].texCacheId >= kSidecarCacheIdBase);
+    CHECK(g.stages[0].texCacheId == lampTex.cacheId && g.diffuseExprRef >= kExprNodeBase);
+    CHECK(AlphaPicture(g) == glowTex.cacheId);
+    // A mix may pass on the alpha of the last of them. Its own picture is a color nobody sees.
+    FakeTexture unseenTex{};
+    unseenTex.cacheId = 0x8115;
+    StubMat unseen = MakeTexture(unseenTex);
+    for (StubMat* mix : {&more.back(), &five}) {
+        WriteOffset<BYTE>(mix->mem, kUCombinerAlphaOperationOffset, 4); // AO_Use_Alpha_From_Mat2
+    }
+    StubMat glowMix = MakeCombiner(2, 4, unseen.Ptr(), five.Ptr());
+    WriteOffset<UMaterial*>(fence.mem, kUShaderSelfIlluminationOffset, glowMix.Ptr());
+    const MaterialDesc h = TranslateMaterial(backend, sidecars, fence.Ptr(), nullptr, 0.0f, false);
+    CHECK(h.stages[4].isValid && h.stages[4].texCacheId >= kSidecarCacheIdBase);
+    CHECK(AlphaPicture(h) == moreTex[3].cacheId && h.numCombineNodes == 4);
+    for (const FakeTexture& own : {lampTex, moreTex[0], moreTex[1], moreTex[2], moreTex[3]}) {
+        CHECK(std::any_of(std::begin(h.stages), std::end(h.stages), [&](const TexStageDesc& stage) {
+            return stage.isValid && stage.texCacheId == own.cacheId;
+        }));
+    }
+
+    gStubFNameNames = savedNames;
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
 }
 
 // Stock SetSimpleMaterial (0x2e121) reads a texture's own flags and detail only when no FinalBlend
@@ -2138,31 +2451,291 @@ void TestStoredVertexAlpha(UrGLBackend& backend, SidecarStore& sidecars) {
     StubMat glow = MakeShader(t1.Ptr(), nullptr, nullptr, nullptr, t2.Ptr());
     WriteOffset<BYTE>(glow.mem, kUShaderOutputBlendingOffset, 1); // OB_Masked
     d = translate(glow);
-    CHECK(d.ignoreVertexAlpha && d.alphaTest);
-    CHECK(d.stages[1].isValid && d.stages[1].texCacheId == tex2.cacheId);
+    CHECK(d.ignoreVertexAlpha && d.alphaTest && AlphaPicture(d) == tex2.cacheId);
     StubMat clear = MakeConstant(FColor{10, 20, 30, 0});
     WriteOffset<UMaterial*>(glow.mem, kUShaderSelfIlluminationOffset, clear.Ptr());
+    const auto alphaIsClear = [&] {
+        return d.alphaExpr == kExprStageBase + 4 && d.stages[4].hasConstColor &&
+               d.stages[4].constColor.a == 0.0f;
+    };
     d = translate(glow);
-    CHECK(d.stages[1].hasConstColor && d.stages[1].constColor.a == 0.0f);
-    CHECK(!d.specularPass && !d.selfIllumPass);
+    CHECK(alphaIsClear() && !d.specularPass && !d.selfIllumPass);
+    // Four other colors in the diffuse are all that a mix can hold. This one has its own place.
+    std::deque<StubMat> mats;
+    UMaterial* mix = t1.Ptr();
+    UMaterial* mixOfThree = nullptr;
+    for (BYTE grey = 1; grey <= kMaxExtraConstColors; ++grey) {
+        UMaterial* color = mats.emplace_back(MakeConstant(FColor{grey, grey, grey, 255})).Ptr();
+        mixOfThree = mix;
+        mix = mats.emplace_back(MakeCombiner(2, 0, mix, color)).Ptr();
+    }
+    WriteOffset<UMaterial*>(glow.mem, kUShaderDiffuseOffset, mix);
+    gLogged.clear();
+    d = translate(glow);
+    CHECK(d.numCombineNodes == 4 && d.diffuseExprRef == kExprNodeBase + 3 && gLogged.empty());
+    CHECK(alphaIsClear());
+    // As the alpha of a mix it is a fifth one, and it goes before the color of the fourth.
+    StubMat clearMix = MakeCombiner(2, 4, mix, clear.Ptr());
+    WriteOffset<UMaterial*>(glow.mem, kUShaderSelfIlluminationOffset, clearMix.Ptr());
+    d = translate(glow);
+    CHECK(AlphaIsClearColor(d) && d.diffuseExprRef >= kExprNodeBase);
+    // When the fourth gives the alpha itself, others that only add a color must not push it out.
+    StubMat clearSkin = MakeCombiner(2, 4, mixOfThree, clear.Ptr());
+    StubMat white = MakeConstant(FColor{255, 255, 255, 255});
+    StubMat grey = MakeConstant(FColor{128, 128, 128, 255});
+    StubMat whiteMix = MakeCombiner(2, 4, white.Ptr(), clearSkin.Ptr());
+    StubMat greyMix = MakeCombiner(2, 4, grey.Ptr(), whiteMix.Ptr());
+    WriteOffset<UMaterial*>(glow.mem, kUShaderDiffuseOffset, clearSkin.Ptr());
+    WriteOffset<UMaterial*>(glow.mem, kUShaderSelfIlluminationOffset, greyMix.Ptr());
+    d = translate(glow);
+    CHECK(AlphaIsClearColor(d) && d.numCombineNodes == 4);
+    CHECK(d.diffuseExprRef == kExprNodeBase + 3 && d.selfIllumExprRef == d.diffuseExprRef);
+    WriteOffset<UMaterial*>(glow.mem, kUShaderDiffuseOffset, t1.Ptr());
     StubMat glowMix = MakeCombiner(2, 1, t2.Ptr(), clear.Ptr());
     WriteOffset<UMaterial*>(glow.mem, kUShaderSelfIlluminationOffset, glowMix.Ptr());
     d = translate(glow);
-    const int cover = d.diffuseExprRef - kExprNodeBase;
-    CHECK(cover >= 0 && cover < d.numCombineNodes);
-    if (cover >= 0 && cover < d.numCombineNodes) {
-        const CombineNode& node = d.combineNodes[cover];
-        CHECK(node.op == CombineOp::UseMat1 && node.arg1 == kExprStageBase);
-        CHECK(node.alphaOp == AlphaOp::UseAlphaMat2 && node.arg2 == d.selfIllumExprRef);
-    }
+    CHECK(d.numCombineNodes == 1 && d.selfIllumExprRef == kExprNodeBase);
+    CHECK(d.alphaExpr == kExprNodeBase && d.diffuseExprRef == kExprUnused);
     CHECK(d.ignoreVertexAlpha && !d.specularPass && !d.selfIllumPass);
     WriteOffset<UMaterial*>(glow.mem, kUShaderSelfIlluminationOffset, t2.Ptr());
     WriteOffset<UMaterial*>(glow.mem, kUShaderSelfIlluminationMaskOffset, t1.Ptr());
-    d = translate(glow);
-    CHECK(!d.ignoreVertexAlpha && !d.stages[1].isValid);
+    d = translate(glow); // the mask's alpha now, and that one was never multiplied
+    CHECK(d.ignoreVertexAlpha && AlphaPicture(d) == tex1.cacheId);
     WriteOffset<UMaterial*>(glow.mem, kUShaderSelfIlluminationMaskOffset, nullptr);
     WriteOffset<BYTE>(glow.mem, kUShaderOutputBlendingOffset, 0); // OB_Normal reads no alpha
-    CHECK(translate(glow).ignoreVertexAlpha && !translate(glow).stages[1].isValid);
+    CHECK(translate(glow).ignoreVertexAlpha && translate(glow).alphaExpr == kExprUnused);
+}
+
+// Stock SetShaderMaterial loads a glow or shine mask into the alpha (0x2cc49, 0x2d32e) and never
+// puts the old one back. Without an Opacity the blending sees that mask: the glass of the health
+// pack in PickupSkins (HealthGlass under a FB_Brighten).
+void TestAlphaOfLastMask(UrGLBackend& backend, SidecarStore& sidecars) {
+    std::array<FakeTexture, 5> pictures{};
+    std::deque<StubMat> mats;
+    std::array<UMaterial*, 5> pic{};
+    for (std::size_t i = 0; i < pic.size(); ++i) {
+        pictures[i].cacheId = 0x8421 + i;
+        pic[i] = mats.emplace_back(MakeTexture(pictures[i])).Ptr();
+    }
+    const auto [skin, shine, shineMask, glow, glowMask] = pic;
+    StubMat shader = MakeShader(skin, nullptr, shine, shineMask);
+    StubMat glass = MakeFinalBlend(shader.Ptr(), 6 /* FB_Brighten */);
+    const auto set = [&](std::size_t offset, UMaterial* mat) {
+        WriteOffset<UMaterial*>(shader.mem, offset, mat);
+    };
+    const auto blend = [&](BYTE blending, DWORD flags = 0x03u) {
+        WriteOffset<BYTE>(glass.mem, kUFinalBlendFrameBufferBlendingOffset, blending);
+        WriteOffset<DWORD>(glass.mem, kUFinalBlendFlagsOffset, flags);
+    };
+    // True when the picture gives the alpha. Null stands for the diffuse with its vertex alpha.
+    const auto alphaIs = [&](StubMat& mat, UMaterial* picture) {
+        const MaterialDesc d =
+            TranslateMaterial(backend, sidecars, mat.Ptr(), nullptr, 0.0f, false);
+        CHECK(!d.specularPass && !d.selfIllumPass && d.diffuseExprRef == kExprUnused);
+        // Only a mix may borrow the free stage 1. The alpha is read where its picture is.
+        CHECK(!d.stages[1].isValid || (d.numCombineNodes && !(d.legacySlotMask & (1u << 1))));
+        if (!picture) return d.alphaExpr == kExprUnused && !d.ignoreVertexAlpha;
+        const auto i = std::find(pic.begin(), pic.end(), picture) - pic.begin();
+        return d.ignoreVertexAlpha &&
+               AlphaPicture(d) == pictures[static_cast<std::size_t>(i)].cacheId;
+    };
+
+    // Every blending and test that looks at the alpha.
+    for (const BYTE blending : {BYTE{2}, BYTE{3}, BYTE{6}}) {
+        blend(blending);
+        CHECK(alphaIs(glass, shineMask));
+    }
+    blend(0, 0x07u); // AlphaTest
+    CHECK(alphaIs(glass, shineMask));
+    blend(6);
+    WriteOffset<BYTE>(shader.mem, kUShaderOutputBlendingOffset, 1); // OB_Masked
+    CHECK(alphaIs(shader, shineMask));
+    WriteOffset<BYTE>(shader.mem, kUShaderOutputBlendingOffset, 0);
+    StubMat faded = MakeColorMod(shader.Ptr(), FColor{255, 255, 255, 128}, 0x02u); // AlphaBlend
+    CHECK(alphaIs(faded, shineMask));
+
+    // The diffuse as mask is not loaded again. A constant one has no alpha to load.
+    set(kUShaderSpecularityMaskOffset, skin);
+    CHECK(alphaIs(glass, nullptr));
+    StubMat half = MakeConstant(FColor{128, 128, 128, 128});
+    set(kUShaderSpecularityMaskOffset, half.Ptr());
+    CHECK(alphaIs(glass, nullptr));
+    set(kUShaderSpecularityMaskOffset, nullptr);
+    CHECK(alphaIs(glass, nullptr));
+    set(kUShaderSpecularityMaskOffset, shineMask);
+    set(kUShaderSpecularOffset, nullptr); // a mask without shine does nothing
+    CHECK(alphaIs(glass, nullptr));
+
+    // The masked glow comes before the shine. Afterwards even the diffuse is loaded again.
+    set(kUShaderSelfIlluminationOffset, glow);
+    set(kUShaderSelfIlluminationMaskOffset, glowMask);
+    CHECK(alphaIs(glass, glowMask));
+    set(kUShaderSpecularOffset, shine);
+    CHECK(alphaIs(glass, shineMask));
+    set(kUShaderSpecularityMaskOffset, skin);
+    CHECK(alphaIs(glass, skin));
+    set(kUShaderSpecularityMaskOffset, half.Ptr());
+    CHECK(alphaIs(glass, glowMask));
+    // A mask without a picture has no alpha to give.
+    StubMat empty = MakeTexture(pictures[2]);
+    WriteOffset<FBaseTexture*>(empty.mem, kStubExtraPtrOffset, nullptr);
+    set(kUShaderSpecularityMaskOffset, empty.Ptr());
+    CHECK(alphaIs(glass, glowMask));
+    set(kUShaderSpecularityMaskOffset, shineMask);
+
+    // A mix gets a pass of its own, and so does the shine after such a glow, each with its mask.
+    StubMat mix = MakeCombiner(2 /* Multiply */, 1, glow, glowMask);
+    set(kUShaderSelfIlluminationOffset, mix.Ptr());
+    CHECK(alphaIs(glass, nullptr));
+    set(kUShaderSelfIlluminationOffset, glow);
+    set(kUShaderSpecularOffset, mix.Ptr());
+    CHECK(alphaIs(glass, glowMask));
+    set(kUShaderSelfIlluminationOffset, nullptr);
+    set(kUShaderSelfIlluminationMaskOffset, nullptr);
+    CHECK(alphaIs(glass, nullptr));
+
+    // A glow without a mask gives its own alpha, until the shine's mask replaces that too.
+    set(kUShaderSpecularOffset, shine);
+    for (UMaterial* picture : {half.Ptr(), glow}) {
+        set(kUShaderSelfIlluminationOffset, picture);
+        CHECK(alphaIs(glass, shineMask));
+    }
+    set(kUShaderSpecularityMaskOffset, skin);
+    CHECK(alphaIs(glass, glow));
+    set(kUShaderSelfIlluminationOffset, skin);
+    set(kUShaderSpecularityMaskOffset, shineMask);
+    CHECK(alphaIs(glass, shineMask)); // the health pack: one picture for skin, glow and shine
+    // It reads that picture through a TexEnvMap. A moved picture is still a plain one.
+    StubMat moved(gTexModVtbl, MT_TexModifier, gStubUTexModifierClass);
+    WriteOffset<UMaterial*>(moved.mem, kUModifierMaterialOffset, skin);
+    for (const std::size_t slot :
+         {kUShaderDiffuseOffset, kUShaderSpecularOffset, kUShaderSelfIlluminationOffset}) {
+        set(slot, moved.Ptr());
+        CHECK(alphaIs(glass, shineMask));
+    }
+    for (const std::size_t slot : {kUShaderDiffuseOffset, kUShaderSelfIlluminationOffset}) {
+        set(slot, skin);
+    }
+    set(kUShaderSpecularOffset, shine);
+
+    // The alpha of a tinted mask is a mix, and one mix serves both. The colors stay those of the
+    // diffuse.
+    StubMat dimShine = MakeColorMod(shineMask, FColor{255, 255, 255, 51});
+    StubMat dimGlow = MakeColorMod(glowMask, FColor{255, 255, 255, 51});
+    const auto alphaIsMix = [&](std::int32_t maskRef, std::size_t picture, const MaterialDesc& d) {
+        if (d.alphaExpr != kExprNodeBase || maskRef != d.alphaExpr) return false;
+        const CombineNode& mix = d.combineNodes[0];
+        return d.numCombineNodes == 1 && mix.op == CombineOp::Multiply &&
+               mix.alphaOp == AlphaOp::Multiply &&
+               mix.arg1 >= kExprStageBase && mix.arg1 < static_cast<int>(kMaxTexStages) &&
+               d.stages[mix.arg1].texCacheId == pictures[picture].cacheId &&
+               mix.arg2 == kExprConstBase && Near(d.extraConstColors[0].a, 0.2f) &&
+               d.diffuseExprRef == kExprUnused && d.ignoreVertexAlpha;
+    };
+    set(kUShaderSelfIlluminationOffset, nullptr);
+    set(kUShaderSpecularityMaskOffset, dimShine.Ptr());
+    MaterialDesc d = TranslateMaterial(backend, sidecars, glass.Ptr(), nullptr, 0.0f, false);
+    CHECK(alphaIsMix(d.specMaskExpr, 2, d));
+    set(kUShaderSpecularOffset, nullptr);
+    set(kUShaderSpecularityMaskOffset, nullptr);
+    set(kUShaderSelfIlluminationOffset, glow);
+    set(kUShaderSelfIlluminationMaskOffset, dimGlow.Ptr());
+    d = TranslateMaterial(backend, sidecars, glass.Ptr(), nullptr, 0.0f, false);
+    CHECK(alphaIsMix(d.selfIllumMaskExpr, 4, d));
+    set(kUShaderSpecularOffset, shine);
+    set(kUShaderSpecularityMaskOffset, shineMask);
+    set(kUShaderSelfIlluminationMaskOffset, nullptr);
+    CHECK(alphaIs(glass, shineMask));
+
+    // An Opacity decides alone, and a blending that ignores the alpha needs no extra picture.
+    StubMat ghost = MakeOpacityMod(glass.Ptr(), glowMask);
+    d = TranslateMaterial(backend, sidecars, ghost.Ptr(), nullptr, 0.0f, false);
+    CHECK(d.stages[1].isValid && d.stages[1].texCacheId == pictures[4].cacheId);
+    CHECK(d.alphaExpr == kExprUnused);
+    set(kUShaderOpacityOffset, shine);
+    set(kUShaderSelfIlluminationMaskOffset, glowMask);
+    for (UMaterial* mask : {shineMask, static_cast<UMaterial*>(nullptr)}) {
+        set(kUShaderSpecularityMaskOffset, mask);
+        d = TranslateMaterial(backend, sidecars, glass.Ptr(), nullptr, 0.0f, false);
+        CHECK(d.stages[1].isValid && d.stages[1].texCacheId == pictures[1].cacheId);
+        CHECK(d.alphaExpr == kExprUnused);
+    }
+    set(kUShaderOpacityOffset, nullptr);
+    set(kUShaderSelfIlluminationMaskOffset, nullptr);
+    set(kUShaderSpecularityMaskOffset, shineMask);
+    for (const BYTE blending : {BYTE{0}, BYTE{1}, BYTE{4}, BYTE{5}}) {
+        blend(blending);
+        d = TranslateMaterial(backend, sidecars, glass.Ptr(), nullptr, 0.0f, false);
+        CHECK(!d.stages[1].isValid && d.alphaExpr == kExprUnused);
+    }
+
+    // A glow that is a mix passes on the alpha of one input, or of two of them together.
+    blend(6);
+    set(kUShaderSpecularOffset, nullptr);
+    const auto glowMix = [&](BYTE alphaOp, UMaterial* second, UMaterial* mask, DWORD flags,
+                             bool tinted = false) {
+        StubMat both = MakeCombiner(2, alphaOp, glow, second, mask, flags);
+        StubMat tint = MakeColorMod(both.Ptr(), FColor{255, 255, 255, 128});
+        set(kUShaderSelfIlluminationOffset, tinted ? tint.Ptr() : both.Ptr());
+        return TranslateMaterial(backend, sidecars, glass.Ptr(), nullptr, 0.0f, false);
+    };
+    CHECK(AlphaPicture(glowMix(0, shine, glowMask, 0)) == pictures[4].cacheId);
+    CHECK(AlphaPicture(glowMix(3, shine, glowMask, 0)) == pictures[3].cacheId);
+    CHECK(AlphaPicture(glowMix(4, shine, glowMask, 0)) == pictures[1].cacheId);
+    // Without its picture an input gives nothing. The mask still does when another one has none.
+    CHECK(AlphaPicture(glowMix(4, empty.Ptr(), glowMask, 0)) == pictures[3].cacheId);
+    CHECK(AlphaPicture(glowMix(0, empty.Ptr(), glowMask, 0)) == pictures[4].cacheId);
+    const auto stepOf = [](const MaterialDesc& m) {
+        const bool isStep = m.alphaExpr >= kExprNodeBase;
+        CHECK(isStep && m.alphaExpr == m.selfIllumExprRef); // the glow's own, not one more
+        return isStep ? m.combineNodes[m.alphaExpr - kExprNodeBase] : CombineNode{};
+    };
+    CHECK(stepOf(glowMix(1, shine, nullptr, 0)).alphaOp == AlphaOp::Multiply);
+    CHECK(stepOf(glowMix(2, shine, nullptr, 0)).alphaOp == AlphaOp::Add);
+    CHECK(stepOf(glowMix(0, shine, glowMask, 0x01u)).invertMask);
+    CHECK(stepOf(glowMix(0, shine, glow, 0x01u)).marks == kCombineInvertAlpha1);
+    CHECK(stepOf(glowMix(0, shine, shine, 0x01u)).marks == kCombineInvertAlpha2);
+    CHECK(stepOf(glowMix(4, shine, nullptr, 0, true)).alphaOp == AlphaOp::Multiply); // a tint
+    StubMat both = MakeCombiner(2, 4, glow, shine);
+    StubMat cut = MakeOpacityMod(both.Ptr(), glowMask);
+    set(kUShaderSelfIlluminationOffset, cut.Ptr());
+    d = TranslateMaterial(backend, sidecars, glass.Ptr(), nullptr, 0.0f, false);
+    CHECK(PictureAt(d, stepOf(d).arg2) == pictures[4].cacheId);
+    set(kUShaderSelfIlluminationOffset, glow);
+    set(kUShaderSpecularOffset, shine);
+
+    // The alpha takes no room from anything else. A detail with coordinates of its own fits next
+    // to five pictures.
+    blend(6);
+    FakeTexture grainTex{};
+    grainTex.cacheId = 0x8426;
+    StubMat grain = MakeTexture(grainTex), smallGrain(gTexModVtbl, MT_TexModifier,
+                                                      gStubUTexModifierClass);
+    WriteOffset<UMaterial*>(smallGrain.mem, kUModifierMaterialOffset, grain.Ptr());
+    WriteOffset<BYTE>(smallGrain.mem, kUTexModifierTexCoordSourceOffset, 1);
+    set(kUShaderSelfIlluminationMaskOffset, glowMask);
+    set(kUShaderDetailOffset, smallGrain.Ptr());
+    WriteOffset<FLOAT>(shader.mem, kUShaderDetailScaleOffset, 4.0f);
+    d = TranslateMaterial(backend, sidecars, glass.Ptr(), nullptr, 0.0f, false);
+    CHECK(d.hasDetail && d.detailCoordStage == 1 && AlphaPicture(d) == pictures[2].cacheId);
+    set(kUShaderDetailOffset, nullptr);
+    set(kUShaderSelfIlluminationMaskOffset, nullptr);
+
+    // Nor does it need a ninth step when the mask and the diffuse have eight.
+    set(kUShaderSelfIlluminationOffset, nullptr);
+    set(kUShaderSpecularityMaskOffset, dimShine.Ptr());
+    std::deque<StubMat> steps;
+    UMaterial* skinMix = skin;
+    for (int i = 0; i < 7; ++i) {
+        const BYTE op = i % 2 ? 2 : 3; // no two steps are alike
+        skinMix = steps.emplace_back(MakeCombiner(op, 0, skinMix, glow)).Ptr();
+    }
+    set(kUShaderDiffuseOffset, skinMix);
+    gLogged.clear();
+    d = TranslateMaterial(backend, sidecars, glass.Ptr(), nullptr, 0.0f, false);
+    CHECK(d.numCombineNodes == 8 && d.diffuseExprRef >= kExprNodeBase);
+    CHECK(d.alphaExpr >= kExprNodeBase && d.alphaExpr == d.specMaskExpr);
+    CHECK(gLogged.empty());
 }
 
 // Stock SetShaderMaterial (0x2c5ba, 0x2c898): only a Shader with an Opacity, its own or an
@@ -2209,11 +2782,11 @@ void TestOverlayPassFlags(UrGLBackend& backend, SidecarStore& sidecars) {
     StubMat tinted = MakeColorMod(glass.Ptr(), FColor{0, 0, 255, 128}, 0x02u);
     CHECK(passes(faded) == 2 && passes(blended) == 2 && passes(tinted) == 2);
 
-    // A pass of its own is never lit, so its vertex colors do not stand in for the surface's.
+    // The specular is never lit, so its vertex colors do not stand in for the surface's.
     StubMat vcol = MakeVertexColor();
     StubMat litSolid = MakeShader(t1.Ptr(), nullptr, vcol.Ptr(), nullptr, nullptr, 0x08u);
     StubMat litGlass = MakeShader(t1.Ptr(), t2.Ptr(), vcol.Ptr(), nullptr, nullptr, 0x08u);
-    CHECK(translate(litSolid).exprUsesVertexColorRgb && passes(litSolid) == 0);
+    CHECK(!translate(litSolid).exprUsesVertexColorRgb && passes(litSolid) == 0);
     CHECK(!translate(litGlass).exprUsesVertexColorRgb && passes(litGlass) == 2);
 
     // Self-illumination: only with a mask. Without one it takes the place of the diffuse.
@@ -2647,6 +3220,24 @@ void TestMasksShareAPicture(UrGLBackend& backend, SidecarStore& sidecars) {
     CHECK(d.selfIllumMaskExpr == kExprUnused && (d.legacySlotMask & (1u << 5)) != 0);
     CHECK(gLogged.empty());
 
+    // The mask of the shine is the alpha of the surface as well.
+    StubMat pane = MakeCombiner(3, 0, warm.Ptr(), pair.Ptr());
+    StubMat bubble = MakeCombiner(3, 0, pic[kSkin], pic[kRoom]);
+    StubMat crystal = MakeCombiner(3, 0, pane.Ptr(), bubble.Ptr());
+    StubMat glass = MakeShader(crystal.Ptr(), nullptr, pic[kShine], pic[kGlow]);
+    StubMat window = MakeFinalBlend(glass.Ptr(), 6 /* FB_Brighten */);
+    gLogged.clear();
+    d = TranslateMaterial(backend, sidecars, window.Ptr(), nullptr, 0.0f, false);
+    for (std::size_t i = kSkin; i <= kGlow; ++i) CHECK(refOf(d, i) != kExprUnused);
+    CHECK(AlphaPicture(d) == pictures[kGlow].cacheId);
+    CHECK(gLogged.empty());
+    WriteOffset<BYTE>(necris.mem, kUShaderOutputBlendingOffset, 1); // OB_Masked
+    d = translate(necris, pic[kGlow]);
+    for (std::size_t i = kSkin; i <= kGlow; ++i) CHECK(refOf(d, i) != kExprUnused);
+    CHECK(AlphaPicture(d) == pictures[kGlow].cacheId);
+    CHECK(d.selfIllumMaskExpr == refOf(d, kGlow) && gLogged.empty());
+    WriteOffset<BYTE>(necris.mem, kUShaderOutputBlendingOffset, 0);
+
     // Seven different pictures do not fit. Then the log says so.
     d = translate(necris, pic[kExtra]);
     CHECK(gLogged.find("combiner tree exceeds") != std::string::npos);
@@ -2847,9 +3438,12 @@ int main() {
     TestDetailCoordinates(backend, sidecars);
     TestDetailTexturesOff(backend, sidecars);
     TestDetailOfCombinedDiffuse(backend, sidecars);
+    TestDetailOfShaderInputs(backend, sidecars);
+    TestDetailUnderSidecarGlow(backend);
     TestFinalBlendReplacesTextureRules(backend, sidecars);
     TestCombinerStockRules(backend, sidecars);
     TestStoredVertexAlpha(backend, sidecars);
+    TestAlphaOfLastMask(backend, sidecars);
     TestOverlayPassFlags(backend, sidecars);
     TestRefusedPicture(backend, sidecars);
     TestProjectorMaterialAndTexCoordCount(backend, sidecars);

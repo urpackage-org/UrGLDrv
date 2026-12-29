@@ -166,13 +166,21 @@ bool EyesWithin(const Vec3& a, const Vec3& b, float distance) {
 }
 
 // Whether an input of a material can be read. `ref` is a kExpr reference, and `readable` has a bit
-// for each stage that gives a color. The steps of a mix only read earlier ones.
-bool CanRead(const MaterialDesc& mat, std::uint32_t readable, std::int32_t ref) {
+// for each stage that gives a color. The steps of a mix only read earlier ones. With `alphaOnly`
+// an input that gives a step no more than its color does not count.
+bool CanRead(const MaterialDesc& mat, std::uint32_t readable, std::int32_t ref,
+             bool alphaOnly = false) {
     if (ref >= kExprNodeBase && ref < kExprNodeBase + static_cast<int>(kMaxCombineNodes)) {
         const CombineNode& node = mat.combineNodes[ref - kExprNodeBase];
         const auto can = [&](std::int32_t arg) {
-            return arg >= ref || CanRead(mat, readable, arg);
+            return arg >= ref || CanRead(mat, readable, arg, alphaOnly);
         };
+        if (alphaOnly) {
+            if (node.alphaOp == AlphaOp::UseMask) return can(node.mask);
+            if (node.alphaOp == AlphaOp::UseAlphaMat1) return can(node.arg1);
+            if (node.alphaOp == AlphaOp::UseAlphaMat2) return can(node.arg2);
+            return can(node.arg1) && can(node.arg2);
+        }
         return can(node.arg1) && can(node.arg2) && can(node.mask);
     }
     if (ref < kExprStageBase || ref >= static_cast<int>(kMaxTexStages)) return true;
@@ -4324,7 +4332,8 @@ bool UrGLBackend::BindTexturesAndUniforms(bool hasColor, bool hasUV1, bool hasUV
         (mat.projectorBaseBlend == kProjectorBaseAlphaBlend ? 128 : 0) |
         ((mat.combinerLightsFirst && lmTex == 0 &&
           effMode == static_cast<std::int32_t>(MaterialMode::Combiner) &&
-          (state_.useStaticLighting || state_.useDynamicLighting)) ? 256 : 0);
+          (state_.useStaticLighting || state_.useDynamicLighting)) ? 256 : 0) |
+        (mat.detailOnGlow ? 4096 : 0);
     const float effSoftDepth = useSoft ? softParticleDepth_ : 0.0f;
     if (materialDirty_ || !materialUploaded_ || stageMetaChanged ||
         lastMaterial_.matFlags0[0] != effMode || lastMaterial_.matFlags0[3] != useVertCol ||
@@ -4369,7 +4378,6 @@ bool UrGLBackend::BindTexturesAndUniforms(bool hasColor, bool hasUV1, bool hasUV
         ubo.matFlags1[3] = (mat.invertMask ? 1 : 0) | (mat.combineMarks << 3);
         ubo.matFlags2[0] = mat.modulate2X ? 1 : 0;
         ubo.matFlags2[1] = mat.modulate4X ? 1 : 0;
-        ubo.matFlags2[2] = mat.performLightingOnSpecular ? 1 : 0;
         ubo.matFlags2[3] = mat.modulateSpecular2X ? 1 : 0;
         ubo.matFlags3[0] = hasDetail;
         ubo.matFlags3[1] = hasNormalMap;
@@ -4405,6 +4413,9 @@ bool UrGLBackend::BindTexturesAndUniforms(bool hasColor, bool hasUV1, bool hasUV
         ubo.exprRefs[3] = mat.combinerExprRef;
         ubo.exprRefs2[0] = mat.specMaskExpr;
         ubo.exprRefs2[1] = mat.selfIllumMaskExpr;
+        // A picture that is not there reads as white. Then the surface keeps its own alpha.
+        ubo.exprRefs2[2] =
+            CanRead(mat, readable, mat.alphaExpr, true) ? mat.alphaExpr : kExprUnused;
         ubo.combineInfo[0] = numNodes;
         ubo.combineInfo[1] = static_cast<std::int32_t>(mat.legacySlotMask);
         ubo.combineInfo[2] = effCombineZ;

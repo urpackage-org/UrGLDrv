@@ -362,7 +362,6 @@ struct MaterialDesc {
     // UT2004: a Combiner without a Shader around it lights only the picture it draws first. Walls
     // with a lightmap still light the mix.
     bool combinerLightsFirst = false;
-    bool performLightingOnSpecular = false;
     bool modulateSpecular2X = false;
     // UT2004 Shader with an Opacity: the masked self-illumination and the specular go over the
     // finished surface in draws of their own (that order), so OutputBlending does not touch them.
@@ -377,9 +376,11 @@ struct MaterialDesc {
     // instead (detailScale included); that stage carries no picture.
     // When detailUsesTexCoord is true (UT99), it fades out by 380 units of view depth and
     // detailScale/detailScaleV hold the detail/diffuse UV ratio for POM.
+    // detailOnGlow: only the self-illumination of a Shader has the detail, not the surface.
     float detailScale = 8.0f;
     float detailScaleV = 0.0f;
     bool hasDetail = false;
+    bool detailOnGlow = false;
     std::int32_t detailCoordStage = -1;
     int detailOctaves = 1; // 1..3 (UE1 multi-octave detail cascade; 1 keeps stock UT2004 behavior)
     std::uint64_t detailCacheId = 0;
@@ -425,6 +426,7 @@ struct MaterialDesc {
     std::int32_t combinerExprRef = kExprUnused;
     std::int32_t specMaskExpr = -1;
     std::int32_t selfIllumMaskExpr = -1;
+    std::int32_t alphaExpr = -1; // Shader: its alpha stands in for that of the surface
     std::uint32_t legacySlotMask = (1u << kMaxTexStages) - 1u;
 };
 

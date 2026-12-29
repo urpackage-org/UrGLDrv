@@ -50,11 +50,11 @@ struct alignas(16) MaterialUBO {
     std::int32_t texIsCube[2][4]{};
     // Pack projection flags and counts to keep subsequent std140 offsets stable.
     std::int32_t texProjected[4]{}; // x = stage mask, y = 4 bits per coordinate count
-    std::int32_t exprRefs2[4]{-1, -1, -1, -1}; // x = specMaskExpr, y = selfIllumMaskExpr
+    std::int32_t exprRefs2[4]{-1, -1, -1, -1}; // specMaskExpr, selfIllumMaskExpr, alphaExpr
     std::int32_t texHasConst[2][4]{};
     std::int32_t matFlags0[4]{}; // x = mode, y = blendMode, z = alphaTest, w = useVertexColor
     std::int32_t matFlags1[4]{}; // x = useConstantColor, y = combineOp, z = alphaOp, w = invertMask
-    std::int32_t matFlags2[4]{}; // x = mod2X, y = mod4X, z = performLightingOnSpecular, w = modulateSpecular2X
+    std::int32_t matFlags2[4]{}; // x = mod2X, y = mod4X, w = modulateSpecular2X
     // x = hasDetail, y = hasNormalMap, z = PBR (8=on, 1/2/4=ORM, 16=height), w = bareSkinMatte
     std::int32_t matFlags3[4]{};
     float pbrParams[4]{}; // x = roughness, y = metallic, z = normalStrength, w = specularScale
