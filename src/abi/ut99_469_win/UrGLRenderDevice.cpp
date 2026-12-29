@@ -1598,6 +1598,15 @@ void* ViewportWindow(UViewport* viewport) {
     return reinterpret_cast<Fn>(ViewportSlot(viewport, kViewportGetWindowSlot))(viewport);
 }
 
+// Only logs a failure: a shifted picture is better than a game that does not start.
+void CoverScreen(UViewport* viewport) {
+    if (!urgl_win32::CoverScreen(ViewportWindow(viewport),
+                                 ViewportInt(viewport, kViewportSizeXOffset),
+                                 ViewportInt(viewport, kViewportSizeYOffset))) {
+        Log("UrGLDrv: the fullscreen window does not cover the screen");
+    }
+}
+
 void SyncViewportBrightness(UViewport* viewport, urgl::UrGLBackend& backend) {
     const void* client = ReadOffset<void*>(viewport, kUObjectOuterOffset);
     if (!client) return;
@@ -1761,8 +1770,19 @@ UBOOL URGL_HOOK DeviceSetRes(UUrGLRenderDevice* self URGL_EDX_COMMA INT newX, IN
     int prevY = 0;
     int prevColorBytes = 4;
     bool prevFullscreen = false;
-    using ResizeFn = UBOOL(URGL_CALL_THIS*)(UViewport*, DWORD, INT, INT, INT);
-    ResizeFn resizeViewport = nullptr;
+    const auto resizeViewport = [viewport, &viewportResized](bool full, int x, int y,
+                                                             int colorBytes) {
+        using ResizeFn = UBOOL(URGL_CALL_THIS*)(UViewport*, DWORD, INT, INT, INT);
+        const DWORD blitFlags = urgl_win32::MakeUt99BlitFlags(full, BLIT_Fullscreen, BLIT_OpenGL,
+                                                              BLIT_HardwarePaint);
+        if (!reinterpret_cast<ResizeFn>(ViewportSlot(viewport, kViewportResizeSlot))(
+                viewport, blitFlags, x, y, colorBytes)) {
+            return false;
+        }
+        viewportResized = true;
+        if (full) CoverScreen(viewport);
+        return true;
+    };
     try {
         if (!viewport) return 0;
         DeviceState& s = StateOf(self);
@@ -1804,17 +1824,12 @@ UBOOL URGL_HOOK DeviceSetRes(UUrGLRenderDevice* self URGL_EDX_COMMA INT newX, IN
             displayChanged = (prevMode.owner == self);
         }
 
-        const DWORD blitFlags = urgl_win32::MakeUt99BlitFlags(
-            fullscreen != 0, BLIT_Fullscreen, BLIT_OpenGL, BLIT_HardwarePaint);
-        resizeViewport =
-            reinterpret_cast<ResizeFn>(ViewportSlot(viewport, kViewportResizeSlot));
-        if (!resizeViewport(viewport, blitFlags, reqX, reqY, colorBytes)) {
+        if (!resizeViewport(fullscreen != 0, reqX, reqY, colorBytes)) {
             (void)urgl_win32::RollbackFullscreenState(self, prevMode, &Log);
             displayChanged = false;
             Log("UrGLDrv: ResizeViewport returned 0");
             return 0;
         }
-        viewportResized = true;
 
         void* hwnd = ViewportWindow(viewport);
         const bool hadContext = s.gl.HasContext();
@@ -1823,9 +1838,7 @@ UBOOL URGL_HOOK DeviceSetRes(UUrGLRenderDevice* self URGL_EDX_COMMA INT newX, IN
             displayChanged = false;
             if (prevX > 0 && prevY > 0) {
                 const bool restoreFullscreen = prevFullscreen && rolledBackDisplay;
-                const DWORD prevBlit = urgl_win32::MakeUt99BlitFlags(
-                    restoreFullscreen, BLIT_Fullscreen, BLIT_OpenGL, BLIT_HardwarePaint);
-                if (resizeViewport(viewport, prevBlit, prevX, prevY,
+                if (resizeViewport(restoreFullscreen, prevX, prevY,
                                    prevColorBytes > 0 ? prevColorBytes : 4)) {
                     s.isFullscreen = restoreFullscreen;
                 }
@@ -1866,12 +1879,10 @@ UBOOL URGL_HOOK DeviceSetRes(UUrGLRenderDevice* self URGL_EDX_COMMA INT newX, IN
         if (displayChanged && self) {
             rolledBackDisplay = urgl_win32::RollbackFullscreenState(self, prevMode, &Log);
         }
-        if (viewportResized && viewport && resizeViewport && prevX > 0 && prevY > 0) {
+        if (viewportResized && viewport && prevX > 0 && prevY > 0) {
             const bool restoreFullscreen = prevFullscreen && rolledBackDisplay;
-            const DWORD prevBlit = urgl_win32::MakeUt99BlitFlags(
-                restoreFullscreen, BLIT_Fullscreen, BLIT_OpenGL, BLIT_HardwarePaint);
             try {
-                if (resizeViewport(viewport, prevBlit, prevX, prevY,
+                if (resizeViewport(restoreFullscreen, prevX, prevY,
                                    prevColorBytes > 0 ? prevColorBytes : 4) &&
                     self && self->Device) {
                     self->Device->isFullscreen = restoreFullscreen;

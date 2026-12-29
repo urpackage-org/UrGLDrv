@@ -884,6 +884,26 @@ void TestViewportRollback() {
     CHECK(calls == 4);
 }
 
+void TestOpenGLFlags() {
+    int isOpenGL = 0, isPixomatic = 1; // as another driver left them
+    {
+        urgl_win32::OpenGLFlags flags(&isOpenGL, &isPixomatic);
+        CHECK(isOpenGL == 1 && isPixomatic == 0);
+    }
+    CHECK(isOpenGL == 0 && isPixomatic == 1); // SetRes failed
+    {
+        urgl_win32::OpenGLFlags flags(&isOpenGL, &isPixomatic);
+        flags.Keep();
+    }
+    CHECK(isOpenGL == 1 && isPixomatic == 0);
+    int* const missing = nullptr; // GIsPixomatic is optional
+    {
+        urgl_win32::OpenGLFlags flags(&isOpenGL, missing);
+        CHECK(isOpenGL == 1);
+    }
+    CHECK(isOpenGL == 1);
+}
+
 void TestDisplayModeFallback() {
     bool allowPosition = true, allowRefresh = true;
     std::string tries;
@@ -1075,6 +1095,7 @@ int main() {
     TestBatch2Helpers();
     TestFullscreenRefreshRoundTrip();
     TestViewportRollback();
+    TestOpenGLFlags();
     TestDisplayModeFallback();
     TestLockContextRecovery();
     TestDesktopSizeSelection();

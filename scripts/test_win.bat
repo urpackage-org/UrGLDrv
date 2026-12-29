@@ -34,12 +34,16 @@ call :link_and_run test_parser_fuzz || goto :fail
 call :test test_win_abi_layout_ut2004 test_win_abi_layout || goto :fail
 call :test test_win_abi_layout_ut99 test_win_abi_layout /DURGL_TEST_UT99_WIN || goto :fail
 call :test_platform test_win_wgl || goto :fail
+call :test_platform test_win_window || goto :fail
+call :test_platform test_win_setres || goto :fail
+call :test_platform test_win_setres /DURGL_TEST_UT99_WIN || goto :fail
 call :test_load || goto :fail
-set "COUNT=7"
+set "COUNT=10"
 if /i "%VSCMD_ARG_TGT_ARCH%"=="x86" (
     call :test test_win_abi_layout_ut99_436 test_win_abi_layout /DURGL_TEST_UT99_WIN /DURGL_UT99_436 || goto :fail
     call :test_platform test_win_imports /DURGL_UT99_436 || goto :fail
-    set "COUNT=9"
+    call :test_platform test_win_setres /DURGL_TEST_UT99_WIN /DURGL_UT99_436 || goto :fail
+    set "COUNT=13"
 )
 
 echo PASS: all %COUNT% tests passed on %VSCMD_ARG_TGT_ARCH%
@@ -62,7 +66,7 @@ exit /b %errorlevel%
 
 :test_platform
 echo Building and running %1
-cl %CFLAGS% %2 /DURGL_NO_DLLMAIN /Fo"%OUT%\\" /Fe"%OUT%\%1.exe" "tests\%1.cpp" src\abi\win32_3369\win32_platform.cpp "%CORE_LIB%" opengl32.lib gdi32.lib user32.lib
+cl %CFLAGS% %2 %3 /DURGL_NO_DLLMAIN /Fo"%OUT%\\" /Fe"%OUT%\%1.exe" "tests\%1.cpp" src\abi\win32_3369\win32_platform.cpp "%CORE_LIB%" opengl32.lib gdi32.lib user32.lib
 if errorlevel 1 exit /b 1
 "%OUT%\%1.exe"
 exit /b %errorlevel%

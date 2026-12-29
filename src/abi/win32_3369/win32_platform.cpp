@@ -454,6 +454,38 @@ void DesktopSize(int* width, int* height, const void* requester) {
     *height = mode.height;
 }
 
+static bool CoversScreen(HWND window, int width, int height) {
+    RECT client{};
+    POINT origin{0, 0};
+    return GetClientRect(window, &client) && ClientToScreen(window, &origin) && origin.x == 0 &&
+           origin.y == 0 && client.right == width && client.bottom == height;
+}
+
+bool CoverScreen(void* hwnd, int width, int height, bool dropMaximized) {
+    const HWND window = static_cast<HWND>(hwnd);
+    if (!IsWindow(window) || width <= 0 || height <= 0) return false;
+    const LONG style = GetWindowLongW(window, GWL_STYLE);
+    if (style & WS_CHILD) return false;
+    const bool maximized = dropMaximized && (style & WS_MAXIMIZE);
+    if (!maximized && CoversScreen(window, width, height)) return true;
+
+    // In fullscreen the game answers WM_SIZE by moving its window back, so keep this move from it.
+    // WinDrv does the same when it moves the window: its messages go to the default procedure.
+    const bool unicode = IsWindowUnicode(window) != FALSE; // the A and W calls would change it
+    const auto setProcedure = [window, unicode](LONG_PTR procedure) {
+        return unicode ? SetWindowLongPtrW(window, GWLP_WNDPROC, procedure)
+                       : SetWindowLongPtrA(window, GWLP_WNDPROC, procedure);
+    };
+    const LONG_PTR gameProcedure =
+        setProcedure(reinterpret_cast<LONG_PTR>(unicode ? &DefWindowProcW : &DefWindowProcA));
+    if (!gameProcedure) return false;
+    if (maximized) SetWindowLongW(window, GWL_STYLE, style & ~WS_MAXIMIZE);
+    SetWindowPos(window, nullptr, 0, 0, width, height,
+                 SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    setProcedure(gameProcedure);
+    return CoversScreen(window, width, height);
+}
+
 bool WglContext::Create(void* hwnd, LogFn log, bool requireStencil) {
     Destroy();
     log_ = log;

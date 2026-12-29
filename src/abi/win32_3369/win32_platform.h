@@ -62,6 +62,15 @@ bool RollbackFullscreenState(const void* caller, const FullscreenSnapshot& prev,
 // request, pass the requesting device to ignore its own temporary fullscreen mode.
 void DesktopSize(int* width, int* height, const void* requester = nullptr);
 
+// Puts a fullscreen window over the whole screen. WinDrv does that itself only for the drivers it
+// knows: by class name in UT99 v436 and UT2004 v3369, by GIsOpenGL in v3374. Any other window stays
+// where it was, so the picture is shifted and the desktop shows. False for a view inside another
+// window (map editors) and when the window could not be placed.
+// `dropMaximized` is for v3369, which goes to fullscreen when its window is maximised. Windows
+// maximises such a window again once the display has its own size back, and the game would return
+// to fullscreen at once.
+bool CoverScreen(void* hwnd, int width, int height, bool dropMaximized = false);
+
 // One OpenGL 4.3+ Core context bound to one window.
 class WglContext {
 public:

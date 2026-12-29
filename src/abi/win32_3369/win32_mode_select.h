@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <utility>
 
 namespace urgl_win32 {
 
@@ -201,6 +202,34 @@ inline bool IsUsablePixelFormatSummary(const PixelFormatSummary& pf, bool requir
     return pf.drawToWindow && pf.supportOpenGL && pf.doubleBuffer && pf.rgba &&
            pf.colorBits >= 24 && pf.depthBits >= 16 && (!requireStencil || pf.stencilBits >= 8);
 }
+
+// UT2004's GIsOpenGL and GIsPixomatic during SetRes. WinDrv reads GIsOpenGL inside ResizeViewport
+// to decide whether a fullscreen window has to cover the screen, so it must be right before the
+// first one; the stock driver sets it when it is created. Put back unless SetRes worked, for the
+// driver the game tries next.
+template <typename Flag>
+class OpenGLFlags {
+public:
+    OpenGLFlags(Flag* isOpenGL, Flag* isPixomatic) : openGL_(isOpenGL), pixomatic_(isPixomatic) {
+        if (openGL_) oldOpenGL_ = std::exchange(*openGL_, Flag{1});
+        if (pixomatic_) oldPixomatic_ = std::exchange(*pixomatic_, Flag{0});
+    }
+    ~OpenGLFlags() {
+        if (kept_) return;
+        if (openGL_) *openGL_ = oldOpenGL_;
+        if (pixomatic_) *pixomatic_ = oldPixomatic_;
+    }
+    OpenGLFlags(const OpenGLFlags&) = delete;
+    OpenGLFlags& operator=(const OpenGLFlags&) = delete;
+    void Keep() { kept_ = true; }
+
+private:
+    Flag* openGL_;
+    Flag* pixomatic_;
+    Flag oldOpenGL_{};
+    Flag oldPixomatic_{};
+    bool kept_ = false;
+};
 
 // Matches OldUnreal UT99 v469f OpenGL.cpp:608, 696:
 // Fullscreen sets BLIT_Fullscreen | BLIT_OpenGL (never BLIT_HardwarePaint, which triggers

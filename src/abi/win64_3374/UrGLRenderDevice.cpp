@@ -410,6 +410,15 @@ void* ViewportWindow(UViewport* viewport) {
     return reinterpret_cast<Fn>(VTableSlot(viewport, kViewportGetWindowSlot))(viewport);
 }
 
+// Only logs a failure: a shifted picture is better than a game that does not start.
+void CoverScreen(UViewport* viewport) {
+    if (!urgl_win32::CoverScreen(ViewportWindow(viewport),
+                                 ViewportInt(viewport, kViewportSizeXOffset),
+                                 ViewportInt(viewport, kViewportSizeYOffset))) {
+        Log("UrGLDrv: the fullscreen window does not cover the screen");
+    }
+}
+
 void ApplySwapInterval(DeviceState& s) { s.gl.SetSwapInterval(s.config.vsync ? 1 : 0); }
 
 // Keeps the context, moving it to a new window if needed; rebuilds only when that fails.
@@ -503,14 +512,20 @@ UBOOL DeviceInit(UUrGLRenderDevice* self) {
 
 UBOOL DeviceSetRes(UUrGLRenderDevice* self, UViewport* viewport, INT newX, INT newY,
                    UBOOL fullscreen, INT /*colorBytes*/, UBOOL saveSize) {
+    urgl_win32::OpenGLFlags engineFlags(gImports.isOpenGL, gImports.isPixomatic);
     urgl_win32::FullscreenSnapshot prevFullscreen{};
     DeviceState* devicePtr = nullptr;
     bool displayChanged = false;
     urgl_win32::ViewportRollback previous{};
-    const auto resize = [viewport](bool full, int x, int y, int save) {
+    const auto resize = [viewport, &previous](bool full, int x, int y, int save) {
         using ResizeFn = INT (*)(UViewport*, DWORD, INT, INT, INT);
-        return reinterpret_cast<ResizeFn>(VTableSlot(viewport, kViewportResizeSlot))(
-                   viewport, kBlitOpenGL | (full ? kBlitFullscreen : 0u), x, y, save) != 0;
+        if (!reinterpret_cast<ResizeFn>(VTableSlot(viewport, kViewportResizeSlot))(
+                viewport, kBlitOpenGL | (full ? kBlitFullscreen : 0u), x, y, save)) {
+            return false;
+        }
+        previous.resized = true;
+        if (full) CoverScreen(viewport);
+        return true;
     };
     const auto rollback = [&]() {
         if (!devicePtr) return; // nothing was changed yet
@@ -552,7 +567,6 @@ UBOOL DeviceSetRes(UUrGLRenderDevice* self, UViewport* viewport, INT newX, INT n
             rollback();
             return 0;
         }
-        previous.resized = true;
 
         void* window = ViewportWindow(viewport);
         if (!window || !EnsureContext(s, window)) {
@@ -567,8 +581,7 @@ UBOOL DeviceSetRes(UUrGLRenderDevice* self, UViewport* viewport, INT newX, INT n
         s.recovery = {};
         s.fullscreen = fullscreen != 0;
         SetRenderDeviceCaps(self, true);
-        if (gImports.isOpenGL) *gImports.isOpenGL = 1;
-        if (gImports.isPixomatic) *gImports.isPixomatic = 0;
+        engineFlags.Keep();
         return 1;
     } catch (...) {
         Log("UrGLDrv: exception during SetRes");
