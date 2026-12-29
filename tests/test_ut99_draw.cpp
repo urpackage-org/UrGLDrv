@@ -399,6 +399,104 @@ void TestCharacterSidecar() {
     CHECK(desc.sheen == 1.5f && desc.sheenRoughness == 0.3f);
     CHECK(desc.sheenColor.x == 0.2f && desc.sheenColor.y == 0.5f && desc.sheenColor.z == 1.8f);
     CHECK(desc.clearcoat == 0.8f && desc.clearcoatRoughness == 0.06f);
+    CHECK(desc.ue1BakedPbr);
+}
+
+void TestMenuPreviewUnlitPromotion() {
+    SidecarFixture f({"Test_N.tga", "Test_ORM.tga"});
+    f.s.backend.SetSidecarPbr(true);
+    f.s.backend.SetMenuPreviewPbr(true);
+
+    const auto draw = [&](DWORD flags, bool subVp, FSceneNode* parent = nullptr, int recursion = 0,
+                          FPlane nearClip = {}, FPlane light = {1.0f, 1.0f, 1.0f, 1.0f},
+                          bool flush = true) -> MaterialDesc {
+        f.frame.XB = subVp ? 120 : 0;
+        f.frame.YB = subVp ? 40 : 0;
+        f.frame.X = subVp ? 320 : f.s.width;
+        f.frame.Y = subVp ? 360 : f.s.height;
+        f.frame.Parent = parent;
+        f.frame.Recursion = recursion;
+        f.frame.NearClip = nearClip;
+        FTransTexture pts[3]{};
+        for (auto& pt : pts) pt.Light = light;
+        FTransTexture* tri[] = {&pts[0], &pts[1], &pts[2]};
+        DeviceDrawGouraudPolygon(&f.device, &f.frame, f.info, tri, 3, flags, nullptr);
+        const MaterialDesc mat = f.s.batch.mat;
+        if (flush) FlushBatch(f.s);
+        return mat;
+    };
+
+    // Before UI phase (in-world PF_Unlit): never promoted, even in a sub-viewport.
+    {
+        const MaterialDesc m = draw(PF_Unlit, true);
+        CHECK(m.unlit && !m.ue1BakedPbr);
+    }
+
+    // Enter UI phase (as UT99 does via EndFlash before UWindow Player Setup / Weapon Setup).
+    DeviceEndFlash(&f.device);
+    CHECK(f.s.backend.InUiPhase());
+
+    // Opaque and masked PF_Unlit PBR meshes inside a top-level sub-viewport clear mat.unlit
+    // while keeping ue1BakedPbr=false so vertex tints/black fades stay intact.
+    {
+        const MaterialDesc opaque = draw(PF_Unlit, true, nullptr, 0, {}, {0.5f, 0.25f, 0.0f, 1.0f},
+                                         false);
+        CHECK(!opaque.unlit && !opaque.ue1BakedPbr && opaque.hasNormalMap && opaque.hasPbrOrm);
+        // Consecutive batch append preserves promoted material and 1X tinted vertex color.
+        const MaterialDesc batched = draw(PF_Unlit, true, nullptr, 0, {}, {0.0f, 0.0f, 0.0f, 1.0f},
+                                          false);
+        CHECK(!batched.unlit && !batched.ue1BakedPbr && f.s.batch.verts.size() == 6);
+        CHECK(f.s.batch.verts[0].diffuse != 0xffffffffu &&
+              (f.s.batch.verts[3].diffuse & 0x00ffffffu) == 0u);
+        FlushBatch(f.s);
+
+        const MaterialDesc masked = draw(PF_Unlit | PF_Masked, true);
+        CHECK(!masked.unlit && !masked.ue1BakedPbr && masked.alphaTest);
+    }
+
+    // Recursive/parent/clipped inset views, full viewport, translucent/modulated/highlighted/alpha
+    // blends, and disabled toggles stay unlit.
+    {
+        FSceneNode parentNode{};
+        CHECK(draw(PF_Unlit, true, &parentNode).unlit);
+        CHECK(draw(PF_Unlit, true, nullptr, 1).unlit);
+        CHECK(draw(PF_Unlit, true, nullptr, 0, {0.0f, 0.0f, 1.0f, 10.0f}).unlit);
+        CHECK(draw(PF_Unlit, false).unlit);
+        CHECK(draw(PF_Unlit | PF_Translucent, true).unlit);
+        CHECK(draw(PF_Unlit | PF_Modulated, true).unlit);
+        CHECK(draw(PF_Unlit | PF_Highlighted, true).unlit);
+        CHECK(draw(PF_Unlit | PF_AlphaBlend, true).unlit);
+
+        f.s.backend.SetMenuPreviewPbr(false);
+        CHECK(draw(PF_Unlit, true).unlit);
+        f.s.backend.SetMenuPreviewPbr(true);
+        f.s.backend.SetSidecarPbr(false);
+        CHECK(draw(PF_Unlit, true).unlit);
+        f.s.backend.SetSidecarPbr(true);
+    }
+
+    // INI-only character profile (no _N/_ORM files on disk) still promotes in UT99 Player Setup.
+    {
+        SidecarFixture iniOnly({});
+        const auto ini = iniOnly.root / "UrGLDrv_Materials.ini";
+        std::ofstream(ini) << "[Test]\nEyeProfile=1\n";
+        iniOnly.s.sidecars.Configure(iniOnly.root, {ini});
+        iniOnly.s.backend.SetSidecarPbr(true);
+        iniOnly.s.backend.SetMenuPreviewPbr(true);
+        DeviceEndFlash(&iniOnly.device);
+        iniOnly.frame.XB = 120;
+        iniOnly.frame.YB = 40;
+        iniOnly.frame.X = 320;
+        iniOnly.frame.Y = 360;
+        FTransTexture pts[3]{};
+        for (auto& pt : pts) pt.Light = {1.0f, 1.0f, 1.0f, 1.0f};
+        FTransTexture* tri[] = {&pts[0], &pts[1], &pts[2]};
+        DeviceDrawGouraudPolygon(&iniOnly.device, &iniOnly.frame, iniOnly.info, tri, 3, PF_Unlit,
+                                 nullptr);
+        CHECK(!iniOnly.s.batch.mat.unlit && !iniOnly.s.batch.mat.ue1BakedPbr &&
+              iniOnly.s.batch.mat.eyeProfile);
+        FlushBatch(iniOnly.s);
+    }
 }
 
 void TestMacroEmissive() {
@@ -1057,6 +1155,7 @@ int main() {
     TestTextureVariants();
     TestHighlightedDiffuse();
     TestCharacterSidecar();
+    TestMenuPreviewUnlitPromotion();
     TestMacroEmissive();
     TestPrecacheSidecars();
     TestLostContext();

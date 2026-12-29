@@ -2597,6 +2597,24 @@ void URGL_HOOK DeviceDrawGouraudPolygon(UUrGLRenderDevice* self URGL_EDX_COMMA F
             mat.stages[0].isValid = true;
             mat.stages[0].coordSource = 0;
             ApplySidecar(s, info, texKey, polyFlags, mat, realtimeChanged);
+            // UT99 Player Setup / Weapon Setup draw spinning menu MeshActors with PF_Unlit inside
+            // a top-level sub-viewport during UI phase. Clear mat.unlit (leaving ue1BakedPbr=false
+            // so vertex tints and black fades stay intact) so MenuPreviewPBR drives studio PBR.
+            const bool subViewport = frame->XB > 0 || frame->YB > 0 ||
+                                     frame->X < s.width || frame->Y < s.height;
+            const float ncLenSq = frame->NearClip.X * frame->NearClip.X +
+                                  frame->NearClip.Y * frame->NearClip.Y +
+                                  frame->NearClip.Z * frame->NearClip.Z;
+            const bool topLevelView = !frame->Parent && frame->Recursion == 0 &&
+                                      !(ncLenSq > 1e-6f);
+            const bool previewSurface = zWrite && !modulated && !highlighted &&
+                                        ((polyFlags & PF_Translucent) == 0) &&
+                                        (!alphaBlend || mat.alphaTest || mat.alphaCutout > 0.0f);
+            if (unlit && subViewport && topLevelView && previewSurface &&
+                (mat.hasNormalMap || mat.hasPbrOrm) && s.backend.InUiPhase() &&
+                s.backend.MenuPreviewPbrEnabled() && s.backend.SidecarPbrEnabled()) {
+                mat.unlit = false;
+            }
 
             b.kind = DeviceState::BatchKind::Gouraud;
             b.texKey = texKey;
