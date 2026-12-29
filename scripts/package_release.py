@@ -115,8 +115,16 @@ def install_text(target: Target, version: str) -> str:
         *(f"     {key}=UrGLDrv.UrGLRenderDevice" for key in keys),
         "4. Start the game.",
         "",
-        "IF THE GAME DOES NOT START WITH URGLDRV",
     ]
+    if ut99 or linux:
+        lines += [
+            "UPDATING FROM v0.3.6 OR OLDER",
+            f"The options that every renderer has, such as DetailTextures, moved to {game}.ini.",
+            "If you had changed them for UrGLDrv, set them once more in the game. Its other",
+            "settings stay in UrGLDrv.ini.",
+            "",
+        ]
+    lines += ["IF THE GAME DOES NOT START WITH URGLDRV"]
     if linux:
         lines += [
             "Start the game from a terminal and look for UrGLDrv in what it prints.",

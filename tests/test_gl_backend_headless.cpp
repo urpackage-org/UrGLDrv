@@ -7058,6 +7058,35 @@ void TestBloomKeepsStockBlending(UrGLBackend& b) {
     ResetPostEffects(b);
 }
 
+// A UT99 script can ask for any flash color. Stock's glColor4f stops it at 0 and 1.
+void TestScreenFlashLimits(UrGLBackend& b) {
+    for (const int toneMap : {0, 3}) {
+        ResetPostEffects(b);
+        b.SetToneMap(toneMap, 1.0f);
+        Begin(b, 0, 0, 0);
+        b.SetTransform(TransformType::WorldToCamera, Mat4::Identity());
+        b.SetTransform(TransformType::CameraToScreen, MakePerspectiveZ(true, 1.0f, 100.0f));
+        b.SetMaterial(Flat());
+        DrawQuad(b, {-10.0f, -10.0f, 10.0f, 10.0f, 2.0f, 0xff646464u});
+        b.BeginUiPhase();
+        b.SetTransform(TransformType::CameraToScreen, Mat4::Identity());
+        MaterialDesc flash = Flat(BlendMode::Premultiplied);
+        flash.useConstantColor = true;
+        flash.useVertexColor = flash.zTest = flash.zWrite = false;
+        const auto over = [&](Color4f color) {
+            flash.constantColor = color;
+            b.SetMaterial(flash);
+            DrawQuad(b);
+        };
+        over({2.0f, -1.0f, 0.25f, 0.5f}); // half of the grey 100 stays
+        EXPECT_PIXEL(Read(b), 32, 32, 255, 50, 114, __LINE__);
+        over({-1.0f, 0.0f, 0.0f, 0.5f}); // a flash above white would still show here
+        b.EndFrame();
+        EXPECT_PIXEL(Read(b), 32, 32, 128, 25, 57, __LINE__);
+    }
+    ResetPostEffects(b);
+}
+
 // Bloom works on its own and stays off the HUD, with and without MSAA.
 void TestBloomAloneGlows(UrGLBackend& b) {
     for (const int samples : {0, 4}) {
@@ -7929,6 +7958,7 @@ int main() {
                           {"depth function after MSAA resolve", TestDepthFuncAfterMsaaResolve},
                           {"fog across the camera plane", TestFogAcrossCameraPlane},
                           {"bloom keeps stock blending", TestBloomKeepsStockBlending},
+                          {"screen flash stops at black and white", TestScreenFlashLimits},
                           {"bloom alone glows, but not on the HUD", TestBloomAloneGlows},
                           {"AlphaModulate PBR highlight", TestAlphaModulatePbrHighlight},
                           {"dynamic ring keeps pushed state", TestDynamicRingKeepsPushedState},

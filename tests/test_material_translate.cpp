@@ -782,6 +782,17 @@ struct FakeNameEntry {
     TCHAR text[64]{};
 };
 
+void WriteFile(const std::filesystem::path& path, const void* data, std::size_t size) {
+    std::ofstream out(path, std::ios::binary);
+    out.write(static_cast<const char*>(data), static_cast<std::streamsize>(size));
+    out.close();
+    CHECK(out.good());
+}
+
+void WriteText(const std::filesystem::path& path, const std::string& text) {
+    WriteFile(path, text.data(), text.size());
+}
+
 void WriteTga24(const std::filesystem::path& path, int w, int h, std::uint8_t b, std::uint8_t g,
                 std::uint8_t r) {
     std::filesystem::create_directories(path.parent_path());
@@ -797,8 +808,7 @@ void WriteTga24(const std::filesystem::path& path, int w, int h, std::uint8_t b,
         buf[18 + static_cast<std::size_t>(i * 3) + 1] = g;
         buf[18 + static_cast<std::size_t>(i * 3) + 2] = r;
     }
-    std::ofstream out(path, std::ios::binary);
-    out.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+    WriteFile(path, buf.data(), buf.size());
 }
 
 void TestSidecarDiffuseAlphaAndMasks(UrGLBackend& backend) {
@@ -1164,12 +1174,7 @@ void WriteTga32(const std::filesystem::path& path, int w, int h, std::uint8_t r,
         bytes[18 + i * 4 + 2] = r;
         bytes[18 + i * 4 + 3] = a;
     }
-    std::FILE* f = std::fopen(path.string().c_str(), "wb");
-    CHECK(f != nullptr);
-    if (f) {
-        CHECK(std::fwrite(bytes.data(), 1, bytes.size(), f) == bytes.size());
-        std::fclose(f);
-    }
+    WriteFile(path, bytes.data(), bytes.size());
 }
 
 void TestV032MaterialFeatures(UrGLBackend& backend) {
@@ -1200,18 +1205,11 @@ void TestV032MaterialFeatures(UrGLBackend& backend) {
         "[Pkg.EmOnly]\n"
         "EmissiveOverride=false\n"
         "EmissiveScale=2.0\n";
-    {
-        std::FILE* f = std::fopen(iniPath.string().c_str(), "wb");
-        CHECK(f != nullptr);
-        if (f) {
-            CHECK(std::fwrite(iniText.data(), 1, iniText.size(), f) == iniText.size());
-            std::fclose(f);
-        }
-    }
+    WriteText(iniPath, iniText);
 
     auto makeName = [](const char* s) {
         FakeNameEntry e{};
-        for (std::size_t i = 0; s[i] != '\0' && i < 63; ++i) e.text[i] = static_cast<TCHAR>(s[i]);
+        for (std::size_t i = 0; i < 63 && s[i] != '\0'; ++i) e.text[i] = static_cast<TCHAR>(s[i]);
         return e;
     };
     FakeNameEntry nPkg = makeName("Pkg");
@@ -1331,14 +1329,7 @@ void TestV032MaterialFeatures(UrGLBackend& backend) {
                                  "SkinMaskInOrmAlpha=true\n"
                                  "[Pkg.CombEm]\n"
                                  "EmissiveOverride=true\n";
-    {
-        std::FILE* f = std::fopen(iniPath.string().c_str(), "wb");
-        CHECK(f != nullptr);
-        if (f) {
-            CHECK(std::fwrite(iniText2.data(), 1, iniText2.size(), f) == iniText2.size());
-            std::fclose(f);
-        }
-    }
+    WriteText(iniPath, iniText2);
     WriteTga24(dir / "Pkg" / "CombEm_E.tga", 4, 4, 255, 100, 0);
     sidecars.Clear();
     FakeTexture opaqueOrmTex{}, combEmTex{}, leaf4Tex{}, leaf5Tex{}, leaf6Tex{}, leaf7Tex{};
@@ -1437,16 +1428,8 @@ void TestV032MaterialFeatures(UrGLBackend& backend) {
     checkMasked(false);
 
     // Add PbrReplaceCombiner=true to OpaqueOrm and re-test case (b).
-    {
-        // Put under [Pkg.OpaqueOrm] by appending a fresh section.
-        const std::string iniText4 = iniText2 + "[Pkg.OpaqueOrm]\nPbrReplaceCombiner=true\n";
-        std::FILE* f = std::fopen(iniPath.string().c_str(), "wb");
-        CHECK(f != nullptr);
-        if (f) {
-            CHECK(std::fwrite(iniText4.data(), 1, iniText4.size(), f) == iniText4.size());
-            std::fclose(f);
-        }
-    }
+    // The new line goes under [Pkg.OpaqueOrm], in a section of its own at the end.
+    WriteText(iniPath, iniText2 + "[Pkg.OpaqueOrm]\nPbrReplaceCombiner=true\n");
     sidecars.Clear();
     checkMasked(true);
     MaterialDesc m1FoldDesc =
@@ -1554,18 +1537,11 @@ void TestProjectorAndOverlayMaterials(UrGLBackend& backend) {
         "EmissiveOverride=true\n"
         "EmissiveScale=2.5\n"
         "SkinMaskInOrmAlpha=true\n";
-    {
-        std::FILE* f = std::fopen(iniPath.string().c_str(), "wb");
-        CHECK(f != nullptr);
-        if (f) {
-            CHECK(std::fwrite(iniText.data(), 1, iniText.size(), f) == iniText.size());
-            std::fclose(f);
-        }
-    }
+    WriteText(iniPath, iniText);
 
     auto makeName = [](const char* s) {
         FakeNameEntry e{};
-        for (std::size_t i = 0; s[i] != '\0' && i < 63; ++i) e.text[i] = static_cast<TCHAR>(s[i]);
+        for (std::size_t i = 0; i < 63 && s[i] != '\0'; ++i) e.text[i] = static_cast<TCHAR>(s[i]);
         return e;
     };
     FakeNameEntry nCharPkg = makeName("CharPkg");
@@ -2094,10 +2070,7 @@ void TestDetailUnderSidecarGlow(UrGLBackend& backend) {
     WriteTga24(dir / "Pkg" / "Lamp_N.tga", 4, 4, 128, 128, 255);
     WriteTga32(dir / "Pkg" / "Bulb_E.tga", 4, 4, 20, 180, 240, 255);
     const std::filesystem::path iniPath = dir / "UrGLDrv_Materials.ini";
-    if (std::FILE* f = std::fopen(iniPath.string().c_str(), "wb")) {
-        std::fputs("[Pkg.Lamp]\nEmissiveOverride=true\n[Pkg.Bulb]\nEmissiveOverride=true\n", f);
-        std::fclose(f);
-    }
+    WriteText(iniPath, "[Pkg.Lamp]\nEmissiveOverride=true\n[Pkg.Bulb]\nEmissiveOverride=true\n");
     FakeNameEntry entries[3]{};
     const char* const texts[3] = {"Pkg", "Lamp", "Bulb"};
     void* names[3] = {&entries[0], &entries[1], &entries[2]};
@@ -2200,8 +2173,8 @@ void TestDetailUnderSidecarGlow(UrGLBackend& backend) {
     FakeTexture unseenTex{};
     unseenTex.cacheId = 0x8115;
     StubMat unseen = MakeTexture(unseenTex);
-    for (StubMat* mix : {&more.back(), &five}) {
-        WriteOffset<BYTE>(mix->mem, kUCombinerAlphaOperationOffset, 4); // AO_Use_Alpha_From_Mat2
+    for (StubMat* outer : {&more.back(), &five}) {
+        WriteOffset<BYTE>(outer->mem, kUCombinerAlphaOperationOffset, 4); // AO_Use_Alpha_From_Mat2
     }
     StubMat glowMix = MakeCombiner(2, 4, unseen.Ptr(), five.Ptr());
     WriteOffset<UMaterial*>(fence.mem, kUShaderSelfIlluminationOffset, glowMix.Ptr());

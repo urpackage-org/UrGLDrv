@@ -73,6 +73,8 @@ class PackageRelease(unittest.TestCase):
             self.assertTrue(install.startswith(f"UrGLDrv v9.9.9 for {target.game}"))
             self.assertIn(" " + ("Game" if ut99 else "") + "RenderDevice=UrGLDrv.", install)
             self.assertEqual("WindowedRenderDevice=" in install, ut99)
+            moved = ut99 or target.archive.endswith(".tar.gz")  # options that left UrGLDrv.ini
+            self.assertEqual("UPDATING FROM v0.3.6 OR OLDER" in install, moved)
             self.assertEqual("\r\n" in install, target.archive.endswith(".zip"))
             self.assertLessEqual(max(map(len, install.splitlines())), 92)
 

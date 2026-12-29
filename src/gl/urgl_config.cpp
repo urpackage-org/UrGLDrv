@@ -126,6 +126,17 @@ void AppendUniqueIni(std::vector<fs::path>& inis, const fs::path& candidate) {
     inis.push_back(candidate);
 }
 
+#ifndef _WIN32
+// The player's home folder by its real path; empty when there is none.
+fs::path HomeDir() {
+    const char* home = std::getenv("HOME");
+    if (!home || !*home) return {};
+    std::error_code ec;
+    fs::path dir = fs::canonical(home, ec);
+    return ec ? fs::path{} : dir;
+}
+#endif
+
 fs::path FindIni(const fs::path& moduleDir, const char* name) {
     std::error_code ec;
     if (!moduleDir.empty() && fs::is_regular_file(moduleDir / name, ec) && !ec) {
@@ -367,17 +378,13 @@ Config LoadConfig(ConfigLogFn log) {
         const fs::path dir = ModuleDir();
         AppendUniqueIni(inis, FindIni(dir, "UT2004.ini"));
 #ifndef _WIN32
-        const char* home = std::getenv("HOME");
-        if (home && *home) {
-            AppendUniqueIni(inis, fs::path(home) / ".ut2004" / "System" / "UT2004.ini");
-        }
+        const fs::path home = HomeDir();
+        if (!home.empty()) AppendUniqueIni(inis, home / ".ut2004" / "System" / "UT2004.ini");
 #endif
         AppendUniqueIni(inis, FindIni(dir, "UrGLDrv.ini"));
 #ifndef _WIN32
-        if (home && *home) {
-            // Overlay user-home UrGLDrv.ini after shipping System/UrGLDrv.ini.
-            AppendUniqueIni(inis, fs::path(home) / ".ut2004" / "System" / "UrGLDrv.ini");
-        }
+        // Overlay user-home UrGLDrv.ini after shipping System/UrGLDrv.ini.
+        if (!home.empty()) AppendUniqueIni(inis, home / ".ut2004" / "System" / "UrGLDrv.ini");
 #endif
     } catch (...) {
     }

@@ -11,6 +11,7 @@
 #pragma GCC diagnostic pop
 #endif
 
+#include <fstream>
 #include <unistd.h>
 
 // Engine imports, including the base class inspected during static registration.
@@ -220,12 +221,12 @@ struct SidecarFixture : Fixture {
     explicit SidecarFixture(std::initializer_list<const char*> maps) {
         for (const char* map : maps) {
             const auto path = root / map;
-            auto* file = std::fopen(path.c_str(), "wb");
-            CHECK(file);
             // Uncompressed 1x1 red TGA.
             const BYTE tga[] = {0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 24, 0, 0, 0, 255};
-            CHECK(std::fwrite(tga, 1, sizeof(tga), file) == sizeof(tga));
-            CHECK(std::fclose(file) == 0);
+            std::ofstream file(path, std::ios::binary);
+            file.write(reinterpret_cast<const char*>(tga), sizeof(tga));
+            file.close();
+            CHECK(file.good());
         }
         s.sidecars.Configure(root, {});
         s.sidecars.SetDiffuseEnabled(true);

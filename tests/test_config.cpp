@@ -322,6 +322,12 @@ void TestHomeFallback(const fs::path& dir) {
     std::ofstream("System/UrGLDrv.ini") << "[UrGLDrv.UrGLRenderDevice]\nMSAA=2\nAnisotropy=4\n";
     const auto overlaid = LoadConfig();
     CHECK(overlaid.msaa == 8 && overlaid.anisotropy == 4);
+    // The same through a link to the home folder; a missing one leaves the shipped settings.
+    fs::create_directory_symlink(home, home / "link");
+    CHECK(SetEnv("HOME", (home / "link").c_str()) == 0);
+    CHECK(LoadConfig().msaa == 8);
+    CHECK(SetEnv("HOME", (home / "missing").c_str()) == 0);
+    CHECK(LoadConfig().msaa == 2);
 #endif
     fs::current_path(original);
 }
