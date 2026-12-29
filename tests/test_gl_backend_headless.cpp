@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <functional>
 #include <limits>
@@ -5700,46 +5701,54 @@ void TestDetailTextureDistance(UrGLBackend& b) {
 // skipped beyond that, so they bring their own gradients: every octave must still pick its own mip.
 void TestDetailOctaves(UrGLBackend& b) {
     ResetPostEffects(b);
-    constexpr std::uint64_t kBase = 19701, kDetail = 19703;
+    // A 64 texel picture with one gray per mip.
+    const auto upload = [&](std::uint64_t id, const std::array<std::uint8_t, 7>& grays) {
+        std::vector<std::vector<std::uint8_t>> levels;
+        TextureUploadDesc desc;
+        desc.cacheId = id;
+        desc.width = desc.height = 64;
+        desc.numMips = 7;
+        desc.format = TexFormat::RGBA8;
+        for (int m = 0; m < 7; ++m) levels.emplace_back((64 >> m) * (64 >> m) * 4, grays[m]);
+        for (int m = 0; m < 7; ++m) {
+            desc.mips[0][m].data = levels[m].data();
+            desc.mips[0][m].size = levels[m].size();
+        }
+        CHECK(b.UploadTexture2D(desc) != 0);
+    };
+    // The floor runs away from the viewer, from 0 at the left edge to `far` at the right one.
+    const auto floor = [&](std::uint64_t base, std::uint64_t detail, int octaves, float far) {
+        Begin(b, 0, 0, 0);
+        SetFlatViewAtDepth(b, 0.0f);
+        b.SetLighting(false, false, false, 0, false);
+        MaterialDesc m = Textured(base);
+        m.useVertexColor = false;
+        m.hasDetail = true;
+        m.detailCacheId = detail;
+        m.detailUsesTexCoord = true;
+        m.detailOctaves = octaves;
+        b.SetMaterial(m);
+        // 1.347 texels per pixel. OpenGL lets a driver take up to one level more than the exact one.
+        // With the sampler's bias of -0.5 octave 1 stays in mips 0 and 1, octave 2 in 2 and 3, and
+        // octave 3 in 4 to 6.
+        constexpr float kEnd = 1.347f;
+        const Vertex tl = MakeVertex(-1.0f, 1.0f, 0.0f, kWhite, 0.0f, 0.0f);
+        const Vertex tr = MakeVertex(1.0f, 1.0f, far, kWhite, kEnd, 0.0f);
+        const Vertex br = MakeVertex(1.0f, -1.0f, far, kWhite, kEnd, kEnd);
+        const Vertex bl = MakeVertex(-1.0f, -1.0f, 0.0f, kWhite, 0.0f, kEnd);
+        DrawTriangles(b, {tl, tr, br, tl, br, bl});
+        b.EndFrame();
+        return Read(b);
+    };
+    constexpr std::uint64_t kBase = 19821, kDetail = 19822;
     CHECK(UploadSolid(b, kBase, 80, 80, 80) != 0);
-    // One gray per mip of a 64 texel picture, drawn 1:1. With this sampler's bias of -0.5 octave 1
-    // reads mip 0, octave 2 lies between mips 1 and 2, octave 3 between 3 and 4.
-    const std::uint8_t grays[] = {128, 64, 64, 192, 192, 0, 0};
+    upload(kDetail, {128, 128, 64, 64, 192, 192, 192});
     const float octaveGray[] = {128.0f, 64.0f, 192.0f};
-    std::vector<std::vector<std::uint8_t>> levels;
-    for (int m = 0; m < 7; ++m) levels.emplace_back((64 >> m) * (64 >> m) * 4, grays[m]);
-    TextureUploadDesc desc;
-    desc.cacheId = kDetail;
-    desc.width = desc.height = 64;
-    desc.numMips = 7;
-    desc.format = TexFormat::RGBA8;
-    for (int m = 0; m < 7; ++m) {
-        desc.mips[0][m].data = levels[m].data();
-        desc.mips[0][m].size = levels[m].size();
-    }
-    CHECK(b.UploadTexture2D(desc) != 0);
-    // The floor runs away from the viewer, from 0 at the left edge to `far` at the right one. An
-    // octave ends in the middle of a 2x2 pixel block at 175 (the second) and at 41 (the third). At
-    // 1536 and 6400 the first pixel has half or more of an octave that its neighbour skips.
-    for (const float far : {41.0f, 175.0f, 800.0f, 1536.0f, 6400.0f}) {
+    // An octave ends in the middle of a 2x2 pixel block at 175 (the second) and at 41 (the third). At
+    // 1280 and 5120 the first pixel has more than half of an octave that its neighbour skips.
+    for (const float far : {41.0f, 175.0f, 800.0f, 1280.0f, 5120.0f}) {
         for (int octaves = 1; octaves <= 3; ++octaves) {
-            Begin(b, 0, 0, 0);
-            SetFlatViewAtDepth(b, 0.0f);
-            b.SetLighting(false, false, false, 0, false);
-            MaterialDesc m = Textured(kBase);
-            m.useVertexColor = false;
-            m.hasDetail = true;
-            m.detailCacheId = kDetail;
-            m.detailUsesTexCoord = true;
-            m.detailOctaves = octaves;
-            b.SetMaterial(m);
-            const Vertex tl = MakeVertex(-1.0f, 1.0f, 0.0f, kWhite, 0.0f, 0.0f);
-            const Vertex tr = MakeVertex(1.0f, 1.0f, far, kWhite, 1.0f, 0.0f);
-            const Vertex br = MakeVertex(1.0f, -1.0f, far, kWhite, 1.0f, 1.0f);
-            const Vertex bl = MakeVertex(-1.0f, -1.0f, 0.0f, kWhite, 0.0f, 1.0f);
-            DrawTriangles(b, {tl, tr, br, tl, br, bl});
-            b.EndFrame();
-            const Image img = Read(b);
+            const Image img = floor(kBase, kDetail, octaves, far);
             for (int x = 0; x < 64; ++x) {
                 const float depth = far * (static_cast<float>(x) + 0.5f) / 64.0f;
                 const float gain = octaves > 1 ? 2.0039f : 2.0f;
@@ -5752,15 +5761,25 @@ void TestDetailOctaves(UrGLBackend& b) {
             }
         }
     }
+    // The gain is 2 for one octave and a little more for several. These grays tell the two apart:
+    // 251.25 against 251.74, and 227.66 against 228.99.
+    constexpr std::uint64_t kOne = 19823, kOneDetail = 19824, kThree = 19825, kThreeDetail = 19826;
+    CHECK(UploadSolid(b, kOne, 215, 215, 215) != 0);
+    CHECK(UploadSolid(b, kThree, 225, 225, 225) != 0);
+    upload(kOneDetail, {149, 149, 149, 149, 149, 149, 149});
+    upload(kThreeDetail, {128, 128, 128, 128, 128, 128, 128});
+    EXPECT_PIXEL(floor(kOne, kOneDetail, 1, 0.0f), 32, 32, 251, 251, 251, __LINE__, 0);
+    EXPECT_PIXEL(floor(kThree, kThreeDetail, 3, 0.0f), 32, 32, 229, 229, 229, __LINE__, 0);
 }
 
 // The fog picture of a UT99 surface is read after the holes of a cut-out picture are known. Every
-// pixel beside a hole must still pick the right mip: drawn 1:1, that is the first one.
+// pixel beside a hole must still pick the same mip as in the surface without holes.
 void TestFogMapBesideHoles(UrGLBackend& b) {
     ResetPostEffects(b);
-    constexpr std::uint64_t kHoles = 19704, kFog = 19705;
-    std::vector<std::uint8_t> board(64 * 64 * 4, 0); // two holes in every 2x2 pixel block
-    for (int i = 0; i < 64 * 64; ++i) board[i * 4 + 3] = (i % 64 + i / 64) % 2 ? 255 : 0;
+    constexpr std::uint64_t kHoles = 19827, kFog = 19828;
+    const auto isHole = [](int x, int y) { return (x + y) % 2 == 0; }; // two in every 2x2 block
+    std::vector<std::uint8_t> board(64 * 64 * 4, 0);
+    for (int i = 0; i < 64 * 64; ++i) board[i * 4 + 3] = isHole(i % 64, i / 64) ? 0 : 255;
     CHECK(Upload(b, kHoles, 64, 64, TexFormat::RGBA8, board.data(), board.size()) != 0);
     std::vector<std::vector<std::uint8_t>> levels;
     TextureUploadDesc desc;
@@ -5780,32 +5799,35 @@ void TestFogMapBesideHoles(UrGLBackend& b) {
         desc.mips[0][m].size = levels[m].size();
     }
     CHECK(b.UploadTexture2D(desc) != 0);
-    Begin(b, 0, 0, 255);
-    SetFlatViewAtDepth(b, 0.0f);
-    b.SetLighting(false, false, false, 0, false);
-    MaterialDesc m = Textured(kHoles);
-    m.useVertexColor = false;
-    m.alphaTest = true;
-    m.alphaRef = 127;
-    m.hasFogMap = true;
-    m.stages[3].texCacheId = kFog;
-    m.stages[3].isValid = true;
-    m.stages[3].coordSource = 0;
-    b.SetMaterial(m);
-    DrawQuad(b);
-    b.EndFrame();
-    const Image img = Read(b);
-    int holes = 0, red = 0;
+    const auto draw = [&](bool holes) {
+        Begin(b, 0, 0, 255);
+        SetFlatViewAtDepth(b, 0.0f);
+        b.SetLighting(false, false, false, 0, false);
+        MaterialDesc m = Textured(kHoles);
+        m.useVertexColor = false;
+        m.alphaTest = holes;
+        m.alphaRef = 127;
+        m.hasFogMap = true;
+        m.stages[3].texCacheId = kFog;
+        m.stages[3].isValid = true;
+        m.stages[3].coordSource = 0;
+        b.SetMaterial(m);
+        DrawQuad(b);
+        b.EndFrame();
+        return Read(b);
+    };
+    const Image whole = draw(false), cut = draw(true);
+    int wrong = 0;
     for (int y = 0; y < 64; ++y) {
         for (int x = 0; x < 64; ++x) {
-            const Rgb c = img.At(x, y);
-            holes += c.r == 0 && c.g == 0 && c.b == 255;
-            red += c.r == 255 && c.g == 0 && c.b == 0;
+            const Rgb want = isHole(x, y) ? Rgb{0, 0, 255} : whole.At(x, y);
+            const Rgb got = cut.At(x, y);
+            wrong += got.r != want.r || got.g != want.g || got.b != want.b;
+            CHECK(whole.At(x, y).r > 0); // the first mip has a part in it
         }
     }
-    CHECK(holes == 32 * 64);
-    CHECK(red == 32 * 64);
-    if (red != 32 * 64) std::fprintf(stderr, "  %d holes, %d of 2048 right\n", holes, red);
+    CHECK(wrong == 0);
+    if (wrong != 0) std::fprintf(stderr, "  %d of 4096 pixels are wrong\n", wrong);
 }
 
 // UT99 packs the light of many surfaces into one page, so the smooth lightmap filter must stay

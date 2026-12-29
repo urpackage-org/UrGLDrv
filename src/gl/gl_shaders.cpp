@@ -377,9 +377,11 @@ vec4 sampleStageLiteral(sampler2D s2d, samplerCube scube, int valid, int hasCons
                         int isCube, int idx, vec4 coord, float uvScale) {
     if (valid == 0) return (hasConst != 0) ? constCol : vec4(1.0);
     if (isCube != 0) {
-        vec3 dir = coord.xyz;
-        vec4 c = texture(scube, dir); // for every pixel, or its neighbours have no defined mip
-        return (dot(dir, dir) > 1e-8) ? c : vec4(0.0, 0.0, 0.0, 1.0);
+        // Read for every pixel, or its neighbours have no defined mip. That needs a real direction.
+        float lenSq = dot(coord.xyz, coord.xyz);
+        bool hasDir = lenSq > 1e-8 && !isinf(lenSq);
+        vec4 c = texture(scube, hasDir ? coord.xyz : vec3(0.0, 0.0, 1.0));
+        return hasDir ? c : vec4(0.0, 0.0, 0.0, 1.0);
     }
     vec2 uv = coord.xy / projectiveDivisor(idx, coord);
     return texture(s2d, uv * uvScale);
