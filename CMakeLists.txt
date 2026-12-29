@@ -159,6 +159,8 @@ else()
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_scripts.py")
         add_test(NAME pack_upbr COMMAND "${URGL_PYTHON3}" -B
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_pack_upbr.py")
+        add_test(NAME package_release COMMAND "${URGL_PYTHON3}" -B
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_package_release.py")
         set_tests_properties(script_results pack_upbr PROPERTIES SKIP_RETURN_CODE 77)
     endif()
 endif()
