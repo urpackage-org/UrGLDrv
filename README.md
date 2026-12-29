@@ -1,6 +1,6 @@
 # UrGLDrv
 
-[![Release v0.3.4](https://img.shields.io/badge/release-v0.3.4-FFB61C?style=flat-square&labelColor=111111)](https://github.com/urpackage-org/UrGLDrv/releases)
+[![Release v0.3.7](https://img.shields.io/badge/release-v0.3.7-FFB61C?style=flat-square&labelColor=111111)](https://github.com/urpackage-org/UrGLDrv/releases)
 [![Bug Audit CI](https://github.com/urpackage-org/UrGLDrv/actions/workflows/bug-audit-ci.yml/badge.svg)](https://github.com/urpackage-org/UrGLDrv/actions/workflows/bug-audit-ci.yml)
 ![OpenGL 4.3+ Core](https://img.shields.io/badge/OpenGL-4.3%2B%20Core-26D9B8?style=flat-square&labelColor=111111)
 ![Games: UT2004 & UT99](https://img.shields.io/badge/games-UT2004%20%26%20UT99-3A7BD5?style=flat-square&labelColor=111111)
@@ -10,7 +10,7 @@ An open-source OpenGL 4.3+ Core render device (`UrGLDrv.UrGLRenderDevice`) for U
 
 UrGLDrv drops in next to stock `OpenGLDrv` with zero external libraries and zero vendor-specific GL extensions. It keeps stock visual parity across maps and mods while adding optional modern rendering: split stock and PBR shaders, drop-in `.zip` and `.upbr` PBR texture packs, Parallax Occlusion Mapping, `GL_RGBA16F` HDR with Neutral/ACES/AgX tone mapping, tunable linear bloom, and clean HUD separation, soft particles, GTAO contact shadows, screen-space reflections, FXAA, and AMD FidelityFX CAS sharpening. Original `.utx` and `.u` packages stay untouched, so online checksums remain valid.
 
-> **Status (v0.3.4):**
+> **Status (v0.3.7):**
 > - UT2004: live-verified with 0 GL errors across all 3 targets: Linux x86_64 (OldUnreal v3374), Windows x86_64 (OldUnreal v3374), and Windows x86 (Retail / Steam v3369).
 > - UT99: live-verified with 0 GL errors across all 4 targets: OldUnreal v469f (Linux x86_64, Windows x86_64, Windows x86) and Classic Retail v436 (Windows x86), with measured stock renderer parity (`0.9999` SSIM on UWindow, `0.9836–0.9927` SSIM across 3D demo scenes; `OneXBlending`, multi-octave `DetailMax`, `MacroTexture` 1X, v469f `RealtimeChangeCount` / v436 `bRealtimeChanged`, `Brightness * 2.0` gamma, `TEXF_BC4`/`BC5`/`BC7`/`R8`/`RG8`/`RGBA8_`, `Draw2DLine`/`Draw2DPoint`, UnrealEd viewport/hit-picking), UWindow menus, WarpZone portals, mirrors, F9 screenshots, and `TexturesPBR/` baked-light PBR with `_E` emissive maps.
 > - GPU support: requires OpenGL 4.3+ Core (AMD GCN+, NVIDIA GTX 400+, Intel Haswell HD 4200+ / Iris Xe / Arc). Uses standard OpenGL with zero vendor extensions and Khronos `glslangValidator`-verified GLSL 430 Core shaders (19 stages, 17 linked programs). Live-tested on AMD GPUs (Linux and Windows) and Mesa `llvmpipe`; NVIDIA and Intel feedback is welcome.
@@ -61,7 +61,7 @@ All shots below were captured live at native **4K (`3840x2160`)** on Linux x86_6
 - Full material translation for `UShader`, `UCombiner` (including nested combiner trees), `UFinalBlend`, `UTexModifier` (panners, rotators, oscillated/projected coords, envmaps), `UColorModifier`, `UOpacityModifier`, `UTexture`, `UCubemap`, `UTerrainMaterial`, `UParticleMaterial`, and `UProjectorMaterial`.
 - UT2004 parity for `CT_Color` vertex streams, sequential multi-stream static mesh UVs, `OB_Translucent`/`OB_Brighten` and `bMasked` blend state, and `LE_Sunlight`, `LE_QuadraticNonIncidence`, and `LE_Negative` dynamic lights.
 - `Detail` textures (`UTexture::Detail` and `UShader::Detail`; UT99 fades them out with distance like its stock renderers, UT2004 does not), distance fog, lightmaps, dynamic lights, stencil shadows and portals, UT99 WarpZone clip planes, and FBO-backed `ReadPixels` screenshots.
-- OpenGL 4.3+ Core pipeline with 3 `std140` uniform buffers, dirty-flagged state shadowing, double-buffered dynamic ring buffers, and configurable anisotropic filtering (8x default; LOD bias `-0.5` on UT2004 and `0` on UT99, like stock).
+- OpenGL 4.3+ Core pipeline with 3 `std140` uniform buffers, dirty-flagged state shadowing, triple-buffered dynamic ring buffers, and configurable anisotropic filtering (8x default; LOD bias `-0.5` on UT2004 and `0` on UT99, like stock).
 
 ### Modern rendering and sidecar PBR (v0.3.0+)
 
@@ -109,7 +109,7 @@ cmake --build build -j
 ctest --test-dir build --output-on-failure
 ```
 
-This builds `build/UrGLDrv.so` (UT2004 v3374), `build/ut99/UrGLDrv.so` (UT99 v469f), and runs the ABI layout, sidecar PBR, config, material translation, parser fuzz, and headless GL backend unit tests.
+This builds `build/UrGLDrv.so` (UT2004 v3374), `build/ut99/UrGLDrv.so` (UT99 v469f), and runs the unit tests: ABI layouts, both render devices against a fake OpenGL, texture packs, settings, material translation, damaged files, real pictures from the OpenGL backend, and the scripts (these need Python with Pillow and NumPy).
 
 ### Windows x64 and Windows x86 (UT2004 and UT99)
 
@@ -136,15 +136,20 @@ This outputs `build_win64\UrGLDrv.dll`, `build_win32\UrGLDrv.dll`, `build_ut99_w
 
 ## Quick start
 
-1. Pick the driver for your install:
-   - UT2004 Windows (OldUnreal v3374 64-bit): `build_win64\UrGLDrv.dll` + `System/UrGLDrv.int`
-   - UT2004 Windows (Classic Retail / Steam v3369 32-bit): `build_win32\UrGLDrv.dll` + `System/UrGLDrv.int`
-   - UT2004 Linux (OldUnreal v3374 64-bit): `build/UrGLDrv.so` + `System/UrGLDrv.int`
-   - UT99 Windows (OldUnreal v469f 64-bit): `build_ut99_win64\UrGLDrv.dll` + `System/ut99/UrGLDrv.int`
-   - UT99 Windows (OldUnreal v469f 32-bit): `build_ut99_win32\UrGLDrv.dll` + `System/ut99/UrGLDrv.int`
-   - UT99 Windows (Classic Retail v436 32-bit): `build_ut99_436_win32\UrGLDrv.dll` + `System/ut99/UrGLDrv.int`
-   - UT99 Linux (OldUnreal v469f 64-bit): `build/ut99/UrGLDrv.so` + `System/ut99/UrGLDrv.int`
-2. Copy both files into your game's `System/` folder.
+1. Get the file for your game from the [releases page](https://github.com/urpackage-org/UrGLDrv/releases). Every download holds a driver with the same name, but each one only works in its own game:
+
+   | Your game | Download ends in | If you build it yourself |
+   | :--- | :--- | :--- |
+   | UT2004 v3374 (OldUnreal), 64-bit Windows | `ut2004-win64-v3374.zip` | `build_win64\UrGLDrv.dll` |
+   | UT2004 v3369 (retail, Steam), 32-bit Windows | `ut2004-win32-v3369.zip` | `build_win32\UrGLDrv.dll` |
+   | UT2004 v3374 (OldUnreal), 64-bit Linux | `ut2004-linux-x64-v3374.tar.gz` | `build/UrGLDrv.so` |
+   | UT99 v469f (OldUnreal), 64-bit Windows | `ut99-win64-v469f.zip` | `build_ut99_win64\UrGLDrv.dll` |
+   | UT99 v469f (OldUnreal), 32-bit Windows | `ut99-win32-v469f.zip` | `build_ut99_win32\UrGLDrv.dll` |
+   | UT99 v436 (retail, Steam), 32-bit Windows | `ut99-win32-v436.zip` | `build_ut99_436_win32\UrGLDrv.dll` |
+   | UT99 v469f (OldUnreal), 64-bit Linux | `ut99-linux-x64-v469f.tar.gz` | `build/ut99/UrGLDrv.so` |
+
+   Not sure which one you have? Start the game once and open `UT2004.log` or `UnrealTournament.log` in its `System` folder. The line `Init: Version:` shows the version. UT99 v469f exists as a 32-bit and a 64-bit Windows game, and both use the `System` folder. The line `Init: Memory total:` tells them apart: `Virt=4095M` or less means 32-bit, and a much longer number such as `Virt=134217727M` means 64-bit.
+2. Copy the driver and `UrGLDrv.int` into your game's `System/` folder. If you built the driver yourself, take `System/UrGLDrv.int` for UT2004 and `System/ut99/UrGLDrv.int` for UT99.
 3. Enable the driver in your game INI:
    - UT2004 (`UT2004.ini`): under `[Engine.Engine]`, set `RenderDevice=UrGLDrv.UrGLRenderDevice`
    - UT99 (`UnrealTournament.ini`): under `[Engine.Engine]`, set `GameRenderDevice=UrGLDrv.UrGLRenderDevice` and `WindowedRenderDevice=UrGLDrv.UrGLRenderDevice`
@@ -158,7 +163,14 @@ RenderDevice=UrGLDrv.UrGLRenderDevice
 ; WindowedRenderDevice=UrGLDrv.UrGLRenderDevice
 ```
 
-4. Launch the game. To revert later, change `RenderDevice=` back to `D3DDrv.D3DRenderDevice` or `OpenGLDrv.OpenGLRenderDevice`.
+4. Launch the game. To go back later, restore the old value, for example `D3DDrv.D3DRenderDevice` or `OpenGLDrv.OpenGLRenderDevice`.
+
+### If UrGLDrv does not load
+
+UT99 v469f then starts with its software renderer. UT99 v436 and UT2004 stop with an error message. Search the game's log for `UrGLDrv`:
+
+- `Can't find file for package UrGLDrv` or `Load failed: 193` (`not a valid Win32 application`): the driver is not in the `System` folder, the download was damaged, or a 32-bit driver sits in a 64-bit game or the other way round. Compare your game with the table above and download the matching file again.
+- `this UrGLDrv.dll is made for ... and does not fit this game`: the driver belongs to another game or another version. Take the one from the table.
 
 > **Multiplayer, menu, and hybrid laptop notes:**
 > - UT2004's in-game Video menu uses a hardcoded renderer list in `GUI2K4.u`, so editing `RenderDevice=` in `UT2004.ini` is the reliable way to enable UrGLDrv. Because UrGLDrv modifies no `.u` packages, it works on standard and OldUnreal v3374 multiplayer servers (legacy 2004 AntiTCC servers that enforce a hardcoded renderer whitelist may still require a stock renderer).

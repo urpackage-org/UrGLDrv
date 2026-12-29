@@ -66,7 +66,7 @@ All shaders compile as strict `#version 430 core` with zero `#extension` directi
 All three UBOs are checked with `static_assert` at compile time and uploaded only when dirty:
 
 - `ViewFogUBO` (224 bytes): `view`, `proj`, `camWorldPos`, `fogParams`, `fogColor`, `viewFlags` (`flipY`, `fogEnabled`, `clipPlaneEnabled`, `hdrScene`), `clipPlane`, and `upDir` (offset 208; `xyz` = lighting-space up vector, `w` = SSR max roughness `0.35`).
-- `ObjectLightUBO` (592 bytes): `model`, `ambientColor`, `globalColor`, `lightFlags`, `objectFlags` (offset 112; `x` = lightmap UV slot, `y` = `bicubicLightmaps`), 8 dynamic lights (`lightPos`, `lightDir`, `lightColor`, `lightEnabled`, `lightDirectional`), and `lightmapBounds` (offset 576; atlas chart `minUV`/`maxUV` clamp).
+- `ObjectLightUBO` (592 bytes): `model`, `ambientColor`, `globalColor`, `lightFlags`, `objectFlags` (offset 112; `x` = lightmap UV slot, `y` = `bicubicLightmaps`), 8 dynamic lights (`lightPos` with the fade constant in `w`, `lightDir` with the spot cutoff in `w`, `lightColor` with the fade slope in `w`, `lightEnabled`, `lightDirectional`), and `lightmapBounds` (offset 576; atlas chart `minUV`/`maxUV` clamp).
 - `MaterialUBO` (1168 bytes): 8 texture stage matrices and constant colors, `constantColor`, `colorModTint`, `matParams` (`alphaRef`, `detailScale`, `alphaCutout`, `flipNormalY`), stage metadata flags, `matFlags0..3` (`matFlags3` at offset 736), `pbrParams`, nested combiner AST (`combineOps`, `combineArgs`, `extraConstColors`, `exprRefs`, `combineInfo` at offset 1104), `fxParams` (offset 1120; `POMScale`, UT99 `detailScaleV`, skin wrap, IBL strength), `fxParams2` (offset 1136; `softParticleDepth`, `emissiveScale`), and `rimParams` (offset 1152; `rimColor * rimStrength`, `rimPower`).
 
 ### Zero-dependency `.zip` / `.upbr` pack loader (`src/gl/sidecar_pbr.{h,cpp}`)
@@ -139,6 +139,8 @@ full -> drop SSR -> drop GTAO -> drop soft particles -> drop FXAA/CAS -> drop MS
 - `[19..25]`: `SetPrecacheMode`, `SetZBias`, `SetVertexStreams`, `SetDynamicStream`, `SetIndexBuffer`, `SetDynamicIndexBuffer`, `DrawPrimitive`
 - `[26..34]`: `PixoSetHint`, `PixoResetHint`, `PixoCreateTexture`, `LockDynBuffer`, `UnlockDynBuffer`, `DrawDynQuads`, `DrawQuads`, `IsLightmapping`, `ResolveRenderTarget`
 
+`EnableLighting` gets an `FSphere` by value. On Linux that is a hidden pointer (the engine's class has a copy constructor), on Windows x64 a pointer to a copy, and on Windows x86 the 16 bytes lie on the stack. The sphere belongs to the state that `PushState` and `PopState` save.
+
 ## Verified UT2004 Windows ABIs (`win64_3374` and `win32_3369`)
 
 - Layouts and slot numbers are defined in `include/ue2_abi_3374_win64.h`, `include/ue2_abi_3369_win32.h`, and verified by `tests/test_win_abi_layout.cpp`.
@@ -154,7 +156,7 @@ full -> drop SSR -> drop GTAO -> drop soft particles -> drop FXAA/CAS -> drop MS
 
 ## Verification and automated testing
 
-- Unit and ABI tests (`ctest`, 7/7 on Linux + Windows MSVC x64/x86): `abi_layout`, `ut99_abi_layout`, `sidecar_pbr`, `config`, `material_translate`, `parser_fuzz`, `gl_backend_headless`, and `test_win_abi_layout`.
+- Unit and ABI tests: `ctest` runs 12 tests on Linux (`abi_layout`, `ut99_abi_layout`, `ut99_draw`, `ut2004_device`, `sidecar_pbr`, `config`, `material_translate`, `parser_fuzz`, `gl_backend_headless`, `script_results`, `pack_upbr`, `package_release`). `scripts/test_win.bat` builds and runs the portable ones on Windows with MSVC x64 and x86, plus `test_win_abi_layout`, `test_win_wgl` against the real driver, `test_win_window` and `test_win_setres` for fullscreen switches with stand-in game windows, `test_win_load`, which loads the finished DLLs without a game, and `test_win_imports`, which checks that the v436 driver refuses the v469f engine.
 - Shader compliance: `scripts/validate_shaders.py` validates all 19 embedded GLSL 430 Core shader stages and all 17 linked programs with Khronos `glslangValidator`.
 - Static and dynamic analysis: GitHub Actions CI runs ASan + UBSan + LSan, Mesa `llvmpipe` headless OpenGL + UBSan, parallel `clang-tidy`, CodeQL, and Windows MSVC x64/x86 builds and tests on every push.
 - Live offscreen smoke suite: `scripts/smoke_test_linux.sh` tests UT2004 (`DM-Rankin`, `ONS-Torlan`) and UT99 (`DM-Deck16][`, `CTF-Coret`, `DM-Fractal`) inside `bwrap` read-only sandboxes under `gamescope --backend headless` with `URGL_GL_DEBUG=1`.
