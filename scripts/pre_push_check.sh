@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Fast local pre-push check for UrGLDrv.
-# Default: incremental Release + ASan/UBSan builds and all 7/7 CTests on the local GPU (~1s warm).
+# Default: incremental Release + ASan/UBSan builds and all CTests on the local GPU (~1s warm).
 # Optional: --tidy (parallel clang-tidy), --smoke (live offscreen 5-map smoke test), --all.
 set -euo pipefail
 
@@ -15,7 +15,7 @@ for arg in "$@"; do
         --all)   RUN_TIDY=1; RUN_SMOKE=1 ;;
         -h|--help)
             echo "Usage: $0 [--tidy] [--smoke] [--all]"
-            echo "  (default)  Incremental Release + ASan/UBSan builds and all 7/7 CTests on GPU"
+            echo "  (default)  Incremental Release + ASan/UBSan builds and all CTests on GPU"
             echo "  --tidy     Also run parallel clang-tidy static analysis (matches CI)"
             echo "  --smoke    Also run live offscreen UT2004 + UT99 5-map smoke test"
             echo "  --all      Run everything above"
@@ -38,14 +38,14 @@ else
     echo "SKIP: glslangValidator not installed; skipping strict GLSL check"
 fi
 
-echo "=== [1/2] Release build + 7/7 tests (GPU OpenGL 4.3+) ==="
+echo "=== [1/2] Release build + all tests (GPU OpenGL 4.3+) ==="
 cmake -S . -B build \
     -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_CXX_FLAGS="-O2 -Wall -Wextra -Werror -Wno-unused-parameter" >/dev/null
 cmake --build build --parallel
 URGL_REQUIRE_GL_TEST=1 ctest --test-dir build --no-tests=error --output-on-failure
 
-echo "=== [2/2] ASan + UBSan build + 7/7 tests (LSan on CPU/fuzz + GPU GL) ==="
+echo "=== [2/2] ASan + UBSan build + all tests (LSan on CPU/fuzz + GPU GL) ==="
 cmake -S . -B build-san \
     -DCMAKE_BUILD_TYPE=Debug \
     -DCMAKE_CXX_FLAGS="-O1 -fsanitize=address,undefined -fno-omit-frame-pointer -Wall -Wextra -Werror -Wno-unused-parameter" \

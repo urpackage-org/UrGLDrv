@@ -8,6 +8,7 @@ import tarfile
 import tempfile
 import time
 import unittest
+from unittest import mock
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -17,14 +18,18 @@ import package_release as release
 WHEN = 1798500000
 
 
-def fake_library(target, marker=None, machine=None):
-    machine = target.machine if machine is None else machine
+def fake_library(target, text=None, is_library=True):
+    """Headers, one section with the text and nothing else."""
+    text = (target.marker if text is None else text) + b"\0"
     if target.library.endswith(".so"):
-        header = b"\x7fELF\x02".ljust(18, b"\0") + struct.pack("<H", machine)
-    else:
-        header = b"MZ".ljust(60, b"\0") + struct.pack("<I", 64) + b"PE\0\0" \
-            + struct.pack("<H", machine)
-    return header.ljust(200, b"\0") + (target.marker if marker is None else marker) + b"\0"
+        header = struct.pack("<16sHHIQQQIHHHHHH", b"\x7fELF\x02\x01\x01", 3 if is_library else 1,
+                             target.machine, 1, 0, 0, 64 + len(text), 0, 64, 0, 0, 64, 2, 0)
+        return header + text + bytes(2 * 64)
+    header = b"MZ".ljust(60, b"\0") + struct.pack("<I", 64)
+    header += struct.pack("<4sHHIIIHH", b"PE\0\0", target.machine, 1, 0, 0, 0, 0,
+                          0x2000 if is_library else 0)
+    header += struct.pack("<8sIIIIIIHHI", b".rdata", 0, 0, len(text), 128, 0, 0, 0, 0, 0)
+    return header + text
 
 
 class PackageRelease(unittest.TestCase):
@@ -81,9 +86,18 @@ class PackageRelease(unittest.TestCase):
             self.assertEqual(hashlib.sha256(data).hexdigest(), digest)
 
     def test_same_input_gives_same_bytes(self):
-        for first, second in zip(self.pack("one"), self.pack("two")):
+        one = self.pack("one")
+        two = self.pack("two")
+        for name in ("LICENSE", "README.md", "System/UrGLDrv.int", "System/ut99/UrGLDrv.int"):
+            path = self.dir / "crlf" / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes((ROOT / name).read_bytes().replace(b"\n", b"\r\n"))
+        with mock.patch.object(release, "ROOT", self.dir / "crlf"):  # a checkout on Windows
+            three = self.pack("three")
+        for first, second, third in zip(one, two, three):
             data = first.read_bytes()
             self.assertEqual(data, second.read_bytes(), first.name)
+            self.assertEqual(data, third.read_bytes(), first.name)
             if first.name.endswith(".zip"):  # both were packed in the same second
                 with zipfile.ZipFile(first) as archive:
                     dates = {info.date_time for info in archive.infolist()}
@@ -91,20 +105,31 @@ class PackageRelease(unittest.TestCase):
             else:
                 self.assertEqual(struct.unpack_from("<I", data, 4)[0], WHEN)
 
-    def test_refuses_mixed_up_libraries(self):
-        by_name = {target.archive: target for target in release.TARGETS}
-        right = by_name["ut99-win64-v469f.zip"]
-        other = by_name["ut99-win32-v469f.zip"]
-        for data, message in (
-                (fake_library(other), "processor"),
-                (fake_library(right, machine=release.X86), "processor"),
-                (fake_library(right, marker=b"UT2004 v3374 (64-bit)"), "does not say"),
-                (b"", "processor"),
-                (b"MZ".ljust(60, b"\0") + b"\xff\xff\xff\xff", "processor")):
-            self.write(right, data)
-            with self.assertRaisesRegex(ValueError, f"build_ut99_win64.*{message}"):
+    def test_refuses_wrong_libraries(self):
+        by_name = {target.archive.partition(".")[0]: target for target in release.TARGETS}
+        win64, win32 = by_name["ut99-win64-v469f"], by_name["ut99-win32-v469f"]
+        linux = by_name["ut99-linux-x64-v469f"]
+        for target, data, message in (
+                (win64, fake_library(win32), "not a complete library"),
+                (win64, fake_library(by_name["ut2004-win64-v3374"]), "does not say"),
+                (win32, fake_library(by_name["ut99-win32-v436"]), "does not say"),
+                (linux, fake_library(by_name["ut2004-linux-x64-v3374"]), "does not say"),
+                (win64, fake_library(win64)[:-1], "not a complete library"),
+                (linux, fake_library(linux)[:-1], "not a complete library"),
+                (win64, fake_library(win64, is_library=False), "not a complete library"),
+                (linux, fake_library(linux, is_library=False), "not a complete library"),
+                (linux, fake_library(linux, linux.marker + b"\0libasan.so.8"), "test build"),
+                (linux, fake_library(linux, linux.marker + b"\0libubsan.so.1"), "test build"),
+                (win64, b"", "not a complete library"),
+                (win64, b"MZ".ljust(60, b"\0") + b"\xff\xff\xff\xff", "not a complete library")):
+            self.write(target, data)
+            with self.assertRaisesRegex(ValueError, f"{target.library}.*{message}"):
                 self.pack()
             self.assertFalse((self.dir / "out").exists())
+            self.write(target, fake_library(target))
+        with mock.patch.object(release, "ROOT", self.dir), self.assertRaises(FileNotFoundError):
+            self.pack()  # no LICENSE there
+        self.assertFalse((self.dir / "out").exists())
 
     def test_keeps_an_existing_release(self):
         self.pack()
@@ -114,7 +139,7 @@ class PackageRelease(unittest.TestCase):
     def test_every_other_download_exists(self):
         names = " ".join(target.archive for target in release.TARGETS)
         for target in release.TARGETS:
-            for word in target.other.split():
+            for word in target.other.replace(",", "").split():
                 if "-win" in word:
                     self.assertIn(word + ".zip", names)
 

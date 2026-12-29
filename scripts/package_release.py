@@ -46,10 +46,10 @@ TARGETS = (
            "UT2004 v3374 (OldUnreal) take ut2004-win64-v3374"),
     Target("ut99-win64-v469f.zip", "build_ut99_win64/UrGLDrv.dll", b"UT99 v469f (64-bit)", X64,
            "UT99 v469f (OldUnreal), 64-bit Windows",
-           "the 32-bit game take ut99-win32-v469f"),
+           "the 32-bit game take ut99-win32-v469f, for UT99 v436 (retail, Steam) ut99-win32-v436"),
     Target("ut99-win32-v469f.zip", "build_ut99_win32/UrGLDrv.dll", b"UT99 v469f (32-bit)", X86,
            "UT99 v469f (OldUnreal), 32-bit Windows",
-           "the 64-bit game take ut99-win64-v469f"),
+           "the 64-bit game take ut99-win64-v469f, for UT99 v436 (retail, Steam) ut99-win32-v436"),
     Target("ut99-win32-v436.zip", "build_ut99_436_win32/UrGLDrv.dll", b"UT99 v436 (32-bit)", X86,
            "UT99 v436 (retail and Steam), 32-bit Windows",
            "UT99 v469f (OldUnreal) take ut99-win64-v469f or ut99-win32-v469f"),
@@ -61,21 +61,33 @@ TARGETS = (
 
 
 def machine_of(data: bytes) -> int:
-    """Processor in a PE or 64-bit ELF header, or 0."""
-    if data[:5] == b"\x7fELF\x02" and len(data) >= 20:
-        return struct.unpack_from("<H", data, 18)[0]
+    """Processor of a complete Windows DLL or 64-bit Linux library, 0 for anything else."""
+    if data[:5] == b"\x7fELF\x02" and len(data) >= 64:
+        kind, machine = struct.unpack_from("<HH", data, 16)
+        sections = struct.unpack_from("<Q", data, 40)[0]  # this table ends the file
+        size, count = struct.unpack_from("<HH", data, 58)
+        return machine if kind == 3 and len(data) >= sections + size * count else 0
     if data[:2] == b"MZ" and len(data) >= 64:
         pe = struct.unpack_from("<I", data, 60)[0]
-        if data[pe:pe + 4] == b"PE\0\0" and len(data) >= pe + 6:
-            return struct.unpack_from("<H", data, pe + 4)[0]
+        if data[pe:pe + 4] == b"PE\0\0" and len(data) >= pe + 24:
+            machine, count = struct.unpack_from("<HH", data, pe + 4)
+            optional, flags = struct.unpack_from("<HH", data, pe + 20)
+            sections = pe + 24 + optional
+            if flags & 0x2000 and len(data) >= sections + 40 * count:
+                ends = [sum(struct.unpack_from("<II", data, sections + 40 * i + 16))
+                        for i in range(count)]
+                return machine if len(data) >= max(ends, default=0) else 0
     return 0
 
 
 def check_library(target: Target, data: bytes) -> None:
     if machine_of(data) != target.machine:
-        raise ValueError(f"{target.library} is not built for the processor of {target.game}")
-    if data.count(target.marker) == 0:
+        raise ValueError(f"{target.library} is not a complete library for the "
+                         f"processor of {target.game}")
+    if target.marker not in data:
         raise ValueError(f"{target.library} does not say that it is made for {target.game}")
+    if b"libasan.so" in data or b"libubsan.so" in data:
+        raise ValueError(f"{target.library} is a test build that needs sanitizer libraries")
 
 
 def install_text(target: Target, version: str) -> str:
@@ -95,6 +107,10 @@ def install_text(target: Target, version: str) -> str:
         "1. Close the game.",
         f"2. Copy {library} and UrGLDrv.int from this System folder into the game's System folder.",
         f"3. Open {settings} and find [Engine.Engine].",
+    ]
+    if linux:
+        lines += ["   (With -nohomedir the game uses the System folder next to the game instead.)"]
+    lines += [
         "   Write down what is set there now, then change it to:",
         *(f"     {key}=UrGLDrv.UrGLRenderDevice" for key in keys),
         "4. Start the game.",
@@ -120,9 +136,9 @@ def install_text(target: Target, version: str) -> str:
         lines += [
             "",
             "32-BIT OR 64-BIT?",
-            "Both kinds of UT99 v469f use the System folder. The log tells them apart:",
-            "  Init: Memory total: Phys=... Pagef=... Virt=4095M        this game is 32-bit",
-            "  Init: Memory total: Phys=... Pagef=... Virt=134217727M   this game is 64-bit",
+            "Both kinds of UT99 v469f use the System folder. Look for Virt= in the log:",
+            "  Init: Memory total: Phys=... Pagef=... Virt=4095M",
+            "4095M or less: 32-bit game. A much longer number like 134217727M: 64-bit game.",
         ]
     lines += [
         "",
@@ -159,26 +175,29 @@ def write_tar(path: Path, files: dict[str, bytes], when: int) -> None:
 
 
 def package(version: str, windows: Path, linux: Path, out: Path, when: int) -> list[Path]:
+    # Read and check everything before anything is written.
     libraries = {}
-    for target in TARGETS:  # check them all before anything is written
+    for target in TARGETS:
         folder = linux if target.archive.endswith(".tar.gz") else windows
         libraries[target] = (folder / target.library).read_bytes()
         check_library(target, libraries[target])
+    texts = {name: (ROOT / name).read_bytes().replace(b"\r\n", b"\n")  # as Git stores them
+             for name in ("LICENSE", "README.md", "System/UrGLDrv.int", "System/ut99/UrGLDrv.int")}
     out.mkdir(parents=True, exist_ok=True)
     if any(out.iterdir()):
         raise ValueError(f"{out} is not empty")
     archives = []
     for target, library in libraries.items():
         is_zip = target.archive.endswith(".zip")
-        names = "System/ut99" if target.archive.startswith("ut99") else "System"
+        folder = "System/ut99" if target.archive.startswith("ut99") else "System"
         # Notepad on old Windows versions needs CR LF.
         text = install_text(target, version).replace("\n", "\r\n" if is_zip else "\n")
         files = {
             "INSTALL.txt": text.encode("ascii"),
-            "LICENSE": (ROOT / "LICENSE").read_bytes(),
-            "README.md": (ROOT / "README.md").read_bytes(),
+            "LICENSE": texts["LICENSE"],
+            "README.md": texts["README.md"],
             "System/" + Path(target.library).name: library,
-            "System/UrGLDrv.int": (ROOT / names / "UrGLDrv.int").read_bytes(),
+            "System/UrGLDrv.int": texts[f"{folder}/UrGLDrv.int"],
         }
         path = out / f"UrGLDrv-{version}-{target.archive}"
         (write_zip if is_zip else write_tar)(path, files, when)
