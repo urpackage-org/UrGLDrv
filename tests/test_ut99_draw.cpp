@@ -293,6 +293,26 @@ void TestDeviceSettings() {
     CHECK(defaults.HighDetailActors && defaults.DetailTextures);
 }
 
+// The player's own settings in ~/.utpg/System, also through a link to the home folder.
+void TestHomeSettings() {
+    const auto dir = MakeTestDir("urgl-ut99-home-");
+    const auto system = dir / "real/.utpg/System";
+    fs::create_directories(system);
+    std::ofstream(system / "UnrealTournament.ini")
+        << "[UrGLDrv.UrGLRenderDevice]\nMSAA=2\nBloom=True\n";
+    std::ofstream(system / "UrGLDrv.ini") << "[UrGLDrv.UrGLRenderDevice]\nMSAA=8\n";
+    fs::create_directory_symlink(dir / "real", dir / "link");
+    for (const char* home : {"real", "link"}) {
+        setenv("HOME", (dir / home).c_str(), 1);
+        const urgl::Config config = LoadUt99Config({}, {});
+        CHECK(config.msaa == 8 && config.bloom);
+    }
+    setenv("HOME", (dir / "missing").c_str(), 1);
+    CHECK(LoadUt99Config({}, {}).msaa == 0);
+    unsetenv("HOME");
+    fs::remove_all(dir);
+}
+
 // Stock UT99 ships LODBias=0. Only UT2004 pulls distant textures half a mip level sharper.
 void TestLodBias() {
     lowestLodBias = 1;
@@ -996,6 +1016,7 @@ int main() {
     }
     TestEndFlash();
     TestDeviceSettings();
+    TestHomeSettings();
     TestLodBias();
     TestTextureVariants();
     TestHighlightedDiffuse();

@@ -126,17 +126,6 @@ void AppendUniqueIni(std::vector<fs::path>& inis, const fs::path& candidate) {
     inis.push_back(candidate);
 }
 
-#ifndef _WIN32
-// The player's home folder by its real path; empty when there is none.
-fs::path HomeDir() {
-    const char* home = std::getenv("HOME");
-    if (!home || !*home) return {};
-    std::error_code ec;
-    fs::path dir = fs::canonical(home, ec);
-    return ec ? fs::path{} : dir;
-}
-#endif
-
 fs::path FindIni(const fs::path& moduleDir, const char* name) {
     std::error_code ec;
     if (!moduleDir.empty() && fs::is_regular_file(moduleDir / name, ec) && !ec) {
@@ -371,6 +360,16 @@ Config LoadConfig(const std::vector<fs::path>& iniFiles, EnvFn env, ConfigLogFn 
     ApplyConfigEnv(config, env);
     return config;
 }
+
+#ifndef _WIN32
+fs::path HomeDir() {
+    const char* home = std::getenv("HOME");
+    if (!home || !*home) return {};
+    std::error_code ec;
+    fs::path dir = fs::canonical(home, ec);
+    return ec ? fs::path{} : dir;
+}
+#endif
 
 Config LoadConfig(ConfigLogFn log) {
     std::vector<fs::path> inis;

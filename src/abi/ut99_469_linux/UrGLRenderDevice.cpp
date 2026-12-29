@@ -892,8 +892,8 @@ urgl::Config LoadUt99Config(const fs::path& libDir, const fs::path& cwd) {
         inis.push_back(cwd / "UnrealTournament.ini");
         inis.push_back(cwd / "UrGLDrv.ini");
     }
-    if (const char* home = std::getenv("HOME"); home && *home) {
-        const fs::path userSys = fs::path(home) / ".utpg" / "System";
+    if (const fs::path home = urgl::HomeDir(); !home.empty()) {
+        const fs::path userSys = home / ".utpg" / "System";
         if (userSys != libDir && userSys != cwd) {
             inis.push_back(userSys / "UnrealTournament.ini");
             inis.push_back(userSys / "UrGLDrv.ini");

@@ -72,4 +72,9 @@ Config LoadConfig(const std::vector<std::filesystem::path>& iniFiles, EnvFn env 
 // then ~/.ut2004/System/ on Linux.
 Config LoadConfig(ConfigLogFn log = nullptr);
 
+#ifndef _WIN32
+// The player's home folder by its real path; empty when there is none.
+std::filesystem::path HomeDir();
+#endif
+
 } // namespace urgl
