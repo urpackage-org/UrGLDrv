@@ -343,15 +343,21 @@ def main():
             maps[suf] = p
             input_bytes += p.stat().st_size
 
+    if len(ini_files) > 1:
+        names = ", ".join(p.name for p in ini_files)
+        raise SystemExit(f"ERROR: more than one UrGLDrv_Materials.ini: {names}")
     mask_sources = set()
     skin_masks = read_skin_masks(ini_files[0], sources=mask_sources) if ini_files else {}
     out_path = Path(args.output).resolve()
     out_path.parent.mkdir(parents=True, exist_ok=True)
+    # Moved over the old archive at the end, so a failed run leaves that one alone.
+    part_dir = Path(tempfile.mkdtemp(prefix="urgl-pack-", dir=out_path.parent))
+    part_path = part_dir / out_path.name
     tmp_dir = Path(tempfile.mkdtemp(prefix="urgl-pack-"))
 
     counts = defaultdict(int)
     try:
-        with zipfile.ZipFile(out_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+        with zipfile.ZipFile(part_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
             for ini in ini_files:
                 zf.write(ini, "UrGLDrv_Materials.ini")
                 counts["ini"] += 1
@@ -433,7 +439,9 @@ def main():
                     dds = encode_dxt_dds(Image.fromarray(rgba, mode="RGBA"), "dxt5", tmp_dir, f"e_{idx}")
                     zf.writestr(f"{prefix}{base}_E.dds", dds)
                     counts["e"] += 1
+        part_path.replace(out_path)
     finally:
+        shutil.rmtree(part_dir, ignore_errors=True)
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
     out_bytes = out_path.stat().st_size

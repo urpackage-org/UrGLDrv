@@ -27,6 +27,12 @@ jobs:
           sudo apt-get install -y --no-install-recommends glslang-tools
           python3 scripts/validate_shaders.py
 
+      - name: Install what the script tests need
+        run: |
+          sudo apt-get install -y --no-install-recommends python3-numpy python3-pil imagemagick
+          # ImageMagick 6 calls the program `convert`. It takes the same options.
+          command -v magick || sudo ln -s "$(command -v convert)" /usr/local/bin/magick
+
       - name: Configure with ASan & UBSan
         run: |
           cmake -S . -B build-san \
@@ -39,6 +45,8 @@ jobs:
 
       - name: Run CPU unit & parser fuzz tests under ASan + UBSan + LSan
         env:
+          # Without NumPy, Pillow or ImageMagick the script tests would be skipped, and the run green.
+          URGL_REQUIRE_SCRIPT_TESTS: "1"
           ASAN_OPTIONS: detect_leaks=1:strict_string_checks=1:abort_on_error=1
           UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
         run: ctest --test-dir build-san --no-tests=error -E "^gl_backend_headless$" --output-on-failure --verbose

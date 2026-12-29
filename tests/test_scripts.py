@@ -16,6 +16,8 @@ try:
     import numpy  # noqa: F401
     from PIL import Image
 except ImportError:
+    if os.environ.get("URGL_REQUIRE_SCRIPT_TESTS") == "1":
+        raise
     print("Pillow and NumPy are required for harness tests")
     raise SystemExit(77)
 

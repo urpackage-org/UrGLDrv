@@ -1,5 +1,9 @@
+import contextlib
 import io
+import os
+import runpy
 import shutil
+import struct
 import sys
 import tempfile
 import unittest
@@ -7,12 +11,16 @@ import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
+REQUIRED = os.environ.get("URGL_REQUIRE_SCRIPT_TESTS") == "1"
 try:
     import numpy as np
     from PIL import Image
 except ImportError:
+    if REQUIRED:
+        raise
     print("Skipping texture pack tests (Pillow and NumPy are required)")
     sys.exit(77)
+MAGICK = REQUIRED or shutil.which("magick")
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -36,7 +44,7 @@ class TextureTests(unittest.TestCase):
         with zipfile.ZipFile(output) as archive:
             return {name: archive.read(name) for name in archive.namelist()}
 
-    @unittest.skipUnless(shutil.which("magick"), "ImageMagick is required for DXT encoding")
+    @unittest.skipUnless(MAGICK, "ImageMagick is required for DXT encoding")
     def test_orm_and_split_height(self):
         Image.new("RGB", (8, 8), (255, 128, 0)).save(self.source / "Floor_ORM.tga")
         height = Image.new("RGB", (8, 8), (32, 255, 255))
@@ -49,7 +57,7 @@ class TextureTests(unittest.TestCase):
             self.assertAlmostEqual(image.getpixel((0, 0))[3], 32, delta=2)
             self.assertAlmostEqual(image.getpixel((7, 0))[3], 224, delta=2)
 
-    @unittest.skipUnless(shutil.which("magick"), "ImageMagick is required for DXT encoding")
+    @unittest.skipUnless(MAGICK, "ImageMagick is required for DXT encoding")
     def test_mixed_case_orm_and_split_height(self):
         Image.new("RGB", (8, 8), (245, 60, 40)).save(self.source / "Floor_ORM.tga")
         Image.new("L", (8, 8), 32).save(self.source / "floor_H.tga")
@@ -61,7 +69,7 @@ class TextureTests(unittest.TestCase):
             for actual, expected in zip(image.getpixel((0, 0)), (245, 60, 40, 32)):
                 self.assertAlmostEqual(actual, expected, delta=5)
 
-    @unittest.skipUnless(shutil.which("magick"), "ImageMagick is required for DXT encoding")
+    @unittest.skipUnless(MAGICK, "ImageMagick is required for DXT encoding")
     def test_orm_alpha_requires_explicit_use(self):
         atlas = Image.new("RGBA", (8, 8), (255, 128, 0, 32))
         atlas.paste((255, 128, 0, 224), (4, 0, 8, 8))
@@ -87,7 +95,7 @@ class TextureTests(unittest.TestCase):
                     self.assertAlmostEqual(image.getpixel((0, 0))[3], 32, delta=2)
                     self.assertAlmostEqual(image.getpixel((7, 0))[3], 224, delta=2)
 
-    @unittest.skipUnless(shutil.which("magick"), "ImageMagick is required for DXT encoding")
+    @unittest.skipUnless(MAGICK, "ImageMagick is required for DXT encoding")
     def test_shared_orm_skin_masks(self):
         atlas = Image.new("RGBA", (8, 8), (255, 128, 0, 64))
         for pkg in ("Other", "Players"):
@@ -116,6 +124,48 @@ class TextureTests(unittest.TestCase):
             self.assertEqual(packed[f"{name}_ORM.dds"][84:88], b"DXT1", name)
         with Image.open(io.BytesIO(packed["Relief_ORMH.dds"])) as image:
             self.assertAlmostEqual(image.getpixel((0, 0))[3], 96, delta=2)
+
+    def test_failed_pack_keeps_the_old_archive(self):
+        Image.new("RGB", (4, 4), 64).save(self.source / "Wall_D.png")
+        output = self.root / "test.upbr"
+        output.write_bytes(b"old archive")
+        with patch.object(pack_upbr.shutil, "which", return_value="magick"), \
+             patch.object(pack_upbr, "encode_dxt_dds", side_effect=RuntimeError("no space")), \
+             self.assertRaises(RuntimeError):
+            self.pack()
+        self.assertEqual(output.read_bytes(), b"old archive")
+        self.assertEqual(sorted(p.name for p in self.root.iterdir()), ["TexturesPBR", "test.upbr"])
+
+    def test_two_packers_do_not_share_a_file(self):
+        Image.new("RGB", (4, 4), 64).save(self.source / "Wall_D.png")
+        other = self.root / "test.upbr.tmp"
+        other.write_bytes(b"not ours")
+        calls = []
+
+        def encode(*args):
+            calls.append(args)
+            if len(calls) > 1:
+                return b"second"
+            # A whole second run, while the first one is still at work.
+            self.assertEqual(self.pack(), {"Wall_D.dds": b"second"})
+            return b"first"
+
+        with patch.object(pack_upbr.shutil, "which", return_value="magick"), \
+             patch.object(pack_upbr, "encode_dxt_dds", side_effect=encode):
+            self.assertEqual(self.pack(), {"Wall_D.dds": b"first"})
+        self.assertEqual(other.read_bytes(), b"not ours")
+        self.assertEqual(sorted(p.name for p in self.root.iterdir()),
+                         ["TexturesPBR", "test.upbr", "test.upbr.tmp"])
+
+    def test_two_material_files_are_an_error(self):
+        for name in ("UrGLDrv_Materials.ini", "urgldrv_materials.INI"):
+            (self.source / name).write_text("[Wall]\n", encoding="utf-8")
+        if len(list(self.source.iterdir())) < 2:
+            self.skipTest("the file system ignores case")
+        with patch.object(pack_upbr.shutil, "which", return_value="magick"), \
+             self.assertRaisesRegex(SystemExit, "UrGLDrv_Materials.ini"):
+            self.pack()
+        self.assertFalse((self.root / "test.upbr").exists())
 
     def test_material_booleans(self):
         ini = self.source / "UrGLDrv_Materials.ini"
@@ -272,6 +322,98 @@ class TextureTests(unittest.TestCase):
             run(512)
             self.assertEqual(calls, ["export", ("upscale", 512), ("moge", 64)])
 
+    def test_forge_fails_when_a_gate_fails(self):
+        (self.root / "Textures").mkdir()
+        (self.root / "Textures/World.utx").touch()
+        record = {"family": "Concrete", "diffuse": True, "emissive": False,
+                  "delta_e": 1.0, "ssim": 0.99, "unit_normal_err": 0.0, "min_nz": 0.5,
+                  "seam_err_normal": 0.0, "has_nan": False, "wet_plastic_violation": False}
+        argv = ["forge", "--game-dir", str(self.root), "--maps", "Test.ut2",
+                "--work-dir", str(self.root / "work"), "--out-root", str(self.root / "out")]
+        for change, status in (
+                ({}, 0), ({"delta_e": 3.6}, 1), ({"wet_plastic_violation": True}, 1),
+                ({"ssim": 0.88, "seam_err_normal": 0.0156}, 0),
+                ({"ssim": 0.8799}, 1), ({"seam_err_normal": 0.0158}, 1),
+                # Without a diffuse map the game keeps its own picture.
+                ({"diffuse": False, "delta_e": 9.0, "ssim": 0.2}, 0),
+                ({"diffuse": False, "seam_err_normal": 0.0158}, 1)):
+            with self.subTest(change=change), \
+                 patch.object(sys, "argv", argv), \
+                 patch.object(forge.urllib.request, "urlopen"), \
+                 patch.object(forge, "collect_map_textures", return_value=[("World", "Brick")]), \
+                 patch.object(forge, "refresh_cached_image", return_value=True), \
+                 patch.object(forge, "forge_texture", return_value={**record, **change}):
+                self.assertEqual(forge.main(), status)
+
+    def test_forge_fails_without_a_texture(self):
+        broken = self.root / "Broken.ut2"
+        broken.write_bytes(struct.pack("<IHHIIIIIII", 0x9E2A83C1, 128, 29, 0, 9, 36, 0, 0, 1, 36))
+        argv = ["forge", "--game-dir", str(self.root), "--maps", str(broken),
+                "--work-dir", str(self.root / "work"), "--out-root", str(self.root / "out")]
+        with patch.object(sys, "argv", argv), patch("urllib.request.urlopen"), \
+             self.assertRaises(SystemExit) as stop:
+            runpy.run_path(forge.__file__, run_name="__main__")
+        self.assertEqual(stop.exception.code, 1)
+
+    def test_forge_skips_damaged_packages(self):
+        def length(n):
+            return bytes([n]) if n < 64 else bytes([0x40 | n & 0x3F, n >> 6])
+
+        def package(names, imports, name_count=None):
+            table = b"".join(length(len(n) + 1) + n + b"\0" + bytes(4) for n in names)
+            entries = b"".join(bytes([cpkg, cname]) + struct.pack("<i", outer) + bytes([obj])
+                               for cpkg, cname, outer, obj in imports)
+            header = struct.pack("<IHHIIIIIII", 0x9E2A83C1, 128, 29, 0,
+                                 len(names) if name_count is None else name_count, 36,
+                                 0, 0, len(imports), 36 + len(table))
+            return header + table + entries
+
+        names = [b"Core", b"Package", b"Engine", b"Texture", b"World", b"Brick"]
+        good = package(names, [(0, 1, 0, 4), (2, 3, -1, 5)])
+        path = self.root / "Test.ut2"
+        path.write_bytes(good)
+        self.assertEqual(forge.parse_package_imports(path), ({("World", "Brick")}, set()))
+        # A name turns into a file name.
+        imports = [(0, 1, 0, 4), (2, 3, -1, 5), (2, 3, -1, 6)]
+        for bad in (b"Bri\0ck", b"Bri\nck", b"../Brick", b"..\\Brick", b"C:Brick",
+                    b"..", b"", b"x" * 65):
+            with self.subTest(bad=bad):
+                path.write_bytes(package(names + [bad], imports))
+                self.assertEqual(forge.parse_package_imports(path), ({("World", "Brick")}, set()))
+        for case, data in {
+            "cut in the names": good[:50],
+            "cut in the imports": good[:-3],
+            "too many names": package(names, [], name_count=5000),
+            "missing outer": package(names, [(0, 1, 0, 4), (2, 3, -9, 5)]),
+        }.items():
+            with self.subTest(case=case), \
+                 contextlib.redirect_stdout(io.StringIO()) as output:
+                path.write_bytes(data)
+                self.assertEqual(forge.parse_package_imports(path), (set(), set()))
+                self.assertIn("Test.ut2", output.getvalue())
+
+    def test_forge_measures_the_picture_it_writes(self):
+        def stripes(path, size, width, dark, light):
+            row = np.where(np.arange(size) // width % 2, light, dark).astype(np.uint8)
+            Image.fromarray(np.tile(row, (size, 1))).convert("RGBA").save(path)
+
+        raw, up = self.root / "raw.png", self.root / "up.png"
+        stripes(raw, 32, 2, 208, 240)
+        stripes(up, 64, 4, 214, 234)
+        record = forge.forge_texture("World", "Brick", raw, up, self.root / "moge.png",
+                                     self.root / "pbr-only", self.root / "full")
+        with Image.open(self.root / "full/World/Brick_D.tga") as image:
+            small = np.asarray(image.resize((32, 32), Image.Resampling.LANCZOS)) / 255.0
+        with Image.open(raw) as image:
+            stock = np.asarray(image.convert("RGB")) / 255.0
+        luma = (0.2126, 0.7152, 0.0722)
+        ssim = forge.compute_ssim_gray(stock @ luma, small @ luma)
+        self.assertLess(ssim, 0.88)
+        self.assertTrue(record["diffuse"])
+        self.assertAlmostEqual(record["ssim"], ssim, places=3)
+        lab = forge.rgb_to_lab(small) - forge.rgb_to_lab(stock)
+        self.assertAlmostEqual(record["delta_e"], np.sqrt((lab ** 2).sum(axis=-1)).mean(), places=2)
+
     def test_forge_removes_obsolete_optional_maps(self):
         raw = self.root / "raw.png"
         Image.new("RGBA", (32, 32), (96, 96, 96, 128)).save(raw)
@@ -284,7 +426,7 @@ class TextureTests(unittest.TestCase):
 
         record = forge.forge_texture("World", "Brick", raw, raw, self.root / "moge.png",
                                      pbr_only, full)
-        self.assertIsNotNone(record)
+        self.assertFalse(record["diffuse"])
         for output in (pbr_only, full):
             self.assertEqual(sorted(p.name for p in (output / "World").iterdir()),
                              ["Brick_N.tga", "Brick_ORM.tga"])

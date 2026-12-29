@@ -17,8 +17,8 @@ Runs real UnrealTournament.exe launches in an isolated sandbox and checks:
 
 .EXAMPLE
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\smoke_test_win.ps1 `
-    -SandboxRoot C:\Users\shino\ut99-rc7-test `
-    -BuildRoot C:\Users\shino\urgl-build
+    -SandboxRoot C:\urgl-test\ut99-rc7 `
+    -BuildRoot C:\urgl-test\build
 #>
 param(
     [Parameter(Mandatory = $true)]

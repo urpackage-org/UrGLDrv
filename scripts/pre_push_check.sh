@@ -43,7 +43,8 @@ cmake -S . -B build \
     -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_CXX_FLAGS="-O2 -Wall -Wextra -Werror -Wno-unused-parameter" >/dev/null
 cmake --build build --parallel
-URGL_REQUIRE_GL_TEST=1 ctest --test-dir build --no-tests=error --output-on-failure
+URGL_REQUIRE_GL_TEST=1 URGL_REQUIRE_SCRIPT_TESTS=1 \
+    ctest --test-dir build --no-tests=error --output-on-failure
 
 echo "=== [2/2] ASan + UBSan build + all tests (LSan on CPU/fuzz + GPU GL) ==="
 cmake -S . -B build-san \

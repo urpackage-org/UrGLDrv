@@ -22,6 +22,7 @@ import os
 import re
 import struct
 import subprocess
+import sys
 import tempfile
 import time
 import urllib.request
@@ -190,8 +191,21 @@ def read_compact_index(data: bytes, pos: int):
     return (-val if neg else val), pos
 
 
+def usable_name(name: str) -> bool:
+    """A name turns into a file name, so a damaged one or a path must not get that far."""
+    return (bool(name.strip(". ")) and len(name) <= 64 and name.isprintable()
+            and not set(name) & set("/\\:"))
+
+
 def parse_package_imports(path: Path):
-    data = path.read_bytes()
+    try:
+        return parse_import_table(path.read_bytes())
+    except (IndexError, ValueError, struct.error):
+        print(f"[Warning] {path} is damaged and is left out", flush=True)
+        return set(), set()
+
+
+def parse_import_table(data: bytes):
     if len(data) < 36:
         return set(), set()
     magic, ver, lic, flags, ncnt, noff, ecnt, eoff, icnt, ioff = struct.unpack_from("<IHHIIIIIII", data, 0)
@@ -240,7 +254,7 @@ def parse_package_imports(path: Path):
     for i, (cpkg, cname, outer, obj) in enumerate(imports):
         if cname == "Texture":
             ch = full_chain(-(i + 1))
-            if len(ch) >= 2:
+            if len(ch) >= 2 and usable_name(ch[0]) and usable_name(ch[-1]):
                 textures.add((ch[0], ch[-1]))
         elif cname in ("StaticMesh", "Shader", "Combiner", "FinalBlend"):
             ch = full_chain(-(i + 1))
@@ -718,7 +732,7 @@ def forge_texture(
         lab_up[:, :, ch] += strength * diff_lf
     locked_rgb = lab_to_rgb(lab_up)
 
-    # Verify downscaled Delta-E and SSIM against original native stock diffuse
+    # Verify downscaled Delta-E against original native stock diffuse
     down_im = Image.fromarray(np.clip(locked_rgb * 255.0, 0, 255).astype(np.uint8), "RGB").resize(
         (rw, rh), Image.Resampling.LANCZOS
     )
@@ -737,10 +751,6 @@ def forge_texture(
         )
         down_rgb = np.asarray(down_im, dtype=np.float32) / 255.0
         delta_e = float(np.mean(np.sqrt(np.sum((rgb_to_lab(down_rgb) - lab_stock) ** 2, axis=-1))))
-
-    stock_lum = 0.2126 * stock_rgb[:, :, 0] + 0.7152 * stock_rgb[:, :, 1] + 0.0722 * stock_rgb[:, :, 2]
-    down_lum = 0.2126 * down_rgb[:, :, 0] + 0.7152 * down_rgb[:, :, 1] + 0.0722 * down_rgb[:, :, 2]
-    ssim = compute_ssim_gray(stock_lum, down_lum)
 
     # --- Stage 3: Intrinsic Decomposition + Flat-Decal Mask + Hybrid Normals ---
     lab_lock = rgb_to_lab(locked_rgb)
@@ -857,16 +867,22 @@ def forge_texture(
     # Mild proportional delighting for optional _D (lifts deep baked crevice shadows <= 10% so AO doesn't double-darken!)
     delight_lift = 1.0 + 0.10 * (1.0 - ao)[:, :, None]
     d_rgb = np.clip(locked_rgb * delight_lift, 0.0, 1.0)
-    # Re-verify Delta-E after mild delighting
+    # Keep the delighting only while the colors stay close to stock
     d_down = np.asarray(
         Image.fromarray(np.clip(d_rgb * 255.0, 0, 255).astype(np.uint8), "RGB").resize((rw, rh), Image.Resampling.LANCZOS),
         dtype=np.float32,
     ) / 255.0
-    delta_e_final = float(np.mean(np.sqrt(np.sum((rgb_to_lab(d_down) - lab_stock) ** 2, axis=-1))))
-    if delta_e_final > 3.2:
+    if float(np.mean(np.sqrt(np.sum((rgb_to_lab(d_down) - lab_stock) ** 2, axis=-1)))) > 3.2:
         d_rgb = locked_rgb
-        delta_e_final = delta_e
     d_u8 = np.clip(d_rgb * 255.0, 0.0, 255.0).round().astype(np.uint8)
+
+    # Verify Delta-E and SSIM of the pixels that are written, downscaled, against stock
+    down_im = Image.fromarray(d_u8, "RGB").resize((rw, rh), Image.Resampling.LANCZOS)
+    down_rgb = np.asarray(down_im, dtype=np.float32) / 255.0
+    delta_e = float(np.mean(np.sqrt(np.sum((rgb_to_lab(down_rgb) - lab_stock) ** 2, axis=-1))))
+    stock_lum = 0.2126 * stock_rgb[:, :, 0] + 0.7152 * stock_rgb[:, :, 1] + 0.0722 * stock_rgb[:, :, 2]
+    down_lum = 0.2126 * down_rgb[:, :, 0] + 0.7152 * down_rgb[:, :, 1] + 0.0722 * down_rgb[:, :, 2]
+    ssim = compute_ssim_gray(stock_lum, down_lum)
 
     # Selective Emissive (_E): strictly gated to true lights/lamps/slime/lava/screens
     wrote_emissive = False
@@ -881,7 +897,8 @@ def forge_texture(
             wrote_emissive = True
 
     # Write dual outputs: PBR-Only (_N + _ORM + _E) and Full (+ optional color-locked _D)
-    update_outputs(normal_u8, orm_u8, emiss_u8, d_u8 if float(np.min(alpha)) >= 0.95 else None)
+    wrote_diffuse = float(np.min(alpha)) >= 0.95
+    update_outputs(normal_u8, orm_u8, emiss_u8, d_u8 if wrote_diffuse else None)
 
     # --- Stage 5: Automated Mathematical QA Metrics ---
     # Decode quantized normal to verify unit invariant
@@ -900,8 +917,9 @@ def forge_texture(
         "is_char": is_char,
         "orig_size": [rw, rh],
         "out_size": [w, h],
+        "diffuse": wrote_diffuse,
         "emissive": wrote_emissive,
-        "delta_e": round(delta_e_final, 3),
+        "delta_e": round(delta_e, 3),
         "ssim": round(ssim, 4),
         "unit_normal_err": round(unit_err_float, 7),
         "min_nz": round(min_nz, 4),
@@ -1003,6 +1021,8 @@ def main():
         (d / "UrGLDrv_Materials.ini").write_text(ini_hdr, encoding="utf-8")
 
     # Stage 5: Aggregate Math QA Report + Provenance Receipt
+    # Delta-E and SSIM judge the diffuse maps. Without one, the game shows its own picture.
+    diffuse = [r for r in records if r["diffuse"]]
     qa = {
         "generated_utc": datetime.now(timezone.utc).isoformat(),
         "pipeline": "urgl-pbr-forge v1 (Artist-Intent Roadmap)",
@@ -1015,17 +1035,19 @@ def main():
         "total_textures": len(records),
         "families": {fam: sum(1 for r in records if r["family"] == fam) for fam in sorted({r["family"] for r in records})},
         "emissive_count": sum(1 for r in records if r["emissive"]),
-        "mean_delta_e": round(float(np.mean([r["delta_e"] for r in records])), 3) if records else 0.0,
-        "max_delta_e": round(float(np.max([r["delta_e"] for r in records])), 3) if records else 0.0,
-        "mean_ssim": round(float(np.mean([r["ssim"] for r in records])), 4) if records else 0.0,
-        "min_ssim": round(float(np.min([r["ssim"] for r in records])), 4) if records else 0.0,
+        "mean_delta_e": round(float(np.mean([r["delta_e"] for r in diffuse])), 3) if diffuse else 0.0,
+        "max_delta_e": round(float(np.max([r["delta_e"] for r in diffuse])), 3) if diffuse else 0.0,
+        "mean_ssim": round(float(np.mean([r["ssim"] for r in diffuse])), 4) if diffuse else 0.0,
+        "min_ssim": round(float(np.min([r["ssim"] for r in diffuse])), 4) if diffuse else 0.0,
         "max_unit_normal_err": round(float(np.max([r["unit_normal_err"] for r in records])), 7) if records else 0.0,
         "min_nz": round(float(np.min([r["min_nz"] for r in records])), 4) if records else 0.0,
         "max_seam_err_normal": round(float(np.max([r["seam_err_normal"] for r in records])), 5) if records else 0.0,
         "nan_count": sum(1 for r in records if r["has_nan"]),
         "wet_plastic_violations": sum(1 for r in records if r["wet_plastic_violation"]),
         "gates_passed": (
-            all(r["delta_e"] <= 3.5 for r in records)
+            bool(records)
+            and all(r["delta_e"] <= 3.5 and r["ssim"] >= 0.88 for r in diffuse)
+            and all(r["seam_err_normal"] <= 4 / 255 for r in records)
             and all(r["unit_normal_err"] <= 1e-4 and r["min_nz"] > 0 and not r["has_nan"] for r in records)
             and all(not r["wet_plastic_violation"] for r in records)
         ),
@@ -1040,7 +1062,8 @@ def main():
         f"wet_plastic={qa['wet_plastic_violations']} | PASS={qa['gates_passed']}",
         flush=True,
     )
+    return 0 if qa["gates_passed"] else 1
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
