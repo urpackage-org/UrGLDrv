@@ -229,6 +229,8 @@ void ParseConfigIni(std::string_view text, Config& config, std::set<std::string>
             if (ParseInt(value, n) && n >= 0 && n <= 3) config.toneMap = n;
         } else if (key == "exposure") {
             if (ParseFloat(value, f)) config.exposure = std::clamp(f, 0.1f, 8.0f);
+        } else if (key == "alphatocoverage") {
+            parseBool(config.alphaToCoverage);
         } else if (key == "softparticles") {
             parseBool(config.softParticles);
         } else if (key == "softparticledepth") {
@@ -311,6 +313,8 @@ void ApplyConfigEnv(Config& config, EnvFn env) {
         float f = 0.0f;
         if (ParseFloat(v, f)) config.exposure = std::clamp(f, 0.1f, 8.0f);
     }
+    if (const auto v = get("URGL_ALPHA_TO_COVERAGE"); !v.empty())
+        config.alphaToCoverage = EnvValueEnables(v);
     if (const auto v = get("URGL_SOFT_PARTICLES"); !v.empty())
         config.softParticles = EnvValueEnables(v);
     if (const auto v = get("URGL_SOFT_PARTICLE_DEPTH"); !v.empty()) {

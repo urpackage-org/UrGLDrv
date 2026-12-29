@@ -1174,6 +1174,17 @@ bool ApplySidecarPbr(urgl::UrGLBackend& backend, urgl::SidecarStore& sidecars,
             }
             desc.rimStrength = ini.rimStrength.value_or(desc.rimStrength);
             desc.rimPower = ini.rimPower.value_or(desc.rimPower);
+            desc.eyeProfile = ini.eyeProfile.value_or(desc.eyeProfile);
+            desc.eyeAmbientLift = ini.eyeAmbientLift.value_or(desc.eyeAmbientLift);
+            desc.hairProfile = ini.hairProfile.value_or(desc.hairProfile);
+            desc.hairShift = ini.hairShift.value_or(desc.hairShift);
+            desc.sheen = ini.sheen.value_or(desc.sheen);
+            if (ini.sheenColor) {
+                desc.sheenColor = {(*ini.sheenColor)[0], (*ini.sheenColor)[1], (*ini.sheenColor)[2]};
+            }
+            desc.sheenRoughness = ini.sheenRoughness.value_or(desc.sheenRoughness);
+            desc.clearcoat = ini.clearcoat.value_or(desc.clearcoat);
+            desc.clearcoatRoughness = ini.clearcoatRoughness.value_or(desc.clearcoatRoughness);
             cutout = ini.alphaCutout.value_or(cutout);
             iniCutout = ini.alphaCutout.has_value();
 

@@ -408,6 +408,15 @@ struct MaterialDesc {
     Vec3 rimColor{};
     float rimStrength = 0.0f;
     float rimPower = 3.0f;
+    bool eyeProfile = false;
+    float eyeAmbientLift = -1.0f; // < 0: use eyeProfile ? 0.22f : 0.0f, otherwise 0..1
+    bool hairProfile = false;
+    float hairShift = 0.15f; // -1..1
+    float sheen = 0.0f; // 0..2
+    Vec3 sheenColor{1.0f, 1.0f, 1.0f}; // 0..2 per channel
+    float sheenRoughness = 0.5f; // 0.05..1
+    float clearcoat = 0.0f; // 0..1
+    float clearcoatRoughness = 0.12f; // 0.045..1
     float alphaCutout = 0.0f; // > 0: discard fragments with lower alpha
     bool flipNormalY = false; // for OpenGL-style (+Y up) normal maps
     // [0] Diffuse/Mat1, [1] Opacity/Mat2, [2] Specular/Mask, [3] SpecMask,

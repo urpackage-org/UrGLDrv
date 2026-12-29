@@ -518,7 +518,8 @@ bool InspectCompressedAlpha(SidecarPixelFormat fmt, const std::uint8_t* data, st
     return true;
 }
 
-SidecarTextureData ImageToTextureData(Image image, bool forceOpaqueZeroAlpha, bool emissiveAlpha) {
+SidecarTextureData ImageToTextureData(Image image, bool forceOpaqueZeroAlpha, bool emissiveAlpha,
+                                      bool diffuse = false) {
     SidecarTextureData out;
     out.format = SidecarPixelFormat::BGRA8;
     if (emissiveAlpha) {
@@ -546,7 +547,8 @@ SidecarTextureData ImageToTextureData(Image image, bool forceOpaqueZeroAlpha, bo
     out.hasAlpha = anyAlphaLt255;
     out.allZeroAlpha = anyAlphaLt255 && !anyAlphaGt0;
 
-    std::vector<Image> chain = BuildMipChain(std::move(image));
+    const bool preserveAlphaCoverage = diffuse && out.hasAlpha && !out.allZeroAlpha;
+    std::vector<Image> chain = BuildMipChain(std::move(image), preserveAlphaCoverage);
     out.mips.reserve(chain.size());
     for (Image& mip : chain) {
         out.mips.push_back(SidecarMip{mip.width, mip.height, std::move(mip.bgra)});
@@ -960,10 +962,66 @@ void DownsampleToMaxDimension(Image& img, int maxDim) {
 }
 
 std::vector<Image> BuildMipChain(Image base) {
+    return BuildMipChain(std::move(base), false);
+}
+
+static void PreserveAlphaCoverage(Image& mip, float targetCoverage) {
+    // Search the histogram so large mips only need two passes over the pixels.
+    std::array<std::size_t, 256> histogram{};
+    for (std::size_t i = 3; i < mip.bgra.size(); i += 4) ++histogram[mip.bgra[i]];
+    const float total = static_cast<float>(mip.bgra.size() / 4);
+    const auto coverage = [&](float scale) {
+        std::size_t covered = 0;
+        for (std::size_t a = 0; a < histogram.size(); ++a) {
+            // Rounding to the nearest byte passes the cutout at 127.5.
+            if (static_cast<float>(a) * scale >= 127.5f) covered += histogram[a];
+        }
+        return static_cast<float>(covered) / total;
+    };
+
+    // Discrete coverage can skip the target. Prefer the smallest change on ties.
+    float bestScale = 1.0f;
+    float bestError = std::abs(coverage(bestScale) - targetCoverage);
+    float lo = 0.25f;
+    float hi = 4.0f;
+    for (int i = 0; i < 12; ++i) {
+        const float scale = (lo + hi) * 0.5f;
+        const float current = coverage(scale);
+        const float error = std::abs(current - targetCoverage);
+        if (error < bestError ||
+            (error == bestError && std::abs(scale - 1.0f) < std::abs(bestScale - 1.0f))) {
+            bestScale = scale;
+            bestError = error;
+        }
+        if (current < targetCoverage) lo = scale;
+        else hi = scale;
+    }
+    if (bestScale == 1.0f) return;
+    for (std::size_t i = 3; i < mip.bgra.size(); i += 4) {
+        mip.bgra[i] = static_cast<std::uint8_t>(
+            std::clamp(std::round(mip.bgra[i] * bestScale), 0.0f, 255.0f));
+    }
+}
+
+std::vector<Image> BuildMipChain(Image base, bool preserveAlphaCoverage) {
+    float targetCoverage = 0.0f;
+    if (preserveAlphaCoverage) {
+        const std::size_t total = base.bgra.size() / 4;
+        std::size_t covered = 0;
+        for (std::size_t i = 3; i < base.bgra.size(); i += 4) {
+            if (base.bgra[i] >= 128) ++covered;
+        }
+        if (covered > 0 && covered < total) {
+            targetCoverage = static_cast<float>(covered) / static_cast<float>(total);
+        }
+    }
     std::vector<Image> mips;
     mips.push_back(std::move(base));
     while (mips.back().width > 1 || mips.back().height > 1) {
         mips.push_back(DownsampleHalf(mips.back()));
+        if (targetCoverage > 0.0f && mips.back().bgra.size() / 4 >= 4) {
+            PreserveAlphaCoverage(mips.back(), targetCoverage);
+        }
     }
     return mips;
 }
@@ -1495,6 +1553,15 @@ void MaterialOverrides::Merge(const MaterialOverrides& o) {
     if (o.rimColor) rimColor = o.rimColor;
     if (o.rimStrength) rimStrength = o.rimStrength;
     if (o.rimPower) rimPower = o.rimPower;
+    if (o.eyeProfile) eyeProfile = o.eyeProfile;
+    if (o.eyeAmbientLift) eyeAmbientLift = o.eyeAmbientLift;
+    if (o.hairProfile) hairProfile = o.hairProfile;
+    if (o.hairShift) hairShift = o.hairShift;
+    if (o.sheen) sheen = o.sheen;
+    if (o.sheenColor) sheenColor = o.sheenColor;
+    if (o.sheenRoughness) sheenRoughness = o.sheenRoughness;
+    if (o.clearcoat) clearcoat = o.clearcoat;
+    if (o.clearcoatRoughness) clearcoatRoughness = o.clearcoatRoughness;
     if (o.normalFrom) normalFrom = o.normalFrom;
     if (o.ormFrom) ormFrom = o.ormFrom;
 }
@@ -1552,6 +1619,17 @@ void MaterialsIni::Parse(std::string_view text, const InvalidBoolFn& invalidBool
         else if (key == "rimcolor" && ParseRgbColor(value, rgb)) one.rimColor = rgb;
         else if (key == "rimstrength") number(one.rimStrength, 0.0f, 4.0f);
         else if (key == "rimpower") number(one.rimPower, 0.5f, 16.0f);
+        else if (key == "eyeprofile" && boolean()) one.eyeProfile = b;
+        else if (key == "eyeambientlift") number(one.eyeAmbientLift, 0.0f, 1.0f);
+        else if (key == "hairprofile" && boolean()) one.hairProfile = b;
+        else if (key == "hairshift") number(one.hairShift, -1.0f, 1.0f);
+        else if (key == "sheen") number(one.sheen, 0.0f, 2.0f);
+        else if (key == "sheencolor" && ParseRgbColor(value, rgb)) {
+            for (float& channel : rgb) channel = std::clamp(channel, 0.0f, 2.0f);
+            one.sheenColor = rgb;
+        } else if (key == "sheenroughness") number(one.sheenRoughness, 0.05f, 1.0f);
+        else if (key == "clearcoat") number(one.clearcoat, 0.0f, 1.0f);
+        else if (key == "clearcoatroughness") number(one.clearcoatRoughness, 0.045f, 1.0f);
         else if (key == "normalfrom" && IsValidSidecarRef(value)) one.normalFrom = std::string(value);
         else if (key == "ormfrom" && IsValidSidecarRef(value)) one.ormFrom = std::string(value);
         else continue;
@@ -2076,7 +2154,8 @@ bool SidecarStore::LoadGpuTexture(const std::string& pkg, const std::string& tex
                     return false;
                 }
                 if constexpr (sizeof(void*) == 4) DownsampleToMaxDimension(decoded, 2048);
-                out = ImageToTextureData(std::move(decoded), forceOpaqueZeroAlpha, emissiveMode);
+                out = ImageToTextureData(std::move(decoded), forceOpaqueZeroAlpha, emissiveMode,
+                                         suffix == "d");
                 out.hasAlphaChannel = hasAlphaChannel;
                 return true;
             }
@@ -2092,7 +2171,8 @@ bool SidecarStore::LoadGpuTexture(const std::string& pkg, const std::string& tex
                 return false;
             }
             if constexpr (sizeof(void*) == 4) DownsampleToMaxDimension(decoded, 2048);
-            out = ImageToTextureData(std::move(decoded), forceOpaqueZeroAlpha, emissiveMode);
+            out = ImageToTextureData(std::move(decoded), forceOpaqueZeroAlpha, emissiveMode,
+                                     suffix == "d");
             out.hasAlphaChannel = hasAlphaChannel;
             return true;
         }
@@ -2100,7 +2180,8 @@ bool SidecarStore::LoadGpuTexture(const std::string& pkg, const std::string& tex
         bool hasAlphaChannel = false;
         if (!DecodeTGAWithMeta(bytes.data(), bytes.size(), decoded, &hasAlphaChannel)) return false;
         if constexpr (sizeof(void*) == 4) DownsampleToMaxDimension(decoded, 2048);
-        out = ImageToTextureData(std::move(decoded), forceOpaqueZeroAlpha, emissiveMode);
+        out = ImageToTextureData(std::move(decoded), forceOpaqueZeroAlpha, emissiveMode,
+                                 suffix == "d");
         out.hasAlphaChannel = hasAlphaChannel;
         return true;
     };

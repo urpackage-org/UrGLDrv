@@ -1460,6 +1460,17 @@ void ApplySidecar(DeviceState& s, const FTextureInfo& info, std::uint64_t glKey,
         }
         if (ini.rimStrength) mat.rimStrength = *ini.rimStrength;
         if (ini.rimPower) mat.rimPower = *ini.rimPower;
+        if (ini.eyeProfile) mat.eyeProfile = *ini.eyeProfile;
+        if (ini.eyeAmbientLift) mat.eyeAmbientLift = *ini.eyeAmbientLift;
+        if (ini.hairProfile) mat.hairProfile = *ini.hairProfile;
+        if (ini.hairShift) mat.hairShift = *ini.hairShift;
+        if (ini.sheen) mat.sheen = *ini.sheen;
+        if (ini.sheenColor) {
+            mat.sheenColor = {(*ini.sheenColor)[0], (*ini.sheenColor)[1], (*ini.sheenColor)[2]};
+        }
+        if (ini.sheenRoughness) mat.sheenRoughness = *ini.sheenRoughness;
+        if (ini.clearcoat) mat.clearcoat = *ini.clearcoat;
+        if (ini.clearcoatRoughness) mat.clearcoatRoughness = *ini.clearcoatRoughness;
         if (ini.flipNormalY) mat.flipNormalY = *ini.flipNormalY;
         if (ini.alphaCutout) {
             mat.alphaCutout = *ini.alphaCutout;

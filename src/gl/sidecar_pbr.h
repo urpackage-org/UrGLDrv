@@ -77,6 +77,7 @@ std::uint8_t PackORM(const Image* ao, const Image* roughness, const Image* metal
 
 // Box-filtered chain down to 1x1; element 0 is the input.
 std::vector<Image> BuildMipChain(Image base);
+std::vector<Image> BuildMipChain(Image base, bool preserveAlphaCoverage);
 
 // Box-filters an image down by halves until both dimensions are <= maxDim.
 void DownsampleToMaxDimension(Image& img, int maxDim);
@@ -122,6 +123,15 @@ struct MaterialOverrides {
     std::optional<std::array<float, 3>> rimColor;
     std::optional<float> rimStrength;
     std::optional<float> rimPower;
+    std::optional<bool> eyeProfile;
+    std::optional<float> eyeAmbientLift;
+    std::optional<bool> hairProfile;
+    std::optional<float> hairShift;
+    std::optional<float> sheen;
+    std::optional<std::array<float, 3>> sheenColor;
+    std::optional<float> sheenRoughness;
+    std::optional<float> clearcoat;
+    std::optional<float> clearcoatRoughness;
     std::optional<std::string> normalFrom;
     std::optional<std::string> ormFrom;
 
@@ -131,11 +141,14 @@ struct MaterialOverrides {
         const bool hasRim = rimStrength.value_or(0.0f) > 0.0f && rimColor.has_value() &&
                             ((*rimColor)[0] > 0.0f || (*rimColor)[1] > 0.0f ||
                              (*rimColor)[2] > 0.0f);
-        return roughness || metallic || specularScale || bareSkinMatte.value_or(false) || hasRim;
+        return HasPbrRmOverride() || bareSkinMatte.value_or(false) || hasRim ||
+               eyeAmbientLift.value_or(0.0f) > 0.0f;
     }
-    // True when roughness, metallic or specularScale was explicitly configured.
+    // True for explicit surface controls or active character profiles and layers.
     bool HasPbrRmOverride() const {
-        return roughness || metallic || specularScale;
+        return roughness || metallic || specularScale || eyeProfile.value_or(false) ||
+               hairProfile.value_or(false) || sheen.value_or(0.0f) > 0.0f ||
+               clearcoat.value_or(0.0f) > 0.0f;
     }
 };
 
