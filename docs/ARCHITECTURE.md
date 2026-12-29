@@ -7,7 +7,7 @@ src/
 ├── gl/          # Platform/version-independent C++20 + OpenGL 4.3+ Core
 │   ├── gl_loader.{h,cpp}      # Minimal GL 4.3+ proc loader (SDL_GL_GetProcAddress / wglGetProcAddress)
 │   ├── gl_types.h             # Shared draw, material, light, and vertex descriptors
-│   ├── gl_shaders.{h,cpp}     # GLSL 430 Core shaders (19 stages, 17 linked programs)
+│   ├── gl_shaders.{h,cpp}     # GLSL 430 Core shaders (26 stages, 24 linked programs)
 │   ├── gl_backend.{h,cpp}     # FBO/MRT targets, MSAA, HDR/tone map, bloom, GTAO, SSR, FXAA/CAS, UBOs, ring buffers
 │   ├── sidecar_pbr.{h,cpp}    # TexturesPBR/ loose + .zip/.upbr loader (RFC 1951 Inflate + CRC-32) + UrGLDrv_Materials.ini
 │   └── urgl_config.{h,cpp}    # INI + URGL_* environment override parser
@@ -162,6 +162,6 @@ full -> drop SSR -> drop GTAO -> drop soft particles -> drop FXAA/CAS -> drop MS
 ## Verification and automated testing
 
 - Unit and ABI tests: `ctest` runs 12 tests on Linux (`abi_layout`, `ut99_abi_layout`, `ut99_draw`, `ut2004_device`, `sidecar_pbr`, `config`, `material_translate`, `parser_fuzz`, `gl_backend_headless`, `script_results`, `pack_upbr`, `package_release`). `scripts/test_win.bat` builds and runs the portable ones on Windows with MSVC x64 and x86, plus `test_win_abi_layout`, `test_win_wgl` against the real driver, `test_win_window` and `test_win_setres` for fullscreen switches with stand-in game windows, `test_win_load`, which loads the finished DLLs without a game, and `test_win_imports`, which checks that the v436 driver refuses the v469f engine.
-- Shader compliance: `scripts/validate_shaders.py` validates all 19 embedded GLSL 430 Core shader stages and all 17 linked programs with Khronos `glslangValidator`.
+- Shader compliance: `scripts/validate_shaders.py` validates all 26 embedded GLSL 430 Core shader stages and all 24 linked programs with Khronos `glslangValidator`.
 - Static and dynamic analysis: GitHub Actions CI runs ASan + UBSan + LSan, Mesa `llvmpipe` headless OpenGL + UBSan, parallel `clang-tidy`, CodeQL, and Windows MSVC x64/x86 builds and tests on every push.
 - Live offscreen smoke suite: `scripts/smoke_test_linux.sh` tests UT2004 (`DM-Rankin`, `ONS-Torlan`) and UT99 (`DM-Deck16][`, `CTF-Coret`, `DM-Fractal`) inside `bwrap` read-only sandboxes under `gamescope --backend headless` with `URGL_GL_DEBUG=1`.
