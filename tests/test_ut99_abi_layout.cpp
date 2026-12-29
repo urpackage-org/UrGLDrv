@@ -2,6 +2,7 @@
 #include <cstdio>
 #include <cstring>
 #include <iterator>
+#include <string>
 #include <type_traits>
 #include <unordered_map>
 #include <vector>
@@ -974,6 +975,13 @@ void TestMissingExportDiagnostic() {
     CHECK(std::strstr(output, "UrGLDrv: missing engine export: MissingSymbol") != nullptr);
 }
 
+void TestWrongGameMessage() {
+    static std::string said;
+    urgl_win32::ReportWrongGame("UT99 v469f (64-bit)", [](const char* line) { said = line; });
+    CHECK(said.find("made for UT99 v469f (64-bit) and does not fit") != std::string::npos);
+    CHECK(said.back() == '.'); // not cut off
+}
+
 void TestDeviceDeletion() {
     struct Device {
         bool live = true;
@@ -1071,6 +1079,7 @@ int main() {
     TestLockContextRecovery();
     TestDesktopSizeSelection();
     TestMissingExportDiagnostic();
+    TestWrongGameMessage();
     TestDeviceDeletion();
     TestWin32ModeSelectionAndBlitParity();
     if (failures) {

@@ -20,6 +20,16 @@ inline void ReportMissingExport(const char* name, LogFn debugOut = DebugOut,
     if (errors) std::fprintf(errors, "UrGLDrv: missing engine export: %s\n", name);
 }
 
+// Every download holds a file called UrGLDrv.dll, so say it when the wrong one is in place.
+inline void ReportWrongGame(const char* madeFor, LogFn log) {
+    char line[256];
+    std::snprintf(line, sizeof(line),
+                  "UrGLDrv: this UrGLDrv.dll is made for %s and does not fit this game. Use the "
+                  "download for your game version.",
+                  madeFor);
+    log(line);
+}
+
 // wglGetProcAddress with the opengl32.dll fallback for GL 1.x names.
 void* GetGLProc(const char* name);
 

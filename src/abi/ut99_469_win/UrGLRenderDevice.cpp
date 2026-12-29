@@ -3187,8 +3187,11 @@ void URGL_HOOK DeviceUpdateTextureRect(UUrGLRenderDevice* self URGL_EDX_COMMA FT
 alignas(16) UClass gClassStorage;
 #if defined(URGL_UT99_436)
 constexpr int kVTableSlots = SLOT_V436_Count;
+constexpr const char* kMadeFor = "UT99 v436 (32-bit)";
 #else
 constexpr int kVTableSlots = SLOT_Count;
+constexpr const char* kMadeFor =
+    sizeof(void*) == 8 ? "UT99 v469f (64-bit)" : "UT99 v469f (32-bit)";
 #endif
 // Slot 0 holds MSVC's RTTI CompleteObjectLocator pointer (primary[-1]); slots 1..kVTableSlots hold virtual methods.
 void* gVTable[kVTableSlots + 1];
@@ -3304,6 +3307,8 @@ bool ResolveImports() {
     ok &= Resolve(i.renderDeviceDtor, engine, "??1URenderDevice@@UAE@XZ");
     ok &= Resolve(i.renderDeviceVTable, engine, "??_7URenderDevice@@6BUObject@@@");
     ok &= Resolve(i.renderDeviceExecVTable, engine, "??_7URenderDevice@@6BFExec@@@");
+    // v469 still has the retail class, but crashes at exit with a device made from it.
+    ok &= !urgl_win32::FindExport(engine, "??0URenderDeviceOldUnreal469@@QAE@XZ");
 #else
     ok &= Resolve(i.renderDeviceStaticClass, engine,
                   "?PrivateStaticClass@URenderDeviceOldUnreal469@@0VUClass@@A");
@@ -3335,7 +3340,11 @@ void RegisterClassWithCore() {
 } // namespace
 
 void UrGLDrvProcessAttach() {
-    if (!ResolveImports()) return;
+    // On any failure the class stays unregistered and the engine reports the load error.
+    if (!ResolveImports()) {
+        urgl_win32::ReportWrongGame(kMadeFor, &Log);
+        return;
+    }
     BuildVTables();
     RegisterClassWithCore();
     autoclassUUrGLRenderDevice = &gClassStorage;

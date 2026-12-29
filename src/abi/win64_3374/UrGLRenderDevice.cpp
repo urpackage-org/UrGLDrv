@@ -922,7 +922,10 @@ void RegisterClassWithCore() {
 
 void UrGLDrvProcessAttach() {
     // On any failure the class stays unregistered and the engine reports the load error.
-    if (!ResolveImports()) return;
+    if (!ResolveImports()) {
+        urgl_win32::ReportWrongGame("UT2004 v3374 (64-bit)", &Log);
+        return;
+    }
     BuildVTables();
     RegisterClassWithCore();
     autoclassUUrGLRenderDevice = &gClassStorage;

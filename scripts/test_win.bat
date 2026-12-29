@@ -34,10 +34,11 @@ call :link_and_run test_parser_fuzz || goto :fail
 call :test test_win_abi_layout_ut2004 test_win_abi_layout || goto :fail
 call :test test_win_abi_layout_ut99 test_win_abi_layout /DURGL_TEST_UT99_WIN || goto :fail
 call :test_wgl || goto :fail
-set "COUNT=6"
+call :test_load || goto :fail
+set "COUNT=7"
 if /i "%VSCMD_ARG_TGT_ARCH%"=="x86" (
     call :test test_win_abi_layout_ut99_436 test_win_abi_layout /DURGL_TEST_UT99_WIN /DURGL_UT99_436 || goto :fail
-    set "COUNT=7"
+    set "COUNT=8"
 )
 
 echo PASS: all %COUNT% tests passed on %VSCMD_ARG_TGT_ARCH%
@@ -63,6 +64,19 @@ echo Building and running test_win_wgl
 cl %CFLAGS% /DURGL_NO_DLLMAIN /Fo"%OUT%\\" /Fe"%OUT%\test_win_wgl.exe" tests\test_win_wgl.cpp src\abi\win32_3369\win32_platform.cpp "%CORE_LIB%" opengl32.lib gdi32.lib user32.lib
 if errorlevel 1 exit /b 1
 "%OUT%\test_win_wgl.exe"
+exit /b %errorlevel%
+
+:test_load
+set "DLLS=build_win64\UrGLDrv.dll build_ut99_win64\UrGLDrv.dll"
+if /i "%VSCMD_ARG_TGT_ARCH%"=="x86" set "DLLS=build_win32\UrGLDrv.dll build_ut99_win32\UrGLDrv.dll build_ut99_436_win32\UrGLDrv.dll"
+for %%D in (%DLLS%) do if not exist "%%D" (
+    echo error: build the DLLs first, "%%D" is missing
+    exit /b 1
+)
+echo Building and running test_win_load
+cl %CFLAGS% /Fo"%OUT%\\" /Fe"%OUT%\test_win_load.exe" tests\test_win_load.cpp
+if errorlevel 1 exit /b 1
+"%OUT%\test_win_load.exe" %DLLS%
 exit /b %errorlevel%
 
 :fail
