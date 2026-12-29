@@ -2147,9 +2147,11 @@ void UrGLBackend::CheckUiPhaseTransition() {
         const bool subViewport =
             state_.viewport.x > 0 || state_.viewport.y > 0 ||
             state_.viewport.w < width_ || state_.viewport.h < height_;
-        // UT99 menu meshes are lit by the CPU (ue1BakedPbr) with no engine lights or lightmap.
-        const bool ut99MenuPreview = subViewport && mat.ue1BakedPbr &&
-            !state_.useDynamicLighting && !state_.useStaticLighting && !hasLm;
+        // UT99 menu meshes are lit by the CPU (ue1BakedPbr) with no engine dynamic lights or
+        // lightmap. Default OneXBlending=False enables useStaticLighting for 2X overbright, so
+        // accept static lighting here too.
+        const bool ut99MenuPreview = menuPreviewPbr_ && sidecarPbr_ && subViewport &&
+            mat.ue1BakedPbr && !state_.useDynamicLighting && !hasLm;
         if (hasPreSceneUiDraw_ && !hasMainWorldPerspective_) {
             const bool previewSurface = mat.zWrite &&
                 (mat.blendMode == BlendMode::Overwrite ||
@@ -4361,9 +4363,10 @@ bool UrGLBackend::BindTexturesAndUniforms(bool hasColor, bool hasUV1, bool hasUV
     const bool subViewport =
         state_.viewport.x > 0 || state_.viewport.y > 0 ||
         state_.viewport.w < width_ || state_.viewport.h < height_;
-    // UT99 menu meshes count as lit (ue1BakedPbr) but get the studio rig all the same.
-    const bool ut99MenuPreview = subViewport && mat.ue1BakedPbr && !state_.useDynamicLighting &&
-                                 !state_.useStaticLighting && lmTex == 0;
+    // UT99 menu meshes count as lit (ue1BakedPbr, and useStaticLighting when OneXBlending=False)
+    // but get the studio rig all the same when drawn in a sub-viewport during UI phase.
+    const bool ut99MenuPreview = menuPreviewPbr_ && sidecarPbr_ && subViewport &&
+                                 mat.ue1BakedPbr && !state_.useDynamicLighting && lmTex == 0;
     const bool menuPreviewPbr =
         menuPreviewPbr_ && sidecarPbr_ && uiPhase_ && !state_.offscreenTarget &&
         !affineMvp_ && wantPbr && (!isLit || ut99MenuPreview) && !mat.unlit && mat.zWrite &&

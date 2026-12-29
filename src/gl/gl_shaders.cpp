@@ -835,11 +835,11 @@ float ggxDV(float nh, float nv, float nl, float rough) {
     return dTimesPi * vis;
 }
 
-// Charlie distribution of cloth fibers.
+// Charlie distribution (times pi, matching ggxDV) of cloth fibers.
 float charlieD(float nh, float rough) {
     float invR = 1.0 / clamp(rough, 0.05, 1.0);
     float sin2 = max(1.0 - nh * nh, 0.0);
-    return (2.0 + invR) * pow(max(sin2, 1e-6), 0.5 * invR) * 0.15915494;
+    return (2.0 + invR) * pow(max(sin2, 1e-6), 0.5 * invR) * 0.5;
 }
 
 // Everything one light reflects off the surface, shared by the three light paths. radiance already
@@ -1275,10 +1275,16 @@ void main() {
         vec3 menuBaseTint = (menuPreview && (uCombineInfo.w & 16) == 0)
             ? ((useVertexColor != 0 && (uCombineInfo.z & 1) == 0) ? vColor.rgb : vec3(1.0))
             : vec3(1.0);
+        // Preserve true black vertex-color fadeouts on UE1 baked draws while still allowing dim
+        // recessed eyes (e.g. vColor >= 0.02) to receive ambient lift.
+        float bakedFade = (!menuPreview && (uCombineInfo.w & 16) != 0 && useVertexColor != 0 &&
+                           (uCombineInfo.z & 1) == 0)
+            ? clamp(max(max(vColor.r, vColor.g), vColor.b) * 32.0, 0.0, 1.0)
+            : 1.0;
         pbrSpec *= effSpecScale * ao;
-        // EyeAmbientLift: recessed eye sockets keep a minimum of light.
-        if (studioOrLit && !isOverlay && uCharParams0.z > 0.0) {
-            lighting = max(lighting, vec3(uCharParams0.z * max(ao, 0.65)) * menuBaseTint);
+        // EyeAmbientLift: recessed eye sockets keep a minimum of light on opaque/alpha surfaces.
+        if (studioOrLit && !isOverlay && (blendMode == 0 || blendMode == 2) && uCharParams0.z > 0.0) {
+            lighting = max(lighting, vec3(uCharParams0.z * max(ao, 0.65) * bakedFade) * menuBaseTint);
         }
         if (studioOrLit && !isOverlay && uFxParams.w > 0.0 && !hasCube && (blendMode == 0 || blendMode == 2)) {
             vec3 V = safeNormalize(-vRelWorldPos, n);
@@ -1329,7 +1335,8 @@ void main() {
             float nv = max(dot(n, V), 1e-4);
             float band = mix(0.05, 0.5, gCoatRough);
             float sky = smoothstep(-band, band, dot(reflect(-V, n), uUpDir.xyz));
-            float level = max(dot(lighting, vec3(0.2126, 0.7152, 0.0722)), menuPreview ? 0.25 : 0.12);
+            float level = max(dot(lighting, vec3(0.2126, 0.7152, 0.0722)),
+                              menuPreview ? 0.25 : (0.12 * bakedFade));
             pbrSpecExtra += mix(vec3(0.45), vec3(1.05), sky) * level * gCoat
                           * envBrdf(vec3(0.04), gCoatRough, nv, vec3(1.0), 0.0)
                           * effSpecScale * ao * menuBaseTint;
@@ -1599,17 +1606,25 @@ void main() {
     float cutFw = max(fwidth(cutAlpha), 1e-4);
     float outFw = max(fwidth(outColor.a), 1e-4);
     if ((uCombineInfo.w & 8192) != 0) {
-        // AlphaToCoverage: the edge becomes about one pixel of partial MSAA coverage.
+        // AlphaToCoverage: the edge becomes about one pixel of partial MSAA coverage, preserving
+        // stock endpoint rejection (alphaRef/alphaCutout >= 1.0 or zero alpha stay fully cut).
         float cov = 1.0;
         if (alphaTest != 0) {
-            // Half an 8-bit step above the reference keeps flat texels at it fully cut (GL_GREATER).
-            float cut = alphaRef + 0.5 / 255.0;
-            cov = isnan(outColor.a) ? 0.0 : clamp((outColor.a - cut) / outFw + 0.5, 0.0, 1.0);
+            if (isnan(outColor.a) || alphaRef >= 1.0 || outColor.a <= 0.0) {
+                cov = 0.0;
+            } else if (alphaRef <= 0.0) {
+                cov = clamp(outColor.a / outFw, 0.0, 1.0);
+            } else {
+                float cut = alphaRef + 0.5 / 255.0;
+                cov = clamp((outColor.a - cut) / outFw + 0.5, 0.0, 1.0);
+            }
         }
         if (alphaCutout > 0.0) {
-            cov = isnan(cutAlpha)
-                ? 0.0
-                : min(cov, clamp((cutAlpha - alphaCutout) / cutFw + 0.5, 0.0, 1.0));
+            if (isnan(cutAlpha) || alphaCutout >= 1.0 || cutAlpha <= 0.0) {
+                cov = 0.0;
+            } else {
+                cov = min(cov, clamp((cutAlpha - alphaCutout) / cutFw + 0.5, 0.0, 1.0));
+            }
         }
         outColor.a = cov;
         hole = (cov <= 0.001);

@@ -4690,7 +4690,8 @@ void TestCharacterVisuals(UrGLBackend& b) {
     lacquer.clearcoatRoughness = 0.8f;
     CHECK(lit(lacquer, key).At(32, 32).g < 30);
 
-    const auto preview = [&](bool baked, bool inset, std::uint32_t color) {
+    const auto preview = [&](bool baked, bool inset, std::uint32_t color,
+                             bool staticLight = false, bool mod2X = false) {
         Begin(b, 0, 0, 0);
         if (baked && inset) {
             // A 2D menu followed by the UT99 mesh must enter the UI phase automatically.
@@ -4701,7 +4702,7 @@ void TestCharacterVisuals(UrGLBackend& b) {
         }
         if (inset) b.SetViewport(8, 8, 48, 48);
         b.SetTransform(TransformType::CameraToScreen, MakePerspectiveZ(true, 1.0f, 100.0f));
-        b.SetLighting(false, false, false, 0, false);
+        b.SetLighting(false, staticLight, mod2X, 0, false);
         MaterialDesc m = base;
         m.zWrite = true;
         m.ue1BakedPbr = baked;
@@ -4718,6 +4719,27 @@ void TestCharacterVisuals(UrGLBackend& b) {
     const Rgb studio = preview(true, true, dim).At(32, 32);
     CHECK(Near(baked.g, 26, 3) && studio.g > baked.g + 75);
     CHECK(Near(studio.g, preview(true, true, kWhite).At(32, 32).g, 1));
+    // UT99 default OneXBlending=False uses staticLighting=true, mod2X=true on Gouraud meshes.
+    const Rgb baked2x = preview(true, false, dim, true, true).At(32, 32);
+    const Rgb studio2x = preview(true, true, dim, true, true).At(32, 32);
+    CHECK(Near(studio2x.g, studio.g, 1) && studio2x.g > baked2x.g + 40);
+
+    // UE1 baked EyeProfile black fadeout (vColor = 0) stays black, while dim sockets lift cleanly.
+    const auto ue1Eye = [&](std::uint32_t color) {
+        Begin(b, 0, 0, 0);
+        b.SetTransform(TransformType::CameraToScreen, MakePerspectiveZ(true, 1.0f, 100.0f));
+        b.SetLighting(false, true, true, 0, false);
+        MaterialDesc m = base;
+        m.ue1BakedPbr = true;
+        m.eyeProfile = true;
+        b.SetMaterial(m);
+        DrawQuad(b, {-1.5f, -1.5f, 1.5f, 1.5f, 2.0f, color});
+        return Read(b).At(32, 32);
+    };
+    const Rgb eyeFadeBlack = ue1Eye(0xff000000u);
+    CHECK(eyeFadeBlack.r == 0 && eyeFadeBlack.g == 0 && eyeFadeBlack.b == 0);
+    const Rgb eyeDimSocket = ue1Eye(0xff101010u);
+    CHECK(eyeDimSocket.g >= 20);
 
     // At x=32 alpha is 128 and fwidth is 4 in byte units. A threshold just above
     // 128 rejects that column in hard mode and gives partial coverage with MSAA.
@@ -4754,7 +4776,44 @@ void TestCharacterVisuals(UrGLBackend& b) {
     edge(4, false);
     edge(4, true);
     edge(0, true);
+
+    // AlphaToCoverage endpoint rejection: alphaCutout=1.0 rejects all pixels, and alphaTest with
+    // alphaRef=0 still rejects zero-alpha pixels cleanly.
+    {
+        b.SetMsaaSamples(4);
+        b.SetAlphaToCoverage(true);
+        Begin(b, 0, 0, 0);
+        MaterialDesc m = Textured(gradient);
+        m.noSmooth = true;
+        m.alphaCutout = 1.0f;
+        b.SetMaterial(m);
+        DrawQuad(b);
+        EXPECT_PIXEL(Read(b), 60, 32, 0, 0, 0, __LINE__, 0);
+
+        Begin(b, 0, 0, 0);
+        MaterialDesc at = Textured(gradient);
+        at.noSmooth = true;
+        at.alphaTest = true;
+        at.alphaRef = 0;
+        b.SetMaterial(at);
+        DrawQuad(b);
+        const Image atImg = Read(b);
+        EXPECT_PIXEL(atImg, 0, 32, 0, 0, 0, __LINE__, 0);
+        EXPECT_PIXEL(atImg, 32, 32, 255, 255, 255, __LINE__, 0);
+    }
+
+    // Restore backend state cleanly so later tests see defaults.
     b.SetAlphaToCoverage(false);
+    b.SetMsaaSamples(0);
+    b.SetAmbientIbl(false);
+    b.SetSkinScatter(true);
+    b.SetUpVector({0.0f, 0.0f, 1.0f});
+    b.SetAmbientLight({0.0f, 0.0f, 0.0f, 1.0f});
+    b.SetLighting(false, false, false, 0, false);
+    b.SetViewport(0, 0, 64, 64);
+    b.SetTransform(TransformType::LocalToWorld, Mat4::Identity());
+    b.SetTransform(TransformType::WorldToCamera, Mat4::Identity());
+    b.SetTransform(TransformType::CameraToScreen, Mat4::Identity());
 }
 
 void TestMenuPreviewPbr(UrGLBackend& b) {

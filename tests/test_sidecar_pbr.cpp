@@ -1432,6 +1432,20 @@ void TestCutoutMips() {
         const float error = std::abs(coverage(kept[i]) - target);
         CHECK(error <= 0.05f && error < std::abs(coverage(box[i]) - target));
     }
+
+    // Continuous smooth-alpha gradient (translucent glass/fade) must NOT be coverage-scaled.
+    Image smooth{32, 32, std::vector<std::uint8_t>(32 * 32 * 4, 255)};
+    for (int y = 0; y < 32; ++y) {
+        for (int x = 0; x < 32; ++x) {
+            smooth.bgra[(y * 32 + x) * 4 + 3] = static_cast<std::uint8_t>(40 + x * 6);
+        }
+    }
+    const auto smoothPreserved = BuildMipChain(smooth, true);
+    const auto smoothBox = BuildMipChain(smooth, false);
+    CHECK(smoothPreserved.size() == smoothBox.size());
+    for (std::size_t i = 0; i < smoothPreserved.size(); ++i) {
+        CHECK(smoothPreserved[i].bgra == smoothBox[i].bgra);
+    }
 }
 
 void TestV032SidecarFeatures(const fs::path& dir) {

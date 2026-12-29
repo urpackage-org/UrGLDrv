@@ -1008,20 +1008,28 @@ std::vector<Image> BuildMipChain(Image base, bool preserveAlphaCoverage) {
     if (preserveAlphaCoverage) {
         const std::size_t total = base.bgra.size() / 4;
         std::size_t covered = 0;
+        std::size_t midAlpha = 0;
         for (std::size_t i = 3; i < base.bgra.size(); i += 4) {
-            if (base.bgra[i] >= 128) ++covered;
+            const std::uint8_t a = base.bgra[i];
+            if (a >= 128) ++covered;
+            if (a >= 16 && a <= 239) ++midAlpha;
         }
-        if (covered > 0 && covered < total) {
+        // Only adjust cutout-like alpha masks; leave continuous translucent gradients untouched.
+        if (covered > 0 && covered < total && midAlpha * 4 <= total) {
             targetCoverage = static_cast<float>(covered) / static_cast<float>(total);
         }
     }
     std::vector<Image> mips;
-    mips.push_back(std::move(base));
-    while (mips.back().width > 1 || mips.back().height > 1) {
-        mips.push_back(DownsampleHalf(mips.back()));
-        if (targetCoverage > 0.0f && mips.back().bgra.size() / 4 >= 4) {
-            PreserveAlphaCoverage(mips.back(), targetCoverage);
+    Image unscaled = std::move(base);
+    mips.push_back(unscaled);
+    while (unscaled.width > 1 || unscaled.height > 1) {
+        // Always downsample from the unadjusted chain so rounding errors do not compound.
+        unscaled = DownsampleHalf(unscaled);
+        Image mip = unscaled;
+        if (targetCoverage > 0.0f && mip.bgra.size() / 4 >= 4) {
+            PreserveAlphaCoverage(mip, targetCoverage);
         }
+        mips.push_back(std::move(mip));
     }
     return mips;
 }

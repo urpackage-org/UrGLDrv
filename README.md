@@ -249,7 +249,8 @@ Sharpen=0.25
 | `Anisotropy` | `URGL_ANISOTROPY` | `8` | `1` to `16` (anisotropic filtering, clamped to driver max). |
 | `SidecarPBR` | `URGL_SIDECAR_PBR` | `True` | `True`/`False` (load `TexturesPBR/` sidecars, `.zip`/`.upbr` packs, and `UrGLDrv_Materials.ini`). |
 | `SidecarDiffuse` | `URGL_SIDECAR_DIFFUSE` | `True` | `True`/`False` (enable `_D` high-resolution diffuse replacement; preserves stock alpha/mask). |
-| `MenuPreviewPBR` | `URGL_MENU_PREVIEW_PBR` | `True` | `True`/`False` (UT2004: camera-relative 3-point studio PBR lighting for 3D UI/menu previews such as Character Select; UT99 previews keep the engine's own vertex lighting). |
+| `MenuPreviewPBR` | `URGL_MENU_PREVIEW_PBR` | `True` | `True`/`False` (camera-relative 3-point studio PBR lighting for 3D UI/menu previews in UT2004 Character Select and UT99 Player Setup). |
+| `AlphaToCoverage` | `URGL_ALPHA_TO_COVERAGE` | `False` | `True`/`False` (smooth MSAA alpha-to-coverage edges on hair, grates, and foliage cutouts when `MSAA` >= 2). |
 | `POM` | `URGL_POM` | `False` | `True`/`False` (Parallax Occlusion Mapping from `_H` height maps). |
 | `POMScale` | `URGL_POM_SCALE` | `0.035` | `0.0` to `0.1` (parallax depth scale). |
 | `SpecularAA` | `URGL_SPECULAR_AA` | `True` | `True`/`False` (Kaplanyan-Hill geometric specular antialiasing). |
@@ -333,15 +334,28 @@ EmissiveScale=1.0
 RimColor=0.0,0.0,0.0
 RimStrength=0.0
 RimPower=3.0
+EyeProfile=0
+; EyeAmbientLift=0.22
+HairProfile=0
+HairShift=0.15
+Sheen=0.0
+SheenColor=1.0,1.0,1.0
+SheenRoughness=0.5
+Clearcoat=0.0
+ClearcoatRoughness=0.12
 ; NormalFrom=Package.BaseTex
 ; OrmFrom=Package.BaseTex
 ```
 
-Material override keys added in v0.3.2:
+Material override keys:
 - `SkinMaskInOrmAlpha` uses the alpha channel of a packed `_ORM` map as a per-pixel skin mask for `BareSkinMatte` and `SkinScatter`, so armor, visors, and eyes on the same atlas stay glossy. `SkinMaskInOrmAlpha=True` takes priority over a separate `_H` map. Both use the same alpha channel. `_ORMH` and split maps cannot supply a skin mask.
 - `PBRReplaceCombiner`: lets sidecar PBR replace safe untinted UE2 combiners while keeping tinted or vertex-colored combiners intact.
 - `EmissiveOverride` and `EmissiveScale`: override emissive output (`0`/`1`) and scale `_E` glow intensity (`0.0` to `16.0`).
 - `RimColor`, `RimStrength`, and `RimPower`: Fresnel rim lighting (`R,G,B` floats `0.0` to `4.0`, strength `0.0` to `4.0`, power `0.5` to `16.0`).
+- `EyeProfile` and `EyeAmbientLift`: wet cornea clearcoat catchlight plus ambient socket lift (`0.0` to `1.0`, defaults to `0.22` when `EyeProfile=1` and `EyeAmbientLift` is unset) so recessed eyes stay readable in shadowed arenas.
+- `HairProfile` and `HairShift`: dual-lobe shifted Kajiya-Kay anisotropic silk highlights for hair cards (`HairShift` `-1.0` to `1.0`, default `0.15`).
+- `Sheen`, `SheenColor`, and `SheenRoughness`: Charlie micro-fiber grazing scatter for cloth, capes, and leather (`Sheen` `0.0` to `2.0`, `SheenColor` `0.0` to `2.0` per channel, `SheenRoughness` `0.05` to `1.0`).
+- `Clearcoat` and `ClearcoatRoughness`: dielectric glossy top coat (`Clearcoat` `0.0` to `1.0`, `ClearcoatRoughness` `0.045` to `1.0`) for painted armor, visors, helmets, and vehicles.
 - `NormalFrom` and `OrmFrom`: share `_N` or `_ORM` maps from another `TexName` or `Package.TexName` across variants without duplicating textures.
 
 ## Architecture and milestones
