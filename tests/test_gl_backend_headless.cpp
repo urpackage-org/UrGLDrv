@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <algorithm>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <string>
 #include <unordered_map>
@@ -70,9 +71,21 @@ bool Sym(Fn& out, const char* name) {
     return out != nullptr;
 }
 
+// Every full-screen pass is one glDrawArrays.
+void (*g_drawArrays)(GLenum, GLint, GLsizei) = nullptr;
+int g_drawArraysCalls = 0;
+
+void CountingDrawArrays(GLenum mode, GLint first, GLsizei count) {
+    ++g_drawArraysCalls;
+    g_drawArrays(mode, first, count);
+}
+
 void* GetGLProc(const char* name) {
-    if (const EglProc fn = egl.GetProcAddress(name)) return reinterpret_cast<void*>(fn);
-    return g_glLib ? dlsym(g_glLib, name) : nullptr;
+    void* fn = reinterpret_cast<void*>(egl.GetProcAddress(name));
+    if (!fn && g_glLib) fn = dlsym(g_glLib, name);
+    if (!fn || std::strcmp(name, "glDrawArrays") != 0) return fn;
+    g_drawArrays = reinterpret_cast<decltype(g_drawArrays)>(fn);
+    return reinterpret_cast<void*>(&CountingDrawArrays);
 }
 
 void DestroyContext() {
@@ -7683,7 +7696,42 @@ void TestEffectsStayBehindForeground(UrGLBackend& b) {
         CHECK(solidOnly.At(11, 14).r < 120); // the late box has a corner of its own
         EXPECT_PIXEL(lateSolid, 29, kBottom, 255, 255, 255, __LINE__, 1);
         EXPECT_PIXEL(midFrame, 29, kBottom, 255, 255, 255, __LINE__, 1);
+
+        // Smoke in front of the late box is not darkened by the shadows of the box either.
+        begin(msaa, true, false);
+        corner(kGray);
+        coverLowerHalf(BlendMode::AlphaBlend, 0xffffffffu);
+        lateBox();
+        MaterialDesc smoke = seeThrough(BlendMode::AlphaBlend);
+        smoke.softParticle = true;
+        b.SetMaterial(smoke);
+        DrawQuad(b, QuadDesc{-30.0f, 0.0f, 0.0f, 30.0f, 30.0f, 0xffffffffu});
+        b.EndFrame();
+        EXPECT_PIXEL(Read(b), 11, 14, 255, 255, 255, __LINE__, 1);
     }
+
+    // The effects read their pictures from texture units 0 to 3. The next surface gets its own
+    // back: a shine whose mask, in unit 3, hides it.
+    constexpr std::uint64_t kMaskTex = 19784;
+    const std::vector<std::uint8_t> hidden(4 * 4 * 4, 0);
+    CHECK(Upload(b, kMaskTex, 4, 4, TexFormat::RGBA8, hidden.data(), hidden.size()) != 0);
+    MaterialDesc shiny = Textured(kGrayTex);
+    shiny.mode = MaterialMode::Shader;
+    shiny.zTest = shiny.zWrite = true;
+    shiny.useVertexColor = false;
+    shiny.stages[2].texCacheId = kShineTex;
+    shiny.stages[3].texCacheId = kMaskTex;
+    shiny.stages[2].isValid = shiny.stages[3].isValid = true;
+    begin(0, true, false);
+    b.SetMaterial(shiny);
+    DrawQuad(b, QuadDesc{-kSpan, -kSpan, 0.0f, kSpan, 80.0f});
+    coverLowerHalf(BlendMode::Additive, 0xff000000u);
+    b.SetMaterial(shiny);
+    DrawQuad(b, QuadDesc{0.0f, -kSpan, kSpan, kSpan, 80.0f});
+    b.EndFrame();
+    const Image twoHalves = Read(b);
+    EXPECT_PIXEL(twoHalves, 16, kTop, 128, 128, 128, __LINE__, 1);
+    EXPECT_PIXEL(twoHalves, 48, kTop, 128, 128, 128, __LINE__, 1);
 
     // A see-through draw before any solid one, and one that belongs to the sky zone's camera,
     // must not use up the effects.
@@ -7750,7 +7798,7 @@ void TestLateGtaoMatchesOnePass(UrGLBackend& b) {
         m.zTest = m.zWrite = true;
         return m;
     };
-    const auto frame = [&](int w, int h, bool seeThrough, bool things) {
+    const auto frame = [&](int w, int h, bool seeThrough, const std::function<void()>& things) {
         ResetPostEffects(b);
         b.SetGtao(true, 1.25f, 24.0f);
         b.BeginFrame(w, h);
@@ -7771,19 +7819,7 @@ void TestLateGtaoMatchesOnePass(UrGLBackend& b) {
         }
         if (things) {
             b.SetMaterial(solid());
-            std::uint32_t seed = 7;
-            const auto random = [&seed](float from, float to) {
-                seed = seed * 1664525u + 1013904223u;
-                return from + (to - from) * static_cast<float>(seed >> 16) / 65535.0f;
-            };
-            for (int i = 0; i < 60; ++i) {
-                const float z = random(40.0f, 60.0f);
-                const float x = random(-z, z), y = random(-z, z);
-                const float size = random(0.2f, 9.0f);
-                DrawQuad(b, QuadDesc{x, y, x + size, y + size, z, 0xff60c060u});
-                DrawQuad(b, QuadDesc{x + size * 0.6f, y - 1.0f, x + size + 1.0f, y + size, z - 5.0f,
-                                     0xff60c060u});
-            }
+            things();
         }
         b.EndFrame();
         std::vector<std::uint8_t> bgra(static_cast<std::size_t>(w) * static_cast<std::size_t>(h) *
@@ -7791,33 +7827,89 @@ void TestLateGtaoMatchesOnePass(UrGLBackend& b) {
         b.ReadPixels(w, h, bgra.data(), false);
         return bgra;
     };
-    const struct {
-        int w, h;
-    } sizes[] = {{321, 203}, {640, 361}, {97, 33}};
-    for (const auto& size : sizes) {
-        const auto wall = frame(size.w, size.h, false, false);
-        const auto onePass = frame(size.w, size.h, false, true);
-        const auto twoPasses = frame(size.w, size.h, true, true);
-        int things = 0, shaded = 0, wrongThings = 0, wrongWall = 0;
+    struct Difference {
+        int things = 0, shaded = 0, wrongThings = 0, wrongWall = 0, darkest = 255;
+    };
+    const auto compare = [&](int w, int h, const std::vector<std::uint8_t>& wall,
+                             const std::function<void()>& things) {
+        const int before = g_drawArraysCalls;
+        const auto onePass = frame(w, h, false, things);
+        const int between = g_drawArraysCalls;
+        const auto twoPasses = frame(w, h, true, things);
+        // The see-through quad, two draws to find the changed parts, and the four draws of a pass.
+        CHECK((g_drawArraysCalls - between) - (between - before) == 1 + 2 + 4);
+        Difference d;
         for (std::size_t i = 0; i < wall.size(); i += 4) {
             const bool thing = twoPasses[i + 1] > twoPasses[i + 2]; // green, the wall is red
             const auto& expected = thing ? onePass : wall;
             const bool same = std::equal(&twoPasses[i], &twoPasses[i] + 3, &expected[i]);
             if (thing) {
-                ++things;
-                shaded += twoPasses[i + 1] < 0xb0;
-                wrongThings += !same;
+                ++d.things;
+                d.shaded += twoPasses[i + 1] < 0xb0;
+                d.darkest = std::min<int>(d.darkest, twoPasses[i + 1]);
+                d.wrongThings += !same;
             } else {
-                wrongWall += !same; // keeps the shadows it had
+                d.wrongWall += !same; // keeps the shadows it had
             }
         }
-        CHECK(things > size.w * size.h / 12 && shaded > things / 12);
-        CHECK(wrongThings == 0);
-        CHECK(wrongWall == 0);
-        if (wrongThings || wrongWall) {
-            std::fprintf(stderr, "  %dx%d: %d things (%d shaded), wrong %d, wall wrong %d\n",
-                         size.w, size.h, things, shaded, wrongThings, wrongWall);
+        return d;
+    };
+
+    // Many things of all sizes.
+    const auto crowd = [&b] {
+        std::uint32_t seed = 7;
+        const auto random = [&seed](float from, float to) {
+            seed = seed * 1664525u + 1013904223u;
+            return from + (to - from) * static_cast<float>(seed >> 16) / 65535.0f;
+        };
+        for (int i = 0; i < 60; ++i) {
+            const float z = random(40.0f, 60.0f);
+            const float x = random(-z, z), y = random(-z, z);
+            const float size = random(0.2f, 9.0f);
+            DrawQuad(b, QuadDesc{x, y, x + size, y + size, z, 0xff60c060u});
+            DrawQuad(b, QuadDesc{x + size * 0.6f, y - 1.0f, x + size + 1.0f, y + size, z - 5.0f,
+                                 0xff60c060u});
         }
+    };
+    const struct {
+        int w, h;
+    } sizes[] = {{321, 203}, {640, 361}, {97, 33}};
+    for (const auto& size : sizes) {
+        const Difference d = compare(size.w, size.h, frame(size.w, size.h, false, nullptr), crowd);
+        CHECK(d.things > size.w * size.h / 12 && d.shaded > d.things / 12);
+        CHECK(d.wrongThings == 0);
+        CHECK(d.wrongWall == 0);
+        if (d.wrongThings || d.wrongWall) {
+            std::fprintf(stderr, "  %dx%d: %d things (%d shaded), wrong %d, wall wrong %d\n",
+                         size.w, size.h, d.things, d.shaded, d.wrongThings, d.wrongWall);
+        }
+    }
+
+    // One thing of 6x6 pixels in each block of 8x8. Nothing else marks its part of the screen, and
+    // the last blocks lie beyond the last whole tile of 32x32.
+    constexpr int kWide = 127, kHigh = 63;
+    const auto wall = frame(kWide, kHigh, false, nullptr);
+    int missed = 0, flat = 0;
+    for (int top = 1; top < kHigh; top += 8) {
+        for (int left = 1; left < kWide; left += 8) {
+            const auto quad = [&b](int x0, int y0, int x1, int y1, float z) {
+                const auto across = [z](int x) { return z * (2.0f * x / kWide - 1.0f); };
+                const auto up = [z](int y) { return z * (1.0f - 2.0f * y / kHigh); };
+                DrawQuad(b, QuadDesc{across(x0), up(y1), across(x1), up(y0), z, 0xff60c060u});
+            };
+            const Difference d = compare(kWide, kHigh, wall, [&] {
+                quad(left, top, left + 6, top + 6, 60.0f);
+                quad(left, top, left + 3, top + 6, 48.0f);
+            });
+            CHECK(d.things >= 30);
+            flat += d.darkest > 0xbe; // drawn as 0xc0
+            missed += d.wrongThings != 0 || d.wrongWall != 0;
+        }
+    }
+    CHECK(flat == 0);
+    CHECK(missed == 0);
+    if (flat || missed) {
+        std::fprintf(stderr, "  small things: %d without a shadow, %d differ\n", flat, missed);
     }
     ResetPostEffects(b);
 }
