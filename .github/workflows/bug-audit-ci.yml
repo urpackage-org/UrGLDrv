@@ -69,8 +69,8 @@ jobs:
           LIBGL_ALWAYS_SOFTWARE: "1"
           URGL_REQUIRE_GL_TEST: "1"
           # llvmpipe caches machine code, and with a cache from another runner this test died of an
-          # illegal instruction. So nothing is kept. "nopt" leaves out LLVM's optimizer, which took
-          # nearly all of the time here: the test draws many tiny pictures.
+          # illegal instruction. So nothing is kept. "nopt" leaves out most of LLVM's optimizer, which
+          # took nearly all of the time here: the test draws many tiny pictures.
           MESA_SHADER_CACHE_DISABLE: "true"
           GALLIVM_PERF: nopt
           UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
