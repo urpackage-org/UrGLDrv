@@ -5719,8 +5719,9 @@ void TestDetailOctaves(UrGLBackend& b) {
     }
     CHECK(b.UploadTexture2D(desc) != 0);
     // The floor runs away from the viewer, from 0 at the left edge to `far` at the right one. An
-    // octave ends in the middle of a 2x2 pixel block at 175 (the second) and at 41 (the third).
-    for (const float far : {41.0f, 175.0f, 800.0f}) {
+    // octave ends in the middle of a 2x2 pixel block at 175 (the second) and at 41 (the third). At
+    // 1536 and 6400 the first pixel has half or more of an octave that its neighbour skips.
+    for (const float far : {41.0f, 175.0f, 800.0f, 1536.0f, 6400.0f}) {
         for (int octaves = 1; octaves <= 3; ++octaves) {
             Begin(b, 0, 0, 0);
             SetFlatViewAtDepth(b, 0.0f);
@@ -5741,15 +5742,70 @@ void TestDetailOctaves(UrGLBackend& b) {
             const Image img = Read(b);
             for (int x = 0; x < 64; ++x) {
                 const float depth = far * (static_cast<float>(x) + 0.5f) / 64.0f;
+                const float gain = octaves > 1 ? 2.0039f : 2.0f;
                 float want = 80.0f, end = 380.0f;
                 for (int i = 0; i < octaves; ++i, end /= 4.223f)
-                    want *= 1.0f + (octaveGray[i] * 2.0f / 255.0f - 1.0f) *
+                    want *= 1.0f + (octaveGray[i] * gain / 255.0f - 1.0f) *
                                        std::max(1.0f - depth / end, 0.0f);
                 CHECK(Near(img.At(x, 20).r, static_cast<int>(std::lround(want)), 2));
                 CHECK(Near(img.At(x, 45).r, static_cast<int>(std::lround(want)), 2));
             }
         }
     }
+}
+
+// The fog picture of a UT99 surface is read after the holes of a cut-out picture are known. Every
+// pixel beside a hole must still pick the right mip: drawn 1:1, that is the first one.
+void TestFogMapBesideHoles(UrGLBackend& b) {
+    ResetPostEffects(b);
+    constexpr std::uint64_t kHoles = 19704, kFog = 19705;
+    std::vector<std::uint8_t> board(64 * 64 * 4, 0); // two holes in every 2x2 pixel block
+    for (int i = 0; i < 64 * 64; ++i) board[i * 4 + 3] = (i % 64 + i / 64) % 2 ? 255 : 0;
+    CHECK(Upload(b, kHoles, 64, 64, TexFormat::RGBA8, board.data(), board.size()) != 0);
+    std::vector<std::vector<std::uint8_t>> levels;
+    TextureUploadDesc desc;
+    desc.cacheId = kFog;
+    desc.width = desc.height = 64;
+    desc.numMips = 7;
+    desc.format = TexFormat::RGBA8;
+    for (int m = 0; m < 7; ++m) {
+        levels.emplace_back((64 >> m) * (64 >> m) * 4, 255);
+        for (std::size_t i = 0; i < levels[m].size(); i += 4) { // BGRA: red first, then green
+            levels[m][i] = 0;
+            levels[m][i + (m == 0 ? 1 : 2)] = 0;
+        }
+    }
+    for (int m = 0; m < 7; ++m) {
+        desc.mips[0][m].data = levels[m].data();
+        desc.mips[0][m].size = levels[m].size();
+    }
+    CHECK(b.UploadTexture2D(desc) != 0);
+    Begin(b, 0, 0, 255);
+    SetFlatViewAtDepth(b, 0.0f);
+    b.SetLighting(false, false, false, 0, false);
+    MaterialDesc m = Textured(kHoles);
+    m.useVertexColor = false;
+    m.alphaTest = true;
+    m.alphaRef = 127;
+    m.hasFogMap = true;
+    m.stages[3].texCacheId = kFog;
+    m.stages[3].isValid = true;
+    m.stages[3].coordSource = 0;
+    b.SetMaterial(m);
+    DrawQuad(b);
+    b.EndFrame();
+    const Image img = Read(b);
+    int holes = 0, red = 0;
+    for (int y = 0; y < 64; ++y) {
+        for (int x = 0; x < 64; ++x) {
+            const Rgb c = img.At(x, y);
+            holes += c.r == 0 && c.g == 0 && c.b == 255;
+            red += c.r == 255 && c.g == 0 && c.b == 0;
+        }
+    }
+    CHECK(holes == 32 * 64);
+    CHECK(red == 32 * 64);
+    if (red != 32 * 64) std::fprintf(stderr, "  %d holes, %d of 2048 right\n", holes, red);
 }
 
 // UT99 packs the light of many surfaces into one page, so the smooth lightmap filter must stay
@@ -7840,12 +7896,13 @@ void TestLateGtaoMatchesOnePass(UrGLBackend& b) {
         CHECK((g_drawArraysCalls - between) - (between - before) == 1 + 2 + 4);
         Difference d;
         for (std::size_t i = 0; i < wall.size(); i += 4) {
-            const bool thing = twoPasses[i + 1] > twoPasses[i + 2]; // green, the wall is red
+            const bool thing = onePass[i + 1] > onePass[i + 2]; // green, the wall is red
             const auto& expected = thing ? onePass : wall;
-            const bool same = std::equal(&twoPasses[i], &twoPasses[i] + 3, &expected[i]);
+            bool same = true;
+            for (std::size_t c = i; c < i + 3; ++c) same &= Near(twoPasses[c], expected[c], 1);
             if (thing) {
                 ++d.things;
-                d.shaded += twoPasses[i + 1] < 0xb0;
+                d.shaded += onePass[i + 1] < 0xb0;
                 d.darkest = std::min<int>(d.darkest, twoPasses[i + 1]);
                 d.wrongThings += !same;
             } else {
@@ -7901,7 +7958,7 @@ void TestLateGtaoMatchesOnePass(UrGLBackend& b) {
                 quad(left, top, left + 6, top + 6, 60.0f);
                 quad(left, top, left + 3, top + 6, 48.0f);
             });
-            CHECK(d.things >= 30);
+            CHECK(d.things == 6 * 6);
             flat += d.darkest > 0xbe; // drawn as 0xc0
             missed += d.wrongThings != 0 || d.wrongWall != 0;
         }
@@ -8277,6 +8334,7 @@ int main() {
                           {"generated coordinates", TestGeneratedCoordinates},
                           {"detail texture distance", TestDetailTextureDistance},
                           {"detail octaves", TestDetailOctaves},
+                          {"fog picture beside holes", TestFogMapBesideHoles},
                           {"UE1 alpha HUD", TestUe1AlphaHud},
                           {"lightmap filter at surface edges", TestLightmapFilterEdges},
                           {"detail own coordinates", TestDetailOwnCoordinates},

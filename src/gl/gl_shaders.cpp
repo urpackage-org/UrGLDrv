@@ -378,7 +378,8 @@ vec4 sampleStageLiteral(sampler2D s2d, samplerCube scube, int valid, int hasCons
     if (valid == 0) return (hasConst != 0) ? constCol : vec4(1.0);
     if (isCube != 0) {
         vec3 dir = coord.xyz;
-        return (dot(dir, dir) > 1e-8) ? texture(scube, dir) : vec4(0.0, 0.0, 0.0, 1.0);
+        vec4 c = texture(scube, dir); // for every pixel, or its neighbours have no defined mip
+        return (dot(dir, dir) > 1e-8) ? c : vec4(0.0, 0.0, 0.0, 1.0);
     }
     vec2 uv = coord.xy / projectiveDivisor(idx, coord);
     return texture(s2d, uv * uvScale);
@@ -1262,6 +1263,7 @@ void main() {
     }
     vec4 outColor = vec4(1.0);
     float cutAlpha = 1.0; // texture/opacity alpha only, so fading or tinting never cuts hair away
+    bool hole = false;    // discarded at the end: fetches after a discard have no defined mip
     // Stock keeps one constant color per material: the ColorModifier's, or the global color when
     // that was set after it. Materials without a ColorModifier ignore the global color.
     vec4 colorMod = (uObjectFlags.w != 0) ? uGlobalColor : uColorModTint;
@@ -1291,7 +1293,7 @@ void main() {
         outColor = vec4(diffLit, alpha * vertAlpha);
         if ((uCombineInfo.w & 4096) != 0) {
             // UE1 ShaderAlphaHUD: more contrast, and bright parts cover what is behind them.
-            if (base.a < 0.01) discard;
+            hole = base.a < 0.01;
             outColor.rgb = pow(base.rgb, vec3(1.3)) * 1.3 * vColor.rgb;
             outColor.a = min(max(max(base.r, base.g), base.b) * 1.25, 1.0) *
                          max(max(vColor.r, vColor.g), vColor.b);
@@ -1480,11 +1482,11 @@ void main() {
 #endif
 
     if (alphaTest != 0 && (isnan(outColor.a) || outColor.a <= alphaRef)) { // stock: glAlphaFunc(GL_GREATER)
-        discard;
+        hole = true;
     }
     float alphaCutout = uMatParams.z;
     if (alphaCutout > 0.0 && (isnan(cutAlpha) || cutAlpha <= alphaCutout)) {
-        discard;
+        hole = true;
     }
 
 #ifdef URGL_PBR
@@ -1530,6 +1532,7 @@ void main() {
     }
 #endif
 
+    if (hole) discard;
     fragColor = outColor;
 #ifdef URGL_SSR
     gbuf = ssrGbuf;
