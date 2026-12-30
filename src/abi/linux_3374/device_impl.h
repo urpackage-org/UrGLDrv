@@ -607,12 +607,16 @@ void LogEngineOptions(UUrGLRenderDevice* self) {
 }
 
 UBOOL DeviceInit(UUrGLRenderDevice* self) {
+    // A new device can reuse the address of one still unwinding from Exit.
+    if (!self || DeviceCall::Active(self)) return 0;
+    DeviceCall call(self, &CleanupDetachedDevice);
     DeviceState* s = StateOf(self);
     if (!s) return 0;
     if (!s->hasMode) SetRenderDeviceCaps(self, false);
     Log("UrGLDrv: Init (UT2004 v3374 Linux: OpenGL 4.3+ Core draw pipeline)");
+    if (call.Cancelled()) return 0;
     LogEngineOptions(self);
-    return 1;
+    return call.Cancelled() ? 0 : 1;
 }
 
 INT ResizeViewport(UViewport* viewport, UBOOL fullscreen, INT newX, INT newY, UBOOL saveSize) {

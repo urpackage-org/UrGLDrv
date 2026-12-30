@@ -4,7 +4,9 @@
 #include "ut2004_engine_stubs.h"
 
 #include <fcntl.h>
+#include <functional>
 #include <memory>
+#include <new>
 #include <unistd.h>
 
 // Engine imports, including the base class inspected by CheckedInstanceSize.
@@ -32,7 +34,7 @@ bool failCreate = false;
 unsigned swaps = 0, blackClears = 0;
 unsigned programs = 0, programsAtSwap = 0;
 bool failSwap = false;
-void (*onUnload)() = nullptr;
+std::function<void()> onUnload;
 } // namespace
 
 bool SDL_GL_LoadLibrary(const char*) { return true; }
@@ -113,18 +115,12 @@ namespace {
 
 struct Fixture {
     // SDL callbacks and Lock can retain these addresses until DeviceExit.
-    struct EngineObjects {
-        void* slots[kViewportGetWindowSlot + 1]{};
-        UUrGLRenderDevice device{};
-        UViewport viewport{};
-    };
-    const std::unique_ptr<EngineObjects> engine = std::make_unique<EngineObjects>();
-    UViewport& viewport = engine->viewport;
-    UUrGLRenderDevice& device = engine->device;
+    void* slots[kViewportGetWindowSlot + 1]{};
+    UUrGLRenderDevice device{};
+    UViewport viewport{};
     bool threw = false; // an exception reached the engine
 
     explicit Fixture(bool start = true) {
-        auto& slots = engine->slots;
         viewport.vtable = slots;
         viewport.device = &device;
         slots[kViewportGetWindowSlot] = reinterpret_cast<void*>(
@@ -216,6 +212,22 @@ void TestNestedDeviceCalls() {
     CHECK(owners[0].calls == 1 && states[0].cleanups == 2);
 }
 
+void TestReusedDeviceAddress() {
+    const auto f = std::make_unique<Fixture>(false);
+    {
+        DeviceCall outer(&f->device, &CleanupDetachedDevice);
+        DeviceExit(&f->device, &f->viewport);
+        DeviceCall::ForgetOwner(&f->device);
+        CHECK(outer.Cancelled() && !f->device.Device);
+        // A replacement may occupy the same address before the old call returns.
+        std::destroy_at(&f->device);
+        ::new (static_cast<void*>(&f->device)) UUrGLRenderDevice{};
+        CHECK(!DeviceInit(&f->device));
+        CHECK(!f->device.Device && !f->setRes(640, 480, false));
+    }
+    CHECK(DeviceInit(&f->device) && f->setRes(640, 480, false));
+}
+
 void TestFirstFullscreenPresent() {
     namespace fs = std::filesystem;
     char dir[] = "/tmp/urgl-initial-swap-XXXXXX";
@@ -228,31 +240,31 @@ void TestFirstFullscreenPresent() {
     for (bool active : {false, true}) {
         for (bool pbr : {false, true}) {
             for (bool fullscreen : {false, true}) {
-                Fixture f(false);
-                auto& state = *f.device.Device;
+                const auto f = std::make_unique<Fixture>(false);
+                auto& state = *f->device.Device;
                 state.config.sidecarPbr = pbr;
                 state.config.vsync = fullscreen;
                 state.backend.ApplyConfig(state.config);
                 state.sidecars.Configure(active ? root : root / "absent", {});
                 swaps = blackClears = 0;
                 failCreate = true;
-                CHECK(!f.setRes(1920, 1080, fullscreen) && !f.threw && !swaps);
+                CHECK(!f->setRes(1920, 1080, fullscreen) && !f->threw && !swaps);
                 failCreate = false;
                 const unsigned prior = intervalChanges;
                 failSwap = true;
-                CHECK(f.setRes(1920, 1080, fullscreen) && f.caps());
+                CHECK(f->setRes(1920, 1080, fullscreen) && f->caps());
                 failSwap = false;
                 CHECK(RequestedCoreContext());
                 CHECK(intervalChanges > prior && requestedInterval == (fullscreen ? 1 : 0));
                 const unsigned expected = active && pbr && fullscreen ? 1u : 0u;
                 CHECK(swaps == expected && blackClears == expected);
                 if (expected) CHECK(programsAtSwap < programs);
-                CHECK(f.setRes(1280, 720, true) && f.lock());
+                CHECK(f->setRes(1280, 720, true) && f->lock());
                 CHECK(swaps == expected);
-                DevicePresent(&f.device, &f.viewport);
+                DevicePresent(&f->device, &f->viewport);
                 CHECK(swaps == expected + 1);
-                f.loseContext();
-                CHECK(f.lock() && swaps == expected + 1);
+                f->loseContext();
+                CHECK(f->lock() && swaps == expected + 1);
             }
         }
     }
@@ -262,34 +274,34 @@ void TestFirstFullscreenPresent() {
 
 void TestPrecacheRequest() {
     static_assert(kRenderDevicePrecacheOnFlipOffset == 0x74);
-    Fixture f(false);
-    auto requested = [&] { return ReadOffset<UBOOL>(&f.device, kRenderDevicePrecacheOnFlipOffset); };
-    auto consume = [&] { WriteOffset<UBOOL>(&f.device, kRenderDevicePrecacheOnFlipOffset, 0); };
-    DeviceFlush(&f.device, &f.viewport);
+    const auto f = std::make_unique<Fixture>(false);
+    auto requested = [&] { return ReadOffset<UBOOL>(&f->device, kRenderDevicePrecacheOnFlipOffset); };
+    auto consume = [&] { WriteOffset<UBOOL>(&f->device, kRenderDevicePrecacheOnFlipOffset, 0); };
+    DeviceFlush(&f->device, &f->viewport);
     CHECK(!requested());
     failCreate = true;
-    CHECK(!f.setRes(640, 480, false) && !f.threw && !requested());
+    CHECK(!f->setRes(640, 480, false) && !f->threw && !requested());
     failCreate = false;
-    CHECK(f.setRes(640, 480, false) && requested() == 1);
+    CHECK(f->setRes(640, 480, false) && requested() == 1);
     consume(); // UGameEngine::Draw clears the request before running the two passes.
-    CHECK(f.lock() && !requested());
-    CHECK(f.setRes(800, 600, true) && !requested());
-    DeviceFlushResource(&f.device, 123);
+    CHECK(f->lock() && !requested());
+    CHECK(f->setRes(800, 600, true) && !requested());
+    DeviceFlushResource(&f->device, 123);
     CHECK(!requested());
-    const auto detail = ReadOffset<UBOOL>(&f.device, kRenderDeviceDetailTexturesOffset);
-    const auto cubes = ReadOffset<UBOOL>(&f.device, kRenderDeviceSupportsCubemapsOffset);
-    DeviceFlush(&f.device, &f.viewport);
+    const auto detail = ReadOffset<UBOOL>(&f->device, kRenderDeviceDetailTexturesOffset);
+    const auto cubes = ReadOffset<UBOOL>(&f->device, kRenderDeviceSupportsCubemapsOffset);
+    DeviceFlush(&f->device, &f->viewport);
     CHECK(requested() == 1);
-    CHECK(ReadOffset<UBOOL>(&f.device, kRenderDeviceDetailTexturesOffset) == detail);
-    CHECK(ReadOffset<UBOOL>(&f.device, kRenderDeviceSupportsCubemapsOffset) == cubes);
+    CHECK(ReadOffset<UBOOL>(&f->device, kRenderDeviceDetailTexturesOffset) == detail);
+    CHECK(ReadOffset<UBOOL>(&f->device, kRenderDeviceSupportsCubemapsOffset) == cubes);
     consume();
-    f.loseContext();
-    DeviceFlush(&f.device, &f.viewport);
-    CHECK(f.device.Device->pendingFlushAll && requested() == 1);
+    f->loseContext();
+    DeviceFlush(&f->device, &f->viewport);
+    CHECK(f->device.Device->pendingFlushAll && requested() == 1);
     consume();
-    CHECK(f.lock() && !requested() && !f.device.Device->pendingFlushAll);
-    DeviceFlush(&f.device, &f.viewport);
-    DeviceExit(&f.device, &f.viewport);
+    CHECK(f->lock() && !requested() && !f->device.Device->pendingFlushAll);
+    DeviceFlush(&f->device, &f->viewport);
+    DeviceExit(&f->device, &f->viewport);
     CHECK(!requested());
 }
 
@@ -301,124 +313,121 @@ void TestExitDuringSetRes() {
     };
     // Window queries are engine callbacks, even outside a mode switch.
     for (int op = 0; op != 3; ++op) {
-        Fixture f;
-        f.viewport.onGetWindow = exitViewport;
+        const auto f = std::make_unique<Fixture>();
+        f->viewport.onGetWindow = exitViewport;
         const auto oldSwaps = swaps;
-        if (op == 0) CHECK(!f.lock() && !f.threw);
-        if (op == 1) DevicePresent(&f.device, &f.viewport);
+        if (op == 0) CHECK(!f->lock() && !f->threw);
+        if (op == 1) DevicePresent(&f->device, &f->viewport);
         if (op == 2) {
             FColor pixel{};
-            DeviceReadPixels(&f.device, &f.viewport, &pixel, 0);
+            DeviceReadPixels(&f->device, &f->viewport, &pixel, 0);
         }
-        CHECK(!f.device.Device && !f.caps() && liveContexts == 0 && swaps == oldSwaps);
+        CHECK(!f->device.Device && !f->caps() && liveContexts == 0 && swaps == oldSwaps);
     }
     for (bool failResize : {false, true}) {
-        Fixture f;
-        f.viewport.onResize = exitViewport;
-        f.viewport.failResize = failResize;
-        CHECK(!f.setRes(800, 600, true) && !f.threw);
-        CHECK(!f.device.Device && !f.caps() && liveContexts == 0);
-        f.viewport.onResize = nullptr;
-        f.viewport.failResize = false;
+        const auto f = std::make_unique<Fixture>();
+        f->viewport.onResize = exitViewport;
+        f->viewport.failResize = failResize;
+        CHECK(!f->setRes(800, 600, true) && !f->threw);
+        CHECK(!f->device.Device && !f->caps() && liveContexts == 0);
+        f->viewport.onResize = nullptr;
+        f->viewport.failResize = false;
         // A direct SetRes after the Exit has unwound may create the next device.
-        CHECK(f.setRes(640, 480, false) && f.caps() && liveContexts == 1);
+        CHECK(f->setRes(640, 480, false) && f->caps() && liveContexts == 1);
     }
     {
-        Fixture f;
-        f.viewport.onGetWindow = exitViewport;
-        CHECK(!f.setRes(800, 600, true) && !f.threw);
-        CHECK(!f.device.Device && !f.caps() && liveContexts == 0);
+        const auto f = std::make_unique<Fixture>();
+        f->viewport.onGetWindow = exitViewport;
+        CHECK(!f->setRes(800, 600, true) && !f->threw);
+        CHECK(!f->device.Device && !f->caps() && liveContexts == 0);
     }
     {
-        Fixture f;
-        f.loseContext();
+        const auto f = std::make_unique<Fixture>();
+        f->loseContext();
         failCreate = true;
-        f.viewport.onResize = +[](UViewport* vp) {
+        f->viewport.onResize = +[](UViewport* vp) {
             if (vp->width == 640) {
                 DeviceExit(vp->device, vp);
                 CHECK(!vp->device->Device);
             }
         };
-        CHECK(!f.setRes(800, 600, true) && !f.threw);
+        CHECK(!f->setRes(800, 600, true) && !f->threw);
         failCreate = false;
-        CHECK(f.viewport.width == 640 && !f.device.Device && !f.caps() && liveContexts == 0);
+        CHECK(f->viewport.width == 640 && !f->device.Device && !f->caps() && liveContexts == 0);
     }
 }
 
 void TestDestroyDuringExit() {
-    Fixture f;
-    static UUrGLRenderDevice* target = nullptr;
-    target = &f.device;
-    onUnload = +[] {
-        CHECK(!target->Device);
-        DeviceDestroy(target);
+    const auto f = std::make_shared<Fixture>();
+    onUnload = [f] {
+        CHECK(!f->device.Device);
+        DeviceDestroy(&f->device);
     };
-    DeviceExit(&f.device, &f.viewport);
+    DeviceExit(&f->device, &f->viewport);
     onUnload = nullptr;
-    target = nullptr;
-    CHECK(!f.device.Device && !f.caps() && liveContexts == 0);
-    CHECK(!DeviceInit(&f.device) && !f.setRes(640, 480, false));
+    CHECK(!f->device.Device && !f->caps() && liveContexts == 0);
+    CHECK(!DeviceInit(&f->device) && !f->setRes(640, 480, false));
 }
 
 void TestPassiveCallbacksAfterExit() {
-    Fixture f;
-    DeviceExit(&f.device, &f.viewport);
+    const auto f = std::make_unique<Fixture>();
+    DeviceExit(&f->device, &f->viewport);
     FColor pixel{};
-    auto check = [&] { CHECK(!f.device.Device && !f.caps() && liveContexts == 0); };
-    DevicePresent(&f.device, &f.viewport);
+    auto check = [&] { CHECK(!f->device.Device && !f->caps() && liveContexts == 0); };
+    DevicePresent(&f->device, &f->viewport);
     check();
-    DeviceReadPixels(&f.device, &f.viewport, &pixel, 0);
+    DeviceReadPixels(&f->device, &f->viewport, &pixel, 0);
     check();
-    DeviceUpdateGamma(&f.device, &f.viewport);
+    DeviceUpdateGamma(&f->device, &f->viewport);
     check();
-    CHECK(DeviceGetRenderCaps(&f.device));
+    CHECK(DeviceGetRenderCaps(&f->device));
     check();
 }
 
 void TestRepeatedInit() {
-    Fixture f;
-    CHECK(DeviceInit(&f.device));
-    CHECK(f.caps() && f.lock() && f.caps());
+    const auto f = std::make_unique<Fixture>();
+    CHECK(DeviceInit(&f->device));
+    CHECK(f->caps() && f->lock() && f->caps());
     CHECK(liveContexts == 1);
 }
 
 void TestLostContext() {
-    Fixture f;
-    f.loseContext();
+    const auto f = std::make_unique<Fixture>();
+    f->loseContext();
     failCreate = true;
     gGlDeletes = 0;
-    CHECK(!f.lock() && !f.caps() && liveContexts == 0);
+    CHECK(!f->lock() && !f->caps() && liveContexts == 0);
     CHECK(gGlDeletes == 0); // without a current context, no GL call is safe
     failCreate = false;
-    CHECK(f.lock() && f.caps() && liveContexts == 1);
-    CHECK(f.device.Device->backend.Ready());
+    CHECK(f->lock() && f->caps() && liveContexts == 1);
+    CHECK(f->device.Device->backend.Ready());
 }
 
 // Setting up a new context can run out of memory. That must not reach the engine, and must not
 // leave a half-made context that later frames would take for a working one.
 void TestFailedContextSetup() {
-    Fixture f;
-    f.loseContext();
+    const auto f = std::make_unique<Fixture>();
+    f->loseContext();
     gFailNextInit = true;
-    CHECK(!f.lock() && !gFailNextInit);
-    CHECK(!f.threw && !f.caps() && liveContexts == 0);
-    CHECK(f.lock() && f.caps() && liveContexts == 1);
+    CHECK(!f->lock() && !gFailNextInit);
+    CHECK(!f->threw && !f->caps() && liveContexts == 0);
+    CHECK(f->lock() && f->caps() && liveContexts == 1);
 
-    f.loseContext();
+    f->loseContext();
     gFailNextInit = true;
-    CHECK(!f.setRes(1024, 768, true, 1) && !gFailNextInit);
-    CHECK(!f.threw && !f.caps() && liveContexts == 0);
-    CHECK(f.viewport.width == 640 && f.viewport.height == 480 && !f.viewport.fullscreen);
-    CHECK(f.lock() && f.caps() && liveContexts == 1);
-    CHECK(f.setRes(1024, 768, true, 1) && f.viewport.fullscreen && f.viewport.saved);
-    CHECK(f.lock() && f.device.Device->backend.Width() == 1024);
+    CHECK(!f->setRes(1024, 768, true, 1) && !gFailNextInit);
+    CHECK(!f->threw && !f->caps() && liveContexts == 0);
+    CHECK(f->viewport.width == 640 && f->viewport.height == 480 && !f->viewport.fullscreen);
+    CHECK(f->lock() && f->caps() && liveContexts == 1);
+    CHECK(f->setRes(1024, 768, true, 1) && f->viewport.fullscreen && f->viewport.saved);
+    CHECK(f->lock() && f->device.Device->backend.Width() == 1024);
 }
 
 // The engine hands the bounding sphere of a mesh to EnableLighting as a pointer to a copy (its
 // FSphere has a copy constructor), and stock keeps the sphere in the state it pushes and pops.
 void TestLitSphere() {
-    Fixture f;
-    void* ri = f.renderInterface();
+    const auto f = std::make_unique<Fixture>();
+    void* ri = f->renderInterface();
     CHECK(ri);
     void** slots = *static_cast<void***>(ri);
     const auto pushState = reinterpret_cast<void (*)(void*)>(slots[0]);
@@ -428,7 +437,7 @@ void TestLitSphere() {
                                   const FSphere&)>(slots[9]);
     const auto setLight =
         reinterpret_cast<void (*)(void*, INT, const FDynamicLight*, FLOAT)>(slots[10]);
-    const urgl::LightDesc& got = f.device.Device->backend.State().lights[3];
+    const urgl::LightDesc& got = f->device.Device->backend.State().lights[3];
 
     FDynamicLight light{};
     light.ColorR = light.Alpha = 1.0f;
@@ -465,6 +474,7 @@ int main() {
     }
     CHECK(DisplayResolutions() == L"800x600 1920x1080" && freedLists == 1);
     TestNestedDeviceCalls();
+    TestReusedDeviceAddress();
     TestFirstFullscreenPresent();
     TestPrecacheRequest();
     TestExitDuringSetRes();
