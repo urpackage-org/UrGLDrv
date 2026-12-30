@@ -1,19 +1,11 @@
 // Run the Linux UT2004 device callbacks and GL backend without the engine, SDL or a GPU.
-// GCC treats the included device class as a header shared by multiple TUs.
-#if defined(__GNUC__) && !defined(__clang__)
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wsubobject-linkage"
-#endif
-#include "../src/abi/linux_3374/UrGLRenderDevice.cpp"
-#if defined(__GNUC__) && !defined(__clang__)
-#pragma GCC diagnostic pop
-#endif
+#include "../src/abi/linux_3374/device_impl.h"
 #include "fake_gl.h"
 #include "ut2004_engine_stubs.h"
 
 #include <unistd.h>
 
-// Engine imports, including the base class inspected during static registration.
+// Engine imports, including the base class inspected by CheckedInstanceSize.
 UClass::UClass(ENativeConstructor, DWORD, DWORD, UClass*, UClass*, FGuid, const TCHAR*,
                const TCHAR*, const TCHAR*, DWORD, void (*)(void*), void (UObject::*)()) {}
 UClass UObject::PrivateStaticClass(EC_NativeConstructor, 0, 0, nullptr, nullptr, {}, nullptr,
@@ -35,12 +27,17 @@ struct SDL_GLContextState {
 namespace {
 int liveContexts = 0;
 bool failCreate = false;
+unsigned swaps = 0, blackClears = 0;
+unsigned programs = 0, programsAtSwap = 0;
+bool failSwap = false;
+void (*onUnload)() = nullptr;
 } // namespace
 
 bool SDL_GL_LoadLibrary(const char*) { return true; }
-void SDL_GL_UnloadLibrary() {}
-void SDL_GL_ResetAttributes() {}
-bool SDL_GL_SetAttribute(int, int) { return true; }
+void SDL_GL_UnloadLibrary() {
+    if (onUnload) onUnload();
+}
+#include "fake_sdl_gl.h"
 SDL_GLContextState* SDL_GL_CreateContext(SDL_Window*) {
     if (failCreate) return nullptr;
     ++liveContexts;
@@ -52,25 +49,54 @@ bool SDL_GL_DestroyContext(SDL_GLContextState* context) {
     return true;
 }
 bool SDL_GL_MakeCurrent(SDL_Window*, SDL_GLContextState* context) { return !context->lost; }
-bool SDL_GL_SetSwapInterval(int) { return true; }
-bool SDL_GL_SwapWindow(SDL_Window*) { return true; }
+bool SDL_GL_SwapWindow(SDL_Window*) {
+    programsAtSwap = programs;
+    ++swaps;
+    return !failSwap;
+}
 const char* SDL_GetError() { return "UrGLDrv test: no context"; }
 void (*SDL_GL_GetProcAddress(const char* proc))() {
-    static const auto gl = FakeGL();
+    static const auto gl = [] {
+        auto api = FakeGL();
+        api.CreateProgram = [] {
+            ++programs;
+            return gNextGlId++;
+        };
+        api.Clear = [](urgl::GLbitfield mask) {
+            if (mask == urgl::GL_COLOR_BUFFER_BIT) ++blackClears;
+        };
+        return api;
+    }();
     return reinterpret_cast<void (*)()>(FindGLProc(gl, proc));
 }
 std::uint32_t SDL_GetPrimaryDisplay() { return 0; }
-const SDL_DisplayMode* SDL_GetDesktopDisplayMode(std::uint32_t) { return nullptr; }
-SDL_DisplayMode** SDL_GetFullscreenDisplayModes(std::uint32_t, int*) { return nullptr; }
-void SDL_free(void*) {}
+namespace {
+SDL_DisplayMode desktop{1, 0, 1920, 1080};
+SDL_DisplayMode smallMode{1, 0, 800, 600};
+SDL_DisplayMode invalidMode{1, 0, 0, 1};
+SDL_DisplayMode* modes[]{&desktop, &invalidMode, &smallMode, &smallMode, nullptr};
+unsigned freedLists = 0;
+} // namespace
+const SDL_DisplayMode* SDL_GetDesktopDisplayMode(std::uint32_t) { return &desktop; }
+SDL_DisplayMode** SDL_GetFullscreenDisplayModes(std::uint32_t, int* count) {
+    *count = 4;
+    return modes;
+}
+void SDL_free(void* ptr) {
+    if (ptr == modes) ++freedLists;
+}
 
-struct UViewport {
+struct [[gnu::visibility("hidden")]] UViewport {
     void** vtable;
     BYTE pad[kViewportSizeXOffset - sizeof(void*)]{};
     INT width = 640, height = 480;
     SDL_Window window{};
     bool fullscreen = false;
     UBOOL saved = 0;
+    void (*onResize)(UViewport*) = nullptr;
+    void (*onGetWindow)(UViewport*) = nullptr;
+    UUrGLRenderDevice* device = nullptr;
+    bool failResize = false;
 };
 static_assert(offsetof(UViewport, height) == kViewportSizeYOffset);
 
@@ -85,22 +111,31 @@ namespace {
 
 struct Fixture {
     void* slots[kViewportGetWindowSlot + 1]{};
-    UViewport viewport{slots};
+    // A lock can outlive the call that supplied the engine-owned viewport.
+    std::unique_ptr<UViewport> owner = std::make_unique<UViewport>();
+    UViewport& viewport = *owner;
     UUrGLRenderDevice device{};
     bool threw = false; // an exception reached the engine
 
-    Fixture() {
+    explicit Fixture(bool start = true) {
+        viewport.vtable = slots;
+        viewport.device = &device;
         slots[kViewportGetWindowSlot] = reinterpret_cast<void*>(
-            +[](UViewport* vp) -> void* { return &vp->window; });
+            +[](UViewport* vp) -> void* {
+                if (vp->onGetWindow) vp->onGetWindow(vp);
+                return &vp->window;
+            });
         slots[kViewportResizeSlot] = reinterpret_cast<void*>(
             +[](UViewport* vp, DWORD flags, INT x, INT y, INT save) -> INT {
                 vp->width = x;
                 vp->height = y;
                 vp->fullscreen = (flags & 1) != 0;
                 vp->saved = save;
-                return 1;
+                if (vp->onResize) vp->onResize(vp);
+                return vp->failResize ? 0 : 1;
             });
         CHECK(DeviceInit(&device) && !caps());
+        if (!start) return;
         CHECK(setRes(640, 480, false) && caps() && lock());
         CHECK(liveContexts == 1);
     }
@@ -131,6 +166,173 @@ struct Fixture {
     void loseContext() { device.Device->context->lost = true; }
     void* renderInterface() { return DeviceLock(&device, &viewport, nullptr, nullptr); }
 };
+
+void TestFirstFullscreenPresent() {
+    namespace fs = std::filesystem;
+    char dir[] = "/tmp/urgl-initial-swap-XXXXXX";
+    CHECK(mkdtemp(dir));
+    const fs::path root(dir);
+    const auto texture = root / "Test_N.tga";
+    // Startup only indexes filenames. No texture should be opened by the warmup.
+    FILE* marker = std::fopen(texture.c_str(), "wb");
+    CHECK(marker);
+    std::fclose(marker);
+    for (bool active : {false, true}) {
+        for (bool pbr : {false, true}) {
+            for (bool fullscreen : {false, true}) {
+                Fixture f(false);
+                auto& state = *f.device.Device;
+                state.config.sidecarPbr = pbr;
+                state.config.vsync = fullscreen;
+                state.backend.ApplyConfig(state.config);
+                state.sidecars.Configure(active ? root : root / "absent", {});
+                swaps = blackClears = 0;
+                failCreate = true;
+                CHECK(!f.setRes(1920, 1080, fullscreen) && !f.threw && !swaps);
+                failCreate = false;
+                const unsigned prior = intervalChanges;
+                failSwap = true;
+                CHECK(f.setRes(1920, 1080, fullscreen) && f.caps());
+                failSwap = false;
+                CHECK(RequestedCoreContext());
+                CHECK(intervalChanges > prior && requestedInterval == (fullscreen ? 1 : 0));
+                const unsigned expected = active && pbr && fullscreen ? 1u : 0u;
+                CHECK(swaps == expected && blackClears == expected);
+                if (expected) CHECK(programsAtSwap < programs);
+                CHECK(f.setRes(1280, 720, true) && f.lock());
+                CHECK(swaps == expected);
+                DevicePresent(&f.device, &f.viewport);
+                CHECK(swaps == expected + 1);
+                f.loseContext();
+                CHECK(f.lock() && swaps == expected + 1);
+            }
+        }
+    }
+    fs::remove(texture);
+    fs::remove(root);
+}
+
+void TestPrecacheRequest() {
+    static_assert(kRenderDevicePrecacheOnFlipOffset == 0x74);
+    Fixture f(false);
+    auto requested = [&] { return ReadOffset<UBOOL>(&f.device, kRenderDevicePrecacheOnFlipOffset); };
+    auto consume = [&] { WriteOffset<UBOOL>(&f.device, kRenderDevicePrecacheOnFlipOffset, 0); };
+    DeviceFlush(&f.device, &f.viewport);
+    CHECK(!requested());
+    failCreate = true;
+    CHECK(!f.setRes(640, 480, false) && !f.threw && !requested());
+    failCreate = false;
+    CHECK(f.setRes(640, 480, false) && requested() == 1);
+    consume(); // UGameEngine::Draw clears the request before running the two passes.
+    CHECK(f.lock() && !requested());
+    CHECK(f.setRes(800, 600, true) && !requested());
+    DeviceFlushResource(&f.device, 123);
+    CHECK(!requested());
+    const auto detail = ReadOffset<UBOOL>(&f.device, kRenderDeviceDetailTexturesOffset);
+    const auto cubes = ReadOffset<UBOOL>(&f.device, kRenderDeviceSupportsCubemapsOffset);
+    DeviceFlush(&f.device, &f.viewport);
+    CHECK(requested() == 1);
+    CHECK(ReadOffset<UBOOL>(&f.device, kRenderDeviceDetailTexturesOffset) == detail);
+    CHECK(ReadOffset<UBOOL>(&f.device, kRenderDeviceSupportsCubemapsOffset) == cubes);
+    consume();
+    f.loseContext();
+    DeviceFlush(&f.device, &f.viewport);
+    CHECK(f.device.Device->pendingFlushAll && requested() == 1);
+    consume();
+    CHECK(f.lock() && !requested() && !f.device.Device->pendingFlushAll);
+    DeviceFlush(&f.device, &f.viewport);
+    DeviceExit(&f.device, &f.viewport);
+    CHECK(!requested());
+}
+
+void TestExitDuringSetRes() {
+    const auto exitViewport = +[](UViewport* vp) {
+        DeviceExit(vp->device, vp);
+        CHECK(!vp->device->Device);
+        CHECK(!DeviceInit(vp->device));
+    };
+    // Window queries are engine callbacks, even outside a mode switch.
+    for (int op = 0; op != 3; ++op) {
+        Fixture f;
+        f.viewport.onGetWindow = exitViewport;
+        const auto oldSwaps = swaps;
+        if (op == 0) CHECK(!f.lock() && !f.threw);
+        if (op == 1) DevicePresent(&f.device, &f.viewport);
+        if (op == 2) {
+            FColor pixel{};
+            DeviceReadPixels(&f.device, &f.viewport, &pixel, 0);
+        }
+        CHECK(!f.device.Device && !f.caps() && liveContexts == 0 && swaps == oldSwaps);
+    }
+    for (bool failResize : {false, true}) {
+        Fixture f;
+        f.viewport.onResize = exitViewport;
+        f.viewport.failResize = failResize;
+        CHECK(!f.setRes(800, 600, true) && !f.threw);
+        CHECK(!f.device.Device && !f.caps() && liveContexts == 0);
+        f.viewport.onResize = nullptr;
+        f.viewport.failResize = false;
+        // A direct SetRes after the Exit has unwound may create the next device.
+        CHECK(f.setRes(640, 480, false) && f.caps() && liveContexts == 1);
+    }
+    {
+        Fixture f;
+        f.viewport.onGetWindow = exitViewport;
+        CHECK(!f.setRes(800, 600, true) && !f.threw);
+        CHECK(!f.device.Device && !f.caps() && liveContexts == 0);
+    }
+    {
+        Fixture f;
+        f.loseContext();
+        failCreate = true;
+        f.viewport.onResize = +[](UViewport* vp) {
+            if (vp->width == 640) {
+                DeviceExit(vp->device, vp);
+                CHECK(!vp->device->Device);
+            }
+        };
+        CHECK(!f.setRes(800, 600, true) && !f.threw);
+        failCreate = false;
+        CHECK(f.viewport.width == 640 && !f.device.Device && !f.caps() && liveContexts == 0);
+    }
+}
+
+void TestDestroyDuringExit() {
+    Fixture f;
+    static UUrGLRenderDevice* target = nullptr;
+    target = &f.device;
+    onUnload = +[] {
+        CHECK(!target->Device);
+        DeviceDestroy(target);
+    };
+    DeviceExit(&f.device, &f.viewport);
+    onUnload = nullptr;
+    target = nullptr;
+    CHECK(!f.device.Device && !f.caps() && liveContexts == 0);
+    CHECK(!DeviceInit(&f.device) && !f.setRes(640, 480, false));
+}
+
+void TestPassiveCallbacksAfterExit() {
+    Fixture f;
+    DeviceExit(&f.device, &f.viewport);
+    FColor pixel{};
+    auto check = [&] { CHECK(!f.device.Device && !f.caps() && liveContexts == 0); };
+    DevicePresent(&f.device, &f.viewport);
+    check();
+    DeviceReadPixels(&f.device, &f.viewport, &pixel, 0);
+    check();
+    DeviceUpdateGamma(&f.device, &f.viewport);
+    check();
+    CHECK(DeviceGetRenderCaps(&f.device));
+    check();
+}
+
+void TestRepeatedInit() {
+    Fixture f;
+    CHECK(DeviceInit(&f.device));
+    CHECK(f.caps() && f.lock() && f.caps());
+    CHECK(liveContexts == 1);
+}
 
 void TestLostContext() {
     Fixture f;
@@ -206,12 +408,20 @@ void TestLitSphere() {
 } // namespace
 
 int main() {
+    CHECK(CheckedInstanceSize() == sizeof(UUrGLRenderDevice));
     unsetenv("HOME");
     for (char** var = environ; *var;) {
         const std::string name(*var, std::strcspn(*var, "="));
         if (name.rfind("URGL_", 0) == 0) unsetenv(name.c_str());
         else ++var;
     }
+    CHECK(DisplayResolutions() == L"800x600 1920x1080" && freedLists == 1);
+    TestFirstFullscreenPresent();
+    TestPrecacheRequest();
+    TestExitDuringSetRes();
+    TestDestroyDuringExit();
+    TestPassiveCallbacksAfterExit();
+    TestRepeatedInit();
     TestLostContext();
     TestFailedContextSetup();
     TestLitSphere();

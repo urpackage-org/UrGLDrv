@@ -159,6 +159,13 @@ enum class TexClamp : std::int32_t {
     Clamp = 1,
 };
 
+// Samplers 0..3 encode U/V clamp independently of the shared texture image.
+constexpr std::uint8_t kUseTextureSampler = 0xff;
+constexpr std::uint8_t TextureSamplerIndex(TexClamp u, TexClamp v) {
+    return static_cast<std::uint8_t>((u == TexClamp::Clamp ? 2u : 0u) |
+                                     (v == TexClamp::Clamp ? 1u : 0u));
+}
+
 constexpr std::size_t kMaxCubemapFaces = 6;
 constexpr std::size_t kMaxTexMips = 16;
 
@@ -222,6 +229,7 @@ struct TexStageDesc {
     bool isCubemap = false;
     bool isValid = false;
     bool hasConstColor = false;
+    std::uint8_t samplerOverride = kUseTextureSampler;
     Color4f constColor{1.0f, 1.0f, 1.0f, 1.0f};
     std::int32_t coordSource = 0; // 0..7 UV0..7, 8..15 generated cam/world coords
     bool projected = false;
@@ -386,10 +394,12 @@ struct MaterialDesc {
     std::uint64_t detailCacheId = 0;
     // Tangent-space normal map: a sidecar _N, or the detail slot when DetailScale == 1.0.
     bool hasNormalMap = false;
+    std::uint8_t normalSamplerOverride = kUseTextureSampler;
     std::uint64_t normalMapCacheId = 0;
     // PBR shading requested. The ORM texture is optional (INI-only overrides have none);
     // ormChannels says which of its channels replace the scalars below (1 AO, 2 R, 4 M, 8 Height).
     bool hasPbrOrm = false;
+    std::uint8_t ormSamplerOverride = kUseTextureSampler;
     std::uint64_t pbrOrmCacheId = 0;
     std::uint8_t ormChannels = 7;
     bool hasPbrRm = false; // true when _R/_M maps or INI roughness/metallic/specularScale are set

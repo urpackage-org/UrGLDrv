@@ -1,6 +1,6 @@
 # UrGLDrv
 
-[![Release v0.3.7](https://img.shields.io/badge/release-v0.3.7-FFB61C?style=flat-square&labelColor=111111)](https://github.com/urpackage-org/UrGLDrv/releases)
+[![Release v0.3.8](https://img.shields.io/badge/release-v0.3.8-FFB61C?style=flat-square&labelColor=111111)](https://github.com/urpackage-org/UrGLDrv/releases)
 [![ModDB](https://img.shields.io/badge/ModDB-UrGLDrv-FFB61C?style=flat-square&labelColor=111111)](https://www.moddb.com/games/unreal-tournament-2004/downloads/urgldrv-v036-opengl-43-pbrhdr-renderer-ut2004-ut99)
 [![Bug Audit CI](https://github.com/urpackage-org/UrGLDrv/actions/workflows/bug-audit-ci.yml/badge.svg)](https://github.com/urpackage-org/UrGLDrv/actions/workflows/bug-audit-ci.yml)
 ![OpenGL 4.3+ Core](https://img.shields.io/badge/OpenGL-4.3%2B%20Core-26D9B8?style=flat-square&labelColor=111111)
@@ -11,7 +11,13 @@ An open-source OpenGL 4.3+ Core render device (`UrGLDrv.UrGLRenderDevice`) for U
 
 UrGLDrv drops in next to stock `OpenGLDrv` with zero external libraries and zero vendor-specific GL extensions. It keeps stock visual parity across maps and mods while adding optional modern rendering: split stock and PBR shaders, drop-in `.zip` and `.upbr` PBR texture packs, Parallax Occlusion Mapping, `GL_RGBA16F` HDR with Neutral/ACES/AgX tone mapping, tunable linear bloom, and clean HUD separation, soft particles, GTAO contact shadows, screen-space reflections, FXAA, and AMD FidelityFX CAS sharpening. Original `.utx` and `.u` packages stay untouched, so online checksums remain valid.
 
-> **Status (v0.3.7):**
+## Changes in v0.3.8
+
+UT2004 prepares more meshes, shaders and reflection passes while maps load. The first load can take a few seconds longer on AMD graphics. The aim is to avoid pauses during a match. Occasional long frames on Windows are still under investigation, especially on ONS-Torlan.
+
+UT2004 also loads PBR textures in the background by default. The original texture stays visible while its replacement loads. Set `StreamSidecars=False` in `[UrGLDrv.UrGLRenderDevice]` to load replacements synchronously. This release also fixes stale texture updates, masked edges under MSAA and shutdown during a resolution change.
+
+> **Previous release results (v0.3.7)**
 > - UT2004: live-verified with 0 GL errors across all 3 targets: Linux x86_64 (OldUnreal v3374), Windows x86_64 (OldUnreal v3374), and Windows x86 (Retail / Steam v3369). Replayed next to stock `OpenGLDrv`, 11 scenes reach `0.978–0.999` SSIM (v0.3.6: `0.915–0.991`).
 > - UT99: live-verified with 0 GL errors across all 4 targets: OldUnreal v469f (Linux x86_64, Windows x86_64, Windows x86) and Classic Retail v436 (Windows x86), with measured stock renderer parity (`0.9999` SSIM on UWindow, `0.997–0.9996` SSIM across 7 replayed 3D scenes, v0.3.6: `0.971–0.995`; `OneXBlending`, multi-octave `DetailMax`, `MacroTexture` 1X, v469f `RealtimeChangeCount` / v436 `bRealtimeChanged`, `Brightness * 2.0` gamma, `TEXF_BC4`/`BC5`/`BC7`/`R8`/`RG8`/`RGBA8_`, `Draw2DLine`/`Draw2DPoint`, UnrealEd viewport/hit-picking), UWindow menus, WarpZone portals, mirrors, F9 screenshots, and `TexturesPBR/` baked-light PBR with `_E` emissive maps.
 > - GPU support: requires OpenGL 4.3+ Core (AMD GCN+, NVIDIA GTX 400+, Intel Haswell HD 4200+ / Iris Xe / Arc). Uses standard OpenGL with zero vendor extensions and Khronos `glslangValidator`-verified GLSL 430 Core shaders (26 stages, 24 linked programs). Live-tested on AMD GPUs (Linux and Windows) and Mesa `llvmpipe`; NVIDIA and Intel feedback is welcome.
@@ -213,6 +219,7 @@ MSAA=4
 Anisotropy=16
 SidecarPBR=True
 SidecarDiffuse=True
+StreamSidecars=True
 POM=True
 POMScale=0.035
 SpecularAA=True
@@ -248,6 +255,7 @@ Sharpen=0.25
 | `UseVSync` | `URGL_VSYNC` | `False` | `True`/`False` (vertical sync). |
 | `Anisotropy` | `URGL_ANISOTROPY` | `8` | `1` to `16` (anisotropic filtering, clamped to driver max). |
 | `SidecarPBR` | `URGL_SIDECAR_PBR` | `True` | `True`/`False` (load `TexturesPBR/` sidecars, `.zip`/`.upbr` packs, and `UrGLDrv_Materials.ini`). |
+| `StreamSidecars` | `URGL_STREAM_SIDECARS` | `True` | UT2004 loads sidecars in the background and uploads up to 1 MiB each time the engine locks the renderer, usually once per frame. With buffer storage support, the driver keeps three 1 MiB upload buffers mapped and skips busy buffers. Older drivers use temporary mappings. Stock textures stay visible until the material is ready. Set to `False` for synchronous loading. |
 | `SidecarDiffuse` | `URGL_SIDECAR_DIFFUSE` | `True` | `True`/`False` (enable `_D` high-resolution diffuse replacement; preserves stock alpha/mask). |
 | `MenuPreviewPBR` | `URGL_MENU_PREVIEW_PBR` | `True` | `True`/`False` (camera-relative 3-point studio PBR lighting for 3D UI/menu previews in UT2004 Character Select and UT99 Player Setup). |
 | `AlphaToCoverage` | `URGL_ALPHA_TO_COVERAGE` | `False` | `True`/`False` (smooth MSAA alpha-to-coverage edges on hair, grates, and foliage cutouts when `MSAA` >= 2). |
@@ -286,13 +294,17 @@ Up to v0.3.6, UT99 and the Linux version of UT2004 kept them in `UrGLDrv.ini`. I
 | `URGL_SIDECAR_DIR` | `../TexturesPBR` | Override path to the `TexturesPBR/` sidecar directory. |
 | `URGL_GL_DEBUG` | `0` | Enable OpenGL `KHR_debug` error logging in the game log (`1`/`0`). |
 | `URGL_FPS_LOG` | `0` | Log an FPS summary when the renderer shuts down (`1`/`0`). |
-| `URGL_DUMP_PATH` | unset | Write one frame to this file as a PPM picture. Nothing is dumped while it is unset. |
+| `URGL_DUMP_PATH` | unset | Save one frame as a PPM image. Leave unset to disable. On Linux, choose a new filename in an existing directory. Use an absolute or relative path without symlinks or parent (`..`) components. |
 | `URGL_DUMP_FRAME` | `90` | Which frame `URGL_DUMP_PATH` saves, counted from the start of the game. |
 | `URGL_TRACE_DRAWS` | `0` | Log draw calls on frame `URGL_TRACE_FRAME` (default `30`) for debugging (`1`/`0`). |
 
 ## Sidecar `TexturesPBR/` format and packs
 
+On Windows with UT2004 and AMD OpenGL, active PBR sidecars can add a few seconds to the first load. UrGLDrv runs invisible draws with common vertex formats and blending modes before showing the first frame. This gives the driver a chance to finish shader work that would otherwise interrupt play.
+
 Place loose sidecar textures or `.zip`/`.upbr` archive packs inside `<GameDir>/TexturesPBR/`, either flat (`<TexName>_N.dds`) or grouped by package (`<PackageName>/<TexName>_N.dds`). Archive entries may optionally sit inside a leading `TexturesPBR/` folder.
+
+UT2004 prepares shaders for enabled effects when it creates the OpenGL context. With PBR enabled and sidecars present, it also prepares the PBR shaders here. This can add time to startup. Stock textures can appear briefly as you enter a map or see a new material. UT99 keeps its existing loading behavior.
 
 Packs load in alphabetical order so later packs override earlier ones. Each pack can ship its own `UrGLDrv_Materials.ini` at the archive root (or under `TexturesPBR/UrGLDrv_Materials.ini`). Loose texture files and loose `UrGLDrv_Materials.ini` files always take priority over packs.
 
@@ -375,6 +387,7 @@ UrGLDrv separates its platform-independent OpenGL 4.3+ Core backend (`src/gl/`) 
 - [x] v0.3.5: `MenuPreviewPBR` studio lighting for the character previews in UT2004's menus.
 - [x] v0.3.6: no more blank white start in UT99 v469f-rc7, the nearest display mode when the wanted one does not exist, and a safer start and shutdown on Windows.
 - [x] v0.3.7: a bug hunt through the whole renderer in both games, with more than 90 fixes: lamp light, material order, terrain, projectors and dynamic lightmaps in UT2004, detail textures, light and engine options in UT99, fullscreen mode and lost contexts on Windows, and texture packs. See [docs/findings.md](docs/findings.md).
+- [x] v0.3.8 moves more UT2004 rendering work into loading, streams PBR textures and fixes shutdown during display changes in both games.
 
 ## License
 

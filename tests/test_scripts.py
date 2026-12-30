@@ -2,6 +2,7 @@
 
 import contextlib
 import io
+import json
 import os
 import signal
 from pathlib import Path
@@ -292,13 +293,18 @@ class ScriptResults(unittest.TestCase):
         attempt = "Warning: Attempting to play demo ab_scene.dem\n"
         for game, name, ext, startup, end in [
             ("ut99", "DM-Deck16][", ".dem", "Entering main loop.", ""),
-            ("ut2004", "DM-Rankin", ".demo4", "Startup time:", "Log: Demo playback failed: loop ended\n"),
+            ("ut2004", "DM-Rankin", ".demo4", "Startup time:", "Log: Spawning new actor for Viewport SDLViewport0\n"),
         ]:
             level = f"Log: Bringing Level {name}.MyLevel up for play (1000)\n"
-            initial = (startup + "\nShut down moving brush tracker for Level CityIntro\n"
+            initial = (startup + "\nDemo playback failed: earlier attempt\n"
                        + attempt + level + end)
             (self.out / ("ab_scene" + ext)).write_bytes(b"demo")
+            failed = "Log: Demo playback failed: loop ended\n"
             for reply, valid in [("", False), (level + attempt + end, False),
+                                 (attempt + level + failed, False),
+                                 (attempt + level + end + failed, False),
+                                 (attempt + level + end + "Failed; returning to Entry\n", False),
+                                 (attempt + level + end + "Closing down demo driver.\n", False),
                                  (attempt + "Bringing Level Entry.MyLevel up for play\n" + end, False),
                                  (attempt + level, not end), (attempt + level + end, True)]:
                 with self.subTest(game=game, reply=reply), self.fake_driver(initial, iter([reply, ""] * 2)):
@@ -306,6 +312,19 @@ class ScriptResults(unittest.TestCase):
                                                          self.out, self.out / "shim.so", self.out, self.out)
                     self.assertEqual(result["stock"]["rc"] == 0, valid)
                     self.assertEqual(result["urgl"]["rc"] == 0, valid)
+                    actions = json.loads((self.out / "scene/urgl_actions.json").read_text())
+                    self.assertEqual(actions[0]["exec"], "demoplay ab_scene\n")
+
+    def test_demo_failure_during_shot(self):
+        ready = ("Attempting to play demo ab_scene.demo4\n"
+                 "Bringing Level DM-Rankin.MyLevel up for play\n"
+                 "Spawning new actor for Viewport SDLViewport0\n")
+        (self.out / "ab_scene.demo4").write_bytes(b"demo")
+        with self.fake_driver("Startup time:\n", iter([ready, "Demo playback failed: stopped\n"] * 2)):
+            result = deterministic.run_demo_pair("scene", "ut2004", "DM-Rankin", "", "",
+                                                 self.out, self.out / "shim.so", self.out, self.out)
+            for driver in ("stock", "urgl"):
+                self.assertNotEqual(result[driver]["rc"], 0)
 
     def test_wait_log_ignores_old_text(self):
         with self.fake_driver("Startup time:\nalready here\n", iter([""])):
@@ -535,6 +554,15 @@ else:
             return self.run_smoke_check("run_sandboxed_game", str(self.out), str(self.out), str(self.frame),
                                         str(self.log), str(self.out / "run.log"), "sh", "-c", game,
                                         "game", str(self.frame), str(self.log))
+
+    def test_smoke_rejects_a_preexisting_frame(self):
+        previous = b"P6\n1 1\n255\nabc"
+        path = self.out / "frame.ppm"
+        path.write_bytes(previous)
+        result = self.run_smoke_game("exit 0")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("existing screenshot", result.stderr)
+        self.assertEqual(path.read_bytes(), previous)
 
     def test_smoke_accepts_a_log_written_on_exit(self):
         started = time.monotonic()

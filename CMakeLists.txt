@@ -18,7 +18,8 @@ endif()
 add_library(urgl_core STATIC src/gl/gl_loader.cpp src/gl/gl_shaders.cpp src/gl/gl_backend.cpp
     src/gl/sidecar_pbr.cpp src/gl/urgl_config.cpp)
 set_target_properties(urgl_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
-target_link_libraries(urgl_core PUBLIC ${CMAKE_DL_LIBS})
+find_package(Threads REQUIRED)
+target_link_libraries(urgl_core PUBLIC Threads::Threads ${CMAKE_DL_LIBS})
 
 if(WIN32)
     if(NOT MSVC)

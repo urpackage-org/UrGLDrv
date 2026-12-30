@@ -225,6 +225,7 @@ def send_key(key):
 
 focus()
 offset = log_path.stat().st_size
+playback_start = None
 for act in actions:
     if p.poll() is not None:
         print("Game exited before completing scene actions", file=sys.stderr)
@@ -235,6 +236,8 @@ for act in actions:
         command_file.write_text(act["exec"], encoding="latin-1")
         focus()
         offset = log_path.stat().st_size
+        if act["exec"].lower().startswith("demoplay "):
+            playback_start = offset
         send_key("F8")
     if "key" in act:
         focus()
@@ -262,6 +265,18 @@ for act in actions:
             sys.exit(1)
     if "wait" in act:
         time.sleep(float(act["wait"]))
+
+# A map load can succeed even when demo playback fails before the shot.
+# Check until the last action, before normal shutdown closes the demo driver.
+if playback_start is not None:
+    with log_path.open("rb") as log:
+        log.seek(playback_start)
+        playback = log.read().lower()
+    if any(marker in playback for marker in
+           (b"demo playback failed", b"closing down demo driver", b"failed; returning to entry")):
+        stop_game()
+        print("Demo playback failed or ended during capture", file=sys.stderr)
+        sys.exit(1)
 
 if p.poll() is not None:
     print("Game exited before harness shutdown", file=sys.stderr)
@@ -373,11 +388,13 @@ def run_demo_pair(
     if not ab.valid_demo(demo_path):
         return {"scene": name, "error": "demo recording failed"}
 
-    play_cmd = f"demoplay {demo_name}?loop\n" if game == "ut2004" else f"demoplay {demo_name}\n"
+    play_cmd = f"demoplay {demo_name}\n"
     map_name = rec_url.split("?", 1)[0]
     wait_markers = ["Attempting to play demo", f"Bringing Level {map_name}.MyLevel up for play"]
     if game == "ut2004":
-        wait_markers.append("Demo playback")
+        # v0.3.7 Modern can skip precaching entirely. Both drivers spawn a
+        # viewport actor after the requested level has loaded.
+        wait_markers.append("Spawning new actor for Viewport")
     play_acts: list[dict[str, Any]] = [
         {"exec": play_cmd, "wait_log": wait_markers, "timeout": 10.0, "wait": 1.2 if game == "ut99" else 0.8},
     ]

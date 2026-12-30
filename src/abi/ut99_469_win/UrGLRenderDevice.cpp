@@ -12,15 +12,18 @@
 #include <cstring>
 #include <filesystem>
 #include <limits>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "../../../include/ue1_abi_469_win.h"
 #include "../../gl/gl_backend.h"
 #include "../../gl/sidecar_pbr.h"
 #include "../../gl/urgl_config.h"
+#include "../device_lifetime.h"
 #include "../win32_3369/win32_mode_select.h"
 #include "../win32_3369/win32_platform.h"
 
@@ -1148,8 +1151,12 @@ std::uint64_t EnsureTexture(DeviceState& s, const FTextureInfo& infoConst, DWORD
          existing->preserveAlpha != preserveAlpha || existing->blackKey != blackKey ||
          existing->clamped != clamp);
 
+    bool deferred = false;
+    const bool cached = s.backend.IsTextureCached(glKey, prevRevision, nullptr, &deferred);
+    // Wait before loading or converting source pixels. A failed upload never consumes a change.
+    if (deferred) return 0;
     if (existing && !realtimeDirty && !paletteDirty && !roleDirty && !existing->stale &&
-        prevRevision > 0 && s.backend.IsTextureCached(glKey, prevRevision)) {
+        prevRevision > 0 && cached) {
         return glKey;
     }
 
@@ -1609,15 +1616,6 @@ void* ViewportWindow(UViewport* viewport) {
     return reinterpret_cast<Fn>(ViewportSlot(viewport, kViewportGetWindowSlot))(viewport);
 }
 
-// Only logs a failure: a shifted picture is better than a game that does not start.
-void CoverScreen(UViewport* viewport) {
-    if (!urgl_win32::CoverScreen(ViewportWindow(viewport),
-                                 ViewportInt(viewport, kViewportSizeXOffset),
-                                 ViewportInt(viewport, kViewportSizeYOffset))) {
-        Log("UrGLDrv: the fullscreen window does not cover the screen");
-    }
-}
-
 void SyncViewportBrightness(UViewport* viewport, urgl::UrGLBackend& backend) {
     const void* client = ReadOffset<void*>(viewport, kUObjectOuterOffset);
     if (!client) return;
@@ -1738,13 +1736,17 @@ DeviceState& StateOf(UUrGLRenderDevice* self) {
     return *self->Device;
 }
 
+using DeviceCall = urgl::DeviceCall<UUrGLRenderDevice, DeviceState>;
+
+void DeleteDetachedDevice(UUrGLRenderDevice* self, DeviceState* detached) {
+    std::unique_ptr<DeviceState> state(detached);
+    (void)urgl_win32::RestoreFullscreenMode(self, &Log, /*releaseOwnerOnFailure=*/true);
+    DestroyContext(*state);
+}
+
 void DeleteDevice(UUrGLRenderDevice* self) {
     if (!self) return;
-    (void)urgl_win32::RestoreFullscreenMode(self, &Log, /*releaseOwnerOnFailure=*/true);
-    if (!self->Device) return;
-    DestroyContext(*self->Device);
-    delete self->Device;
-    self->Device = nullptr;
+    DeviceCall::DeferCleanup(self, std::exchange(self->Device, nullptr), &DeleteDetachedDevice);
 }
 
 void ApplyDeviceCaps(UUrGLRenderDevice* self) {
@@ -1773,15 +1775,17 @@ void ApplyDeviceCaps(UUrGLRenderDevice* self) {
 
 UBOOL URGL_HOOK DeviceSetRes(UUrGLRenderDevice* self URGL_EDX_COMMA INT newX, INT newY,
                              INT newColorBytes, UBOOL fullscreen) {
+    if (!self || DeviceCall::Active(self) || !self->Viewport) return 0;
+    DeviceCall call(self, &DeleteDetachedDevice);
     urgl_win32::FullscreenSnapshot prevMode{};
     bool displayChanged = false;
     bool viewportResized = false;
-    UViewport* viewport = self ? self->Viewport : nullptr;
+    UViewport* viewport = self->Viewport;
     int prevX = 0;
     int prevY = 0;
     int prevColorBytes = 4;
     bool prevFullscreen = false;
-    const auto resizeViewport = [viewport, &viewportResized](bool full, int x, int y,
+    const auto resizeViewport = [viewport, &viewportResized, &call](bool full, int x, int y,
                                                              int colorBytes) {
         using ResizeFn = UBOOL(URGL_CALL_THIS*)(UViewport*, DWORD, INT, INT, INT);
         const DWORD blitFlags = urgl_win32::MakeUt99BlitFlags(full, BLIT_Fullscreen, BLIT_OpenGL,
@@ -1790,12 +1794,20 @@ UBOOL URGL_HOOK DeviceSetRes(UUrGLRenderDevice* self URGL_EDX_COMMA INT newX, IN
                 viewport, blitFlags, x, y, colorBytes)) {
             return false;
         }
+        if (call.Cancelled()) return false;
         viewportResized = true;
-        if (full) CoverScreen(viewport);
-        return true;
+        if (full) {
+            void* hwnd = ViewportWindow(viewport);
+            if (call.Cancelled()) return false;
+            if (!urgl_win32::CoverScreen(hwnd, ViewportInt(viewport, kViewportSizeXOffset),
+                                        ViewportInt(viewport, kViewportSizeYOffset))) {
+                // A shifted picture is better than a game that does not start.
+                Log("UrGLDrv: the fullscreen window does not cover the screen");
+            }
+        }
+        return !call.Cancelled();
     };
     try {
-        if (!viewport) return 0;
         DeviceState& s = StateOf(self);
 
         // Our WGL context is always 32-bit RGBA, and modern Windows rejects 16bpp modes (v436 default).
@@ -1820,13 +1832,16 @@ UBOOL URGL_HOOK DeviceSetRes(UUrGLRenderDevice* self URGL_EDX_COMMA INT newX, IN
             }
         }
 
+        if (call.Cancelled()) return 0;
         if (fullscreen) {
             const int displayBpp = (colorBytes <= 8) ? std::max(32, colorBytes * 8) : 32;
-            if (urgl_win32::ApplyFullscreenMode(self, reqX, reqY, displayBpp, &reqX, &reqY, &Log)) {
-                displayChanged = true;
-            } else {
+            displayChanged = urgl_win32::ApplyFullscreenMode(self, reqX, reqY, displayBpp,
+                                                               &reqX, &reqY, &Log);
+            if (call.Cancelled()) return 0;
+            if (!displayChanged) {
                 Log("UrGLDrv: fullscreen display mode unavailable; using desktop resolution");
-                if (!urgl_win32::RestoreFullscreenMode(self, &Log)) return 0;
+                if (call.Cancelled() || !urgl_win32::RestoreFullscreenMode(self, &Log) ||
+                    call.Cancelled()) return 0;
                 urgl_win32::DesktopSize(&reqX, &reqY);
                 displayChanged = (prevMode.owner == self);
             }
@@ -1835,7 +1850,9 @@ UBOOL URGL_HOOK DeviceSetRes(UUrGLRenderDevice* self URGL_EDX_COMMA INT newX, IN
             displayChanged = (prevMode.owner == self);
         }
 
+        if (call.Cancelled()) return 0;
         if (!resizeViewport(fullscreen != 0, reqX, reqY, colorBytes)) {
+            if (call.Cancelled()) return 0;
             (void)urgl_win32::RollbackFullscreenState(self, prevMode, &Log);
             displayChanged = false;
             Log("UrGLDrv: ResizeViewport returned 0");
@@ -1843,11 +1860,14 @@ UBOOL URGL_HOOK DeviceSetRes(UUrGLRenderDevice* self URGL_EDX_COMMA INT newX, IN
         }
 
         void* hwnd = ViewportWindow(viewport);
+        if (call.Cancelled()) return 0;
         const bool hadContext = s.gl.HasContext();
-        if (!hwnd || !EnsureContext(s, hwnd)) {
+        const bool ready = EnsureContext(s, hwnd);
+        if (call.Cancelled()) return 0;
+        if (!ready) {
             const bool rolledBackDisplay = urgl_win32::RollbackFullscreenState(self, prevMode, &Log);
             displayChanged = false;
-            if (prevX > 0 && prevY > 0) {
+            if (!call.Cancelled() && prevX > 0 && prevY > 0) {
                 const bool restoreFullscreen = prevFullscreen && rolledBackDisplay;
                 if (resizeViewport(restoreFullscreen, prevX, prevY,
                                    prevColorBytes > 0 ? prevColorBytes : 4)) {
@@ -1860,6 +1880,7 @@ UBOOL URGL_HOOK DeviceSetRes(UUrGLRenderDevice* self URGL_EDX_COMMA INT newX, IN
         }
 
         s.gl.SetSwapInterval(s.config.vsync ? 1 : 0);
+        if (call.Cancelled()) return 0;
         int curW = ViewportInt(viewport, kViewportSizeXOffset);
         int curH = ViewportInt(viewport, kViewportSizeYOffset);
         if (curW <= 0 || curH <= 0) {
@@ -1883,19 +1904,20 @@ UBOOL URGL_HOOK DeviceSetRes(UUrGLRenderDevice* self URGL_EDX_COMMA INT newX, IN
         Log(msg);
         displayChanged = false;
         viewportResized = false;
-        return 1;
+        return !call.Cancelled();
     } catch (...) {
+        if (call.Cancelled()) return 0;
         Log("UrGLDrv: exception during SetRes");
         bool rolledBackDisplay = true;
-        if (displayChanged && self) {
+        if (displayChanged && !call.Cancelled()) {
             rolledBackDisplay = urgl_win32::RollbackFullscreenState(self, prevMode, &Log);
         }
-        if (viewportResized && viewport && prevX > 0 && prevY > 0) {
+        if (!call.Cancelled() && viewportResized && prevX > 0 && prevY > 0) {
             const bool restoreFullscreen = prevFullscreen && rolledBackDisplay;
             try {
                 if (resizeViewport(restoreFullscreen, prevX, prevY,
                                    prevColorBytes > 0 ? prevColorBytes : 4) &&
-                    self && self->Device) {
+                    self->Device) {
                     self->Device->isFullscreen = restoreFullscreen;
                 }
             } catch (...) {
@@ -1919,18 +1941,23 @@ void LogEngineOptions(const UUrGLRenderDevice* self) {
 UBOOL URGL_HOOK DeviceInit(UUrGLRenderDevice* self URGL_EDX_COMMA UViewport* inViewport, INT newX,
                            INT newY, INT newColorBytes, UBOOL fullscreen) {
     try {
-        if (!self) return 0;
+        if (!self || DeviceCall::Active(self)) return 0;
         self->Viewport = inViewport;
         ApplyDeviceCaps(self);
-        StateOf(self);
+        {
+            DeviceCall call(self, &DeleteDetachedDevice);
+            StateOf(self);
 #if defined(_WIN64)
-        Log("UrGLDrv: Init (UT99 v469f Win64, OpenGL 4.3+ Core)");
+            Log("UrGLDrv: Init (UT99 v469f Win64, OpenGL 4.3+ Core)");
 #elif defined(URGL_UT99_436)
-        Log("UrGLDrv: Init (UT99 v436 Win32, OpenGL 4.3+ Core)");
+            Log("UrGLDrv: Init (UT99 v436 Win32, OpenGL 4.3+ Core)");
 #else
-        Log("UrGLDrv: Init (UT99 v469f Win32, OpenGL 4.3+ Core)");
+            Log("UrGLDrv: Init (UT99 v469f Win32, OpenGL 4.3+ Core)");
 #endif
-        LogEngineOptions(self);
+            if (call.Cancelled()) return 0;
+            LogEngineOptions(self);
+            if (call.Cancelled()) return 0;
+        }
         return DeviceSetRes(self
 #if !defined(_WIN64)
                             ,
@@ -1994,6 +2021,7 @@ void* URGL_HOOK DeviceScalarDeletingDtor(UUrGLRenderDevice* self URGL_EDX_COMMA 
     }
     try {
         if ((flags & 1u) != 0 && gImports.uobjectDelete) {
+            DeviceCall::ForgetOwner(self);
             gImports.uobjectDelete(self, sizeof(UUrGLRenderDevice));
         }
     } catch (...) {
@@ -2093,33 +2121,34 @@ void URGL_HOOK DeviceLock(UUrGLRenderDevice* self URGL_EDX_COMMA FPlaneParam fla
                           BYTE* hitData, INT* hitSize) {
     const INT hitCap = hitSize ? *hitSize : 0;
     if (hitSize) *hitSize = 0;
+    if (!self || DeviceCall::Active(self) || !self->Device) return;
+    DeviceCall call(self, &DeleteDetachedDevice);
     try {
-        if (!self) return;
         // UViewport::Lock reports success even when the device skips this frame.
-        if (self->Device) {
-            self->Device->frameActive = false;
-            self->Device->flashPending = false;
-            self->Device->alphaHudTiles = false;
-            self->Device->hit.Reset();
-            DiscardBatch(*self->Device);
-        }
-        if (!self->Viewport) return;
-        DeviceState& s = StateOf(self);
+        DeviceState& s = *self->Device;
+        UViewport* viewport = self->Viewport;
+        s.frameActive = false;
+        s.flashPending = false;
+        s.alphaHudTiles = false;
+        s.hit.Reset();
+        DiscardBatch(s);
+        if (!viewport) return;
         const bool hitTesting =
             (hitData != nullptr && hitSize != nullptr && hitCap > 0 &&
-             ViewportInt(self->Viewport, kViewportHitTestingOffset) != 0);
+             ViewportInt(viewport, kViewportHitTestingOffset) != 0);
         if (hitTesting) {
             s.hit.Begin(hitData, hitSize, hitCap,
-                        ViewportInt(self->Viewport, kViewportHitXOffset),
-                        ViewportInt(self->Viewport, kViewportHitYOffset),
-                        ViewportInt(self->Viewport, kViewportHitXLOffset),
-                        ViewportInt(self->Viewport, kViewportHitYLOffset));
+                        ViewportInt(viewport, kViewportHitXOffset),
+                        ViewportInt(viewport, kViewportHitYOffset),
+                        ViewportInt(viewport, kViewportHitXLOffset),
+                        ViewportInt(viewport, kViewportHitYLOffset));
             s.frameActive = true;
             return;
         }
 
-        SyncViewportBrightness(self->Viewport, s.backend);
-        void* hwnd = ViewportWindow(self->Viewport);
+        SyncViewportBrightness(viewport, s.backend);
+        void* hwnd = ViewportWindow(viewport);
+        if (call.Cancelled()) return;
         if (!s.recovery.TryLock(hwnd != nullptr, s.gl.HasContext(),
                                 urgl_win32::ContextRecovery::Clock::now(),
                                 [&] { return EnsureContext(s, hwnd) && s.backend.Ready(); },
@@ -2130,8 +2159,9 @@ void URGL_HOOK DeviceLock(UUrGLRenderDevice* self URGL_EDX_COMMA FPlaneParam fla
                                 })) {
             return;
         }
-        const int vpW = ViewportInt(self->Viewport, kViewportSizeXOffset);
-        const int vpH = ViewportInt(self->Viewport, kViewportSizeYOffset);
+        if (call.Cancelled()) return;
+        const int vpW = ViewportInt(viewport, kViewportSizeXOffset);
+        const int vpH = ViewportInt(viewport, kViewportSizeYOffset);
         if (vpW <= 0 || vpH <= 0) return;
         s.width = vpW;
         s.height = vpH;
@@ -2144,8 +2174,9 @@ void URGL_HOOK DeviceLock(UUrGLRenderDevice* self URGL_EDX_COMMA FPlaneParam fla
         s.backend.Clear(clearColor, Clamp01(screenClear.X), Clamp01(screenClear.Y),
                         Clamp01(screenClear.Z), 1.0f, true, 1.0f, false, 0);
     } catch (...) {
-        if (self && self->Device) {
+        if (!call.Cancelled() && self->Device) {
             if (++self->Device->lockExceptions <= 5) Log("UrGLDrv: exception during Lock");
+            if (call.Cancelled()) return;
             self->Device->hit.Reset();
             self->Device->frameActive = false;
             self->Device->flashPending = false;
@@ -2998,10 +3029,14 @@ void URGL_HOOK DeviceGetStats(UUrGLRenderDevice* URGL_EDX_COMMA TCHAR* result) {
 void URGL_HOOK DeviceReadPixels(UUrGLRenderDevice* self URGL_EDX_COMMA FColor* pixels) {
     try {
         if (!self || !self->Device || !self->Viewport || !pixels) return;
+        if (DeviceCall::Active(self)) return;
+        DeviceCall call(self, &DeleteDetachedDevice);
         DeviceState& s = *self->Device;
         if (!s.backend.Ready()) return;
         void* hwnd = ViewportWindow(self->Viewport);
-        if (!hwnd || (!s.gl.MakeCurrent(hwnd) && !s.gl.Rebind(hwnd))) return;
+        if (call.Cancelled() || !hwnd) return;
+        if (!s.gl.MakeCurrent(hwnd) && (call.Cancelled() || !s.gl.Rebind(hwnd))) return;
+        if (call.Cancelled()) return;
         FlushBatch(s);
 
         const int w = ViewportInt(self->Viewport, kViewportSizeXOffset);
@@ -3185,13 +3220,15 @@ void URGL_HOOK DeviceUpdateTextureRect(UUrGLRenderDevice* self URGL_EDX_COMMA FT
 
         std::uint64_t keys[8];
         const int numKeys = CollectSiblingKeys(info, keys);
+        bool wasStale[8]{};
         bool anyFound = false;
         for (int i = 0; i < numKeys; ++i) {
             const auto it = s.texMeta.find(keys[i]);
             if (it == s.texMeta.end()) continue;
             anyFound = true;
-            // A level-zero RGBA patch cannot refresh mip chains or compressed blocks.
-            if (fullUpload || !current) it->second.stale = true;
+            // A missing or interrupted update must force a refresh on the next bind.
+            wasStale[i] = it->second.stale;
+            it->second.stale = true;
         }
         // Remember dynamic textures across frames and later clamp/alpha variants.
         s.realtimeChangedKeys.insert(keys, keys + numKeys);
@@ -3207,12 +3244,13 @@ void URGL_HOOK DeviceUpdateTextureRect(UUrGLRenderDevice* self URGL_EDX_COMMA FT
             const auto it = s.texMeta.find(keys[i]);
             if (it != s.texMeta.end()) {
                 if (UpdateOneTextureKey(s, info, keys[i], it->second, u, v, ul, vl)) {
+                    // A later patch cannot repair an earlier missed rectangle.
+                    it->second.stale = wasStale[i];
                     if (hasRealtime) {
                         it->second.realtimeChangeRecord = currentRealtime;
                         it->second.hasRealtimeRecord = true;
                     }
                 } else {
-                    it->second.stale = true;
                     allSucceeded = false;
                 }
             }

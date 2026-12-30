@@ -45,6 +45,7 @@ struct Upload {
     GLenum compressedFormat = 0;
 };
 std::vector<Upload> gUploads;
+std::array<GLuint, kTexUnitCount> boundSamplers{};
 bool gS3tc = false;
 bool gRefuse = false; // the driver has no memory left
 
@@ -67,6 +68,9 @@ void* FakeProc(const char* name) {
         };
         gl.GetError = []() -> GLenum { return gRefuse ? 0x0505 : 0; }; // GL_OUT_OF_MEMORY
         gl.TexSubImage2D = &FakeTexSubImage2D;
+        gl.BindSampler = [](GLuint unit, GLuint sampler) {
+            if (unit < boundSamplers.size()) boundSamplers[unit] = sampler;
+        };
         gl.TexImage2D = [](GLenum target, GLint level, GLint, GLsizei width, GLsizei height, GLint,
                            GLenum format, GLenum type, const void* data) {
             FakeTexSubImage2D(target, level, 0, 0, width, height, format, type, data);
@@ -103,7 +107,8 @@ struct FakeBaseTexture : Interface {
     INT GetFirstMip() override { return 0; }
     INT GetNumMips() override { return 1; }
     ETextureFormat GetFormat() override { return TEXF_RGBA8; }
-    ETexClampMode GetUClamp() override { return TC_Wrap; }
+    ETexClampMode uClamp = TC_Wrap;
+    ETexClampMode GetUClamp() override { return uClamp; }
     ETexClampMode GetVClamp() override { return TC_Wrap; }
 };
 
@@ -146,6 +151,8 @@ void TestCompositeLightmap(UrGLBackend& backend) {
     for (auto& child : atlas.children) child.width = child.height = 2;
     auto& first = atlas.children[0];
     auto& second = atlas.children[1];
+    first.cacheId = 0x7002;
+    second.cacheId = 0x7003;
     first.bgra[0] = 11;
     second.bgra[0] = 22;
     gUploads.clear();
@@ -189,6 +196,18 @@ void TestCompositeLightmap(UrGLBackend& backend) {
     ++atlas.revision;
     CHECK(CacheBaseTexture(backend, &atlas).valid && gUploads.size() == 1);
     CHECK(first.reads == 2 && second.reads == 4);
+
+    // A different child may have the same revision and occupy the same rectangle.
+    gUploads.clear();
+    ++atlas.revision;
+    second.cacheId = 0x7004;
+    second.bgra[0] = 77;
+    CHECK(CacheBaseTexture(backend, &atlas).valid);
+    std::printf("Replaced lightmap child: uploads=%zu\n", gUploads.size());
+    CHECK(gUploads.size() == 1 && gUploads[0].x == 3 && gUploads[0].y == 2 &&
+          gUploads[0].pixels.size() == 16 && gUploads[0].pixels[0] == 77);
+    gUploads.clear();
+    CHECK(CacheBaseTexture(backend, &atlas).valid && gUploads.empty());
 }
 
 struct FakeDxt : FakeTexture {
@@ -1232,6 +1251,7 @@ void TestV032MaterialFeatures(UrGLBackend& backend) {
         opTex{}, siTex{};
     bodyTex.cacheId = 0x7001;
     varTex.cacheId = 0x7002;
+    varTex.uClamp = TC_Clamp;
     noPbrTex.cacheId = 0x7003;
     emOnlyTex.cacheId = 0x7004;
     hmTex.cacheId = 0x7005;
@@ -1328,6 +1348,48 @@ void TestV032MaterialFeatures(UrGLBackend& backend) {
     CHECK(varDesc.eyeProfile && varDesc.eyeAmbientLift < 0.0f);
     CHECK(desc.ormHasSkinMask && varDesc.ormHasSkinMask);
     CHECK(varDesc.skinMaskInOrmAlpha && (varDesc.ormChannels & kOrmHasHeight) == 0);
+
+    // The team skin shares the body's images but clamps at the U seam.
+    {
+        backend.BeginFrame(64, 64);
+        StreamLayout layout{};
+        layout.streamCount = 1;
+        auto& stream = layout.streams[0];
+        const float triangle[9] = {-1, -1, 0, 1, -1, 0, 0, 1, 0};
+        stream.vbo = backend.UploadDynamicVertexBuffer(triangle, sizeof(triangle), &stream.baseOffset);
+        stream.stride = 3 * sizeof(float);
+        stream.attribCount = 1;
+        stream.attribs[0] = {static_cast<std::uint8_t>(VertexAttribFunc::Position),
+                             static_cast<std::uint8_t>(VertexAttribType::Float3), 0};
+        backend.BindVertexStreams(layout);
+        backend.BindIndexBuffer(0, 0, 2, 0);
+        const auto draw = [&](const MaterialDesc& material) {
+            backend.SetMaterial(material);
+            backend.DrawPrimitive(PrimitiveType::TriangleList, 0, 1, 0, 2);
+            const GLuint diffuse = boundSamplers[0];
+            std::printf("Shared samplers: diffuse=%u normal=%u ORM=%u\n", diffuse,
+                        boundSamplers[kNormalMapTexUnit], boundSamplers[kPbrOrmTexUnit]);
+            CHECK(diffuse != 0 && boundSamplers[kNormalMapTexUnit] == diffuse &&
+                  boundSamplers[kPbrOrmTexUnit] == diffuse);
+            return diffuse;
+        };
+        const GLuint wrap = draw(desc);
+        const GLuint clamp = draw(varDesc);
+        CHECK(wrap != clamp);
+        const auto originalId = bodyTex.cacheId;
+        bodyTex.cacheId = 0x70ff;
+        bodyTex.uClamp = TC_Clamp;
+        const MaterialDesc alias = TranslateMaterial(backend, sidecars, cm.Ptr(), nullptr, 0.0f, false);
+        bodyTex.cacheId = originalId;
+        bodyTex.uClamp = TC_Wrap;
+        CHECK(alias.stages[0].texCacheId == desc.stages[0].texCacheId);
+        CHECK(alias.stages[4].texCacheId == desc.stages[4].texCacheId);
+        CHECK(draw(alias) == clamp);
+        CHECK(boundSamplers[4] == clamp && boundSamplers[5] == clamp && boundSamplers[1] == wrap);
+        CHECK(draw(desc) == wrap);
+        CHECK(boundSamplers[4] == wrap && boundSamplers[5] == wrap);
+        backend.EndFrame();
+    }
 
     // 6. H1: 24-bit _ORM with SkinMaskInOrmAlpha=true sets ormHasSkinMask=false.
     WriteTga24(dir / "Pkg" / "OpaqueOrm_ORM.tga", 4, 4, 255, 100, 200);

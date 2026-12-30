@@ -819,6 +819,7 @@ float lampFade(int i, int lightType, float dist, vec3 ldir) {
 float gCoat = 0.0;       // clear coat strength
 float gCoatRough = 0.12;
 float gOilRough = 0.42;  // second, oily highlight of bare skin
+float gLayerWeight = 1.0; // matte skin excludes eye, hair, cloth and coat layers
 bool gHair = false;
 vec3 gHairT = vec3(0.0, 0.0, 1.0); // direction of the strands
 
@@ -852,7 +853,7 @@ vec3 lightSpecular(vec3 n, vec3 v, vec3 l, vec3 radiance, vec3 albedo, vec3 f0, 
     float nh = clamp(dot(n, h), 0.0, 1.0);
     float vh = max(dot(v, h), 0.0);
     float grazing = pow(clamp(1.0 - vh, 0.0, 1.0), 5.0);
-    vec3 spec;
+    vec3 spec = (f0 + (vec3(1.0) - f0) * grazing) * ggxDV(nh, nv, nl, rough);
     if (gHair) {
         // Kajiya-Kay: a white highlight and a wider one in the hair color, shifted along n.
         float shift = uCharParams0.w;
@@ -862,17 +863,16 @@ vec3 lightSpecular(vec3 n, vec3 v, vec3 l, vec3 radiance, vec3 albedo, vec3 f0, 
         float th2 = dot(t2, h);
         float sin1 = sqrt(max(1.0 - th1 * th1, 0.0));
         float sin2 = sqrt(max(1.0 - th2 * th2, 0.0));
-        spec = vec3(pow(max(sin1, 1e-5), 48.0) * 0.28)
-             + albedo * (pow(max(sin2, 1e-5), 16.0) * 0.35);
-    } else {
-        spec = (f0 + (vec3(1.0) - f0) * grazing) * ggxDV(nh, nv, nl, rough);
+        vec3 hairSpec = vec3(pow(max(sin1, 1e-5), 48.0) * 0.28)
+                      + albedo * (pow(max(sin2, 1e-5), 16.0) * 0.35);
+        spec = mix(spec, hairSpec, gLayerWeight);
     }
     if (skin > 0.0) {
         float oilF = 0.028 + 0.972 * grazing;
         spec += vec3(min(oilF * ggxDV(nh, nv, nl, gOilRough), 1.0) * 0.55 * skin);
     }
     if (dot(uCharParams1.xyz, vec3(1.0)) > 0.0) {
-        spec += uCharParams1.xyz * charlieD(nh, uCharParams1.w)
+        spec += gLayerWeight * uCharParams1.xyz * charlieD(nh, uCharParams1.w)
               * clamp(0.25 / max(nl + nv - nl * nv, 0.15), 0.0, 2.0);
     }
     coatKeep = 1.0;
@@ -1165,7 +1165,8 @@ void main() {
         vec3 bScaled = vec3(0.0);
         vec3 tUnit = vec3(0.0);
         vec3 bUnit = vec3(0.0);
-        bool hasFrame = (uMatFlags3.y != 0 || wantPom) &&
+        bool hairProfile = (uCharFlags.x & 2) != 0;
+        bool hasFrame = (uMatFlags3.y != 0 || wantPom || hairProfile) &&
                         cotangentFrame(n, dp1, dp2, uvDx, uvDy, tScaled, bScaled, tUnit, bUnit);
         if (wantPom && hasFrame) {
             gPomDelta = pomOffset(uv0, uvDx, uvDy, n, tUnit, bUnit);
@@ -1240,13 +1241,14 @@ void main() {
         bool eye = (uCharFlags.x & 1) != 0;
         float coat = eye ? max(uCharParams0.x, 0.85) : uCharParams0.x; // wet cornea
         float coatRough = clamp(eye ? min(uCharParams0.y, 0.06) : uCharParams0.y, 0.045, 1.0);
-        gCoat = layered ? coat : 0.0;
+        gLayerWeight = 1.0 - skinMask;
+        gCoat = layered ? coat * gLayerWeight : 0.0;
         gCoatRough = coatRough;
         if ((uCombineInfo.w & 32) != 0) {
             gCoatRough = specAA(coatRough, normalVar);
             gOilRough = specAA(0.42, normalVar);
         }
-        gHair = (uCharFlags.x & 2) != 0;
+        gHair = hairProfile && gLayerWeight > 0.0;
         if (gHair) {
             // Strands run along the texture's V axis, or else toward world up across the surface.
             vec3 across = uUpDir.xyz - n * dot(uUpDir.xyz, n);
@@ -1284,7 +1286,7 @@ void main() {
         pbrSpec *= effSpecScale * ao;
         // EyeAmbientLift: recessed eye sockets keep a minimum of light on opaque/alpha surfaces.
         if (studioOrLit && !isOverlay && (blendMode == 0 || blendMode == 2) && uCharParams0.z > 0.0) {
-            lighting = max(lighting, vec3(uCharParams0.z * max(ao, 0.65) * bakedFade) * menuBaseTint);
+            lighting = max(lighting, vec3(gLayerWeight * uCharParams0.z * max(ao, 0.65) * bakedFade) * menuBaseTint);
         }
         if (studioOrLit && !isOverlay && uFxParams.w > 0.0 && !hasCube && (blendMode == 0 || blendMode == 2)) {
             vec3 V = safeNormalize(-vRelWorldPos, n);
@@ -1301,7 +1303,7 @@ void main() {
             float baseLuma = dot(lighting, vec3(0.2126, 0.7152, 0.0722));
             float level = menuPreview
                 ? mix(max(baseLuma, 0.25), max(baseLuma, 0.98), metallic)
-                : max(baseLuma, 0.12);
+                : max(baseLuma, 0.12 * bakedFade);
             pbrSpecExtra += env * F * level * uFxParams.w * effSpecScale * ao * menuBaseTint;
             float fLuma = clamp(dot(F, vec3(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
             lighting *= max(1.0 - fLuma * uFxParams.w * min(effSpecScale, 1.0), 0.0);
@@ -1341,15 +1343,15 @@ void main() {
                           * envBrdf(vec3(0.04), gCoatRough, nv, vec3(1.0), 0.0)
                           * effSpecScale * ao * menuBaseTint;
         }
-        if (studioOrLit && (uFxParams.w > 0.0 || menuPreview) && !isOverlay &&
+        if (studioOrLit && (uFxParams.w > 0.0 || menuPreview) && !isOverlay && !hasCube &&
             (blendMode == 0 || blendMode == 2) && dot(uCharParams1.xyz, vec3(1.0)) > 0.0) {
             // Gentle cloth sheen at grazing angles from the ambient light.
             vec3 V = safeNormalize(-vRelWorldPos, n);
             float nv = max(dot(n, V), 1e-4);
             float luma = dot(lighting, vec3(0.2126, 0.7152, 0.0722));
-            float sheenFloor = 0.05 * ao * dot(menuBaseTint, vec3(0.2126, 0.7152, 0.0722));
+            float sheenFloor = 0.05 * bakedFade * ao * dot(menuBaseTint, vec3(0.2126, 0.7152, 0.0722));
             pbrSpecExtra += uCharParams1.xyz * pow(clamp(1.0 - nv, 0.0, 1.0), 3.0) * 0.25
-                          * max(luma, sheenFloor);
+                          * gLayerWeight * max(luma, sheenFloor);
         }
         if (studioOrLit && !isOverlay && (blendMode == 0 || blendMode == 2) && dot(uRimParams.xyz, vec3(1.0)) > 0.0) {
             vec3 V = safeNormalize(-vRelWorldPos, n);
@@ -1360,7 +1362,7 @@ void main() {
             float luma = dot(lighting, vec3(0.2126, 0.7152, 0.0722));
             float rimFloor = menuPreview
                 ? (0.05 * ao * dot(menuBaseTint, vec3(0.2126, 0.7152, 0.0722)))
-                : (0.05 * ao);
+                : (0.05 * ao * bakedFade);
             vec3 rimTerm = uRimParams.xyz * pow(clamp(1.0 - nv, 0.0, 1.0), uRimParams.w)
                          * max(luma, rimFloor);
             pbrSpecExtra += rimTerm;
@@ -1580,11 +1582,11 @@ void main() {
         pbrSpecExtra = vec3(0.0);
     } else if (blendMode == 8 || blendMode == 3) {
         float premulA = clamp(outColor.a, 0.0, 1.0);
-        // ue1BakedPbr (uCombineInfo.w & 16) with no dynamic/baked lights takes baseLight from
+        // ue1BakedPbr (uCombineInfo.w & 16) without dynamic lights or a lightmap takes baseLight from
         // vColor.rgb, which is already premultiplied by vertex alpha on UT99 PF_Highlighted draws;
         // still fade pbrSpec by texture/opacity alpha (cutAlpha) so transparent texels never glow.
         bool bakedFromVertexColor = ((uCombineInfo.w & 16) != 0) &&
-            uLightFlags.y == 0 && uLightFlags.x == 0 && uLightFlags.w == 0 && mode != 3 &&
+            uLightFlags.y == 0 && uLightFlags.w == 0 && mode != 3 &&
             useVertexColor != 0 && (uCombineInfo.z & 1) == 0;
         pbrSpec *= bakedFromVertexColor ? clamp(cutAlpha, 0.0, 1.0) : premulA;
         pbrSpecExtra *= premulA;
@@ -1603,15 +1605,16 @@ void main() {
 
     float alphaCutout = uMatParams.z;
     // Derivatives are taken for every pixel, outside any branch that could diverge.
-    float cutFw = max(fwidth(cutAlpha), 1e-4);
-    float outFw = max(fwidth(outColor.a), 1e-4);
+    float cutFw = fwidth(cutAlpha);
+    float outFw = fwidth(outColor.a);
     if ((uCombineInfo.w & 8192) != 0) {
-        // AlphaToCoverage: the edge becomes about one pixel of partial MSAA coverage, preserving
-        // stock endpoint rejection (alphaRef/alphaCutout >= 1.0 or zero alpha stay fully cut).
+        // Smooth cutout edges over about one pixel. Flat alpha keeps the strict stock cutoff.
         float cov = 1.0;
         if (alphaTest != 0) {
             if (isnan(outColor.a) || alphaRef >= 1.0 || outColor.a <= 0.0) {
                 cov = 0.0;
+            } else if (outFw <= 1e-4) {
+                cov = float(outColor.a > alphaRef);
             } else if (alphaRef <= 0.0) {
                 cov = clamp(outColor.a / outFw, 0.0, 1.0);
             } else {
@@ -1622,6 +1625,8 @@ void main() {
         if (alphaCutout > 0.0) {
             if (isnan(cutAlpha) || alphaCutout >= 1.0 || cutAlpha <= 0.0) {
                 cov = 0.0;
+            } else if (cutFw <= 1e-4) {
+                cov = min(cov, float(cutAlpha > alphaCutout));
             } else {
                 cov = min(cov, clamp((cutAlpha - alphaCutout) / cutFw + 0.5, 0.0, 1.0));
             }

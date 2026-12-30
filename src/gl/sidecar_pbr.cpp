@@ -3,15 +3,21 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <charconv>
 #include <cmath>
+#include <compare>
+#include <condition_variable>
+#include <deque>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <fstream>
+#include <mutex>
 #include <set>
 #include <system_error>
+#include <thread>
 #include <utility>
 
 #ifdef _WIN32
@@ -27,6 +33,9 @@
 namespace urgl {
 
 namespace fs = std::filesystem;
+
+static std::vector<Image> BuildMipChainWithLimit(Image base, bool preserveAlphaCoverage,
+                                                float cutoff, int maxDimension);
 
 namespace {
 
@@ -519,7 +528,8 @@ bool InspectCompressedAlpha(SidecarPixelFormat fmt, const std::uint8_t* data, st
 }
 
 SidecarTextureData ImageToTextureData(Image image, bool forceOpaqueZeroAlpha, bool emissiveAlpha,
-                                      bool diffuse = false) {
+                                      bool diffuse = false, float cutoff = 0.5f,
+                                      int maxDimension = 0) {
     SidecarTextureData out;
     out.format = SidecarPixelFormat::BGRA8;
     if (emissiveAlpha) {
@@ -548,7 +558,8 @@ SidecarTextureData ImageToTextureData(Image image, bool forceOpaqueZeroAlpha, bo
     out.allZeroAlpha = anyAlphaLt255 && !anyAlphaGt0;
 
     const bool preserveAlphaCoverage = diffuse && out.hasAlpha && !out.allZeroAlpha;
-    std::vector<Image> chain = BuildMipChain(std::move(image), preserveAlphaCoverage);
+    std::vector<Image> chain =
+        BuildMipChainWithLimit(std::move(image), preserveAlphaCoverage, cutoff, maxDimension);
     out.mips.reserve(chain.size());
     for (Image& mip : chain) {
         out.mips.push_back(SidecarMip{mip.width, mip.height, std::move(mip.bgra)});
@@ -934,6 +945,38 @@ static Image DownsampleHalf(const Image& src) {
     dst.width = std::max(1, src.width / 2);
     dst.height = std::max(1, src.height / 2);
     dst.bgra.resize(static_cast<std::size_t>(dst.width) * dst.height * 4u);
+    if ((src.width > 1 && src.width % 2) || (src.height > 1 && src.height % 2)) {
+        // Use the full source footprint when an axis has an odd length. For 2n+1
+        // source texels, destination texel i spans the last n-i parts of texel
+        // 2i, all n parts of the next texel, and the first i+1 parts of texel 2i+2.
+        const auto weights = [](int extent, int i) -> std::array<int, 3> {
+            if (extent == 1) return {1, 0, 0};
+            const int half = extent / 2;
+            if (extent % 2 == 0) return {half, half, 0};
+            return {half - i, half, i + 1};
+        };
+        const auto area = static_cast<std::uint64_t>(src.width) * src.height;
+        for (int y = 0; y < dst.height; ++y) {
+            const auto wy = weights(src.height, y);
+            for (int x = 0; x < dst.width; ++x) {
+                const auto wx = weights(src.width, x);
+                std::uint64_t sum[4]{};
+                for (int dy = 0; dy < 3 && wy[dy]; ++dy) {
+                    for (int dx = 0; dx < 3 && wx[dx]; ++dx) {
+                        const auto w = static_cast<std::uint64_t>(wx[dx]) * wy[dy];
+                        const auto* pixel = src.bgra.data() +
+                            (static_cast<std::size_t>(2 * y + dy) * src.width + 2 * x + dx) * 4;
+                        for (int c = 0; c < 4; ++c) sum[c] += w * pixel[c];
+                    }
+                }
+                auto* pixel = dst.bgra.data() +
+                    (static_cast<std::size_t>(y) * dst.width + x) * 4;
+                for (int c = 0; c < 4; ++c)
+                    pixel[c] = static_cast<std::uint8_t>((sum[c] + area / 2) / area);
+            }
+        }
+        return dst;
+    }
     for (int y = 0; y < dst.height; ++y) {
         const int y0 = std::min(y * 2, src.height - 1);
         const int y1 = std::min(y * 2 + 1, src.height - 1);
@@ -965,53 +1008,52 @@ std::vector<Image> BuildMipChain(Image base) {
     return BuildMipChain(std::move(base), false);
 }
 
-static void PreserveAlphaCoverage(Image& mip, float targetCoverage) {
-    // Search the histogram so large mips only need two passes over the pixels.
+static void PreserveAlphaCoverage(Image& mip, float targetCoverage, int threshold) {
     std::array<std::size_t, 256> histogram{};
     for (std::size_t i = 3; i < mip.bgra.size(); i += 4) ++histogram[mip.bgra[i]];
     const float total = static_cast<float>(mip.bgra.size() / 4);
-    const auto coverage = [&](float scale) {
-        std::size_t covered = 0;
-        for (std::size_t a = 0; a < histogram.size(); ++a) {
-            // Rounding to the nearest byte passes the cutout at 127.5.
-            if (static_cast<float>(a) * scale >= 127.5f) covered += histogram[a];
-        }
-        return static_cast<float>(covered) / total;
-    };
 
-    // Discrete coverage can skip the target. Prefer the smallest change on ties.
-    float bestScale = 1.0f;
-    float bestError = std::abs(coverage(bestScale) - targetCoverage);
-    float lo = 0.25f;
-    float hi = 4.0f;
-    for (int i = 0; i < 12; ++i) {
-        const float scale = (lo + hi) * 0.5f;
-        const float current = coverage(scale);
-        const float error = std::abs(current - targetCoverage);
-        if (error < bestError ||
-            (error == bestError && std::abs(scale - 1.0f) < std::abs(bestScale - 1.0f))) {
-            bestScale = scale;
+    // Find the closest achievable coverage, preferring the original threshold on ties.
+    // Never turn fully transparent texels on or fully opaque texels off.
+    std::size_t covered = 0;
+    int best = threshold;
+    float bestError = 2.0f;
+    for (int a = 255; a >= 1; --a) {
+        covered += histogram[static_cast<std::size_t>(a)];
+        const float error = std::abs(static_cast<float>(covered) / total - targetCoverage);
+        const auto order = error <=> bestError;
+        if (std::is_lt(order) ||
+            (std::is_eq(order) && std::abs(a - threshold) < std::abs(best - threshold))) {
             bestError = error;
+            best = a;
         }
-        if (current < targetCoverage) lo = scale;
-        else hi = scale;
     }
-    if (bestScale == 1.0f) return;
+    if (best == threshold) return;
+    // Only move texels that must change sides. Global scaling fades solid regions.
     for (std::size_t i = 3; i < mip.bgra.size(); i += 4) {
-        mip.bgra[i] = static_cast<std::uint8_t>(
-            std::clamp(std::round(mip.bgra[i] * bestScale), 0.0f, 255.0f));
+        auto& a = mip.bgra[i];
+        if (a >= threshold && a < best) a = static_cast<std::uint8_t>(threshold - 1);
+        else if (a >= best && a < threshold) a = static_cast<std::uint8_t>(threshold);
     }
 }
 
-std::vector<Image> BuildMipChain(Image base, bool preserveAlphaCoverage) {
+std::vector<Image> BuildMipChain(Image base, bool preserveAlphaCoverage, float cutoff) {
+    return BuildMipChainWithLimit(std::move(base), preserveAlphaCoverage, cutoff, 0);
+}
+
+static std::vector<Image> BuildMipChainWithLimit(Image base, bool preserveAlphaCoverage,
+                                                float cutoff, int maxDimension) {
     float targetCoverage = 0.0f;
-    if (preserveAlphaCoverage) {
+    int threshold = 128;
+    if (preserveAlphaCoverage && cutoff > 0.0f && cutoff < 1.0f) {
+        // The fragment shader discards alpha <= cutoff.
+        threshold = static_cast<int>(cutoff * 255.0f) + 1;
         const std::size_t total = base.bgra.size() / 4;
         std::size_t covered = 0;
         std::size_t midAlpha = 0;
         for (std::size_t i = 3; i < base.bgra.size(); i += 4) {
             const std::uint8_t a = base.bgra[i];
-            if (a >= 128) ++covered;
+            if (a >= threshold) ++covered;
             if (a >= 16 && a <= 239) ++midAlpha;
         }
         // Only adjust cutout-like alpha masks; leave continuous translucent gradients untouched.
@@ -1019,17 +1061,22 @@ std::vector<Image> BuildMipChain(Image base, bool preserveAlphaCoverage) {
             targetCoverage = static_cast<float>(covered) / static_cast<float>(total);
         }
     }
+    // On 32-bit builds, discard oversized levels after measuring the original
+    // coverage. The first level we keep still needs the original cutoff correction.
+    const bool trimmed = maxDimension > 0 &&
+        (base.width > maxDimension || base.height > maxDimension);
+    if (trimmed) DownsampleToMaxDimension(base, maxDimension);
+
     std::vector<Image> mips;
-    Image unscaled = std::move(base);
-    mips.push_back(unscaled);
-    while (unscaled.width > 1 || unscaled.height > 1) {
-        // Always downsample from the unadjusted chain so rounding errors do not compound.
-        unscaled = DownsampleHalf(unscaled);
-        Image mip = unscaled;
-        if (targetCoverage > 0.0f && mip.bgra.size() / 4 >= 4) {
-            PreserveAlphaCoverage(mip, targetCoverage);
+    mips.push_back(std::move(base));
+    while (mips.back().width > 1 || mips.back().height > 1) {
+        // Downsample before correcting the previous level so adjustments never compound.
+        Image next = DownsampleHalf(mips.back());
+        if (targetCoverage > 0.0f && (trimmed || mips.size() > 1) &&
+            mips.back().bgra.size() / 4 >= 4) {
+            PreserveAlphaCoverage(mips.back(), targetCoverage, threshold);
         }
-        mips.push_back(std::move(mip));
+        mips.push_back(std::move(next));
     }
     return mips;
 }
@@ -1361,6 +1408,8 @@ bool InflateRaw(const std::uint8_t* src, std::size_t srcSize, std::size_t maxOut
 
     BitReader br{src, srcSize};
     bool finalBlock = false;
+    // ZIP members use raw DEFLATE. Each block selects its own literal and distance
+    // tables, but references can reach back into output from earlier blocks.
     while (!finalBlock) {
         std::uint32_t bfinal = 0, btype = 0;
         if (!br.ReadBits(1, bfinal) || !br.ReadBits(2, btype)) return false;
@@ -1474,6 +1523,8 @@ bool InflateRaw(const std::uint8_t* src, std::size_t srcSize, std::size_t maxOut
                 if (dist == 0 || dist > out.size() || length > maxOutBytes - out.size()) {
                     return false;
                 }
+                // A run can be longer than its backward distance. Copy forward by index so
+                // new bytes feed the same run and a resize cannot invalidate a source pointer.
                 const std::size_t start = out.size();
                 out.resize(start + length);
                 for (std::size_t i = 0; i < length; ++i) {
@@ -1652,6 +1703,232 @@ MaterialOverrides MaterialsIni::Find(const std::string& pkg, const std::string& 
         if (const auto it = sections_.find(key); it != sections_.end()) out.Merge(it->second);
     }
     return out;
+}
+
+// A single decoder owns the existing name/alias caches. Its upload callback
+// parks one mip chain until the render thread commits it or cancels it. Only
+// copied names, numeric IDs and clamp flags cross the thread boundary.
+struct SidecarStore::Stream {
+    struct Job {
+        std::uint64_t id, ticket; // ticket 0 is an ordered Forget
+        std::string pkg, tex;
+        bool clampU, clampV, lost;
+    };
+    struct Entry {
+        std::uint64_t ticket;
+        SidecarLookupResult value{};
+    };
+    struct Result {
+        std::uint64_t id, ticket;
+        SidecarLookupResult value;
+        bool refresh = false;
+    };
+    struct Transfer {
+        const Job* job = nullptr;
+        std::uint64_t texture = 0;
+        const SidecarTextureData* data = nullptr;
+        bool accepted = false;
+        bool cancelled = false;
+    };
+
+    SidecarStore& store;
+    std::unordered_map<std::uint64_t, Entry> visible; // render thread only
+    std::uint64_t serial = 0;
+    std::size_t pending = 0;
+    static constexpr std::size_t kMaxPending = 1024;
+    std::mutex mutex;
+    std::condition_variable wake;
+    std::deque<Job> jobs;
+    std::deque<Result> completed;
+    std::vector<std::string> messages;
+    Transfer transfer;
+    std::atomic<bool> stopping{false};
+    bool cancelled = false; // worker only
+    bool failed = false;
+    std::thread worker;
+
+    explicit Stream(SidecarStore& owner) : store(owner), worker([this] { Run(); }) {}
+
+    void Stop() {
+        {
+            std::lock_guard lock(mutex);
+            stopping = true;
+        }
+        wake.notify_one();
+        worker.join();
+    }
+
+    // No GL or engine calls on this thread. The Job and map remain alive
+    // throughout the handoff. Stop wakes a decoder waiting on a lost context.
+    void Run() noexcept {
+        try {
+            for (;;) {
+                std::unique_lock lock(mutex);
+                wake.wait(lock, [this] { return stopping || !jobs.empty(); });
+                if (stopping) return;
+                Job job = std::move(jobs.front());
+                jobs.pop_front();
+                lock.unlock();
+                if (!job.ticket) {
+                    store.ForgetNow(job.id, job.lost);
+                    continue;
+                }
+                cancelled = false;
+                auto result = store.ResolveNow(job.id, job.pkg, job.tex,
+                    [&](std::uint64_t id, const SidecarTextureData& map) {
+                        std::unique_lock guard(mutex);
+                        if (stopping || cancelled) return false;
+                        transfer = {&job, id, &map, false};
+                        wake.wait(guard, [this] { return stopping || !transfer.data; });
+                        cancelled = stopping || transfer.cancelled;
+                        return !cancelled && transfer.accepted;
+                    });
+                if (stopping) return;
+                if (cancelled) {
+                    // Fix the named cache before an already queued alias can see this miss.
+                    store.ForgetNow(job.id, false);
+                } else if (auto it = store.byCacheId_.find(job.id); it != store.byCacheId_.end()) {
+                    it->second.ticket = job.ticket;
+                }
+                lock.lock();
+                completed.push_back({job.id, job.ticket, std::move(result)});
+            }
+        } catch (...) {
+            std::lock_guard lock(mutex);
+            failed = true;
+        }
+    }
+
+    // The resolver repaired a failed named entry. Publish the same update to
+    // aliases, but never overwrite a reused engine ID or charge it as a new job.
+    void Refresh(std::uint64_t id, std::uint64_t ticket, const SidecarLookupResult& value) {
+        if (!ticket || cancelled || stopping) return;
+        std::lock_guard lock(mutex);
+        completed.push_back({id, ticket, value, true});
+    }
+
+    const SidecarLookupResult* Find(std::uint64_t id) const {
+        auto it = visible.find(id);
+        return it == visible.end() ? nullptr : &it->second.value;
+    }
+
+    const SidecarLookupResult& Queue(std::uint64_t id, const std::string& pkg,
+                                     const std::string& tex, bool clampU, bool clampV) {
+        if (const auto* cached = Find(id)) return *cached;
+        // Do not cache overflow as a permanent miss. Try again on a later draw.
+        static const SidecarLookupResult empty{};
+        if (pending >= kMaxPending) return empty;
+        const auto ticket = ++serial;
+        try {
+            auto& entry = visible.emplace(id, Entry{ticket}).first->second;
+            {
+                std::lock_guard lock(mutex);
+                jobs.push_back({id, ticket, pkg, tex, clampU, clampV, false});
+            }
+            ++pending;
+            wake.notify_one();
+            return entry.value;
+        } catch (...) {
+            visible.erase(id);
+            return empty;
+        }
+    }
+
+    void Forget(std::uint64_t id, bool lost) {
+        if (!visible.erase(id)) return;
+        {
+            std::lock_guard lock(mutex);
+            try {
+                jobs.push_back({id, 0, {}, {}, false, false, lost});
+            } catch (...) {
+                failed = true;
+            }
+        }
+        wake.notify_one();
+    }
+
+    // Called only on the render thread, with a valid context and before drawing.
+    bool Pump(const StreamUploadFn& upload) {
+        std::unique_lock lock(mutex);
+        if (failed) return false;
+        while (!completed.empty()) {
+            auto& done = completed.front();
+            const auto it = visible.find(done.id);
+            if (it != visible.end() && it->second.ticket == done.ticket)
+                it->second.value = std::move(done.value);
+            if (!done.refresh) --pending;
+            completed.pop_front();
+        }
+        std::vector<std::string> logs;
+        logs.swap(messages);
+        const Transfer current = transfer;
+        lock.unlock();
+        for (const auto& msg : logs) store.log_(msg.c_str());
+        if (!current.data) return true;
+
+        const Job& job = *current.job;
+        const auto it = visible.find(job.id);
+        const bool valid = it != visible.end() && it->second.ticket == job.ticket;
+        // The render thread alone can stop the worker. Never hold the mutex
+        // over a driver call, and never use a stale job's sampler or pixels.
+        const auto status = upload(current.texture, valid ? current.data : nullptr,
+                                   job.clampU, job.clampV);
+        if (valid && status == TransferStatus::Pending) return true;
+        lock.lock();
+        transfer.data = nullptr;
+        transfer.accepted = valid && status == TransferStatus::Ready;
+        transfer.cancelled = !valid;
+        lock.unlock();
+        wake.notify_one();
+        return true;
+    }
+};
+
+SidecarStore::SidecarStore(LogFn log) : log_(log) {}
+
+SidecarStore::~SidecarStore() {
+    if (stream_) stream_->Stop();
+}
+
+void SidecarStore::Emit(const char* message) const {
+    if (!log_) return;
+    if (!stream_) {
+        log_(message);
+        return;
+    }
+    std::lock_guard lock(stream_->mutex);
+    if (stream_->messages.size() < 32) stream_->messages.emplace_back(message);
+}
+
+void SidecarStore::EnableStreaming(bool s3tcSupported) {
+    if (stream_ || streamFailed_ || !byCacheId_.empty() || !Active()) return;
+    // The index and all feature settings are fixed for the worker's lifetime.
+    s3tcUploadEnabled_ = s3tcSupported;
+    try {
+        stream_ = std::make_unique<Stream>(*this);
+    } catch (...) {
+        streamFailed_ = true;
+        Emit("UrGLDrv: sidecar worker unavailable, loading synchronously");
+    }
+}
+
+bool SidecarStore::PumpUploads(const StreamUploadFn& upload) {
+    if (!stream_) return true;
+    try {
+        if (stream_->Pump(upload)) return true;
+    } catch (...) {
+        // An exceptional upload must also release the parked decoder.
+    }
+    stream_->Stop();
+    stream_.reset();
+    // Engine IDs may have pending forgets. Preserve committed GL textures by name.
+    byCacheId_.clear();
+    for (auto& item : byName_) {
+        if (item.second.state == UploadState::Failed) item.second.state = UploadState::Retry;
+    }
+    streamFailed_ = true;
+    Emit("UrGLDrv: sidecar worker stopped, loading synchronously");
+    return false;
 }
 
 void SidecarStore::Configure(fs::path root, std::vector<fs::path> iniFiles) {
@@ -1892,7 +2169,7 @@ void SidecarStore::Load() {
         if (log_ && warned.emplace(key, Lower(value)).second) {
             const std::string msg = "UrGLDrv: invalid UrGLDrv_Materials.ini boolean for " + key +
                                     "; keeping previous value";
-            log_(msg.c_str());
+            Emit(msg.c_str());
         }
     };
     for (const DiscoveredArchive& entry : archivePaths) {
@@ -1927,14 +2204,14 @@ void SidecarStore::Load() {
         }
     }
     if (log_ && truncated) {
-        log_("UrGLDrv: TexturesPBR/ has more than 8192 entries; the rest are ignored");
+        Emit("UrGLDrv: TexturesPBR/ has more than 8192 entries; the rest are ignored");
     }
     if (log_ && (!files_.empty() || !zipFiles_.empty())) {
         char msg[256];
         std::snprintf(msg, sizeof(msg),
                       "UrGLDrv: %zu loose + %zu pack sidecar PBR textures found (%zu pack(s))",
                       files_.size(), zipFiles_.size(), archives_.size());
-        log_(msg);
+        Emit(msg);
     }
 }
 
@@ -1952,6 +2229,11 @@ bool SidecarStore::Active() {
 }
 
 void SidecarStore::Forget(std::uint64_t engineCacheId, bool lostUpload) {
+    if (stream_) stream_->Forget(engineCacheId, lostUpload);
+    else ForgetNow(engineCacheId, lostUpload);
+}
+
+void SidecarStore::ForgetNow(std::uint64_t engineCacheId, bool lostUpload) {
     const auto it = byCacheId_.find(engineCacheId);
     if (it == byCacheId_.end()) return;
     // Normal engine evictions can reuse named uploads. A lost GL upload cannot.
@@ -1984,6 +2266,11 @@ void SidecarStore::Forget(std::uint64_t engineCacheId, bool lostUpload) {
 }
 
 void SidecarStore::Clear() {
+    if (stream_) {
+        stream_->Stop();
+        stream_.reset();
+    }
+    streamFailed_ = false;
     files_.clear();
     archives_.clear();
     zipFiles_.clear();
@@ -1996,6 +2283,7 @@ void SidecarStore::Clear() {
 }
 
 const SidecarLookupResult* SidecarStore::Find(std::uint64_t engineCacheId) const {
+    if (stream_) return stream_->Find(engineCacheId);
     const auto it = byCacheId_.find(engineCacheId);
     return it == byCacheId_.end() ? nullptr : &it->second.result;
 }
@@ -2027,6 +2315,7 @@ std::size_t SidecarStore::MapRank(const std::string& pkg, const std::string& tex
 bool SidecarStore::LoadMap(const std::string& pkg, const std::string& tex, std::string_view suffix,
                            Image& out, std::size_t* outLoadedRank) const {
     if (outLoadedRank) *outLoadedRank = 0;
+    if (stream_ && (stream_->stopping || stream_->cancelled)) return false;
     const std::string base = Lower(tex) + "_" + Lower(suffix);
     const std::size_t looseRank = archives_.size() + 1;
     // Loose files always take priority over .zip / .upbr packs.
@@ -2048,7 +2337,7 @@ bool SidecarStore::LoadMap(const std::string& pkg, const std::string& tex, std::
                 if (!safeStr(it->second.filename(), name)) name = "(unknown)";
                 std::snprintf(msg, sizeof(msg), "UrGLDrv: cannot load sidecar %.400s",
                               name.c_str());
-                log_(msg);
+                Emit(msg);
             }
         }
     }
@@ -2094,7 +2383,7 @@ bool SidecarStore::LoadMap(const std::string& pkg, const std::string& tex, std::
             char msg[512];
             std::snprintf(msg, sizeof(msg), "UrGLDrv: cannot load pack sidecar %.400s",
                           match.entry.name.c_str());
-            log_(msg);
+            Emit(msg);
         }
     }
     return false;
@@ -2103,10 +2392,21 @@ bool SidecarStore::LoadMap(const std::string& pkg, const std::string& tex, std::
 bool SidecarStore::LoadGpuTexture(const std::string& pkg, const std::string& tex,
                                   std::string_view suffix, std::uint8_t allowedCompressedMask,
                                   bool forceOpaqueZeroAlpha, bool emissiveMode,
-                                  SidecarTextureData& out, std::size_t* outLoadedRank) const {
+                                  SidecarTextureData& out, std::size_t* outLoadedRank,
+                                  float cutoff) const {
     if (outLoadedRank) *outLoadedRank = 0;
+    if (stream_ && (stream_->stopping || stream_->cancelled)) return false;
     const std::string base = Lower(tex) + "_" + Lower(suffix);
     const std::size_t looseRank = archives_.size() + 1;
+    const auto finishDecoded = [&](Image decoded, bool hasAlphaChannel) {
+        const bool diffuse = suffix == "d";
+        constexpr int maxDimension = sizeof(void*) == 4 ? 2048 : 0;
+        if (!diffuse && maxDimension > 0) DownsampleToMaxDimension(decoded, maxDimension);
+        out = ImageToTextureData(std::move(decoded), forceOpaqueZeroAlpha, emissiveMode,
+                                 diffuse, cutoff, diffuse ? maxDimension : 0);
+        out.hasAlphaChannel = hasAlphaChannel;
+        return true;
+    };
     const auto tryDecode = [&](const std::vector<std::uint8_t>& bytes, bool isDds,
                                const char* label) -> bool {
         if (isDds) {
@@ -2119,7 +2419,7 @@ bool SidecarStore::LoadGpuTexture(const std::string& pkg, const std::string& tex
                         char msg[512];
                         std::snprintf(msg, sizeof(msg),
                                       "UrGLDrv: compressed format not supported for %.400s", label);
-                        log_(msg);
+                        Emit(msg);
                     }
                     return false;
                 }
@@ -2132,7 +2432,7 @@ bool SidecarStore::LoadGpuTexture(const std::string& pkg, const std::string& tex
                                 "UrGLDrv: BC7 _E sidecar requires non-empty alpha mask; skipping "
                                 "%.340s",
                                 label);
-                            log_(msg);
+                            Emit(msg);
                         }
                         return false;
                     }
@@ -2161,11 +2461,7 @@ bool SidecarStore::LoadGpuTexture(const std::string& pkg, const std::string& tex
                 if (!DecodeDDSWithMeta(bytes.data(), bytes.size(), decoded, &hasAlphaChannel)) {
                     return false;
                 }
-                if constexpr (sizeof(void*) == 4) DownsampleToMaxDimension(decoded, 2048);
-                out = ImageToTextureData(std::move(decoded), forceOpaqueZeroAlpha, emissiveMode,
-                                         suffix == "d");
-                out.hasAlphaChannel = hasAlphaChannel;
-                return true;
+                return finishDecoded(std::move(decoded), hasAlphaChannel);
             }
             // If no compressed mip fit, only CPU-downsample formats allowed for this map.
             CompressedDdsHeader hdr;
@@ -2178,20 +2474,12 @@ bool SidecarStore::LoadGpuTexture(const std::string& pkg, const std::string& tex
             if (!DecodeDDSWithMeta(bytes.data(), bytes.size(), decoded, &hasAlphaChannel)) {
                 return false;
             }
-            if constexpr (sizeof(void*) == 4) DownsampleToMaxDimension(decoded, 2048);
-            out = ImageToTextureData(std::move(decoded), forceOpaqueZeroAlpha, emissiveMode,
-                                     suffix == "d");
-            out.hasAlphaChannel = hasAlphaChannel;
-            return true;
+            return finishDecoded(std::move(decoded), hasAlphaChannel);
         }
         Image decoded;
         bool hasAlphaChannel = false;
         if (!DecodeTGAWithMeta(bytes.data(), bytes.size(), decoded, &hasAlphaChannel)) return false;
-        if constexpr (sizeof(void*) == 4) DownsampleToMaxDimension(decoded, 2048);
-        out = ImageToTextureData(std::move(decoded), forceOpaqueZeroAlpha, emissiveMode,
-                                 suffix == "d");
-        out.hasAlphaChannel = hasAlphaChannel;
-        return true;
+        return finishDecoded(std::move(decoded), hasAlphaChannel);
     };
 
     // Loose files always take priority over .zip / .upbr packs.
@@ -2211,7 +2499,7 @@ bool SidecarStore::LoadGpuTexture(const std::string& pkg, const std::string& tex
                 char msg[512];
                 std::snprintf(msg, sizeof(msg), "UrGLDrv: cannot load sidecar %.400s",
                               name.c_str());
-                log_(msg);
+                Emit(msg);
             }
         }
     }
@@ -2254,7 +2542,7 @@ bool SidecarStore::LoadGpuTexture(const std::string& pkg, const std::string& tex
             char msg[512];
             std::snprintf(msg, sizeof(msg), "UrGLDrv: cannot load pack sidecar %.400s",
                           match.entry.name.c_str());
-            log_(msg);
+            Emit(msg);
         }
     }
     return false;
@@ -2262,8 +2550,16 @@ bool SidecarStore::LoadGpuTexture(const std::string& pkg, const std::string& tex
 
 const SidecarLookupResult& SidecarStore::Resolve(std::uint64_t engineCacheId,
                                                  const std::string& pkg, const std::string& tex,
-                                                 const UploadFn& upload) {
-    if (const SidecarLookupResult* known = Find(engineCacheId)) return *known;
+                                                 const UploadFn& upload, bool clampU, bool clampV) {
+    if (stream_) return stream_->Queue(engineCacheId, pkg, tex, clampU, clampV);
+    return ResolveNow(engineCacheId, pkg, tex, upload);
+}
+
+const SidecarLookupResult& SidecarStore::ResolveNow(std::uint64_t engineCacheId,
+                                                    const std::string& pkg, const std::string& tex,
+                                                    const UploadFn& upload) {
+    if (const auto it = byCacheId_.find(engineCacheId); it != byCacheId_.end())
+        return it->second.result;
 
     // No exception may escape into the engine; a failed load is remembered as a miss.
     try {
@@ -2306,11 +2602,20 @@ const SidecarLookupResult& SidecarStore::Resolve(std::uint64_t engineCacheId,
                 return 0;
             };
             if (!tex.empty()) {
+                const auto mergedIniFor = [&](const std::string& p,
+                                              const std::string& t) -> MaterialOverrides {
+                    MaterialOverrides out;
+                    for (const MaterialsIni& src : inis_) {
+                        out.Merge(src.Find(p, t));
+                    }
+                    return out;
+                };
+                if (pbrEnabled_) result.ini = mergedIniFor(pkg, tex);
                 if (diffuseEnabled_ && !result.diffuseId) {
                     SidecarTextureData diffuse;
                     if (LoadGpuTexture(pkg, tex, "d", kDiffuseFormats,
                                        /*forceOpaqueZeroAlpha=*/true, /*emissiveMode=*/false,
-                                       diffuse) &&
+                                       diffuse, nullptr, result.ini.alphaCutout.value_or(0.5f)) &&
                         !diffuse.mips.empty()) {
                         result.diffuseWidth = diffuse.mips[0].width;
                         result.diffuseHeight = diffuse.mips[0].height;
@@ -2320,19 +2625,12 @@ const SidecarLookupResult& SidecarStore::Resolve(std::uint64_t engineCacheId,
                 }
 
                 if (pbrEnabled_) {
-                    const auto mergedIniFor = [&](const std::string& p,
-                                                  const std::string& t) -> MaterialOverrides {
-                        MaterialOverrides out;
-                        for (const MaterialsIni& src : inis_) {
-                            out.Merge(src.Find(p, t));
-                        }
-                        return out;
-                    };
-                    MaterialOverrides merged = mergedIniFor(pkg, tex);
-                    result.ini = merged;
+                    const auto& merged = result.ini;
 
                     const auto loadOwnNormal = [&](const std::string& p, const std::string& t,
                                                    const std::string& k) -> std::uint64_t {
+                        // A cancelled read is not a cacheable miss for the next material.
+                        if (stream_ && (stream_->stopping || stream_->cancelled)) return 0;
                         if (const auto it = sharedNormalIds_.find(k);
                             it != sharedNormalIds_.end()) {
                             return it->second;
@@ -2376,6 +2674,7 @@ const SidecarLookupResult& SidecarStore::Resolve(std::uint64_t engineCacheId,
                     const auto loadOwnOrm = [&](const std::string& p, const std::string& t,
                                                 const std::string& k,
                                                 bool allowHeight) -> SharedOrmEntry {
+                        if (stream_ && (stream_->stopping || stream_->cancelled)) return {};
                         if (const auto it = sharedOrm_.find(k); it != sharedOrm_.end()) {
                             return it->second;
                         }
@@ -2534,11 +2833,10 @@ const SidecarLookupResult& SidecarStore::Resolve(std::uint64_t engineCacheId,
                             const bool hasMetal = LoadMap(p, t, "m", metal, &metalLoadedRank);
                             const std::size_t actualSplitRank =
                                 std::max({aoLoadedRank, roughLoadedRank, metalLoadedRank});
-                            // If higher-priority split files failed to decode and a valid packed
-                            // _ORM/_ORMH sits above every actually-decoded split map, prefer
-                            // packed.
-                            if (packedRank > actualSplitRank &&
-                                tryLoadPackedOrm(actualSplitRank + 1)) {
+                            // A packed map wins ties against the split maps that actually loaded.
+                            if (actualSplitRank < splitRank && packedRank > 0 &&
+                                packedRank >= actualSplitRank &&
+                                tryLoadPackedOrm(actualSplitRank)) {
                                 packedLoaded = true;
                             }
                             if (!packedLoaded && !uploadFailed) {
@@ -2617,7 +2915,9 @@ const SidecarLookupResult& SidecarStore::Resolve(std::uint64_t engineCacheId,
             // Other engine ids can still hold the failed result.
             if (named != byName_.end()) {
                 for (auto& cached : byCacheId_) {
-                    if (cached.second.nameKey == key) cached.second.result = result;
+                    if (cached.second.nameKey != key) continue;
+                    cached.second.result = result;
+                    if (stream_) stream_->Refresh(cached.first, cached.second.ticket, result);
                 }
             }
             named = byName_.insert_or_assign(key, NamedEntry{std::move(result), state}).first;
@@ -2643,7 +2943,7 @@ void SidecarStore::LogFailure(const char* what, const char* error) const {
     if (!log_) return;
     char msg[512];
     std::snprintf(msg, sizeof(msg), "UrGLDrv: sidecar %.200s failed: %.200s", what, error);
-    log_(msg);
+    Emit(msg);
 }
 
 } // namespace urgl

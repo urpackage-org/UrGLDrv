@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -77,7 +78,7 @@ std::uint8_t PackORM(const Image* ao, const Image* roughness, const Image* metal
 
 // Box-filtered chain down to 1x1; element 0 is the input.
 std::vector<Image> BuildMipChain(Image base);
-std::vector<Image> BuildMipChain(Image base, bool preserveAlphaCoverage);
+std::vector<Image> BuildMipChain(Image base, bool preserveAlphaCoverage, float cutoff = 0.5f);
 
 // Box-filters an image down by halves until both dimensions are <= maxDim.
 void DownsampleToMaxDimension(Image& img, int maxDim);
@@ -193,16 +194,26 @@ public:
     // Receives a mip chain (BGRA8 or GPU block-compressed); returns false on upload failure.
     using UploadFn = std::function<bool(std::uint64_t cacheId, const SidecarTextureData& tex)>;
 
-    explicit SidecarStore(LogFn log = nullptr) : log_(log) {}
+    explicit SidecarStore(LogFn log = nullptr);
+    ~SidecarStore();
+
+    // Optional UT2004 streaming. Resolve returns stock until the entire material is ready.
+    // PumpUploads borrows the callback for this call only. A null map cancels a stale transfer.
+    enum class TransferStatus { Pending, Ready, Failed };
+    using StreamUploadFn = std::function<TransferStatus(std::uint64_t, const SidecarTextureData*,
+                                                        bool clampU, bool clampV)>;
+    void EnableStreaming(bool s3tcSupported);
+    bool Streaming() const { return stream_ != nullptr; }
+    bool PumpUploads(const StreamUploadFn& upload);
 
     // Overrides the default search locations. INI files are read in order.
     void Configure(std::filesystem::path root, std::vector<std::filesystem::path> iniFiles);
 
     // Feature gates applied during Resolve(). Call before the first Resolve() or call Clear().
-    void SetPbrEnabled(bool enable) { pbrEnabled_ = enable; }
-    void SetDiffuseEnabled(bool enable) { diffuseEnabled_ = enable; }
-    void SetHeightEnabled(bool enable) { heightEnabled_ = enable; }
-    void SetS3tcUploadEnabled(bool enable) { s3tcUploadEnabled_ = enable; }
+    void SetPbrEnabled(bool enable) { if (!stream_) pbrEnabled_ = enable; }
+    void SetDiffuseEnabled(bool enable) { if (!stream_) diffuseEnabled_ = enable; }
+    void SetHeightEnabled(bool enable) { if (!stream_) heightEnabled_ = enable; }
+    void SetS3tcUploadEnabled(bool enable) { if (!stream_) s3tcUploadEnabled_ = enable; }
 
     // False when there are no sidecar files, pack entries, or INI overrides at all.
     bool Active();
@@ -210,11 +221,19 @@ public:
     const SidecarLookupResult* Find(std::uint64_t engineCacheId) const;
     // Loads (once per package.texture) and remembers the result, including "nothing found".
     const SidecarLookupResult& Resolve(std::uint64_t engineCacheId, const std::string& pkg,
-                                       const std::string& tex, const UploadFn& upload);
+                                       const std::string& tex, const UploadFn& upload,
+                                       bool clampU = false, bool clampV = false);
     void Forget(std::uint64_t engineCacheId, bool lostUpload = false);
     void Clear();
 
 private:
+    struct Stream;
+    std::unique_ptr<Stream> stream_;
+    bool streamFailed_ = false;
+    void Emit(const char* message) const;
+    void ForgetNow(std::uint64_t id, bool lostUpload);
+    const SidecarLookupResult& ResolveNow(std::uint64_t id, const std::string& pkg,
+                                          const std::string& tex, const UploadFn& upload);
     static constexpr std::size_t kMaxPackCandidatesPerPath = 8;
 
     struct ZipMapEntry {
@@ -234,12 +253,13 @@ private:
     bool LoadGpuTexture(const std::string& pkg, const std::string& tex, std::string_view suffix,
                         std::uint8_t allowedCompressedMask, bool forceOpaqueZeroAlpha,
                         bool emissiveMode, SidecarTextureData& out,
-                        std::size_t* outLoadedRank = nullptr) const;
+                        std::size_t* outLoadedRank = nullptr, float cutoff = 0.5f) const;
     void LogFailure(const char* what, const char* error) const;
 
     struct CacheEntry {
         SidecarLookupResult result;
         std::string nameKey;
+        std::uint64_t ticket = 0; // streaming generation for alias refresh
     };
 
     LogFn log_;

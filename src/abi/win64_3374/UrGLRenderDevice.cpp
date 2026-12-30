@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <new>
 #include <string>
 #include <utility>
@@ -17,6 +18,7 @@
 
 #include "../../../include/ue2_abi_3374_win64.h"
 #include "../../gl/gl_backend.h"
+#include "../device_lifetime.h"
 #include "../linux_3374/material_translate.h"
 #include "../win32_3369/win32_mode_select.h"
 #include "../win32_3369/win32_platform.h"
@@ -385,20 +387,28 @@ void DeferFlushResource(DeviceState& s, std::uint64_t cacheId) {
 void ReplayPendingFlushes(DeviceState& s) {
     if (s.pendingFlushAll) {
         s.backend.FlushAllResources();
+        s.sidecars.Clear();
+        urgl_linux::ClearTextureAnalysis();
     } else {
         for (const std::uint64_t cacheId : s.pendingFlushIds) s.backend.FlushResource(cacheId);
     }
     ClearPendingFlushes(s);
 }
 
+enum class DevicePhase { Active, Exiting, Destroyed };
+
 struct UUrGLRenderDevice : URenderDevice {
     DeviceState* Device;
+    DevicePhase phase; // private tail, registered with the engine via sizeof below
 };
-static_assert(sizeof(UUrGLRenderDevice) == 0xf0);
+static_assert(sizeof(UUrGLRenderDevice) == 0xf8);
 
-DeviceState& StateOf(UUrGLRenderDevice* self) {
+using DeviceCall = urgl::DeviceCall<UUrGLRenderDevice, DeviceState>;
+
+DeviceState* StateOf(UUrGLRenderDevice* self) {
+    if (!self || self->phase != DevicePhase::Active) return nullptr;
     if (!self->Device) self->Device = new DeviceState();
-    return *self->Device;
+    return self->Device;
 }
 
 int ViewportInt(UViewport* viewport, std::size_t offset) {
@@ -411,8 +421,10 @@ void* ViewportWindow(UViewport* viewport) {
 }
 
 // Only logs a failure: a shifted picture is better than a game that does not start.
-void CoverScreen(UViewport* viewport) {
-    if (!urgl_win32::CoverScreen(ViewportWindow(viewport),
+void CoverScreen(UViewport* viewport, const DeviceCall& call) {
+    void* window = ViewportWindow(viewport);
+    if (call.Cancelled()) return;
+    if (!urgl_win32::CoverScreen(window,
                                  ViewportInt(viewport, kViewportSizeXOffset),
                                  ViewportInt(viewport, kViewportSizeYOffset))) {
         Log("UrGLDrv: the fullscreen window does not cover the screen");
@@ -438,8 +450,17 @@ bool EnsureContext(DeviceState& s, void* window) {
     bool ok = false;
     try {
         ok = s.gl.Create(window, &Log) && s.backend.Init(&urgl_win32::GetGLProc);
+        if (ok) {
+            const bool warmupPbr = s.backend.SidecarPbrEnabled();
+            const bool streamSidecars = s.config.streamSidecars &&
+                (warmupPbr || s.backend.SidecarDiffuseEnabled());
+            const bool sidecarsActive = (warmupPbr || streamSidecars) && s.sidecars.Active();
+            s.backend.WarmupShaders(warmupPbr && sidecarsActive, /*warmVertexLayouts=*/true);
+            if (streamSidecars && sidecarsActive) s.backend.WarmupTextureStreaming();
+        }
     } catch (...) { // most likely out of memory
-        Log("UrGLDrv: exception while setting up OpenGL");
+        Log(ok ? "UrGLDrv: exception while preparing shaders"
+               : "UrGLDrv: exception while setting up OpenGL");
     }
     if (!ok) {
         s.gl.Destroy(); // or the next Lock would take it for a working one
@@ -450,15 +471,25 @@ bool EnsureContext(DeviceState& s, void* window) {
 }
 
 // Binds the context for work outside SetRes/Lock; never creates one.
-bool BindContext(DeviceState& s, UViewport* viewport) {
+bool BindContext(DeviceState& s, UViewport* viewport, const DeviceCall& call) {
     if (!viewport || !s.gl.HasContext()) return false;
     void* window = ViewportWindow(viewport);
-    return window && s.gl.MakeCurrent(window);
+    return !call.Cancelled() && window && s.gl.MakeCurrent(window) && !call.Cancelled();
 }
 
-void CleanupDevice(UUrGLRenderDevice* self) {
-    if (!self || !self->Device) return;
-    DeviceState* s = self->Device;
+void SetRenderDeviceCaps(UUrGLRenderDevice* self, bool hasGl) {
+    // Match OpenGLDrv Init/SetRes so Engine enables cubemaps, NPOT, and FBO shadows.
+    const UBOOL yes = 1;
+    const UBOOL glCap = hasGl ? 1 : 0;
+    WriteOffset<UBOOL>(self, kRenderDeviceSupportsCubemapsOffset, yes);
+    WriteOffset<UBOOL>(self, kRenderDeviceSupportsZTrickOffset, yes);
+    WriteOffset<UBOOL>(self, kRenderDeviceSupportsRenderTargetsOffset, glCap);
+    WriteOffset<UBOOL>(self, kRenderDeviceSupportsAuxRenderTargetsOffset, glCap);
+    WriteOffset<UBOOL>(self, kRenderDeviceSupportsNpotOffset, glCap);
+}
+
+void CleanupDetachedDevice(UUrGLRenderDevice* self, DeviceState* state) {
+    std::unique_ptr<DeviceState> s(state);
     s->hasMode = false;
     s->renderInterface.SetCurrentViewport(nullptr);
     if (s->gl.HasContext()) {
@@ -474,20 +505,23 @@ void CleanupDevice(UUrGLRenderDevice* self) {
     s->sidecars.Clear();
     urgl_linux::ClearTextureAnalysis();
     s->gl.Destroy();
-    (void)urgl_win32::RestoreFullscreenMode(s, &Log, /*releaseOwnerOnFailure=*/true);
-    delete s;
-    self->Device = nullptr;
+    (void)urgl_win32::RestoreFullscreenMode(s.get(), &Log, /*releaseOwnerOnFailure=*/true);
+    s.reset();
+    // Exit permits a later Init. Destroy and the deleting destructor are final.
+    if (DeviceCall::OwnerAlive(self) && self->phase == DevicePhase::Exiting) {
+        self->phase = DevicePhase::Active;
+    }
 }
 
-void SetRenderDeviceCaps(UUrGLRenderDevice* self, bool hasGl) {
-    // Match OpenGLDrv Init/SetRes so Engine enables cubemaps, NPOT, and FBO shadows.
-    const UBOOL yes = 1;
-    const UBOOL glCap = hasGl ? 1 : 0;
-    WriteOffset<UBOOL>(self, kRenderDeviceSupportsCubemapsOffset, yes);
-    WriteOffset<UBOOL>(self, kRenderDeviceSupportsZTrickOffset, yes);
-    WriteOffset<UBOOL>(self, kRenderDeviceSupportsRenderTargetsOffset, glCap);
-    WriteOffset<UBOOL>(self, kRenderDeviceSupportsAuxRenderTargetsOffset, glCap);
-    WriteOffset<UBOOL>(self, kRenderDeviceSupportsNpotOffset, glCap);
+void CleanupDevice(UUrGLRenderDevice* self) {
+    if (!self || !self->Device) return;
+    DeviceState* s = self->Device;
+    // Detach before entering SDL/WGL. SetRes may still be inside an engine callback.
+    self->Device = nullptr;
+    if (self->phase == DevicePhase::Active) self->phase = DevicePhase::Exiting;
+    WriteOffset<UBOOL>(self, kRenderDevicePrecacheOnFlipOffset, 0);
+    SetRenderDeviceCaps(self, false);
+    DeviceCall::DeferCleanup(self, s, &CleanupDetachedDevice);
 }
 
 // --- URenderDevice slots ----------------------------------------------------
@@ -503,8 +537,9 @@ void LogEngineOptions(UUrGLRenderDevice* self) {
 }
 
 UBOOL DeviceInit(UUrGLRenderDevice* self) {
-    StateOf(self);
-    SetRenderDeviceCaps(self, false);
+    DeviceState* s = StateOf(self);
+    if (!s) return 0;
+    if (!s->hasMode) SetRenderDeviceCaps(self, false);
     Log("UrGLDrv: Init (v3374 Win64: OpenGL 4.3+ Core draw pipeline)");
     LogEngineOptions(self);
     return 1;
@@ -512,27 +547,31 @@ UBOOL DeviceInit(UUrGLRenderDevice* self) {
 
 UBOOL DeviceSetRes(UUrGLRenderDevice* self, UViewport* viewport, INT newX, INT newY,
                    UBOOL fullscreen, INT /*colorBytes*/, UBOOL saveSize) {
+    if (!viewport || DeviceCall::Active(self)) return 0;
     urgl_win32::OpenGLFlags engineFlags(gImports.isOpenGL, gImports.isPixomatic);
+    DeviceCall call(self, &CleanupDetachedDevice);
     urgl_win32::FullscreenSnapshot prevFullscreen{};
     DeviceState* devicePtr = nullptr;
     bool displayChanged = false;
     urgl_win32::ViewportRollback previous{};
-    const auto resize = [viewport, &previous](bool full, int x, int y, int save) {
+    const auto resize = [viewport, &previous, &call](bool full, int x, int y, int save) {
         using ResizeFn = INT (*)(UViewport*, DWORD, INT, INT, INT);
         if (!reinterpret_cast<ResizeFn>(VTableSlot(viewport, kViewportResizeSlot))(
                 viewport, kBlitOpenGL | (full ? kBlitFullscreen : 0u), x, y, save)) {
             return false;
         }
+        if (call.Cancelled()) return false;
         previous.resized = true;
-        if (full) CoverScreen(viewport);
-        return true;
+        if (full) CoverScreen(viewport, call);
+        return !call.Cancelled();
     };
     const auto rollback = [&]() {
-        if (!devicePtr) return; // nothing was changed yet
+        if (!devicePtr || call.Cancelled()) return;
         try {
             const bool restored = !displayChanged ||
                 urgl_win32::RollbackFullscreenState(devicePtr, prevFullscreen, &Log);
-            if (!previous.Restore(restored, resize, devicePtr->fullscreen)) {
+            if (call.Cancelled()) return;
+            if (!previous.Restore(restored, resize, devicePtr->fullscreen) && !call.Cancelled()) {
                 Log("UrGLDrv: could not restore the previous viewport size");
             }
         } catch (...) {
@@ -540,43 +579,57 @@ UBOOL DeviceSetRes(UUrGLRenderDevice* self, UViewport* viewport, INT newX, INT n
         }
     };
     try {
-        if (!viewport) return 0;
-        DeviceState& s = StateOf(self);
-        devicePtr = &s;
+        devicePtr = StateOf(self);
+        if (!devicePtr || call.Cancelled()) return 0;
+        DeviceState& s = *devicePtr;
         previous = {ViewportInt(viewport, kViewportSizeXOffset),
                     ViewportInt(viewport, kViewportSizeYOffset), s.hasMode, s.fullscreen, saveSize};
 
         // As the stock driver does, the display mode is ours to change, not WinDrv's.
         prevFullscreen = urgl_win32::SaveFullscreenState();
         if (fullscreen) {
-            if (urgl_win32::ApplyFullscreenMode(&s, newX, newY, 32, &newX, &newY, &Log)) {
+            const bool applied =
+                urgl_win32::ApplyFullscreenMode(&s, newX, newY, 32, &newX, &newY, &Log);
+            if (call.Cancelled()) return 0;
+            if (applied) {
                 displayChanged = true;
             } else {
                 Log("UrGLDrv: display mode not available, using the desktop resolution");
-                if (!urgl_win32::RestoreFullscreenMode(&s, &Log)) return 0;
+                if (call.Cancelled()) return 0;
+                if (!urgl_win32::RestoreFullscreenMode(&s, &Log) || call.Cancelled()) return 0;
                 urgl_win32::DesktopSize(&newX, &newY);
+                if (call.Cancelled()) return 0;
                 displayChanged = (prevFullscreen.owner == &s);
             }
         } else {
-            if (!urgl_win32::RestoreFullscreenMode(&s, &Log)) return 0;
+            if (!urgl_win32::RestoreFullscreenMode(&s, &Log) || call.Cancelled()) return 0;
             displayChanged = (prevFullscreen.owner == &s);
         }
 
-        if (!resize(fullscreen != 0, newX, newY, saveSize)) {
+        const bool resized = resize(fullscreen != 0, newX, newY, saveSize);
+        if (call.Cancelled()) return 0;
+        if (!resized) {
             Log("UrGLDrv: ResizeViewport returned 0");
             rollback();
             return 0;
         }
 
         void* window = ViewportWindow(viewport);
-        if (!window || !EnsureContext(s, window)) {
+        if (call.Cancelled()) return 0;
+        const bool ready = window && EnsureContext(s, window);
+        if (call.Cancelled()) return 0;
+        if (!ready) {
             Log(window ? "UrGLDrv: SetRes failed" : "UrGLDrv: viewport has no window");
+            if (call.Cancelled()) return 0;
             if (!s.gl.HasContext()) SetRenderDeviceCaps(self, false);
             rollback();
             return 0;
         }
         s.backend.Resize(ViewportInt(viewport, kViewportSizeXOffset),
                          ViewportInt(viewport, kViewportSizeYOffset));
+        if (call.Cancelled()) return 0;
+        // Ask the engine for its material and static mesh passes before the first present.
+        if (!s.hasMode) WriteOffset<UBOOL>(self, kRenderDevicePrecacheOnFlipOffset, 1);
         s.hasMode = true;
         s.recovery = {};
         s.fullscreen = fullscreen != 0;
@@ -597,13 +650,18 @@ using DeletingDtorFn = void* (*)(UUrGLRenderDevice*, unsigned);
 DeletingDtorFn gBaseDeletingDtor = nullptr;
 
 void* DeviceDeletingDtor(UUrGLRenderDevice* self, unsigned flags) {
-    return urgl_win32::DeleteRenderDevice(self, flags, &CleanupDevice, gBaseDeletingDtor);
+    self->phase = DevicePhase::Destroyed;
+    return urgl_win32::DeleteRenderDevice(self, flags, [](UUrGLRenderDevice* device) {
+        CleanupDevice(device);
+        DeviceCall::ForgetOwner(device);
+    }, gBaseDeletingDtor);
 }
 
 using DestroyFn = void (*)(UUrGLRenderDevice*);
 DestroyFn gBaseDestroy = nullptr;
 
 void DeviceDestroy(UUrGLRenderDevice* self) {
+    self->phase = DevicePhase::Destroyed;
     CleanupDevice(self);
     if (gBaseDestroy) gBaseDestroy(self);
 }
@@ -611,6 +669,8 @@ void DeviceDestroy(UUrGLRenderDevice* self) {
 void DeviceFlush(UUrGLRenderDevice* self, UViewport*) {
     if (!self || !self->Device) return;
     DeviceState& s = *self->Device;
+    // The stock OpenGL driver requests another pass after a full cache flush.
+    if (s.hasMode) WriteOffset<UBOOL>(self, kRenderDevicePrecacheOnFlipOffset, 1);
     if (s.gl.MakeCurrent()) {
         s.backend.FlushAllResources();
         ClearPendingFlushes(s); // covered by the full flush
@@ -662,7 +722,7 @@ void SyncViewportGamma(UViewport* viewport, urgl::UrGLBackend& backend) {
 }
 
 void DeviceUpdateGamma(UUrGLRenderDevice* self, UViewport* viewport) {
-    if (self && viewport) SyncViewportGamma(viewport, StateOf(self).backend);
+    if (self && self->Device && viewport) SyncViewportGamma(viewport, self->Device->backend);
 }
 
 void DeviceRestoreGamma(UUrGLRenderDevice* self) {
@@ -671,20 +731,24 @@ void DeviceRestoreGamma(UUrGLRenderDevice* self) {
 
 FRenderInterface* DeviceLock(UUrGLRenderDevice* self, UViewport* viewport, BYTE*, INT* hitSize) {
     if (hitSize) *hitSize = 0;
-    if (!self || !self->Device) return nullptr;
+    if (!self || DeviceCall::Active(self) || !self->Device) return nullptr;
+    DeviceCall call(self, &CleanupDetachedDevice);
     DeviceState& s = *self->Device;
     s.renderInterface.SetCurrentViewport(nullptr);
     if (!viewport || !s.hasMode) return nullptr;
     auto* window = ViewportWindow(viewport);
-    if (!window) return nullptr;
+    if (call.Cancelled() || !window) return nullptr;
     if (!s.recovery.TryLock(s.hasMode, s.gl.HasContext(), urgl_win32::ContextRecovery::Clock::now(),
                             [&] { return EnsureContext(s, window) && s.backend.Ready(); },
-                            [&](bool ready) { SetRenderDeviceCaps(self, ready); })) {
+                            [&](bool ready) {
+                                if (!call.Cancelled()) SetRenderDeviceCaps(self, ready);
+                            }) || call.Cancelled()) {
         return nullptr;
     }
     // Before BeginFrame(), which decides whether the post-processing pass is needed.
     SyncViewportGamma(viewport, s.backend);
     ReplayPendingFlushes(s);
+    urgl_linux::PumpSidecars(s.backend, s.sidecars, s.config.streamSidecars);
     s.backend.BeginFrame(ViewportInt(viewport, kViewportSizeXOffset),
                          ViewportInt(viewport, kViewportSizeYOffset));
     s.renderInterface.SetCurrentViewport(viewport);
@@ -731,16 +795,20 @@ void MaybeDumpFrame(DeviceState& s, UViewport* viewport) {
 }
 
 void DevicePresent(UUrGLRenderDevice* self, UViewport* viewport) {
-    DeviceState& s = StateOf(self);
-    if (!BindContext(s, viewport)) return;
+    if (!self || DeviceCall::Active(self) || !self->Device) return;
+    DeviceCall call(self, &CleanupDetachedDevice);
+    DeviceState& s = *self->Device;
+    if (!BindContext(s, viewport, call)) return;
     s.backend.EndFrame();
     MaybeDumpFrame(s, viewport);
     s.gl.Swap();
 }
 
 void DeviceReadPixels(UUrGLRenderDevice* self, UViewport* viewport, FColor* pixels, UBOOL flipped) {
-    DeviceState& s = StateOf(self);
-    if (!pixels || !BindContext(s, viewport)) return;
+    if (!self || DeviceCall::Active(self) || !self->Device) return;
+    DeviceCall call(self, &CleanupDetachedDevice);
+    DeviceState& s = *self->Device;
+    if (!pixels || !BindContext(s, viewport, call)) return;
     s.backend.ReadPixels(ViewportInt(viewport, kViewportSizeXOffset),
                          ViewportInt(viewport, kViewportSizeYOffset),
                          reinterpret_cast<std::uint8_t*>(pixels), flipped != 0);
@@ -749,7 +817,9 @@ void DeviceReadPixels(UUrGLRenderDevice* self, UViewport* viewport, FColor* pixe
 void DeviceSetEmulationMode(UUrGLRenderDevice*, EHardwareEmulationMode) {}
 
 FRenderCaps* DeviceGetRenderCaps(UUrGLRenderDevice* self) {
-    return &StateOf(self).caps;
+    if (self && self->Device) return &self->Device->caps;
+    static FRenderCaps inactiveCaps = kRenderCaps; // the engine dereferences the result
+    return &inactiveCaps;
 }
 
 // Like UE2's ParseCommand(&cmd, "GETRES"): leading blanks, any case, whole word.
@@ -847,6 +917,7 @@ void InternalConstructor(void* X) {
     std::memcpy(X, &primary, sizeof(primary));
     self->ExecVTable = gExecVTable;
     self->Device = nullptr;
+    self->phase = DevicePhase::Active;
 }
 
 // Called as a UObject member function; there are no extra config properties.

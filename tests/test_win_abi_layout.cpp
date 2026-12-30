@@ -70,6 +70,7 @@ static_assert(kUMaterialPreSetMaterialSlot == (win64 ? 28 : 31));
 static_assert(kRenderDeviceHighDetailActorsOffset == (win64 ? 0x64 : 0x3c));
 static_assert(kRenderDeviceSuperHighDetailActorsOffset == (win64 ? 0x68 : 0x40));
 static_assert(kRenderDeviceDetailTexturesOffset == (win64 ? 0x70 : 0x44));
+static_assert(kRenderDevicePrecacheOnFlipOffset == (win64 ? 0x74 : 0x48));
 static_assert(kRenderDeviceSupportsCubemapsOffset == (win64 ? 0x78 : 0x4c));
 static_assert(kRenderDeviceSupportsZTrickOffset == (win64 ? 0x7c : 0x50));
 static_assert(kRenderDeviceSupportsRenderTargetsOffset == (win64 ? 0x80 : 0x54));

@@ -37,7 +37,7 @@ void TestParse() {
     Config c;
     CHECK(!c.alphaToCoverage);
     CHECK(c.msaa == 0 && !c.bloom && !c.vsync && c.anisotropy == 8 && c.sidecarPbr &&
-          c.sidecarDiffuse && c.menuPreviewPbr && !c.pom && c.pomScale > 0.034f &&
+          c.sidecarDiffuse && c.streamSidecars && c.menuPreviewPbr && !c.pom && c.pomScale > 0.034f &&
           c.pomScale < 0.036f &&
           c.specularAA && c.skinScatter && !c.ambientIbl && c.bicubicLightmaps &&
           c.toneMap == 0 && c.exposure > 0.99f && c.exposure < 1.01f && !c.softParticles &&
@@ -51,7 +51,7 @@ void TestParse() {
     ParseConfigIni("\xEF\xBB\xBF[Engine.Engine]\r\nMSAA=8\r\n[ urgldrv.URGLRENDERDEVICE ]\r\n"
                    "; comment\r\nMSAA = 4\r\nBloom=True\r\nBloomThreshold=1.25\r\n"
                    "BloomIntensity=0.35\r\nUseVSync=1\r\nAnisotropy=16\r\n"
-                   "SidecarPBR=false\r\nSidecarDiffuse=false\r\nMenuPreviewPBR=false\r\n"
+                   "SidecarPBR=false\r\nSidecarDiffuse=false\r\nStreamSidecars=false\r\nMenuPreviewPBR=false\r\n"
                    "POM=true\r\nPOMScale=0.05\r\n"
                    "SpecularAA=0\r\nSkinScatter=false\r\nAmbientIBL=1\r\n"
                    "BicubicLightmaps=false\r\nToneMap=3\r\nExposure=1.75\r\n"
@@ -63,7 +63,7 @@ void TestParse() {
                    c);
     CHECK(c.msaa == 4 && c.bloom && c.bloomThreshold > 1.24f && c.bloomThreshold < 1.26f &&
           c.bloomIntensity > 0.34f && c.bloomIntensity < 0.36f && c.vsync && c.anisotropy == 16 &&
-          !c.sidecarPbr && !c.sidecarDiffuse && !c.menuPreviewPbr && c.pom &&
+          !c.sidecarPbr && !c.sidecarDiffuse && !c.streamSidecars && !c.menuPreviewPbr && c.pom &&
           c.pomScale > 0.049f &&
           c.pomScale < 0.051f && !c.specularAA && !c.skinScatter && c.ambientIbl &&
           !c.bicubicLightmaps && c.toneMap == 3 && c.exposure > 1.74f && c.exposure < 1.76f &&
@@ -169,11 +169,12 @@ void TestEnv() {
     CHECK(!c.bloom && c.anisotropy == 16);
 
     // Phase 3.2 env overrides.
-    gEnv = {{"URGL_SIDECAR_DIFFUSE", "0"}, {"URGL_POM", "1"}, {"URGL_POM_SCALE", "0.08"},
+    c.streamSidecars = true;
+    gEnv = {{"URGL_STREAM_SIDECARS", "off"}, {"URGL_SIDECAR_DIFFUSE", "0"}, {"URGL_POM", "1"}, {"URGL_POM_SCALE", "0.08"},
             {"URGL_SPECULAR_AA", "false"}, {"URGL_SKIN_SCATTER", "off"},
             {"URGL_AMBIENT_IBL", "yes"},   {"URGL_BICUBIC_LIGHTMAPS", "0"}};
     ApplyConfigEnv(c, &FakeEnv);
-    CHECK(!c.sidecarDiffuse && c.pom && c.pomScale > 0.079f && c.pomScale < 0.081f &&
+    CHECK(!c.streamSidecars && !c.sidecarDiffuse && c.pom && c.pomScale > 0.079f && c.pomScale < 0.081f &&
           !c.specularAA && !c.skinScatter && c.ambientIbl && !c.bicubicLightmaps);
     gEnv = {{"URGL_POM_SCALE", "-5.0"}};
     ApplyConfigEnv(c, &FakeEnv);

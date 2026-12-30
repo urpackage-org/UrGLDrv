@@ -1,7 +1,7 @@
 // Real Win32 HWND + WGL OpenGL 4.3+ Core + UrGLBackend test.
 // Exercises context creation, lazy shader compilation, driver-switch stencil=0 window reuse,
 // SwapBuffers verification, Rebind() onto a recreated HWND (both stencil=8 and stencil=0),
-// and 0x0 minimized resize recovery.
+// 0x0 minimized resize recovery, and shutdown after the bound window is destroyed.
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -263,6 +263,32 @@ bool TestFreshWindowLazyInitAndSwap() {
     backend.EndFrame();
     backend.ReadPixels(128, 128, px.data(), false);
     CHECK(px[mid + 0] >= 253 && px[mid + 1] <= 2 && px[mid + 2] <= 2);
+    CHECK(ctx.Swap());
+
+    // UT2004 can destroy the viewport window before asking the renderer to exit.
+    CHECK(DestroyWindow(hwndRebind.handle));
+    hwndRebind.handle = nullptr;
+    CHECK(ctx.HasContext());
+    const std::size_t logsBeforeClose = g_logs.size();
+    CHECK(!ctx.MakeCurrent());
+    CHECK(g_logs.size() > logsBeforeClose);
+    CHECK(g_logs[logsBeforeClose].find("MakeCurrent failed (window destroyed") != std::string::npos);
+    backend.FlushDiagnostics();
+    CHECK(!backend.Init(nullptr));
+    CHECK(!backend.Ready() && backend.ShaderHandle() == 0);
+    ctx.Destroy();
+    CHECK(!ctx.HasContext() && wglGetCurrentContext() == nullptr);
+
+    ScopedHwnd reopened(CreateHiddenWindow(L"UrGLWglRebindClass", 128, 128));
+    CHECK(reopened.handle != nullptr);
+    CHECK(ctx.Create(reopened.handle, &CaptureLog, /*requireStencil=*/false));
+    CHECK(backend.Init(&urgl_win32::GetGLProc));
+    backend.BeginFrame(128, 128);
+    backend.Clear(true, 0.0f, 0.0f, 0.0f, 1.0f, true, 1.0f, false, 0);
+    DrawSolidQuad(backend, 0xFFFF00FFu); // BGRA: B=255, G=0, R=255, A=255
+    backend.EndFrame();
+    backend.ReadPixels(128, 128, px.data(), false);
+    CHECK(px[mid + 0] >= 253 && px[mid + 1] <= 2 && px[mid + 2] >= 253);
     CHECK(ctx.Swap());
 
     backend.Shutdown();

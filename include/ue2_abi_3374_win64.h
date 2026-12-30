@@ -204,6 +204,7 @@ constexpr std::size_t kUClassStorage = 0xa00; // a little slack; Core owns the l
 constexpr std::size_t kRenderDeviceHighDetailActorsOffset = 0x64;       // UBOOL, config
 constexpr std::size_t kRenderDeviceSuperHighDetailActorsOffset = 0x68;  // UBOOL, config
 constexpr std::size_t kRenderDeviceDetailTexturesOffset = 0x70;         // UBOOL, config
+constexpr std::size_t kRenderDevicePrecacheOnFlipOffset = 0x74;         // UBOOL, consumed by UGameEngine::Draw
 constexpr std::size_t kRenderDeviceSupportsCubemapsOffset = 0x78;       // UBOOL
 constexpr std::size_t kRenderDeviceSupportsZTrickOffset = 0x7c;         // UBOOL
 constexpr std::size_t kRenderDeviceSupportsRenderTargetsOffset = 0x80;  // UBOOL

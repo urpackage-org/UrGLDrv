@@ -79,6 +79,13 @@ Place PlaceOf(void* window) {
 struct Game {
     void* window = nullptr;
     bool hasOpenGL = true;
+#if !defined(URGL_TEST_UT99_WIN)
+    UUrGLRenderDevice* closing = nullptr;
+    int shutdownCallbacks = 0;
+#endif
+    UUrGLRenderDevice* exitOnResize = nullptr;
+    UUrGLRenderDevice* exitOnWindow = nullptr;
+    UUrGLRenderDevice* exitOnRestore = nullptr;
     bool refusesResize = false;
     bool refusesMode = false;    // Windows has no such display mode
     bool refusesDesktop = false; // nor does it go back to the desktop's own
@@ -131,8 +138,26 @@ void OpenGameWindow(unsigned style = kPopup) {
 #endif
 }
 
+void ExitOnce(UUrGLRenderDevice*& callback) {
+    auto* device = std::exchange(callback, nullptr);
+    if (!device) return;
+#if defined(URGL_TEST_UT99_WIN)
+#if defined(_WIN64)
+    DeviceExit(device);
+#else
+    DeviceExit(device, nullptr);
+#endif
+#elif defined(_WIN64)
+    DeviceExit(device, nullptr);
+#else
+    DeviceExit(device, nullptr, nullptr);
+#endif
+    CHECK(!device->Device);
+}
+
 INT GAME_CALL ResizeViewport(UViewport* self GAME_EDX, DWORD flags, INT x, INT y, INT) {
     ++game.resizes;
+    ExitOnce(game.exitOnResize);
     if (game.isOpenGL != 1 || game.isPixomatic != 0) game.switchesRight = false;
     if (game.refusesResize) return 0;
     game.fullscreen = (flags & 1) != 0;
@@ -144,6 +169,7 @@ INT GAME_CALL ResizeViewport(UViewport* self GAME_EDX, DWORD flags, INT x, INT y
 }
 
 void* GAME_CALL GetWindow(UViewport*) {
+    ExitOnce(game.exitOnWindow);
     if (std::exchange(game.windowThrows, false)) throw 1;
     return game.window;
 }
@@ -165,7 +191,25 @@ bool urgl_win32::FakeApplyFullscreenMode(const void* owner, int width, int heigh
     if (outHeight) *outHeight = height;
     return true;
 }
-bool urgl_win32::FakeRestoreFullscreenMode(const void* owner, LogFn, bool) {
+bool urgl_win32::FakeRestoreFullscreenMode(const void* owner, LogFn, bool releaseOwner) {
+    if (releaseOwner && game.exitOnRestore) {
+        CHECK(!game.exitOnRestore->Device);
+        ExitOnce(game.exitOnRestore);
+    }
+#if !defined(URGL_TEST_UT99_WIN)
+    if (releaseOwner && game.closing) {
+        // Simulate an engine callback during desktop restoration.
+        ++game.shutdownCallbacks;
+        CHECK(!game.closing->Device);
+        CHECK(!ReadOffset<UBOOL>(game.closing, kRenderDeviceSupportsRenderTargetsOffset));
+#if defined(_WIN64)
+        CHECK(!DeviceInit(game.closing));
+#else
+        CHECK(!DeviceInit(game.closing, nullptr));
+#endif
+        CHECK(!game.closing->Device);
+    }
+#endif
     if (game.display.owner != owner) return true; // nothing to put back
     if (game.refusesDesktop) return false;
     game.display = {};
@@ -214,6 +258,62 @@ UBOOL SetRes(UUrGLRenderDevice* device, UViewport* viewport, int width, int heig
 #endif
 }
 
+#if !defined(URGL_TEST_UT99_WIN)
+#if defined(_WIN64)
+#define DEVICE_ARGS device
+#else
+#define DEVICE_ARGS device, nullptr
+#endif
+
+void CheckCaps(UUrGLRenderDevice* device, UBOOL ready) {
+    CHECK(ReadOffset<UBOOL>(device, kRenderDeviceSupportsRenderTargetsOffset) == ready);
+    CHECK(ReadOffset<UBOOL>(device, kRenderDeviceSupportsAuxRenderTargetsOffset) == ready);
+#if defined(_WIN64)
+    CHECK(ReadOffset<UBOOL>(device, kRenderDeviceSupportsNpotOffset) == ready);
+#endif
+}
+
+void CheckShutdown(UUrGLRenderDevice* device, UViewport* viewport) {
+    CheckCaps(device, 1);
+    CHECK(DeviceInit(DEVICE_ARGS)); // repeated Init must preserve a working context
+    CheckCaps(device, 1);
+    CHECK(SetRes(device, viewport, 640, 480, true));
+    DeviceFlush(DEVICE_ARGS, viewport);
+    CHECK(ReadOffset<UBOOL>(device, kRenderDevicePrecacheOnFlipOffset) == 1);
+    game.hasOpenGL = false; // shutdown after losing the current context
+    game.closing = device;
+    DeviceExit(DEVICE_ARGS, viewport);
+    game.closing = nullptr;
+    CHECK(game.shutdownCallbacks == 1);
+    CHECK(!device->Device && !game.display.owner);
+    CHECK(!ReadOffset<UBOOL>(device, kRenderDevicePrecacheOnFlipOffset));
+    CheckCaps(device, 0);
+    DeviceExit(DEVICE_ARGS, viewport);
+    CHECK(DeviceGetRenderCaps(DEVICE_ARGS) != nullptr);
+    CHECK(!device->Device);
+    game.hasOpenGL = true;
+
+    // Exit is reversible. Destroy is final, even if the engine queries caps again.
+    CHECK(DeviceInit(DEVICE_ARGS));
+    CheckCaps(device, 0);
+    CHECK(SetRes(device, viewport, kSaved.width, kSaved.height, false));
+    CheckCaps(device, 1);
+    DeviceDestroy(DEVICE_ARGS);
+    CheckCaps(device, 0);
+    CHECK(!device->Device);
+    CHECK(DeviceGetRenderCaps(DEVICE_ARGS) != nullptr);
+    CHECK(!device->Device);
+    DeviceUpdateGamma(DEVICE_ARGS, viewport);
+    DevicePresent(DEVICE_ARGS, viewport);
+    DeviceReadPixels(DEVICE_ARGS, viewport, nullptr, 0);
+    CHECK(!device->Device);
+    CHECK(!DeviceInit(DEVICE_ARGS));
+    CHECK(!SetRes(device, viewport, 640, 480, false));
+    CHECK(!device->Device);
+    CheckCaps(device, 0);
+}
+#endif
+
 void Run() {
     void* vtable[64] = {};
     vtable[kViewportResizeSlot] = reinterpret_cast<void*>(&ResizeViewport);
@@ -239,6 +339,12 @@ void Run() {
     // No usable OpenGL: the game goes on to its next driver and finds its switches as they were.
     game.hasOpenGL = false;
     CHECK(!SetRes(device, viewport, 640, 480, true));
+#if !defined(URGL_TEST_UT99_WIN)
+    auto requested = [&] { return ReadOffset<UBOOL>(device, kRenderDevicePrecacheOnFlipOffset); };
+    CHECK(!requested());
+    DeviceFlush(DEVICE_ARGS, viewport);
+    CHECK(!requested());
+#endif
     CHECK(game.resizes > 0 && game.switchesRight);
     CHECK((game.whenOpenGLCame == Place{0, 0, 640, 480}));
     CHECK(game.isOpenGL == oldOpenGL && game.isPixomatic == oldPixomatic);
@@ -251,12 +357,24 @@ void Run() {
     OpenGameWindow();
     game.hasOpenGL = true;
     CHECK(SetRes(device, viewport, kSaved.width, kSaved.height, false));
+#if !defined(URGL_TEST_UT99_WIN)
+    CHECK(requested() == 1);
+    WriteOffset<UBOOL>(device, kRenderDevicePrecacheOnFlipOffset, 0); // engine consumes it
+#endif
     CHECK(!game.fullscreen && game.whenOpenGLCame == kSaved);
     CHECK(PlaceOf(game.window) == kSaved && !game.display.owner);
     CHECK(game.isOpenGL == 1 && game.isPixomatic == 0);
 
     // To fullscreen, and there to another size, which the game makes even.
     CHECK(SetRes(device, viewport, 640, 480, true));
+#if !defined(URGL_TEST_UT99_WIN)
+    CHECK(!requested());
+    DeviceFlushResource(DEVICE_ARGS, 123);
+    CHECK(!requested());
+    DeviceFlush(DEVICE_ARGS, viewport);
+    CHECK(requested() == 1);
+    WriteOffset<UBOOL>(device, kRenderDevicePrecacheOnFlipOffset, 0);
+#endif
     CHECK(game.fullscreen && game.display.owner && game.display.width == 640);
     CHECK((PlaceOf(game.window) == Place{0, 0, 640, 480}));
     CHECK(SetRes(device, viewport, 801, 600, true));
@@ -331,10 +449,45 @@ void Run() {
     CHECK(!IsZoomed(game.window));
 #endif
 
+    // Engine callbacks can shut down the renderer inside SetRes. In either
+    // outcome, a dead transaction must not restore its old display mode.
+    for (int which = 0; which < 3; ++which) {
+        if (which < 2) game.exitOnResize = device;
+        else game.exitOnWindow = device;
+        game.refusesResize = which == 1;
+        game.exitOnRestore = device; // restoration itself can re-enter Exit
+        CHECK(!SetRes(device, viewport, 640, 480, true));
+        game.refusesResize = false;
+        CHECK(!game.exitOnResize && !game.exitOnWindow && !game.exitOnRestore);
+        CHECK(!device->Device && !game.display.owner);
+        CHECK(SetRes(device, viewport, 640, 480, true));
+    }
+
 #if defined(URGL_TEST_UT99_WIN)
+    game.exitOnWindow = device;
+    FColor pixel{};
+#if defined(_WIN64)
+    DeviceReadPixels(device, &pixel);
+#else
+    DeviceReadPixels(device, nullptr, &pixel);
+#endif
+    CHECK(!game.exitOnWindow && !device->Device && !game.display.owner);
+    CHECK(SetRes(device, viewport, 640, 480, true));
     DeleteDevice(device);
 #else
-    CleanupDevice(device);
+    for (int op = 0; op != 3; ++op) {
+        game.exitOnWindow = device;
+        if (op == 0) CHECK(!DeviceLock(DEVICE_ARGS, viewport, nullptr, nullptr));
+        if (op == 1) DevicePresent(DEVICE_ARGS, viewport);
+        if (op == 2) {
+            FColor pixel{};
+            DeviceReadPixels(DEVICE_ARGS, viewport, &pixel, 0);
+        }
+        CHECK(!game.exitOnWindow && !device->Device && !game.display.owner);
+        CHECK(SetRes(device, viewport, 640, 480, true));
+    }
+#undef DEVICE_ARGS
+    CheckShutdown(device, viewport);
 #endif
     DestroyWindow(game.window);
 }

@@ -719,7 +719,7 @@ bool ModuleFilePath(wchar_t* out, int capacity) {
 BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID) {
     if (reason == DLL_PROCESS_ATTACH) {
         urgl_win32::gModuleInstance = instance;
-        DisableThreadLibraryCalls(instance);
+        // Keep thread notifications for the static CRT used by the sidecar worker.
         // Core and Engine are already loaded; the class must exist before LoadLibrary returns.
         UrGLDrvProcessAttach();
     }

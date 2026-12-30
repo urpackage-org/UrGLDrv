@@ -159,6 +159,8 @@ namespace {
 
 void ParseConfigIni(std::string_view text, Config& config, std::set<std::string>& warned,
                     ConfigLogFn log) {
+    // Old installations can store the INI as UTF-16. Keep the converted buffer
+    // alive until the parser has finished using the views into it.
     std::string narrowed;
     if (text.substr(0, 2) == "\xFF\xFE") {
         narrowed = NarrowUtf16(text);
@@ -166,6 +168,8 @@ void ParseConfigIni(std::string_view text, Config& config, std::set<std::string>
     } else if (text.substr(0, 3) == "\xEF\xBB\xBF") {
         text.remove_prefix(3);
     }
+    // Several renderers can share one INI and use identical key names.
+    // Only apply a setting while the UrGLDrv section is active.
     bool inSection = false;
     while (!text.empty()) {
         const std::size_t eol = text.find('\n');
@@ -211,6 +215,8 @@ void ParseConfigIni(std::string_view text, Config& config, std::set<std::string>
             parseBool(config.sidecarPbr);
         } else if (key == "sidecardiffuse") {
             parseBool(config.sidecarDiffuse);
+        } else if (key == "streamsidecars") {
+            parseBool(config.streamSidecars);
         } else if (key == "menupreviewpbr") {
             parseBool(config.menuPreviewPbr);
         } else if (key == "pom") {
@@ -292,6 +298,8 @@ void ApplyConfigEnv(Config& config, EnvFn env) {
     if (const auto v = get("URGL_SIDECAR_PBR"); !v.empty()) config.sidecarPbr = EnvValueEnables(v);
     if (const auto v = get("URGL_SIDECAR_DIFFUSE"); !v.empty())
         config.sidecarDiffuse = EnvValueEnables(v);
+    if (const auto v = get("URGL_STREAM_SIDECARS"); !v.empty())
+        config.streamSidecars = EnvValueEnables(v);
     if (const auto v = get("URGL_MENU_PREVIEW_PBR"); !v.empty())
         config.menuPreviewPbr = EnvValueEnables(v);
     if (const auto v = get("URGL_POM"); !v.empty()) config.pom = EnvValueEnables(v);

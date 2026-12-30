@@ -15,7 +15,7 @@
 
 // Exercise the adapter's actual draw rules without linking SDL or registering a UClass.
 #define URGL_UT99_DRAW_TEST
-#include "../src/abi/ut99_469_linux/UrGLRenderDevice.cpp"
+#include "../src/abi/ut99_469_linux/device_impl.h"
 #undef URGL_UT99_DRAW_TEST
 
 namespace retail {
