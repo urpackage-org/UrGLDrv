@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cstddef>
+
 namespace urgl {
 
 // Engine resize and window calls can call Exit synchronously. Exit detaches the
@@ -9,65 +11,85 @@ class DeviceCall {
 public:
     using Cleanup = void (*)(Device*, State*);
 
-    DeviceCall(Device* device, Cleanup cleanup) noexcept
-        : device_(device), cleanup_(cleanup), previous_(active_) {
-        active_ = this;
+    DeviceCall(Device* device, Cleanup cleanup) noexcept : cleanup_(cleanup) {
+        if (depth_ < kMaxDepth) {
+            entry_ = &entries_[depth_++];
+            *entry_ = {device, nullptr, true};
+        }
     }
 
     ~DeviceCall() noexcept {
-        if (detached_) {
-            try {
-                cleanup_(device_, detached_);
-            } catch (...) {
-                // Exceptions from teardown cannot cross an engine hook.
-            }
-        }
-        active_ = previous_;
+        if (!entry_) return;
+        // Keep this entry registered through any callbacks made by cleanup.
+        if (entry_->detached) RunCleanup(cleanup_, entry_->device, entry_->detached);
+        *entry_ = {};
+        --depth_;
     }
 
     DeviceCall(const DeviceCall&) = delete;
     DeviceCall& operator=(const DeviceCall&) = delete;
 
-    static bool Active(const Device* device) noexcept { return Find(device) != nullptr; }
-    bool Cancelled() const noexcept { return detached_ != nullptr || !ownerAlive_; }
+    static bool Active(const Device* device) noexcept {
+        // Reject further engine calls if every slot is already in use.
+        return depth_ == kMaxDepth || Find(device);
+    }
+    bool Cancelled() const noexcept {
+        return !entry_ || entry_->detached || !entry_->ownerAlive;
+    }
 
     static bool OwnerAlive(const Device* device) noexcept {
-        const auto* call = Find(device);
-        return !call || call->ownerAlive_;
+        const auto* entry = Find(device);
+        // An unregistered Exit at maximum depth cannot prove the owner survived.
+        return entry ? entry->ownerAlive : depth_ < kMaxDepth;
     }
 
     static void ForgetOwner(const Device* device) noexcept {
-        for (auto* call = active_; call; call = call->previous_) {
-            if (call->device_ == device) call->ownerAlive_ = false;
+        for (std::size_t i = 0; i < depth_; ++i) {
+            if (entries_[i].device == device) entries_[i].ownerAlive = false;
         }
     }
 
     static void DeferCleanup(Device* device, State* detached, Cleanup cleanup) noexcept {
         if (!detached) return;
-        if (auto* call = Find(device)) {
-            call->detached_ = detached;
+        if (auto* outer = Find(device)) {
+            outer->detached = detached;
             return;
         }
         DeviceCall call(device, cleanup);
-        call.detached_ = detached;
+        if (call.entry_) call.entry_->detached = detached;
+        else RunCleanup(cleanup, device, detached);
     }
 
 private:
-    static DeviceCall* Find(const Device* device) noexcept {
-        DeviceCall* match = nullptr;
-        for (auto* call = active_; call; call = call->previous_) {
-            if (call->device_ == device) match = call;
+    struct Entry {
+        Device* device;
+        State* detached;
+        bool ownerAlive;
+    };
+
+    static Entry* Find(const Device* device) noexcept {
+        // The earliest caller has the longest-lived reference.
+        for (std::size_t i = 0; i < depth_; ++i) {
+            if (entries_[i].device == device) return &entries_[i];
         }
-        // The earliest caller on this thread has the longest-lived reference.
-        return match;
+        return nullptr;
     }
 
-    static inline thread_local DeviceCall* active_ = nullptr;
-    Device* device_;
+    static void RunCleanup(Cleanup cleanup, Device* device, State* state) noexcept {
+        try {
+            cleanup(device, state);
+        } catch (...) {
+            // Exceptions from teardown cannot cross an engine hook.
+        }
+    }
+
+    // One slot per nested renderer, not per frame. No heap allocation or
+    // addresses of local guards in persistent storage, even during shutdown.
+    static constexpr std::size_t kMaxDepth = 32;
+    static inline thread_local Entry entries_[kMaxDepth]{};
+    static inline thread_local std::size_t depth_ = 0;
+    Entry* entry_ = nullptr;
     Cleanup cleanup_;
-    DeviceCall* previous_;
-    State* detached_ = nullptr;
-    bool ownerAlive_ = true;
 };
 
 } // namespace urgl

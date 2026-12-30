@@ -1710,11 +1710,14 @@ void TestCutoutMips(const fs::path& dir) {
             img.bgra[(y * 32 + x) * 4 + 3] = strand ? 255 : 0;
         }
     }
-    const auto coverage = [](const Image& mip) {
+    const auto coveredPixels = [](const Image& mip) {
         int count = 0;
         for (std::size_t i = 3; i < mip.bgra.size(); i += 4)
             if (mip.bgra[i] >= 128) ++count;
-        return static_cast<float>(count) / static_cast<float>(mip.width * mip.height);
+        return count;
+    };
+    const auto coverage = [&](const Image& mip) {
+        return static_cast<float>(coveredPixels(mip)) / static_cast<float>(mip.width * mip.height);
     };
     const auto kept = BuildMipChain(img, true);
     const auto box = BuildMipChain(img, false);
@@ -1736,7 +1739,9 @@ void TestCutoutMips(const fs::path& dir) {
     const Image& first = solid.at(1);
     std::printf("Cutout mip: solid=%d dense=%d sparse=%d\n",
                 first.bgra.back(), first.bgra[3], first.bgra[15 * 4 + 3]);
-    CHECK(coverage(first) == coverage(img));
+    // The first mip has one texel for every four source texels.
+    CHECK(first.width * 2 == img.width && first.height * 2 == img.height);
+    CHECK(4 * coveredPixels(first) == coveredPixels(img));
     CHECK(first.bgra.back() == 255 && first.bgra[3] == 191 && first.bgra[15 * 4 + 3] < 128);
 
     for (const float cutoff : {0.0f, 0.3f, 0.6f, 0.75f, 1.0f}) {

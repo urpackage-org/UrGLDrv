@@ -16,6 +16,7 @@
 #include <cstring>
 #include <functional>
 #include <limits>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -8299,7 +8300,8 @@ void TestSidecarShaderWarmup(UrGLBackend& b) {
                             bool ssr = false, bool radeon = true, bool hdr = false,
                             BlendMode firstBlend = BlendMode::Overwrite,
                             BlendMode secondBlend = BlendMode::Overwrite) {
-        UrGLBackend probe(&CaptureAll);
+        const auto backend = std::make_unique<UrGLBackend>(&CaptureAll);
+        auto& probe = *backend;
         CHECK(probe.Init(&FaultyProc));
         g_testVendor = radeon ? "ATI Technologies Inc." : "NVIDIA Corporation";
         probe.SetSsr(ssr, 1.0f);
@@ -8319,7 +8321,7 @@ void TestSidecarShaderWarmup(UrGLBackend& b) {
         const auto initial = g_layoutDraws;
         g_overlayTarget = 0;
         g_shadowDraws = g_depthWritingOverlays = 0;
-        g_warmupProbe = &probe;
+        g_warmupProbe = backend.get();
         g_addProjectors = g_modulateProjectors = g_addParticles = 0;
         if (indexed) {
             const Vertex vertices[]{

@@ -3,6 +3,8 @@
 #include "fake_gl.h"
 #include "ut2004_engine_stubs.h"
 
+#include <fcntl.h>
+#include <memory>
 #include <unistd.h>
 
 // Engine imports, including the base class inspected by CheckedInstanceSize.
@@ -110,14 +112,19 @@ namespace {
     } while (0)
 
 struct Fixture {
-    void* slots[kViewportGetWindowSlot + 1]{};
-    // A lock can outlive the call that supplied the engine-owned viewport.
-    std::unique_ptr<UViewport> owner = std::make_unique<UViewport>();
-    UViewport& viewport = *owner;
-    UUrGLRenderDevice device{};
+    // SDL callbacks and Lock can retain these addresses until DeviceExit.
+    struct EngineObjects {
+        void* slots[kViewportGetWindowSlot + 1]{};
+        UUrGLRenderDevice device{};
+        UViewport viewport{};
+    };
+    const std::unique_ptr<EngineObjects> engine = std::make_unique<EngineObjects>();
+    UViewport& viewport = engine->viewport;
+    UUrGLRenderDevice& device = engine->device;
     bool threw = false; // an exception reached the engine
 
     explicit Fixture(bool start = true) {
+        auto& slots = engine->slots;
         viewport.vtable = slots;
         viewport.device = &device;
         slots[kViewportGetWindowSlot] = reinterpret_cast<void*>(
@@ -167,6 +174,48 @@ struct Fixture {
     void* renderInterface() { return DeviceLock(&device, &viewport, nullptr, nullptr); }
 };
 
+// Model nested callbacks on different devices, including deletion of an
+// outer owner and an unusually deep Exit while every call slot is occupied.
+void TestNestedDeviceCalls() {
+    struct Owner { int calls = 0; };
+    struct State { int cleanups = 0; };
+    using Call = urgl::DeviceCall<Owner, State>;
+    const auto owners = std::make_unique<Owner[]>(65);
+    const auto states = std::make_unique<State[]>(65);
+    const auto cleanup = +[](Owner* owner, State* state) {
+        CHECK(Call::Active(owner));
+        ++state->cleanups;
+        if (Call::OwnerAlive(owner)) ++owner->calls;
+    };
+    const auto nest = [&](auto& self, int index) -> int {
+        CHECK(index < 64);
+        auto* device = &owners[index];
+        if (Call::Active(device)) {
+            CHECK(index > 1);
+            Call::ForgetOwner(&owners[0]);
+            Call::DeferCleanup(device, &states[index], cleanup);
+            CHECK(states[index].cleanups == 1 && device->calls == 0);
+            return index;
+        }
+        Call call(device, cleanup);
+        CHECK(!call.Cancelled() && Call::Active(device));
+        Call::DeferCleanup(device, &states[index], cleanup);
+        CHECK(call.Cancelled() && states[index].cleanups == 0);
+        const int depth = self(self, index + 1);
+        CHECK(!Call::OwnerAlive(&owners[0]));
+        CHECK(states[index].cleanups == 0);
+        return depth;
+    };
+    const int depth = nest(nest, 0);
+    for (int i = 0; i < depth; ++i) {
+        CHECK(!Call::Active(&owners[i]) && states[i].cleanups == 1);
+        CHECK(owners[i].calls == (i == 0 ? 0 : 1));
+    }
+    // Entries are reusable and an owner's old cancellation cannot carry over.
+    Call::DeferCleanup(&owners[0], &states[0], cleanup);
+    CHECK(owners[0].calls == 1 && states[0].cleanups == 2);
+}
+
 void TestFirstFullscreenPresent() {
     namespace fs = std::filesystem;
     char dir[] = "/tmp/urgl-initial-swap-XXXXXX";
@@ -174,9 +223,8 @@ void TestFirstFullscreenPresent() {
     const fs::path root(dir);
     const auto texture = root / "Test_N.tga";
     // Startup only indexes filenames. No texture should be opened by the warmup.
-    FILE* marker = std::fopen(texture.c_str(), "wb");
-    CHECK(marker);
-    std::fclose(marker);
+    const int marker = ::open(texture.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    CHECK(marker >= 0 && ::close(marker) == 0);
     for (bool active : {false, true}) {
         for (bool pbr : {false, true}) {
             for (bool fullscreen : {false, true}) {
@@ -416,6 +464,7 @@ int main() {
         else ++var;
     }
     CHECK(DisplayResolutions() == L"800x600 1920x1080" && freedLists == 1);
+    TestNestedDeviceCalls();
     TestFirstFullscreenPresent();
     TestPrecacheRequest();
     TestExitDuringSetRes();

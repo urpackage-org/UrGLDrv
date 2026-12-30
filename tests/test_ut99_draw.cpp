@@ -5,6 +5,7 @@
 
 #include <compare>
 #include <fstream>
+#include <memory>
 #include <unistd.h>
 
 // Engine imports, including the base class inspected by CheckedInstanceSize.
@@ -322,8 +323,17 @@ void TestReentrantExit() {
         }
     };
 
+    struct EngineObjects {
+        void* slots[kViewportGetWindowSlot + 1]{};
+        UViewport viewport{slots};
+        UUrGLRenderDevice device{};
+        Callbacks hooks{&device};
+    };
+    const auto engine = std::make_unique<EngineObjects>();
+    auto& slots = engine->slots;
+    auto& device = engine->device;
+    auto& hooks = engine->hooks;
     static Callbacks* current = nullptr;
-    void* slots[kViewportGetWindowSlot + 1]{};
     slots[kViewportGetWindowSlot] = reinterpret_cast<void*>(+[](UViewport* viewport) -> void* {
         if (++current->windowCalls == current->windowToExit) current->Exit();
         return &viewport->window;
@@ -337,11 +347,8 @@ void TestReentrantExit() {
             viewport->height = y;
             return 1;
         });
-    UViewport viewport{slots};
-    UUrGLRenderDevice device{};
-    device.Viewport = &viewport;
-    Callbacks hooks{&device};
-    current = &hooks;
+    device.Viewport = &engine->viewport;
+    current = &engine->hooks;
     onUnload = +[] {
         CHECK(current->device->Device == nullptr);
         DeviceExit(current->device);
