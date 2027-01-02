@@ -115,9 +115,16 @@ private:
     UberUniforms uniforms_{};
 };
 
+#if defined(URGL_UT99_469)
+// Exists only in shared code built for UT99 469, so a build that forgets the define does not link.
+extern const float kUt99GammaOffset;
+#endif
+
 // Fullscreen-triangle post-process programs. Samplers use fixed bindings and parameters live
 // at explicit locations:
-//   composite: uParams[0] = (brightness, contrast, gamma, bloomIntensity)
+//   composite: uParams[0] = (brightness, contrast, gamma, bloomIntensity). With URGL_UT99_469 the
+//              curve is another one: contrast unused, gamma = 1 + GammaOffset. Neutral stays
+//              (0.5, 0.5, 1).
 //              uParams[1] = (toneMapMode, exposure, 0, 0)
 //   bright:    uParams = (threshold, linearize, 0, 0)
 //   blur:      uParams = (texelStep.x, texelStep.y, 0, 0)

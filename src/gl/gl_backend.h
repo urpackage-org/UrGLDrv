@@ -10,6 +10,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "frame_timing.h"
 #include "gl_loader.h"
 #include "gl_shaders.h"
 #include "gl_types.h"
@@ -72,6 +73,10 @@ public:
     explicit UrGLBackend(LogFn log = nullptr) : log_(log) {}
 
     bool Init(GetProcFn getProc);
+    // Compile configured effects and active sidecar programs after Init(), with the context current.
+    // warmVertexLayouts: AMD drivers also get every vertex layout before the first visible draw.
+    void WarmupShaders(bool sidecarsActive, bool warmVertexLayouts = false);
+    void WarmupTextureStreaming();
     // Releases GL objects. Call while the context is still current.
     void Shutdown();
     // Drains queued GL debug messages and logs the optional FPS summary (no GL calls).
@@ -134,6 +139,13 @@ public:
                bool useStencil, std::uint32_t stencil);
     // Call just before swapping: keeps a copy so ReadPixels works after present.
     void EndFrame();
+#if !defined(_WIN32)
+    // Size of the game's window in pixels, 0 x 0 if unknown. Both Linux games can cover the
+    // screen with their window and still draw a smaller picture. EndFrame() then stretches the
+    // finished picture over the whole window, smooth or in hard blocks. ReadPixels() keeps
+    // returning the picture in its own size.
+    void SetWindowSize(int width, int height, bool smooth);
+#endif
     // Clears the default framebuffer to opaque black without advancing frame counters.
     void ClearDefaultFramebufferBlack();
     // out_bgra must hold w*h*4 bytes. flipped=false gives top row first.
@@ -175,12 +187,20 @@ public:
                                     std::int32_t indexSize,
                                     std::int32_t* outByteOffset = nullptr);
     GLuint UploadTexture2D(const TextureUploadDesc& desc);
+    enum class StreamResult { Pending, Ready, Failed };
+    // Stream one new sidecar texture on the current context. Supply the same description
+    // and source contents until Ready, with a budget of at least one base row (one block
+    // row for BCn). No source pointers survive a call. Pending textures are invisible.
+    StreamResult StreamTexture2D(const TextureUploadDesc& desc, std::size_t byteBudget);
+    void CancelStream(); // call on the current context
     bool UpdateTextureRect(std::uint64_t cacheId, std::int32_t x, std::int32_t y,
                            std::int32_t w, std::int32_t h, const void* pixelData);
     GLuint UploadCubemap(const TextureUploadDesc& desc);
     GLuint LookupTexture(std::uint64_t cacheId, bool* outIsCubemap = nullptr) const;
+    // A refused upload counts as cached until its retry. The optional flag distinguishes it
+    // from a usable texture when the caller needs to preserve its own dirty state.
     bool IsTextureCached(std::uint64_t cacheId, std::int32_t revision,
-                         bool* outIsCubemap = nullptr) const;
+                         bool* outIsCubemap = nullptr, bool* outUploadDeferred = nullptr) const;
     bool IsBufferCached(std::uint64_t cacheId, std::int32_t revision, bool isIndex,
                         std::size_t minSize = 0) const;
     GLuint LookupBuffer(std::uint64_t cacheId, bool isIndex,
@@ -248,7 +268,23 @@ private:
         TexClamp vClamp = TexClamp::Wrap;
         TexFormat format = TexFormat::RGBA8;
         int numMips = 0;
+        bool immutable = false; // streamed with TexStorage2D
         std::uint64_t retryFrame = 0; // no handle: the driver refused it, wait for this frame
+    };
+
+    struct TextureStream {
+        std::uint64_t cacheId = 0;
+        TextureEntry texture;
+        int level = 0;
+        std::size_t row = 0; // block row for a compressed texture
+        std::size_t lastBuffer = 0;
+    };
+
+    struct TextureStagingBuffer {
+        GLuint handle = 0;
+        GLsync fence = nullptr;
+        std::uint8_t* mapped = nullptr;
+        bool uploadFence = false; // independent of the sidecar stream
     };
 
     struct RenderTargetEntry {
@@ -392,6 +428,7 @@ private:
     struct SegmentPasses {
         bool gtao = false;
         bool ssr = false;
+        bool warmup = false; // run the reflection shaders with an empty scissor
         bool lateOnly = false; // skip pixels that got GTAO in an earlier pass
         explicit operator bool() const { return gtao || ssr; }
     };
@@ -405,8 +442,9 @@ private:
         GLuint ldrTex = 0;
     };
 
-    static constexpr std::size_t kDynVboInitialCapacity = 8u * 1024u * 1024u;
-    static constexpr std::size_t kDynIboInitialCapacity = 2u * 1024u * 1024u;
+    // Three vertex/index pairs start at 9 MiB total. Larger uploads grow on demand.
+    static constexpr std::size_t kDynVboInitialCapacity = 2u * 1024u * 1024u;
+    static constexpr std::size_t kDynIboInitialCapacity = 1u * 1024u * 1024u;
     // 0..3 trilinear, 4 linearClamp, 5..8 nearest texel but mipmapped, 9 nearestClamp.
     // 0..3 and 5..8 are ordered by wrap mode: WW/WC/CW/CC.
     static constexpr std::size_t kSamplerCount = 10;
@@ -414,10 +452,11 @@ private:
 
     bool HasGLExtension(const char* name) const;
     bool InitPipelineObjects();
+    void InitSamplers();
     void DestroyPipelineObjects();
     void DestroyCopyTarget();
     GLuint DefaultFramebuffer() const { return (uiPhase_ && ui_.fbo) ? ui_.fbo : scene_.fbo; }
-    void PrepareSceneTargets();
+    void PrepareSceneTargets(bool shadersOnly = false);
     bool CreateSceneTargets(const SceneTargetConfig& cfg);
     GLuint CreateColorTexture(int w, int h, GLenum internalFormat, bool nearest = false);
     GLuint CreateDepthTexture(int w, int h);
@@ -439,25 +478,37 @@ private:
     void RunCas(GLuint dstFbo, GLuint srcTex);
     void CompositeFromScene(GLuint dstFbo, bool applyGrade, GLuint srcColorTex = 0,
                             bool resolveMsaa = true);
-    void GradeTexture(GLuint dstFbo, GLuint srcTex);
+    void GradeTexture(GLuint dstFbo, GLuint srcTex, bool warmup = false); // empty scissor
     void CheckUiPhaseTransition();
     bool HasValidVertexLayout(const StreamLayout& layout) const;
     bool EnsureShaderPair(ShaderPair& pair, bool pbr, bool soft, bool ssr, const char* failure);
+    bool HasSsrCaps() const;
     bool EnsureStockSsrShader();
     bool EnsurePbrShader();
     bool EnsurePbrSsrShader();
     bool EnsureSoftShader();
     bool CheckGLErrors(const char* stage); // logs pending errors, true when there were any
+    TextureStagingBuffer* IdleTextureStagingBuffer();
+    bool InitTextureStagingBuffer(TextureStagingBuffer& buffer);
+    void DeleteTextureStagingBuffer(TextureStagingBuffer& buffer);
+    StreamResult PollTextureStagingBuffer(TextureStagingBuffer& buffer);
     bool WillUsePbr();
     bool HasWorldScene() const;
     bool DrawsHdrScene() const;
     bool StateDrawsFrom(GLuint buffer) const;
-    bool RotateDynamicRing(std::vector<GLuint>& ring, std::vector<std::size_t>& slotSizes,
+    struct DynamicSlot {
+        std::size_t size = 0;
+        bool unused = false;
+    };
+    void PrimeDynamicRing(const std::vector<GLuint>& ring, std::vector<DynamicSlot>& slots,
+                          std::size_t capacity);
+    bool RotateDynamicRing(std::vector<GLuint>& ring, std::vector<DynamicSlot>& slots,
                            std::size_t& index, std::size_t& capacity, std::size_t sizeBytes);
     bool FillStaticBuffer(BufferEntry& entry, std::int32_t revision, const void* data,
                           std::size_t sizeBytes);
     bool UploadDeferred(const TextureEntry& entry) const;
-    bool RejectFailedTexture(std::uint64_t cacheId, GLuint tex, bool isCubemap);
+    bool RejectFailedTexture(std::uint64_t cacheId, GLuint tex, bool isCubemap,
+                             bool keepPrevious = false);
     bool IsSoftParticleEligible(bool wantPbr) const;
     void PrepareSoftDepth();
     void DestroyRenderTarget(RenderTargetEntry& rt);
@@ -468,6 +519,8 @@ private:
     void UnbindRenderTargetTexture();
     void ApplyActiveFramebuffer();
     void ApplyViewport();
+    void WarmupVertexLayouts();
+    void SetDefaultVertexAttributes();
     void ApplyRenderState(bool writeGbuf = false);
     bool UseAlphaToCoverage(const MaterialDesc& mat) const;
     // For passes that draw without ApplyRenderState(): coverage must never reach them.
@@ -499,12 +552,8 @@ private:
     unsigned debugLogged_ = 0;
 
     // URGL_FPS_LOG=1
-    static constexpr unsigned kFpsWarmupFrames = 60;
     bool fpsLog_ = false;
-    unsigned fpsWarmup_ = 0;
-    std::uint64_t fpsFrames_ = 0;
-    std::chrono::steady_clock::time_point fpsLast_{};
-    double fpsSeconds_ = 0.0, fpsMinMs_ = 0.0, fpsMaxMs_ = 0.0;
+    FrameTiming timing_{};
 
     // URGL_TRACE_DRAWS=1 (single-frame draw trace on frame URGL_TRACE_FRAME, default 30)
     bool traceDraws_ = false;
@@ -516,6 +565,10 @@ private:
     int anisotropy_ = 8;
     float lodBias_ = -0.5f;
     bool sidecarPbr_ = true;
+    bool layoutWarmupRequested_ = false; // once per context
+    bool layoutWarmupPending_ = false;
+    bool ssrWarmupPending_ = false;
+    bool compositeWarmupPending_ = false;
     bool sidecarDiffuse_ = true;
     bool menuPreviewPbr_ = true;
     bool alphaToCoverage_ = false;
@@ -536,7 +589,14 @@ private:
     int width_ = 0, height_ = 0;
     GLuint copyFbo_ = 0, copyRbo_ = 0;
     bool presented_ = false;
+    bool hasCompletedFrame_ = false;
     bool presentedFromUiFbo_ = false;
+#if !defined(_WIN32)
+    bool NeedsStretch() const;
+    void StretchToWindow();
+    int windowWidth_ = 0, windowHeight_ = 0;
+    bool smoothStretch_ = true;
+#endif
 
     float brightness_ = 0.5f, contrast_ = 0.5f, gamma_ = 1.0f;
     int msaaSamples_ = 0;
@@ -610,17 +670,17 @@ private:
     ShaderPair softShader_;
     GLuint vao_ = 0;
     // Dynamic ring slots: kRingSlots to start with, plus one whenever saved states pin them all.
-    // SlotSizes is the storage behind each one, 0 after a failed upload.
     static constexpr int kRingSlots = 3;
     std::vector<GLuint> dynVbo_;
-    std::vector<std::size_t> dynVboSlotSizes_;
+    std::vector<DynamicSlot> dynVboSlots_;
     std::size_t dynVboIndex_ = 0;
     std::size_t dynVboCapacity_ = 0;
     std::size_t dynVboOffset_ = 0;
     std::int32_t lastDynVboOffset_ = 0;
     bool dynVboLegacyPending_ = false;
+    bool trimDynamicRings_ = false;
     std::vector<GLuint> dynIbo_;
-    std::vector<std::size_t> dynIboSlotSizes_;
+    std::vector<DynamicSlot> dynIboSlots_;
     std::size_t dynIboIndex_ = 0;
     std::size_t dynIboCapacity_ = 0;
     std::size_t dynIboOffset_ = 0;
@@ -651,6 +711,10 @@ private:
     std::unordered_map<std::uint64_t, BufferEntry> vboCache_;
     std::unordered_map<std::uint64_t, BufferEntry> iboCache_;
     std::unordered_map<std::uint64_t, TextureEntry> texCache_;
+    TextureStream textureStream_;
+    std::array<TextureStagingBuffer, 3> textureStagingBuffers_{};
+    bool textureStagingWarmupAttempted_ = false;
+    bool usePersistentTextureStaging_ = false;
     std::unordered_map<std::uint64_t, RenderTargetEntry> rtCache_;
 
     RenderState state_;

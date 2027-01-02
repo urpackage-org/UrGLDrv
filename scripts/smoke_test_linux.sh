@@ -109,6 +109,12 @@ run_sandboxed_game() {
     local log="$4"
     local runlog="$5"
     shift 5
+    # The renderer deliberately refuses to overwrite a capture. A previous file
+    # would satisfy the polling loop before this game even reaches its first frame.
+    if [[ -e "$ppm" || -L "$ppm" ]]; then
+        echo "FAIL: existing screenshot at capture destination" >&2
+        return 1
+    fi
     local max_wait_raw="${URGL_SMOKE_TIMEOUT:-10}"
     if [[ ! "$max_wait_raw" =~ ^[0-9]+$ ]]; then
         echo "FAIL: URGL_SMOKE_TIMEOUT must be a positive integer (got '$max_wait_raw')" >&2
@@ -363,7 +369,7 @@ run_ut99_default_fullscreen() {
     local log="$sb/out/UnrealTournament.log"
     local runlog="$sb/out/run.log"
     echo "[UT99] default fullscreen CityIntro (stock defaults, GL_DEBUG=1)..."
-    if ! URGL_SMOKE_MSAA=0 URGL_SMOKE_BLOOM=0 URGL_SMOKE_FRAME=150 \
+    if ! URGL_SMOKE_MSAA=0 URGL_SMOKE_BLOOM=0 URGL_SMOKE_FRAME=1200 \
             run_sandboxed_game "$UT99_DIR" "$sb" "$ppm" "$log" "$runlog" \
             ./ut-bin-sandbox -nohomedir -nosound -forcelogflush \
             -ini=UnrealTournament.ini -userini=User.ini -log="$log"; then

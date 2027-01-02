@@ -24,6 +24,9 @@ struct CachedTexRef {
 
 CachedTexRef CacheBaseTexture(urgl::UrGLBackend& backend, FBaseTexture* baseTex);
 
+// Complete and publish queued replacements between flush replay and BeginFrame.
+void PumpSidecars(urgl::UrGLBackend& backend, urgl::SidecarStore& sidecars, bool stream);
+
 // Drops remembered per-texture pixel checks (cache ids may be reused after a flush).
 void ForgetTextureAnalysis(std::uint64_t cacheId);
 void ClearTextureAnalysis();

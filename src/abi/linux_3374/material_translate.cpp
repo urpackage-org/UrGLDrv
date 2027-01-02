@@ -166,22 +166,46 @@ bool DecodeDxtMip(ETextureFormat fmt, int w, int h, const void* raw, std::size_t
     return true;
 }
 
-struct RawUnloadItem {
-    FTexture* tex = nullptr;
-    INT mip = 0;
-};
+// Every successful raw read pins an engine mip until upload completes.
+// Recording a pin must never allocate, even if decoding the next face fails.
+class RawMips {
+    struct Item { FTexture* tex; INT mip; };
+    std::array<Item, urgl::kMaxCubemapFaces * urgl::kMaxTexMips> items_;
+    std::size_t first_ = 0, count_ = 0;
 
-void UnloadRawMips(std::vector<RawUnloadItem>& items) {
-    for (const RawUnloadItem& item : items) {
-        if (item.tex) item.tex->UnloadRawTextureData(item.mip);
+public:
+    RawMips() = default;
+    RawMips(const RawMips&) = delete;
+    RawMips& operator=(const RawMips&) = delete;
+
+    void* Read(FTexture* tex, INT mip) {
+        if (count_ == items_.size()) return nullptr;
+        void* data = tex->GetRawTextureData(mip);
+        if (data) items_[count_++] = {tex, mip};
+        return data;
     }
-    items.clear();
-}
+
+    void Release() {
+        while (first_ < count_) {
+            const auto& item = items_[first_++];
+            item.tex->UnloadRawTextureData(item.mip);
+        }
+        first_ = count_ = 0;
+    }
+
+    ~RawMips() {
+        // During unwinding keep the original exception and try each remaining
+        // unload once, even if an engine callback itself throws.
+        while (first_ < count_) {
+            try { Release(); } catch (...) {}
+        }
+    }
+};
 
 int CollectFaceMips(FTexture* tex, std::size_t faceIdx, bool useRaw, bool decodeDxt,
                     ETextureFormat expectedRawFmt,
                     urgl::TextureUploadDesc& desc, std::deque<std::vector<std::uint8_t>>& tempBufs,
-                    std::vector<RawUnloadItem>& toUnload, int* outBaseW, int* outBaseH,
+                    RawMips& toUnload, int* outBaseW, int* outBaseH,
                     bool* outRawFailedOnFirst) {
     if (outRawFailedOnFirst) *outRawFailedOnFirst = false;
     if (!tex) return 0;
@@ -223,12 +247,11 @@ int CollectFaceMips(FTexture* tex, std::size_t faceIdx, bool useRaw, bool decode
                 if (outMip == 0 && outRawFailedOnFirst) *outRawFailedOnFirst = true;
                 break;
             }
-            void* raw = tex->GetRawTextureData(m);
+            void* raw = toUnload.Read(tex, m);
             if (!raw) {
                 if (outMip == 0 && outRawFailedOnFirst) *outRawFailedOnFirst = true;
                 break;
             }
-            toUnload.push_back({tex, m});
             if (IsDxt(fmt) && DxtMipTruncated(tex, m, raw, sz)) break;
             if (decodeDxt) {
                 auto& buf = tempBufs.emplace_back();
@@ -835,10 +858,10 @@ urgl::TexFormat MapSidecarFormat(urgl::SidecarPixelFormat fmt) {
     }
 }
 
-bool UploadSidecar(urgl::UrGLBackend& backend, std::uint64_t cacheId,
-                   const urgl::SidecarTextureData& tex, urgl::TexClamp uClamp,
-                   urgl::TexClamp vClamp) {
-    if (tex.mips.empty()) return false;
+urgl::TextureUploadDesc DescribeSidecar(std::uint64_t cacheId,
+                                       const urgl::SidecarTextureData& tex,
+                                       urgl::TexClamp uClamp, urgl::TexClamp vClamp) {
+    if (tex.mips.empty()) return {};
     urgl::TextureUploadDesc desc{};
     desc.cacheId = cacheId;
     desc.uClamp = uClamp; // the backend picks the sampler from these
@@ -852,7 +875,7 @@ bool UploadSidecar(urgl::UrGLBackend& backend, std::uint64_t cacheId,
         const urgl::SidecarMip& mip = tex.mips[static_cast<std::size_t>(m)];
         desc.mips[0][m] = {mip.bytes.data(), mip.bytes.size(), mip.width, mip.height};
     }
-    return backend.UploadTexture2D(desc) != 0;
+    return desc;
 }
 
 // Reads an object's FName as ASCII. Names become file paths, so anything unusual fails.
@@ -997,8 +1020,8 @@ const urgl::SidecarLookupResult& LookupSidecar(urgl::UrGLBackend& backend,
         return sidecars.Resolve(
             cacheId, pkg, tex,
             [&backend, uClamp, vClamp](std::uint64_t id, const urgl::SidecarTextureData& data) {
-                return UploadSidecar(backend, id, data, uClamp, vClamp);
-            });
+                return backend.UploadTexture2D(DescribeSidecar(id, data, uClamp, vClamp)) != 0;
+            }, uClamp == urgl::TexClamp::Clamp, vClamp == urgl::TexClamp::Clamp);
     } catch (const std::exception&) {
         // Building the name failed: an empty name resolves to a cached miss.
         return sidecars.Resolve(cacheId, std::string(), std::string(), {});
@@ -1007,7 +1030,8 @@ const urgl::SidecarLookupResult& LookupSidecar(urgl::UrGLBackend& backend,
 
 bool SameTexStage(const urgl::TexStageDesc& a, const urgl::TexStageDesc& b) {
     return a.isValid == b.isValid && a.isCubemap == b.isCubemap &&
-           a.texCacheId == b.texCacheId && a.coordSource == b.coordSource &&
+           a.texCacheId == b.texCacheId && a.samplerOverride == b.samplerOverride &&
+           a.coordSource == b.coordSource &&
            a.projected == b.projected && a.texCoordCount == b.texCoordCount &&
            std::memcmp(a.texMatrix.m, b.texMatrix.m, sizeof(a.texMatrix.m)) == 0;
 }
@@ -1078,6 +1102,7 @@ struct SidecarState {
     const urgl::SidecarLookupResult* side = nullptr;
     ResolvedBitmap bitmap{};
     urgl::TexStageDesc origStage0{};
+    std::uint8_t samplerOverride = urgl::kUseTextureSampler;
     bool wantDiff = false;
 };
 
@@ -1127,9 +1152,12 @@ bool ApplySidecarPbr(urgl::UrGLBackend& backend, urgl::SidecarStore& sidecars,
     const bool wantPbr = backend.SidecarPbrEnabled();
     if (bitmap.frame && bitmap.baseTex && outState.origStage0.isValid &&
         !outState.origStage0.isCubemap && (wantPbr || outState.wantDiff) && sidecars.Active()) {
+        // Aliased sidecars share pixels, but each material owns its addressing.
+        const auto uClamp = MapClamp(bitmap.baseTex->GetUClamp());
+        const auto vClamp = MapClamp(bitmap.baseTex->GetVClamp());
+        outState.samplerOverride = urgl::TextureSamplerIndex(uClamp, vClamp);
         const urgl::SidecarLookupResult& side = LookupSidecar(
-            backend, sidecars, bitmap.frame, outState.origStage0.texCacheId,
-            MapClamp(bitmap.baseTex->GetUClamp()), MapClamp(bitmap.baseTex->GetVClamp()));
+            backend, sidecars, bitmap.frame, outState.origStage0.texCacheId, uClamp, vClamp);
         outState.side = &side;
 
         if (wantPbr) {
@@ -1137,10 +1165,12 @@ bool ApplySidecarPbr(urgl::UrGLBackend& backend, urgl::SidecarStore& sidecars,
             if (side.normalId) {
                 desc.hasNormalMap = true;
                 desc.normalMapCacheId = side.normalId;
+                desc.normalSamplerOverride = outState.samplerOverride;
             }
             if (side.ormId || ini.RequestsPbr()) {
                 desc.hasPbrOrm = true;
                 desc.pbrOrmCacheId = side.ormId;
+                desc.ormSamplerOverride = outState.samplerOverride;
                 desc.ormChannels = side.ormChannels;
                 desc.ormHasSkinMask = side.ormId != 0 && side.ormHasSkinMask;
             }
@@ -1207,6 +1237,7 @@ bool ApplySidecarPbr(urgl::UrGLBackend& backend, urgl::SidecarStore& sidecars,
                   !desc.stages[5].isValid && !desc.stages[5].hasConstColor))) {
                 desc.stages[4] = outState.origStage0;
                 desc.stages[4].texCacheId = side.emissiveId;
+                desc.stages[4].samplerOverride = outState.samplerOverride;
                 desc.selfIllumExprRef = urgl::kExprUnused;
                 desc.legacySlotMask |= (1u << 4);
                 if (desc.mode != urgl::MaterialMode::Terrain) {
@@ -1398,6 +1429,7 @@ void ApplySidecarDiffuse(const urgl::UrGLBackend& backend, const SidecarState& s
     for (std::size_t s = 0; s < urgl::kMaxTexStages; ++s) {
         if (willReplace[s]) {
             desc.stages[s].texCacheId = side.diffuseId;
+            desc.stages[s].samplerOverride = state.samplerOverride;
             replacedAny = true;
         }
     }
@@ -1623,7 +1655,7 @@ int AddExprNode(ExprCompiler& c, const urgl::CombineNode& node) {
 }
 
 int WithOpacity(ExprCompiler& expr, int color, UMaterial* opacity, const ModifierAccum* outer,
-                MaterialPath path = {}, bool lit = false);
+                const MaterialPath& path = {}, bool lit = false);
 
 // The mark for an operand that gets the light. Results of earlier steps have it already.
 std::uint8_t LitMark(int ref, urgl::CombineMark mark) {
@@ -1757,7 +1789,7 @@ ProjectorSurface ReadProjectorSurface(UMaterial* mat, float timeSeconds) {
 
 // Keep the color expression intact and replace just its alpha.
 int WithOpacity(ExprCompiler& expr, int color, UMaterial* opacity, const ModifierAccum* outer,
-                MaterialPath path, bool lit) {
+                const MaterialPath& path, bool lit) {
     urgl::CombineNode node{};
     node.arg1 = color;
     if (lit) node.marks = LitMark(color, urgl::kCombineLitArg1);
@@ -1793,6 +1825,7 @@ bool ExprUsesVertexColor(const urgl::MaterialDesc& desc, int root) {
 }
 
 struct CompositeChild {
+    QWORD cacheId;
     INT x, y, width, height, revision;
 };
 
@@ -1827,6 +1860,7 @@ CachedTexRef CacheComposite(urgl::UrGLBackend& backend, FCompositeTexture* compo
         c.height = child->GetHeight();
         if (c.x < 0 || c.y < 0 || c.width <= 0 || c.height <= 0 ||
             c.width > desc.width - c.x || c.height > desc.height - c.y) return {};
+        c.cacheId = child->GetCacheId();
         c.revision = child->GetRevision();
         if (partial) {
             const auto& old = prev->children[i];
@@ -1841,7 +1875,8 @@ CachedTexRef CacheComposite(urgl::UrGLBackend& backend, FCompositeTexture* compo
     for (std::size_t i = 0; i < textures.size(); ++i) {
         const auto& c = next.children[i];
         if (partial) {
-            if (prev->children[i].revision == c.revision) continue;
+            const auto& old = prev->children[i];
+            if (c.cacheId && old.cacheId == c.cacheId && old.revision == c.revision) continue;
             pixels.resize(static_cast<std::size_t>(c.width) * c.height * 4);
             textures[i]->GetTextureData(0, pixels.data(), c.width * 4, TEXF_RGBA8, 0);
             if (!backend.UpdateTextureRect(desc.cacheId, c.x, c.y, c.width, c.height,
@@ -1862,6 +1897,33 @@ CachedTexRef CacheComposite(urgl::UrGLBackend& backend, FCompositeTexture* compo
 }
 
 } // namespace
+
+void PumpSidecars(urgl::UrGLBackend& backend, urgl::SidecarStore& sidecars, bool stream) {
+    if (!stream || (!backend.SidecarPbrEnabled() && !backend.SidecarDiffuseEnabled())) return;
+    sidecars.EnableStreaming(backend.SupportsS3tc());
+    if (!sidecars.Streaming()) return;
+
+    // One handoff per frame. No engine pointers, locks or GL handles go to the decoder.
+    const bool healthy = sidecars.PumpUploads(
+        [&backend](std::uint64_t id, const urgl::SidecarTextureData* map, bool u, bool v) {
+            using Status = urgl::SidecarStore::TransferStatus;
+            using Result = urgl::UrGLBackend::StreamResult;
+            if (!map) {
+                backend.CancelStream();
+                return Status::Failed;
+            }
+            const auto desc = DescribeSidecar(id, *map,
+                u ? urgl::TexClamp::Clamp : urgl::TexClamp::Wrap,
+                v ? urgl::TexClamp::Clamp : urgl::TexClamp::Wrap);
+            constexpr std::size_t kBytesPerFrame = 1024 * 1024;
+            switch (backend.StreamTexture2D(desc, kBytesPerFrame)) {
+            case Result::Ready: return Status::Ready;
+            case Result::Pending: return Status::Pending;
+            default: return Status::Failed;
+            }
+        });
+    if (!healthy) backend.CancelStream();
+}
 
 void ForgetTextureAnalysis(std::uint64_t cacheId) {
     gComposites.erase(cacheId);
@@ -1921,7 +1983,7 @@ CachedTexRef CacheBaseTexture(urgl::UrGLBackend& backend, FBaseTexture* baseTex)
     }
 
     std::deque<std::vector<std::uint8_t>> tempBufs;
-    std::vector<RawUnloadItem> toUnload;
+    RawMips toUnload;
 
     if (FCubemap* cube = baseTex->GetCubemapInterface()) {
         std::array<FTexture*, urgl::kMaxCubemapFaces> faces{};
@@ -1930,6 +1992,9 @@ CachedTexRef CacheBaseTexture(urgl::UrGLBackend& backend, FBaseTexture* baseTex)
             if (!faces[f]) return {};
         }
 
+        // A cube has one storage format. If any face lacks raw pixels, gather
+        // all six again in the fallback format. Keep the engine mip data alive
+        // through the upload, including faces already visited on the first pass.
         const auto populateCube = [&](bool useRaw, int* outMinMips, bool* outRawFail) {
             *outRawFail = false;
             int minMips = static_cast<int>(urgl::kMaxTexMips);
@@ -1972,17 +2037,17 @@ CachedTexRef CacheBaseTexture(urgl::UrGLBackend& backend, FBaseTexture* baseTex)
         bool rawFail = false;
         populateCube(canTryRaw, &minMips, &rawFail);
         if (canTryRaw && rawFail) {
-            UnloadRawMips(toUnload);
+            toUnload.Release();
             std::memset(desc.mips, 0, sizeof(desc.mips));
             tempBufs.clear();
             populateCube(false, &minMips, &rawFail);
         }
         if (minMips <= 0) {
-            UnloadRawMips(toUnload);
+            toUnload.Release();
             return {};
         }
         backend.UploadCubemap(desc);
-        UnloadRawMips(toUnload);
+        toUnload.Release();
         return {cacheId, true, backend.IsTextureCached(cacheId, revision)};
     }
 
@@ -1996,7 +2061,7 @@ CachedTexRef CacheBaseTexture(urgl::UrGLBackend& backend, FBaseTexture* baseTex)
                                &outW, &outH, &rawFail);
     bool usedRaw = canTryRaw;
     if (canTryRaw && rawFail) {
-        UnloadRawMips(toUnload);
+        toUnload.Release();
         std::memset(desc.mips, 0, sizeof(desc.mips));
         tempBufs.clear();
         usedRaw = false;
@@ -2004,7 +2069,7 @@ CachedTexRef CacheBaseTexture(urgl::UrGLBackend& backend, FBaseTexture* baseTex)
                                &rawFail);
     }
     if (mips <= 0) {
-        UnloadRawMips(toUnload);
+        toUnload.Release();
         return {};
     }
 
@@ -2014,7 +2079,7 @@ CachedTexRef CacheBaseTexture(urgl::UrGLBackend& backend, FBaseTexture* baseTex)
     desc.isCubemap = false;
     desc.format = usedRaw ? rawUploadFmt : urgl::TexFormat::RGBA8;
     backend.UploadTexture2D(desc);
-    UnloadRawMips(toUnload);
+    toUnload.Release();
     // One that the driver refused counts as cached until its retry, here as in the draws after this
     // one. It keeps its place in the material, where the backend sees that it is missing.
     return {cacheId, false, backend.IsTextureCached(cacheId, revision)};

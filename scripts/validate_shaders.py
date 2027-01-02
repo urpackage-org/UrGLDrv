@@ -11,6 +11,9 @@ import tempfile
 MSVC_MAX_LITERAL = 16380
 MSVC_MAX_STRING = 65535
 
+# The UT99 469 builds compile src/gl with this define. The C++ compiler sees it, GLSL does not.
+UT99_DEFINE = "URGL_UT99_469"
+
 # Each entry is (vertex_shader, fragment_shader, defines_tuple).
 EXPECTED_PROGRAMS = [
     ("kVertexShaderSrc", "kFragmentShaderSrc", ()),
@@ -24,6 +27,7 @@ EXPECTED_PROGRAMS = [
     ("kVertexShaderSrc", "kFragmentShaderSrc", ("URGL_PBR", "URGL_SSR", "URGL_MIX")),
     ("kVertexShaderSrc", "kFragmentShaderSrc", ("URGL_SOFT", "URGL_MIX")),
     ("kPostVertexShaderSrc", "kCompositeFragmentShaderSrc", ()),
+    ("kPostVertexShaderSrc", "kCompositeFragmentShaderSrc", (UT99_DEFINE,)),
     ("kPostVertexShaderSrc", "kBrightFragmentShaderSrc", ()),
     ("kPostVertexShaderSrc", "kBlurFragmentShaderSrc", ()),
     ("kPostVertexShaderSrc", "kGtaoBlockFragmentShaderSrc", ()),
@@ -56,6 +60,16 @@ def inject_defines(code: str, defines: tuple[str, ...]) -> str:
     return code[:nl] + defs + code[nl:]
 
 
+def pick_lines(src: str, defined: bool) -> str:
+    """Keep the lines of '#if defined(URGL_UT99_469)' or those after its '#else', like the compiler."""
+    return re.sub(
+        rf"#if defined\({UT99_DEFINE}\)\n(.*?)(?:#else\n(.*?))?#endif\n",
+        lambda m: m[1] if defined else m[2] or "",
+        src,
+        flags=re.S,
+    )
+
+
 def main() -> int:
     tool = shutil.which("glslangValidator")
     if not tool:
@@ -67,19 +81,23 @@ def main() -> int:
     with open(shader_cpp, "r", encoding="utf-8") as f:
         src = f.read()
 
-    decls = re.findall(r'const char\*\s+(\w+)\s*=\s*((?:R"GLSL\(.*?\)GLSL"\s*)+);', src, re.S)
-    shaders = {}
-    for name, raw in decls:
-        parts = re.findall(r'R"GLSL\((.*?)\)GLSL"', raw, re.S)
-        shaders[name] = "".join(parts).lstrip("\n")
-        sizes = [len(p.encode("utf-8")) for p in parts]
-        if max(sizes) > MSVC_MAX_LITERAL or sum(sizes) > MSVC_MAX_STRING:
-            print(
-                f"FAIL: {name} is too long for MSVC: parts of {sizes} bytes, at most {MSVC_MAX_LITERAL} "
-                f"each (C2026) and {MSVC_MAX_STRING} in all (C1091). Split it with ')GLSL\" R\"GLSL('.",
-                file=sys.stderr,
-            )
-            return 1
+    variants = []
+    for defined in (False, True):
+        decls = re.findall(r'const char\*\s+(\w+)\s*=\s*((?:R"GLSL\(.*?\)GLSL"\s*)+);', pick_lines(src, defined), re.S)
+        shaders = {}
+        for name, raw in decls:
+            parts = re.findall(r'R"GLSL\((.*?)\)GLSL"', raw, re.S)
+            shaders[name] = "".join(parts).lstrip("\n")
+            sizes = [len(p.encode("utf-8")) for p in parts]
+            if max(sizes) > MSVC_MAX_LITERAL or sum(sizes) > MSVC_MAX_STRING:
+                print(
+                    f"FAIL: {name} is too long for MSVC: parts of {sizes} bytes, at most {MSVC_MAX_LITERAL} "
+                    f"each (C2026) and {MSVC_MAX_STRING} in all (C1091). Split it with ')GLSL\" R\"GLSL('.",
+                    file=sys.stderr,
+                )
+                return 1
+        variants.append(shaders)
+    shaders, ut99_shaders = variants
 
     if len(shaders) < 6:
         print(f"FAIL: expected at least 6 GLSL shaders in {shader_cpp}, found {len(shaders)}", file=sys.stderr)
@@ -91,7 +109,7 @@ def main() -> int:
         print(f"FAIL: shaders not covered by EXPECTED_PROGRAMS: {', '.join(unused)}", file=sys.stderr)
         return 1
 
-    for name, code in sorted(shaders.items()):
+    for name, code in sorted([*shaders.items(), *ut99_shaders.items()]):
         lines = code.splitlines()
         first_line = lines[0].strip() if lines else ""
         if first_line != "#version 430 core":
@@ -126,7 +144,10 @@ def main() -> int:
                 key = (stage_name, defines if ext == "frag" else ())
                 if key not in stage_paths:
                     stage_defs = defines if ext == "frag" else ()
-                    code = inject_defines(shaders[stage_name], stage_defs)
+                    if UT99_DEFINE in stage_defs:
+                        code = ut99_shaders[stage_name]
+                    else:
+                        code = inject_defines(shaders[stage_name], stage_defs)
                     suffix = ("_" + "_".join(stage_defs)) if stage_defs else ""
                     path = os.path.join(tmpdir, f"{stage_name}{suffix}.{ext}")
                     with open(path, "w", encoding="utf-8") as f:

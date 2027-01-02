@@ -1,20 +1,14 @@
 // Run the Linux UT99 callbacks and GL backend without the engine, SDL or a GPU.
-// GCC treats the included device class as a header shared by multiple TUs.
-#if defined(__GNUC__) && !defined(__clang__)
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wsubobject-linkage"
-#endif
-#include "../src/abi/ut99_469_linux/UrGLRenderDevice.cpp"
+#include "../src/abi/ut99_469_linux/device_impl.h"
 #include "fake_gl.h"
 #include "test_temp_dir.h"
-#if defined(__GNUC__) && !defined(__clang__)
-#pragma GCC diagnostic pop
-#endif
 
+#include <compare>
 #include <fstream>
+#include <memory>
 #include <unistd.h>
 
-// Engine imports, including the base class inspected during static registration.
+// Engine imports, including the base class inspected by CheckedInstanceSize.
 UClass::UClass(ENativeConstructor, DWORD, DWORD, UClass*, UClass*, FGuid, const TCHAR*,
                const TCHAR*, const TCHAR*, DWORD, void (*)(void*), void (UObject::*)()) {}
 UClass UObject::PrivateStaticClass(EC_NativeConstructor, 0, 0, nullptr, nullptr, {}, nullptr,
@@ -38,6 +32,8 @@ using namespace urgl;
 const MaterialDesc* activeMaterial = nullptr;
 MaterialDesc lastMaterial;
 int uploads = 0;
+bool failTextureUpload = false;
+GLenum textureUploadError = 0;
 int draws = 0;
 int clears = 0;
 bool depthMask = false;
@@ -46,7 +42,11 @@ float lowestLodBias = 0;
 GLuint drawTarget = 0;
 std::vector<GLuint> tileTargets;
 int contextAttempts = 0;
+int contextDestroys = 0;
+int libraryUnloads = 0;
+void (*onUnload)() = nullptr;
 bool failCreate = false, failBind = false;
+GLfloat grade[3]{}; // brightness, contrast, gamma of the last pass
 
 GLApi SpyGL() {
     GLApi gl = FakeGL();
@@ -56,7 +56,15 @@ GLApi SpyGL() {
     };
     gl.TexImage2D = [](GLenum, GLint, GLint, GLsizei, GLsizei, GLint, GLenum, GLenum,
                        const void* data) {
-        if (data) ++uploads;
+        if (data) {
+            ++uploads;
+            if (failTextureUpload) textureUploadError = 0x0505u; // GL_OUT_OF_MEMORY
+        }
+    };
+    gl.GetError = [] {
+        const GLenum error = textureUploadError;
+        textureUploadError = 0;
+        return error;
     };
     gl.CompressedTexImage2D = [](GLenum, GLint, GLenum, GLsizei, GLsizei, GLint, GLsizei,
                                  const void* data) {
@@ -72,6 +80,9 @@ GLApi SpyGL() {
         lastDrawWroteDepth = depthMask;
         if (mode == GL_TRIANGLES && count == 6) tileTargets.push_back(drawTarget);
     };
+    gl.Uniform4fv = [](GLint, GLsizei count, const GLfloat* v) {
+        if (count == 3) std::copy_n(v, 3, grade); // only the last pass sets three at once
+    };
     return gl;
 }
 } // namespace
@@ -83,22 +94,30 @@ std::uint32_t SDL_GetDisplayForWindow(SDL_Window*) { return 0; }
 const SDL_DisplayMode* SDL_GetDesktopDisplayMode(std::uint32_t) { return nullptr; }
 std::uint64_t SDL_GetWindowFlags(SDL_Window*) { return 0; }
 bool SDL_GL_LoadLibrary(const char*) { return true; }
-void SDL_GL_UnloadLibrary() {}
-void SDL_GL_ResetAttributes() {}
-bool SDL_GL_SetAttribute(int, int) { return true; }
+void SDL_GL_UnloadLibrary() {
+    ++libraryUnloads;
+    if (onUnload) onUnload();
+}
+#include "fake_sdl_gl.h"
 SDL_GLContextState* SDL_GL_CreateContext(SDL_Window*) {
     ++contextAttempts;
     if (failCreate) return nullptr;
     static SDL_GLContextState context;
     return &context;
 }
-bool SDL_GL_DestroyContext(SDL_GLContextState*) { return true; }
+bool SDL_GL_DestroyContext(SDL_GLContextState*) {
+    ++contextDestroys;
+    return true;
+}
 bool SDL_GL_MakeCurrent(SDL_Window*, SDL_GLContextState*) { return !failBind; }
-bool SDL_GL_SetSwapInterval(int) { return true; }
 bool SDL_GL_SwapWindow(SDL_Window*) { return true; }
 const char* SDL_GetError() { return "Unexpected SDL error"; }
 void (*SDL_GL_GetProcAddress(const char* proc))() {
-    static const auto gl = SpyGL();
+    static const auto gl = [] {
+        auto api = SpyGL();
+        api.BlitFramebuffer = &RecordBlit;
+        return api;
+    }();
     return reinterpret_cast<void (*)()>(FindGLProc(gl, proc));
 }
 
@@ -259,7 +278,8 @@ void TestEndFlash() {
         if (passes) {
             CHECK(lastMaterial.blendMode == BlendMode::Premultiplied);
             const auto& c = lastMaterial.constantColor;
-            CHECK(lastMaterial.useConstantColor && c.r == fog.X && c.g == fog.Y && c.b == fog.Z);
+            CHECK(lastMaterial.useConstantColor && std::is_eq(c.r <=> fog.X) &&
+                  std::is_eq(c.g <=> fog.Y) && std::is_eq(c.b <=> fog.Z));
             CHECK(std::fabs(c.r + 0.5f * (1 - c.a) - expectedRed) < 1e-6f);
         }
         DeviceUnlock(&f.device, 0);
@@ -273,6 +293,32 @@ void TestEndFlash() {
     flash(neutral, {0, 0, 0, 1}, 1, 0.5f);
     flash({0.5f, 0.5f, 0.5f, 1}, {}, 1, 0.5f);
     flash(neutral, {0.0001f, 0, 0, 0}, 1, 0.5001f);
+}
+
+// Like stock: a blocky stretch, and twice the brightness limited to 0.05 .. 2.99.
+void TestWindowAndBrightness() {
+    Fixture f;
+    DeviceUnlock(&f.device, 0);
+    alignas(FLOAT) BYTE client[kUClientBrightnessOffset + sizeof(FLOAT)]{};
+    const void* address = client;
+    std::memcpy(reinterpret_cast<BYTE*>(&f.viewport) + kUObjectOuterOffset, &address, sizeof(address));
+    const struct {
+        int w, h;
+        FLOAT set, used;
+    } cases[] = {{3840, 2160, 0.7f, 0.7f}, {320, 200, 0.5f, 0.5f}, {640, 480, 0.0f, 0.025f}, {0, 0, 2.0f, 1.495f}};
+    for (const auto& c : cases) {
+        std::memcpy(client + kUClientBrightnessOffset, &c.set, sizeof(c.set));
+        windowWidth = c.w;
+        windowHeight = c.h;
+        f.lock();
+        lastBlit = {};
+        DeviceUnlock(&f.device, 0);
+        CHECK(lastBlit.width == (c.w ? c.w : 640) && lastBlit.height == (c.h ? c.h : 480));
+        CHECK(lastBlit.filter == GL_NEAREST);
+        CHECK(std::fabs(grade[0] - c.used) < 1e-6f && std::fabs(grade[1] - 0.5f) < 1e-6f &&
+              std::fabs(grade[2] - 1.1f) < 1e-6f);
+    }
+    windowWidth = windowHeight = 0;
 }
 
 void TestDeviceSettings() {
@@ -291,6 +337,137 @@ void TestDeviceSettings() {
     defaults.StaticConstructor();
     CHECK(defaults.VolumetricLighting && defaults.ShinySurfaces && defaults.Coronas);
     CHECK(defaults.HighDetailActors && defaults.DetailTextures);
+}
+
+void TestReentrantExit() {
+    struct Callbacks {
+        UUrGLRenderDevice* device;
+        int resizeCalls = 0;
+        int resizeToExit = 0;
+        int resizeToFail = 0;
+        int windowCalls = 0;
+        int windowToExit = 0;
+
+        void Exit() const {
+            const int destroysBefore = contextDestroys;
+            DeviceExit(device);
+            CHECK(device->Device == nullptr);
+            CHECK(contextDestroys == destroysBefore); // the interrupted call still has references
+            CHECK(!DeviceSetRes(device, 1024, 768, 4, 0)); // still inside the interrupted call
+        }
+    };
+
+    struct EngineObjects {
+        void* slots[kViewportGetWindowSlot + 1]{};
+        UViewport viewport{slots};
+        UUrGLRenderDevice device{};
+        Callbacks hooks{&device};
+    };
+    const auto engine = std::make_unique<EngineObjects>();
+    auto& slots = engine->slots;
+    auto& device = engine->device;
+    auto& hooks = engine->hooks;
+    static Callbacks* current = nullptr;
+    slots[kViewportGetWindowSlot] = reinterpret_cast<void*>(+[](UViewport* viewport) -> void* {
+        if (++current->windowCalls == current->windowToExit) current->Exit();
+        return &viewport->window;
+    });
+    slots[kViewportResizeSlot] = reinterpret_cast<void*>(
+        +[](UViewport* viewport, DWORD, INT x, INT y, INT) -> UBOOL {
+            const int call = ++current->resizeCalls;
+            if (call == current->resizeToExit) current->Exit();
+            if (call == current->resizeToFail) return 0;
+            viewport->width = x;
+            viewport->height = y;
+            return 1;
+        });
+    device.Viewport = &engine->viewport;
+    current = &engine->hooks;
+    onUnload = +[] {
+        CHECK(current->device->Device == nullptr);
+        DeviceExit(current->device);
+        CHECK(!DeviceSetRes(current->device, 800, 600, 4, 0));
+        CHECK(!DeviceInit(current->device, current->device->Viewport, 800, 600, 4, 0));
+    };
+
+    const auto start = [&] {
+        hooks = {&device};
+        // Keep direct SetRes viable both at startup and after a regular Exit.
+        const unsigned prior = intervalChanges;
+        CHECK(DeviceSetRes(&device, 640, 480, 4, 0));
+        CHECK(RequestedCoreContext());
+        CHECK(intervalChanges > prior && requestedInterval == 0);
+        CHECK(device.Device && device.Device->backend.Ready());
+        hooks = {&device};
+    };
+    const auto exitOnce = [&](auto callback) {
+        const int unloads = libraryUnloads;
+        const int destroys = contextDestroys;
+        const int attempts = contextAttempts;
+        callback();
+        CHECK(libraryUnloads == unloads + 1 && contextDestroys == destroys + 1);
+        CHECK(device.Device == nullptr);
+        INT size = 1;
+        DeviceLock(&device, {}, {}, {}, 0, nullptr, &size);
+        CHECK(size == 0 && device.Device == nullptr && contextAttempts == attempts);
+    };
+    start();
+    exitOnce([&] { DeviceExit(&device); });
+    for (bool resizeSucceeds : {false, true}) {
+        start();
+        hooks.resizeToExit = 1;
+        hooks.resizeToFail = resizeSucceeds ? 0 : 1;
+        exitOnce([&] { CHECK(!DeviceSetRes(&device, 1024, 768, 4, 0)); });
+        CHECK(hooks.resizeCalls == 1 && hooks.windowCalls == 1);
+    }
+
+    start();
+    hooks.windowToExit = 2; // after a successful resize
+    exitOnce([&] { CHECK(!DeviceSetRes(&device, 1024, 768, 4, 0)); });
+    CHECK(hooks.resizeCalls == 1 && hooks.windowCalls == 2);
+
+    start();
+    hooks.resizeToFail = 1;
+    hooks.resizeToExit = 2;
+    exitOnce([&] { CHECK(!DeviceSetRes(&device, 1024, 768, 4, 0)); });
+    CHECK(hooks.resizeCalls == 2 && hooks.windowCalls == 1);
+
+    start();
+    hooks.windowToExit = 1; // while Lock asks for the viewport window
+    exitOnce([&] { DeviceLock(&device, {}, {}, {}, 0, nullptr, nullptr); });
+
+    start();
+    hooks.windowToExit = 1;
+    FColor pixel{};
+    exitOnce([&] { DeviceReadPixels(&device, &pixel); });
+
+    onUnload = nullptr;
+    current = nullptr;
+}
+
+void TestFrameDump() {
+    const auto dir = fs::canonical(MakeTestDir("urgl-frame-"));
+    const auto shots = dir / "shot folder";
+    fs::create_directory(shots);
+    const auto file = shots / "frame.ppm";
+    FILE* first = urgl::OpenFrameDump(file.c_str());
+    CHECK(first);
+    CHECK(std::fputs("ok", first) >= 0);
+    CHECK(std::fclose(first) == 0);
+    CHECK((fs::status(file).permissions() & (fs::perms::group_all | fs::perms::others_all)) ==
+          fs::perms::none);
+    CHECK(!urgl::OpenFrameDump(file.c_str()));
+    CHECK(fs::file_size(file) == 2);
+    fs::create_directory_symlink(shots, dir / "link");
+    CHECK(!urgl::OpenFrameDump((dir / "link/other.ppm").c_str()));
+    CHECK(!urgl::OpenFrameDump((shots / "../other.ppm").c_str()));
+    CHECK(!fs::exists(shots / "other.ppm") && !fs::exists(dir / "other.ppm"));
+    const auto saved = fs::current_path();
+    fs::current_path(dir);
+    FILE* relative = urgl::OpenFrameDump("./shot folder/second.ppm");
+    fs::current_path(saved);
+    CHECK(relative && std::fclose(relative) == 0 && fs::exists(shots / "second.ppm"));
+    fs::remove_all(dir);
 }
 
 // The player's own settings in ~/.utpg/System, also through a link to the home folder. They have
@@ -410,17 +587,19 @@ void TestMenuPreviewUnlitPromotion() {
     const auto draw = [&](DWORD flags, bool subVp, FSceneNode* parent = nullptr, int recursion = 0,
                           FPlane nearClip = {}, FPlane light = {1.0f, 1.0f, 1.0f, 1.0f},
                           bool flush = true) -> MaterialDesc {
-        f.frame.XB = subVp ? 120 : 0;
-        f.frame.YB = subVp ? 40 : 0;
-        f.frame.X = subVp ? 320 : f.s.width;
-        f.frame.Y = subVp ? 360 : f.s.height;
-        f.frame.Parent = parent;
-        f.frame.Recursion = recursion;
-        f.frame.NearClip = nearClip;
+        // Keep a borrowed parent local to this draw, including the deferred-batch case.
+        FSceneNode frame = f.frame;
+        frame.XB = subVp ? 120 : 0;
+        frame.YB = subVp ? 40 : 0;
+        frame.X = subVp ? 320 : f.s.width;
+        frame.Y = subVp ? 360 : f.s.height;
+        frame.Parent = parent;
+        frame.Recursion = recursion;
+        frame.NearClip = nearClip;
         FTransTexture pts[3]{};
         for (auto& pt : pts) pt.Light = light;
         FTransTexture* tri[] = {&pts[0], &pts[1], &pts[2]};
-        DeviceDrawGouraudPolygon(&f.device, &f.frame, f.info, tri, 3, flags, nullptr);
+        DeviceDrawGouraudPolygon(&f.device, &frame, f.info, tri, 3, flags, nullptr);
         const MaterialDesc mat = f.s.batch.mat;
         if (flush) FlushBatch(f.s);
         return mat;
@@ -613,6 +792,21 @@ void TestRectFallback() {
     f.info.bRealtimeChanged = 1;
     DeviceUpdateTextureRect(&f.device, f.info, 0, 0, 4, 4);
     CHECK(!f.info.bRealtimeChanged && !f.s.texMeta.at(base).stale);
+    // If Load could not provide pixels, retry all variants on their next use.
+    {
+        const auto clamped = EnsureTexture(f.s, f.info, 0, false, false, true);
+        f.mip.DataPtr = nullptr;
+        DeviceUpdateTextureRect(&f.device, f.info, 0, 0, 4, 4);
+        f.pixels[0] = 87;
+        f.mip.DataPtr = f.pixels;
+        // A successful update elsewhere must not cancel the outstanding refresh.
+        DeviceUpdateTextureRect(&f.device, f.info, 1, 1, 1, 1);
+        uploads = 0;
+        CHECK(EnsureTexture(f.s, f.info, 0, false, false) == base);
+        CHECK(EnsureTexture(f.s, f.info, 0, false, false, true) == clamped);
+        std::printf("Deferred UT99 update: uploads=%d\n", uploads);
+        CHECK(uploads == 2);
+    }
     // Without a context the change waits, and every copy is uploaded again.
     f.s.realtimeChangedKeys.clear();
     failBind = true;
@@ -642,6 +836,52 @@ void TestRectFallback() {
         CHECK(uploads == f.info.NumMips && !f.s.texMeta.at(clamp).stale);
         f.tile(100);
         CHECK(uploads == f.info.NumMips && f.s.texMeta.at(wrap).stale);
+    }
+}
+
+void TestDeferredTextureUpload() {
+    for (bool previouslyCached : {false, true}) {
+        Fixture f;
+        f.info.Format = TEXF_RGBA8_; // decoding fills mipScratch
+        const auto key = static_cast<std::uint64_t>(f.info.CacheID);
+        const auto ensure = [&] { return EnsureTexture(f.s, f.info, 0, false, false); };
+        if (previouslyCached) {
+            CHECK(ensure() == key);
+            // The resize needs new storage even though there is already a texture.
+            f.mip.USize = f.info.USize / 2;
+        }
+        uploads = 0;
+        failTextureUpload = true;
+        CHECK(ensure() == 0 && uploads == 1);
+        failTextureUpload = false;
+        CHECK(!f.s.backend.LookupTexture(key));
+        CHECK(f.s.texMeta.contains(key) == previouslyCached);
+
+        // The original size can come back before the upload is ready to retry.
+        f.mip.USize = f.info.USize;
+        f.s.mipScratch.clear();
+        CHECK(ensure() == 0 && uploads == 1 && f.s.mipScratch.empty());
+
+        // A change arriving during the delay must survive until a successful upload.
+        f.info.bRealtimeChanged = 1;
+        if (previouslyCached) {
+            f.info.NumMips = 2;
+            DeviceUpdateTextureRect(&f.device, f.info, 0, 0, 1, 1);
+            f.info.NumMips = 1;
+            CHECK(f.s.texMeta.at(key).stale);
+        }
+        f.pixels[2] = 87;
+        CHECK(ensure() == 0 && uploads == 1 && f.s.mipScratch.empty());
+        CHECK(f.info.bRealtimeChanged);
+        if (previouslyCached) CHECK(f.s.texMeta.at(key).stale);
+
+        for (int frame = 0; frame < 60; ++frame) {
+            DeviceUnlock(&f.device, 0);
+            f.lock();
+        }
+        CHECK(ensure() == key && uploads == 2);
+        CHECK(f.s.mipScratch.at(0).at(0) == 87);
+        CHECK(!f.info.bRealtimeChanged && !f.s.texMeta.at(key).stale);
     }
 }
 
@@ -847,7 +1087,8 @@ void TestLightmapBounds() {
         light.VClamp = vClamp;
         f.wall(surface);
         const auto& bounds = f.s.backend.State().lightmapBounds;
-        CHECK(bounds[0] == 0 && bounds[1] == 0 && bounds[2] * 64 == u && bounds[3] * 64 == v);
+        CHECK(bounds[0] == 0 && bounds[1] == 0 &&
+              std::is_eq(bounds[2] * 64 <=> u) && std::is_eq(bounds[3] * 64 <=> v));
     };
     check(13, 40, 13, 40);
     check(1, 64, 1, 64);
@@ -1142,6 +1383,7 @@ void TestSkippedLock() {
 } // namespace
 
 int main() {
+    CHECK(CheckedInstanceSize() == sizeof(UUrGLRenderDevice));
     unsetenv("HOME");
     for (char** var = environ; *var;) {
         const std::string name(*var, std::strcspn(*var, "="));
@@ -1149,7 +1391,10 @@ int main() {
         else ++var;
     }
     TestEndFlash();
+    TestWindowAndBrightness();
     TestDeviceSettings();
+    TestReentrantExit();
+    TestFrameDump();
     TestHomeSettings();
     TestLodBias();
     TestTextureVariants();
@@ -1161,6 +1406,7 @@ int main() {
     TestLostContext();
     TestBlackKeyDiffuse();
     TestRectFallback();
+    TestDeferredTextureUpload();
     TestTileBatch();
     TestTileScale();
     TestLineDepth();

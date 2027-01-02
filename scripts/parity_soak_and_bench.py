@@ -101,7 +101,7 @@ def run_interactive_ut2004(
         steps_json = out_dir / f"{name}_steps.json"
         steps = [dict(step) for step in steps]
         for step in steps:
-            if match := re.search(r"^open\s+([^?\s]+)", step.get("exec", ""), re.I | re.M):
+            if match := re.search(r"^open\s+([^?\s]+)", step.get("exec", ""), re.IGNORECASE | re.MULTILINE):
                 step["map"] = match[1]
         steps_json.write_text(json.dumps(steps))
 
@@ -215,7 +215,10 @@ sys.exit(rc if rc > 0 else 128 - rc)
         env["HOME"] = str(sb / "home")
         env["XDG_CONFIG_HOME"] = str(sb / "xdg-config")
         env["XDG_DATA_HOME"] = str(sb / "xdg-data")
+        # Keep repeated captures in the sandbox. The 3374 PNG thread holds
+        # an additional RGB frame after every stock SHOT.
         if renderer == "urgl":
+            env["URGL_SHOT_DIR"] = str(sb / "game/ScreenShots")
             env.update(ab.urgl_env_for_preset(preset))
         if extra_env:
             env.update(extra_env)
@@ -230,7 +233,7 @@ sys.exit(rc if rc > 0 else 128 - rc)
         recordings = []
         if keep_demos:
             for step in steps:
-                for demo in re.findall(r"^demorec\s+([^\s/\\]+)", step.get("exec", ""), re.I | re.M):
+                for demo in re.findall(r"^demorec\s+([^\s/\\]+)", step.get("exec", ""), re.IGNORECASE | re.MULTILINE):
                     recording = ab.private_file(sb / "game/Demos" / f"{demo}.demo4")
                     recording.unlink(missing_ok=True)
                     recordings.append(recording)
@@ -251,10 +254,10 @@ sys.exit(rc if rc > 0 else 128 - rc)
         log_txt = log_path.read_text(encoding="latin-1", errors="replace") if log_path.is_file() else ""
         run_txt = runlog.read_text(encoding="latin-1", errors="replace") if runlog.is_file() else ""
         gl_errors, crashes = ab.collect_run_errors(log_txt, run_txt, renderer)
-        expected_shots = sum(len(re.findall(r"^shot\s*$", step.get("exec", ""), re.I | re.M))
+        expected_shots = sum(len(re.findall(r"^shot\s*$", step.get("exec", ""), re.IGNORECASE | re.MULTILINE))
                              for step in steps)
 
-        travel_error = re.search(r"^Map did not load: .+$", run_txt, re.M)
+        travel_error = re.search(r"^Map did not load: .+$", run_txt, re.MULTILINE)
         result = {
             "travel_failure": travel_error[0] if travel_error else None,
             "name": name,

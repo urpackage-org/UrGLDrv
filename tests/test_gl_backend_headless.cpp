@@ -1,12 +1,14 @@
 // Headless golden-pixel tests for UrGLBackend on an offscreen EGL OpenGL 4.5 Core context.
-// Needs no EGL/GL headers or link libraries: libEGL.so.1 (and libGL.so.1) are dlopen'ed.
+// No EGL/GL headers needed. CMake links EGL when available. Other builds load it at runtime.
 // Link with gl_loader.cpp, gl_shaders.cpp, gl_backend.cpp, urgl_config.cpp and -ldl.
 // Without a usable context the test prints SKIP and returns 77, which CTest reports as skipped.
-// With URGL_REQUIRE_GL_TEST=1 it fails instead.
+// With URGL_REQUIRE_GL_TEST=1 or URGL_TEST_RENDER_NODE=/dev/dri/renderD... it fails instead.
 
 #include <dlfcn.h>
 
+#include <chrono>
 #include <cmath>
+#include <compare>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -15,8 +17,14 @@
 #include <cstring>
 #include <functional>
 #include <limits>
+#include <map>
+#include <memory>
+#include <set>
 #include <string>
+#include <thread>
+#include <type_traits>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "../src/gl/gl_backend.h"
@@ -42,6 +50,9 @@ constexpr EGLint kEglNone = 0x3038, kEglSurfaceType = 0x3033, kEglPbufferBit = 0
 constexpr EGLenum kEglOpenGLApi = 0x30A2, kEglPlatformSurfacelessMesa = 0x31DD;
 
 using EglProc = void (*)();
+#if defined(URGL_TEST_LINK_EGL)
+extern "C" EglProc eglGetProcAddress(const char*);
+#endif
 
 struct EglApi {
     EglProc (*GetProcAddress)(const char*) = nullptr;
@@ -68,7 +79,7 @@ bool g_debugContext = false;
 
 template <typename Fn>
 bool Sym(Fn& out, const char* name) {
-    out = reinterpret_cast<Fn>(dlsym(g_eglLib, name));
+    out = reinterpret_cast<Fn>(dlsym(g_eglLib ? g_eglLib : RTLD_DEFAULT, name));
     return out != nullptr;
 }
 
@@ -152,10 +163,20 @@ bool TryDisplay(void* display) {
 }
 
 bool CreateContext() {
+#if defined(URGL_TEST_LINK_EGL)
+    // RTLD_DEFAULT finds the linked library's core functions, including on EGL
+    // versions where eglGetProcAddress only resolves extension entry points.
+    egl.GetProcAddress = &eglGetProcAddress;
+#else
     g_eglLib = dlopen("libEGL.so.1", RTLD_NOW | RTLD_LOCAL);
     if (!g_eglLib) return false;
+    if (!Sym(egl.GetProcAddress, "eglGetProcAddress")) {
+        CloseLibraries();
+        return false;
+    }
+#endif
     g_glLib = dlopen("libGL.so.1", RTLD_NOW | RTLD_LOCAL); // optional fallback
-    if (!(Sym(egl.GetProcAddress, "eglGetProcAddress") && Sym(egl.GetDisplay, "eglGetDisplay") &&
+    if (!(Sym(egl.GetDisplay, "eglGetDisplay") &&
           Sym(egl.Initialize, "eglInitialize") && Sym(egl.Terminate, "eglTerminate") &&
           Sym(egl.BindAPI, "eglBindAPI") && Sym(egl.ChooseConfig, "eglChooseConfig") &&
           Sym(egl.CreatePbufferSurface, "eglCreatePbufferSurface") &&
@@ -169,6 +190,35 @@ bool CreateContext() {
 
     using PlatformExtFn = void* (*)(EGLenum, void*, const EGLint*);
     using PlatformFn = void* (*)(EGLenum, void*, const std::intptr_t*);
+    // Select by DRM render node instead of routing through Mesa's DRI_PRIME
+    // display lookup, which leaks a device-name allocation on some drivers.
+    // Never substitute a default GPU or software device for an explicit request.
+    if (const char* requested = std::getenv("URGL_TEST_RENDER_NODE")) {
+        using QueryFn = EGLBoolean (*)(EGLint, void**, EGLint*);
+        using NameFn = const char* (*)(void*, EGLint);
+        const auto query = reinterpret_cast<QueryFn>(egl.GetProcAddress("eglQueryDevicesEXT"));
+        const auto name = reinterpret_cast<NameFn>(egl.GetProcAddress("eglQueryDeviceStringEXT"));
+        const auto ext = reinterpret_cast<PlatformExtFn>(
+            egl.GetProcAddress("eglGetPlatformDisplayEXT"));
+        constexpr EGLint renderNode = 0x3377; // EGL_DRM_RENDER_NODE_FILE_EXT
+        constexpr EGLenum platformDevice = 0x313F; // EGL_PLATFORM_DEVICE_EXT
+        void* devices[64]{};
+        EGLint count = 0;
+        if (*requested && query && name && ext && query(64, devices, &count) &&
+            count > 0 && count <= 64) {
+            for (EGLint i = 0; i < count; ++i) {
+                const char* path = name(devices[i], renderNode);
+                if (path && std::strcmp(path, requested) == 0 &&
+                    TryDisplay(ext(platformDevice, devices[i], nullptr))) {
+                    std::printf("EGL render node: %s\n", path);
+                    return true;
+                }
+            }
+        }
+        std::fprintf(stderr, "ERROR: requested EGL render node unavailable\n");
+        CloseLibraries();
+        return false;
+    }
     if (const auto ext = reinterpret_cast<PlatformExtFn>(
             egl.GetProcAddress("eglGetPlatformDisplayEXT"))) {
         if (TryDisplay(ext(kEglPlatformSurfacelessMesa, nullptr, nullptr))) return true;
@@ -1740,7 +1790,7 @@ void TestPhase32Shading(UrGLBackend& b) {
     b.SetPom(false, 0.035f);
 }
 
-void TestPhase33HdrAndHud(UrGLBackend& b) {
+void CheckHdrAndHud(UrGLBackend& b) {
     // 1. HDR unclamping: a 2.0 lit surface must be strictly brighter than a 1.0 surface under
     //    both ACES (mode 1) and AgX (mode 2), and Exposure must scale luminance.
     const auto renderHdrPair = [&](int mode, float exposure) {
@@ -1892,6 +1942,10 @@ void TestPhase33HdrAndHud(UrGLBackend& b) {
         CHECK(hdrTr.At(48, 32).r > hdrTr.At(16, 32).r);
     }
 
+}
+
+void TestPhase33HdrAndHud(UrGLBackend& b) {
+    CheckHdrAndHud(b);
     // 6. Linear-space bloom + ACES / AgX stays finite and well-behaved (even at extreme settings)
     //    and produces a clean linear glow without gamma-squared exaggeration or NaN corruption.
     for (int mode : {1, 2}) {
@@ -3246,9 +3300,8 @@ void TestV032PbrUpgrades(UrGLBackend& b) {
     b.SetToneMap(0, 1.0f);
     b.SetBloom(false, 0.9f, 0.5f);
 
-    // 2. SkinMaskInOrmAlpha: orm.a=255 matches BareSkinMatte=1 identically when ormHasSkinMask=true;
-    //    orm.a=0 matches off; orm.a=128 blends smoothly; ormHasSkinMask=false never forces matte;
-    //    POM is disabled even when kOrmHasHeight bit is set.
+    // 2. A full skin mask matches bare skin. Zero disables the matte effect and half
+    //    strength blends it. Ignore missing masks and never treat a skin mask as POM height.
     const auto renderSkinTerm = [&](bool bareSkin, bool skinInAlpha, bool ormHasSkinMask,
                                     std::uint64_t ormId, std::uint8_t channels) {
         b.SetSkinScatter(true);
@@ -4506,10 +4559,10 @@ void TestUe1ParityAndRg8(UrGLBackend& b) {
         CHECK(Upload(b, kHalfLmTex, 1, 1, TexFormat::RGBA8, halfLmBgra, sizeof(halfLmBgra)) != 0);
 
         const auto renderPremulPbr = [&](std::uint64_t diffTex, std::uint32_t vcol, float specScale,
-                                         std::uint64_t lmId) {
+                                         std::uint64_t lmId, bool overbright = false) {
             Begin(b, 0, 0, 0);
             b.SetTransform(TransformType::CameraToScreen, Mat4::Identity());
-            b.SetLighting(false, false, false, lmId, false);
+            b.SetLighting(false, overbright, overbright, lmId, false);
             MaterialDesc m = Pbr(diffTex, kFlatN, kOrmSmooth);
             m.blendMode = BlendMode::Premultiplied;
             m.ue1BakedPbr = true;
@@ -4540,6 +4593,18 @@ void TestUe1ParityAndRg8(UrGLBackend& b) {
         CHECK(fullSpec < 250 && fullDelta >= 10);
         CHECK(Near(halfSpec * 2, fullSpec, 6));
         CHECK(Near(halfDelta * 2, fullDelta, 4));
+
+        // UT99's default lighting halves the packed RGB, then doubles it in the shader.
+        const auto highlight = [&](std::uint32_t color) {
+            const int on = renderPremulPbr(kOpaqueWhiteTex, color, 4.0f, 0, true).g;
+            const int off = renderPremulPbr(kOpaqueWhiteTex, color, 0.0f, 0, true).g;
+            CHECK(on < 250);
+            return on - off;
+        };
+        const int full2x = highlight(0xff404040u), half2x = highlight(0x80202020u);
+        std::printf("UT99 overbright highlight: full=%d half=%d\n", full2x, half2x);
+        CHECK(full2x >= 10 && Near(half2x * 2, full2x, 4));
+        CHECK(renderPremulPbr(kTransBlackTex, kWhite, 4.0f, 0, true).g == 0);
     }
 
     // 6. Codex M6: UpdateTextureRect on native TexFormat::L8 (GL_RED) and TexFormat::RG8 (GL_RG).
@@ -4603,11 +4668,12 @@ void TestCharacterVisuals(UrGLBackend& b) {
     base.hasPbrOrm = base.hasPbrRm = true;
     base.ormChannels = 0; // scalar overrides only
     base.roughness = 0.9f;
-    const auto lit = [&](const MaterialDesc& m, Vec3 direction, bool enabled = true) {
+    const auto lit = [&](const MaterialDesc& m, Vec3 direction, bool enabled = true,
+                         bool collapseUv = false) {
         Begin(b, 0, 0, 0);
         b.SetLighting(true, false, false, 0, false);
         b.SetAmbientLight({0.0f, 0.0f, 0.0f, 1.0f});
-        b.SetUpVector({1.0f, 0.0f, 0.0f}); // strand direction without a normal map
+        b.SetUpVector({1.0f, 0.0f, 0.0f}); // strand fallback for degenerate UVs
         LightDesc light;
         light.enabled = enabled;
         light.directional = true;
@@ -4615,7 +4681,16 @@ void TestCharacterVisuals(UrGLBackend& b) {
         light.color = {1.0f, 1.0f, 1.0f};
         b.SetLight(0, light);
         b.SetMaterial(m);
-        DrawLit(b, kWhite);
+        if (collapseUv) {
+            Mat4 view = Mat4::Identity();
+            view.m[14] = 0.5f;
+            b.SetTransform(TransformType::WorldToCamera, view);
+            QuadDesc q;
+            q.u1 = q.v1 = 0;
+            DrawQuad(b, q);
+        } else {
+            DrawLit(b, kWhite);
+        }
         return Read(b);
     };
 
@@ -4657,10 +4732,20 @@ void TestCharacterVisuals(UrGLBackend& b) {
     MaterialDesc hair = base;
     hair.hairProfile = true;
     hair.hairShift = 0.4f;
+    // With valid UVs the strand axis must be the same with and without a flat normal map.
+    CHECK(UploadSolid(b, 9816, 128, 128, 255) != 0);
+    MaterialDesc flatHair = hair;
+    flatHair.hasNormalMap = true;
+    flatHair.normalMapCacheId = 9816;
+    flatHair.normalStrength = 0.0f;
+    const int noMap = lit(hair, key).At(47, 32).g;
+    const int flatMap = lit(flatHair, key).At(47, 32).g;
+    std::printf("Hair highlight: no map=%d flat map=%d\n", noMap, flatMap);
+    CHECK(Near(noMap, flatMap, 2));
     const int isotropic = lit(base, key).At(47, 32).g;
-    const int forward = lit(hair, key).At(47, 32).g;
+    const int forward = lit(hair, key, true, true).At(47, 32).g;
     hair.hairShift = -0.4f;
-    const int backward = lit(hair, key).At(47, 32).g;
+    const int backward = lit(hair, key, true, true).At(47, 32).g;
     CHECK(forward > isotropic + 30 && forward > backward + 30);
 
     // Light and view on the same side give a grazing half-vector for Charlie sheen.
@@ -4678,6 +4763,45 @@ void TestCharacterVisuals(UrGLBackend& b) {
     cloth.sheenRoughness = 0.05f;
     CHECK(lit(cloth, side).At(56, 32).b + 5 < blue.b);
 
+    // An explicit cubemap disables ambient sheen. A zero specular scale isolates that
+    // term from the direct sheen and the ordinary ambient reflection.
+    {
+        constexpr std::array<std::uint8_t, 4> cubeFace{0, 0, 0, 255};
+        TextureUploadDesc cube;
+        cube.cacheId = 9817;
+        cube.revision = 1;
+        cube.width = cube.height = cube.numMips = 1;
+        cube.format = TexFormat::RGBA8;
+        cube.isCubemap = true;
+        for (auto& face : cube.mips) {
+            face[0].data = cubeFace.data();
+            face[0].size = cubeFace.size();
+            face[0].width = face[0].height = 1;
+        }
+        CHECK(b.UploadCubemap(cube) != 0);
+
+        MaterialDesc fabric = cloth;
+        fabric.specularScale = 0.0f;
+        fabric.sheenColor = {0.0f, 0.0f, 2.0f};
+        const auto renderAmbientSheen = [&](bool ibl) {
+            b.SetAmbientIbl(ibl);
+            return lit(fabric, side).At(60, 32);
+        };
+        const Rgb noCubeOff = renderAmbientSheen(false);
+        const Rgb noCubeOn = renderAmbientSheen(true);
+        CHECK(Near(noCubeOn.r, noCubeOff.r, 1) && Near(noCubeOn.g, noCubeOff.g, 1));
+        CHECK(noCubeOn.b > noCubeOff.b + 2);
+        fabric.stages[2].texCacheId = cube.cacheId;
+        fabric.stages[2].isCubemap = fabric.stages[2].isValid = true;
+        fabric.legacySlotMask |= 1u << 2;
+        const Rgb cubeOff = renderAmbientSheen(false);
+        const Rgb cubeOn = renderAmbientSheen(true);
+        CHECK(Near(cubeOff.b, noCubeOff.b, 1));
+        CHECK(Near(cubeOn.r, cubeOff.r, 1) && Near(cubeOn.g, cubeOff.g, 1) &&
+              Near(cubeOn.b, cubeOff.b, 1));
+        b.SetAmbientIbl(false);
+    }
+
     MaterialDesc lacquer = base;
     lacquer.stages[0].texCacheId = red;
     lacquer.clearcoatRoughness = 0.06f;
@@ -4687,6 +4811,37 @@ void TestCharacterVisuals(UrGLBackend& b) {
     const Image coated = lit(lacquer, key);
     EXPECT_PIXEL(coated, 32, 32, 255, 255, 255, __LINE__);
     CHECK(coated.At(36, 32).g < 25);
+    // Skin and armor share the same material. Only the armor should reflect the clear coat.
+    {
+        constexpr std::uint64_t mask = 9815;
+        std::uint8_t maskPixels[8 * 4]{};
+        for (int x = 0; x < 8; ++x) {
+            maskPixels[4 * x + 1] = 230;
+            maskPixels[4 * x + 2] = 255;
+            maskPixels[4 * x + 3] = x < 2 ? 0 : 255;
+        }
+        CHECK(Upload(b, mask, 8, 1, TexFormat::RGBA8, maskPixels, sizeof(maskPixels)) != 0);
+        MaterialDesc mixed = lacquer;
+        mixed.skinMaskInOrmAlpha = mixed.ormHasSkinMask = true;
+        mixed.pbrOrmCacheId = mask;
+        mixed.ormChannels = 7;
+        const int skinCoat = lit(mixed, key).At(32, 32).g;
+        const Vec3 armorKey{49.0f / 32.0f, 0.0f, 1.0f};
+        CHECK(lit(mixed, armorKey).At(7, 32).g > 200);
+        mixed.clearcoat = 0.0f;
+        const int skinMatte = lit(mixed, key).At(32, 32).g;
+        std::printf("Skin mask: coat=%d matte=%d\n", skinCoat, skinMatte);
+        CHECK(skinMatte < 100 && Near(skinCoat, skinMatte, 1));
+        const int plainEdge = lit(mixed, side).At(56, 32).b;
+        mixed.eyeProfile = mixed.hairProfile = true;
+        mixed.sheen = 2.0f;
+        CHECK(Near(lit(mixed, side).At(56, 32).b, plainEdge, 1));
+        CHECK(lit(mixed, key, false).At(32, 32).g == 0);
+        mixed.bareSkinMatte = true;
+        mixed.skinMaskInOrmAlpha = false;
+        mixed.clearcoat = 1.0f;
+        CHECK(Near(lit(mixed, key).At(32, 32).g, skinMatte, 1));
+    }
     lacquer.clearcoatRoughness = 0.8f;
     CHECK(lit(lacquer, key).At(32, 32).g < 30);
 
@@ -4740,6 +4895,32 @@ void TestCharacterVisuals(UrGLBackend& b) {
     CHECK(eyeFadeBlack.r == 0 && eyeFadeBlack.g == 0 && eyeFadeBlack.b == 0);
     const Rgb eyeDimSocket = ue1Eye(0xff101010u);
     CHECK(eyeDimSocket.g >= 20);
+    // Even a metal or cloth shader must fade to black with the actor.
+    const auto fade = [&](MaterialDesc m, bool ibl) {
+        b.SetAmbientIbl(ibl);
+        Begin(b, 0, 0, 0);
+        b.SetTransform(TransformType::CameraToScreen, MakePerspectiveZ(true, 1.0f, 100.0f));
+        b.SetLighting(false, true, true, 0, false);
+        m.ue1BakedPbr = true;
+        b.SetMaterial(m);
+        DrawQuad(b, {-2.0f, -2.0f, 2.0f, 2.0f, 2.0f, 0xff000000u});
+        return Read(b).At(60, 60).g;
+    };
+    MaterialDesc faded = base;
+    faded.metallic = 1.0f;
+    faded.roughness = 0.15f;
+    const int metalFade = fade(faded, true);
+    faded = base;
+    faded.sheen = 2.0f;
+    faded.sheenColor = {2.0f, 2.0f, 2.0f};
+    const int clothFade = fade(faded, true);
+    faded = base;
+    faded.rimColor = {1.0f, 1.0f, 1.0f};
+    faded.rimStrength = 2.0f;
+    faded.rimPower = 1.0f;
+    const int rimFade = fade(faded, false);
+    std::printf("UT99 black fade: metal=%d cloth=%d rim=%d\n", metalFade, clothFade, rimFade);
+    CHECK(metalFade == 0 && clothFade == 0 && rimFade == 0);
 
     // At x=32 alpha is 128 and fwidth is 4 in byte units. A threshold just above
     // 128 rejects that column in hard mode and gives partial coverage with MSAA.
@@ -4776,6 +4957,32 @@ void TestCharacterVisuals(UrGLBackend& b) {
     edge(4, false);
     edge(4, true);
     edge(0, true);
+
+    // Uniform alpha at the threshold is fully cut. Only a varying edge should leave
+    // partial samples. Keep both the material and the engine cutoffs strict.
+    {
+        b.SetMsaaSamples(4);
+        b.SetAlphaToCoverage(true);
+        for (bool engineCutoff : {false, true}) {
+            for (int alpha : {101, 102, 103}) {
+                Begin(b, 0, 0, 0);
+                b.SetLighting(false, false, false, 0, false);
+                MaterialDesc m = Flat();
+                m.useConstantColor = true;
+                m.constantColor = {1.0f, 1.0f, 1.0f, static_cast<float>(alpha) / 255.0f};
+                m.alphaTest = engineCutoff;
+                m.alphaRef = engineCutoff ? 102 : 0;
+                m.alphaCutout = engineCutoff ? 0.0f : 102.0f / 255.0f;
+                b.SetMaterial(m);
+                DrawQuad(b);
+                GLint active = 0;
+                gl.GetIntegerv(GL_SAMPLE_ALPHA_TO_COVERAGE, &active);
+                CHECK(active != 0);
+                const int expected = alpha > 102 ? 255 : 0;
+                EXPECT_PIXEL(Read(b), 32, 32, expected, expected, expected, __LINE__, 0);
+            }
+        }
+    }
 
     // AlphaToCoverage endpoint rejection: alphaCutout=1.0 rejects all pixels, and alphaTest with
     // alphaRef=0 still rejects zero-alpha pixels cleanly.
@@ -6808,9 +7015,6 @@ void TestCombinerLightsFirstPicture(UrGLBackend& b) {
         return Read(b);
     };
 
-    constexpr std::uint8_t kLit1 = kCombineLitArg1, kLit2 = kCombineLitArg2,
-                           kLitBoth = kCombineLitArg1 | kCombineLitMask,
-                           kInvert1 = kCombineInvertAlpha1, kInvert2 = kCombineInvertAlpha2;
     using Op = CombineOp;
     using Alpha = AlphaOp;
     struct Case {
@@ -6824,28 +7028,28 @@ void TestCombinerLightsFirstPicture(UrGLBackend& b) {
     };
     // Light 0.5. First picture (200,100,40) solid, second (40,80,120) alpha 1/4, own mask 3/4.
     const Case cases[] = {
-        {Op::UseMat1, Alpha::UseAlphaMat1, kMask, false, kLit1, false, {100, 50, 20}},
-        {Op::UseMat2, Alpha::UseAlphaMat1, kMask, false, kLit1, false, {40, 80, 120}},
-        {Op::Multiply, Alpha::UseAlphaMat1, kMask, false, kLit1, false, {16, 16, 9}},
-        {Op::Add, Alpha::UseAlphaMat1, kMask, false, kLit1, false, {140, 130, 140}},
-        {Op::Subtract, Alpha::UseAlphaMat1, kMask, false, kLit1, false, {0, 30, 100}},
-        {Op::AlphaBlendWithMask, Alpha::UseMask, kMask, false, kLit1, false, {55, 73, 95}},
-        {Op::AlphaBlendWithMask, Alpha::UseMask, kMask, true, kLit1, false, {85, 58, 45}},
-        {Op::AlphaBlendWithMask, Alpha::UseMask, kSecond, false, kLit1, false, {85, 58, 45}},
+        {Op::UseMat1, Alpha::UseAlphaMat1, kMask, false, kCombineLitArg1, false, {100, 50, 20}},
+        {Op::UseMat2, Alpha::UseAlphaMat1, kMask, false, kCombineLitArg1, false, {40, 80, 120}},
+        {Op::Multiply, Alpha::UseAlphaMat1, kMask, false, kCombineLitArg1, false, {16, 16, 9}},
+        {Op::Add, Alpha::UseAlphaMat1, kMask, false, kCombineLitArg1, false, {140, 130, 140}},
+        {Op::Subtract, Alpha::UseAlphaMat1, kMask, false, kCombineLitArg1, false, {0, 30, 100}},
+        {Op::AlphaBlendWithMask, Alpha::UseMask, kMask, false, kCombineLitArg1, false, {55, 73, 95}},
+        {Op::AlphaBlendWithMask, Alpha::UseMask, kMask, true, kCombineLitArg1, false, {85, 58, 45}},
+        {Op::AlphaBlendWithMask, Alpha::UseMask, kSecond, false, kCombineLitArg1, false, {85, 58, 45}},
         // The first picture as its own mask: its alpha comes with the vertex alpha.
-        {Op::AlphaBlendWithMask, Alpha::UseMask, kFirst, false, kLitBoth, false, {70, 65, 70}},
-        {Op::AlphaBlendWithMask, Alpha::UseMask, kFirst, true, kLitBoth, false, {100, 50, 20}},
+        {Op::AlphaBlendWithMask, Alpha::UseMask, kFirst, false, kCombineLitArg1 | kCombineLitMask, false, {70, 65, 70}},
+        {Op::AlphaBlendWithMask, Alpha::UseMask, kFirst, true, kCombineLitArg1 | kCombineLitMask, false, {100, 50, 20}},
         // Material2 drawn first.
-        {Op::Add, Alpha::UseAlphaMat1, kMask, false, kLit2, false, {220, 140, 100}},
+        {Op::Add, Alpha::UseAlphaMat1, kMask, false, kCombineLitArg2, false, {220, 140, 100}},
         // Alpha, over a blue (200) background.
-        {Op::UseMat2, Alpha::UseAlphaMat1, kMask, false, kLit1, true, {20, 40, 160}},
-        {Op::UseMat1, Alpha::UseAlphaMat2, kMask, false, kLit1, true, {25, 13, 155}},
-        {Op::UseMat1, Alpha::Multiply, kMask, false, kLit1, true, {13, 6, 177}},
-        {Op::UseMat1, Alpha::Add, kMask, false, kLit1, true, {76, 38, 65}},
-        {Op::UseMat1, Alpha::UseMask, kMask, false, kLit1, true, {75, 38, 65}},
+        {Op::UseMat2, Alpha::UseAlphaMat1, kMask, false, kCombineLitArg1, true, {20, 40, 160}},
+        {Op::UseMat1, Alpha::UseAlphaMat2, kMask, false, kCombineLitArg1, true, {25, 13, 155}},
+        {Op::UseMat1, Alpha::Multiply, kMask, false, kCombineLitArg1, true, {13, 6, 177}},
+        {Op::UseMat1, Alpha::Add, kMask, false, kCombineLitArg1, true, {76, 38, 65}},
+        {Op::UseMat1, Alpha::UseMask, kMask, false, kCombineLitArg1, true, {75, 38, 65}},
         // An inverted mask that is one of the two pictures turns that picture's alpha around.
-        {Op::UseMat1, Alpha::UseAlphaMat1, kFirst, true, kLit1 | kInvert1, true, {0, 0, 200}},
-        {Op::UseMat1, Alpha::UseAlphaMat2, kSecond, true, kLit1 | kInvert2, true, {75, 38, 65}},
+        {Op::UseMat1, Alpha::UseAlphaMat1, kFirst, true, kCombineLitArg1 | kCombineInvertAlpha1, true, {0, 0, 200}},
+        {Op::UseMat1, Alpha::UseAlphaMat2, kSecond, true, kCombineLitArg1 | kCombineInvertAlpha2, true, {75, 38, 65}},
     };
     for (const Route route : kRoutes) {
         for (const Case& c : cases) {
@@ -6860,7 +7064,7 @@ void TestCombinerLightsFirstPicture(UrGLBackend& b) {
         }
 
         const MaterialDesc add =
-            material(route, Op::Add, Alpha::UseAlphaMat1, kMask, false, kLit1);
+            material(route, Op::Add, Alpha::UseAlphaMat1, kMask, false, kCombineLitArg1);
         EXPECT_PIXEL(render(add, {true, false}), 32, 32, 140, 130, 140, __LINE__, 3);
         EXPECT_PIXEL(render(add, {false, false}), 32, 32, 240, 180, 160, __LINE__, 3);
         // Walls: the lightmap comes last and lights the mix.
@@ -6869,7 +7073,7 @@ void TestCombinerLightsFirstPicture(UrGLBackend& b) {
         const Light bright{false, true, true, 0, 0xFFFFFFFFu};
         EXPECT_PIXEL(render(add, bright), 32, 32, 255, 255, 200, __LINE__, 3);
         const MaterialDesc sub =
-            material(route, Op::Subtract, Alpha::UseAlphaMat1, kMask, false, kLit1);
+            material(route, Op::Subtract, Alpha::UseAlphaMat1, kMask, false, kCombineLitArg1);
         EXPECT_PIXEL(render(sub, bright), 32, 32, 0, 0, 40, __LINE__, 3);
 
         // Add_With_Mask_Modulation reads Material2's alpha, never the mask, and keeps the light
@@ -6881,7 +7085,7 @@ void TestCombinerLightsFirstPicture(UrGLBackend& b) {
         EXPECT_PIXEL(render(glow, {}), 32, 32, 45, 53, 65, __LINE__, 3);
         glow.blendMode = BlendMode::AlphaBlend;
         EXPECT_PIXEL(render(glow, {}), 32, 32, 34, 40, 99, __LINE__, 3);
-        glow = material(route, Op::AddWithMaskMod, Alpha::UseAlphaMat1, kSecond, true, kInvert2);
+        glow = material(route, Op::AddWithMaskMod, Alpha::UseAlphaMat1, kSecond, true, kCombineInvertAlpha2);
         glow.combinerLightsFirst = false;
         EXPECT_PIXEL(render(glow, {}), 32, 32, 95, 78, 75, __LINE__, 3);
     }
@@ -6889,7 +7093,7 @@ void TestCombinerLightsFirstPicture(UrGLBackend& b) {
     // Two levels: (second - first * light) + a constant.
     for (const Route route : {kNodes, kNodesBumpy}) {
         MaterialDesc nested =
-            material(route, Op::Subtract, Alpha::UseAlphaMat1, kMask, false, kLit1);
+            material(route, Op::Subtract, Alpha::UseAlphaMat1, kMask, false, kCombineLitArg1);
         nested.extraConstColors[0] = {10.0f / 255.0f, 20.0f / 255.0f, 30.0f / 255.0f, 1.0f};
         nested.combineNodes[1].op = Op::Add;
         nested.combineNodes[1].arg1 = kExprNodeBase;
@@ -7652,14 +7856,22 @@ void TestDiagnosticsLog(UrGLBackend&) {
             CHECK(c.Init(&FakeProc));
             CHECK(UploadSolid(c, 19725, 10, 20, 30) != 0);
             for (int i = 0; i < 90; ++i) {
+                if (i == 65) std::this_thread::sleep_for(std::chrono::milliseconds(130));
+                if (i == 70 && !contextLost) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1010));
+                }
                 c.BeginFrame(64, 64);
                 c.EndFrame();
                 c.FlushDiagnostics();
             }
             CHECK(CountLines("FPS summary") == 0);
+            CHECK(CountLines("FPS slow frame:") >= 1);
+            CHECK(CountLines("ending at frame 66") == 1);
+            if (!contextLost) CHECK(CountLines("FPS gap:") >= 1);
             gGlDeletes = 0;
             if (contextLost) CHECK(!c.Init(nullptr));
             else c.Shutdown();
+            CHECK(CountLines("FPS slow frames:") == 1);
             CHECK(CountLines("FPS summary") == 1);
         }
         CHECK(CountLines("FPS summary") == 1 && CountLines("missing") == 0);
@@ -7689,7 +7901,7 @@ void TestAnisotropyFromEnvironment(UrGLBackend&) {
         CHECK(UploadSolid(c, 19731, 10, 20, 30) != 0);
         c.SetMaterial(Textured(19731));
         DrawQuad(c);
-        CHECK(g_fakeSampler != 0 && g_anisotropy[g_fakeSampler] == t.expected);
+        CHECK(g_fakeSampler != 0 && std::is_eq(g_anisotropy[g_fakeSampler] <=> t.expected));
         c.EndFrame();
         c.Shutdown();
     }
@@ -7742,7 +7954,14 @@ void TestNoSmoothKeepsMipmaps(UrGLBackend& b) {
     }
 }
 
+bool g_failShaderCreation = false;
+GLuint (*g_realCreateShader)(GLenum) = nullptr;
+GLuint FailingCreateShader(GLenum type) {
+    return g_failShaderCreation ? 0 : g_realCreateShader(type);
+}
+
 bool g_failUploads = false;
+bool g_failExtraMips = false;
 GLsizeiptr g_failFrom = 0; // only buffers of this many bytes and up
 GLenum g_injectedError = 0;
 void (*g_realTexImage2D)(GLenum, GLint, GLint, GLsizei, GLsizei, GLint, GLenum, GLenum,
@@ -7751,10 +7970,621 @@ void (*g_realBufferData)(GLenum, GLsizeiptr, const void*, GLenum) = nullptr;
 GLenum (*g_realGetError)() = nullptr;
 void FailingTexImage2D(GLenum target, GLint level, GLint internalFormat, GLsizei w, GLsizei h,
                        GLint border, GLenum format, GLenum type, const void* data) {
-    if (g_failUploads) g_injectedError = 0x0505; // GL_OUT_OF_MEMORY
+    if (g_failUploads || (g_failExtraMips && level > 0)) g_injectedError = 0x0505; // GL_OUT_OF_MEMORY
     else g_realTexImage2D(target, level, internalFormat, w, h, border, format, type, data);
 }
+const char* g_testVendor = nullptr;
+bool g_failLayoutBuffer = false;
+unsigned g_layoutDraws = 0, g_lineDraws = 0;
+unsigned g_meshParticles = 0, g_reflectionMasks = 0, g_twoSidedSkins = 0;
+const UrGLBackend* g_warmupProbe = nullptr;
+GLuint g_warmupArray = 0; // the scratch vertex array of the warm-up
+std::vector<GLuint> g_warmupBuffers; // made after that array
+unsigned g_addProjectors = 0, g_modulateProjectors = 0, g_addParticles = 0;
+const GLubyte* (*g_realGetString)(GLenum) = nullptr;
+const GLubyte* TestGetString(GLenum name) {
+    if (g_testVendor && name == GL_VENDOR) return reinterpret_cast<const GLubyte*>(g_testVendor);
+    return g_realGetString(name);
+}
+unsigned g_depthWritingOverlays = 0, g_shadowDraws = 0;
+unsigned g_terrainBlends = 0, g_projectedBlends = 0, g_specularBlends = 0;
+GLint g_overlayTarget = -1; // none yet, 0 is the window
+
+// --- What a draw sees ------------------------------------------------------------------
+
+// Queries that GLApi does not load.
+struct StateQueries {
+    GLboolean(URGL_APIENTRY* IsEnabledi)(GLenum, GLuint) = nullptr;
+    void(URGL_APIENTRY* GetIntegeri_v)(GLenum, GLuint, GLint*) = nullptr;
+    void(URGL_APIENTRY* GetVertexAttribiv)(GLuint, GLenum, GLint*) = nullptr;
+    void(URGL_APIENTRY* GetVertexAttribfv)(GLuint, GLenum, GLfloat*) = nullptr;
+    void(URGL_APIENTRY* GetVertexAttribPointerv)(GLuint, GLenum, void**) = nullptr;
+    void(URGL_APIENTRY* GetAttachmentiv)(GLenum, GLenum, GLenum, GLint*) = nullptr;
+    GLboolean(URGL_APIENTRY* IsFramebuffer)(GLuint) = nullptr;
+    GLboolean(URGL_APIENTRY* IsVertexArray)(GLuint) = nullptr;
+    GLboolean(URGL_APIENTRY* IsBuffer)(GLuint) = nullptr;
+    void(URGL_APIENTRY* GetBufferParameteriv)(GLenum, GLenum, GLint*) = nullptr;
+    void(URGL_APIENTRY* GetTexLevelParameteriv)(GLenum, GLint, GLenum, GLint*) = nullptr;
+};
+
+const StateQueries& Queries() {
+    static const StateQueries loaded = [] {
+        const auto load = [](auto& function, const char* name) {
+            function = reinterpret_cast<std::remove_reference_t<decltype(function)>>(GetGLProc(name));
+            CHECK(function != nullptr);
+        };
+        StateQueries q;
+        load(q.IsEnabledi, "glIsEnabledi");
+        load(q.GetIntegeri_v, "glGetIntegeri_v");
+        load(q.GetVertexAttribiv, "glGetVertexAttribiv");
+        load(q.GetVertexAttribfv, "glGetVertexAttribfv");
+        load(q.GetVertexAttribPointerv, "glGetVertexAttribPointerv");
+        load(q.GetAttachmentiv, "glGetFramebufferAttachmentParameteriv");
+        load(q.IsFramebuffer, "glIsFramebuffer");
+        load(q.IsVertexArray, "glIsVertexArray");
+        load(q.IsBuffer, "glIsBuffer");
+        load(q.GetBufferParameteriv, "glGetBufferParameteriv");
+        load(q.GetTexLevelParameteriv, "glGetTexLevelParameteriv");
+        return q;
+    }();
+    return loaded;
+}
+
+constexpr GLenum kDrawTarget = 0x8CA6 /* GL_DRAW_FRAMEBUFFER_BINDING */,
+                 kCurrentProgram = 0x8B8D /* GL_CURRENT_PROGRAM */;
+constexpr GLuint kDrawBuffers = 8; // the fewest that OpenGL 4.3 allows
+constexpr unsigned kAllAttachments = (1u << kDrawBuffers) - 1u;
+
+GLint GetInt(GLenum name) {
+    GLint values[4]{}; // some names return up to four
+    gl.GetIntegerv(name, values);
+    return values[0];
+}
+
+GLint GetAttribInt(GLuint index, GLenum name) {
+    GLint value = 0;
+    Queries().GetVertexAttribiv(index, name, &value);
+    return value;
+}
+
+GLint AttachmentInt(GLenum attachment, GLenum name) {
+    GLint value = 0;
+    Queries().GetAttachmentiv(GL_DRAW_FRAMEBUFFER, attachment, name, &value);
+    return value;
+}
+
+// What the draw target is made of: for each attachment the kind of object and its bits.
+std::string TargetFormat() {
+    if (GetInt(kDrawTarget) == 0) return "window";
+    std::string format;
+    for (const GLenum attachment : {GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1,
+                                    static_cast<GLenum>(0x8D00) /* GL_DEPTH_ATTACHMENT */,
+                                    static_cast<GLenum>(0x8D20) /* GL_STENCIL_ATTACHMENT */}) {
+        const GLint type = AttachmentInt(attachment, 0x8CD0 /* ..._OBJECT_TYPE */);
+        format += std::to_string(type) + ':';
+        if (type == GL_NONE) continue;
+        for (GLenum bits = 0x8212; bits <= 0x8217; ++bits) // ..._RED_SIZE to ..._STENCIL_SIZE
+            format += std::to_string(AttachmentInt(attachment, bits)) + ' ';
+    }
+    return format;
+}
+
+// Bit i is set while color attachment i blends.
+unsigned BlendingAttachments() {
+    unsigned bits = 0;
+    for (GLuint i = 0; i < kDrawBuffers; ++i) {
+        if (Queries().IsEnabledi(GL_BLEND, i)) bits |= 1u << i;
+    }
+    return bits;
+}
+
+// Bit i is set while color attachment i is written. Nothing here masks single channels.
+unsigned WrittenAttachments() {
+    unsigned bits = 0;
+    for (GLuint i = 0; i < kDrawBuffers; ++i) {
+        GLint mask[4]{};
+        Queries().GetIntegeri_v(0x0C23 /* GL_COLOR_WRITEMASK */, i, mask);
+        const int channels = mask[0] + mask[1] + mask[2] + mask[3];
+        CHECK(channels == 0 || channels == 4);
+        if (channels) bits |= 1u << i;
+    }
+    return bits;
+}
+
+struct BlendFunc {
+    const char* name;
+    GLenum src, dst, srcAlpha, dstAlpha;
+};
+
+// Every blend function of the surface blend modes. Translucent has one of its own in HDR, and
+// AlphaModulate shares one with Premultiplied.
+constexpr BlendFunc kBlendFuncs[] = {
+    {"alpha", GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA},
+    {"modulate", GL_DST_COLOR, GL_SRC_COLOR, GL_DST_ALPHA, GL_SRC_ALPHA},
+    {"premultiplied", GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA},
+    {"translucent", GL_ONE, GL_ONE_MINUS_SRC_COLOR, GL_ONE, GL_ONE_MINUS_SRC_ALPHA},
+    {"translucent HDR", GL_ONE, GL_ONE, GL_ONE, GL_ONE_MINUS_SRC_ALPHA},
+    {"darken", GL_ZERO, GL_ONE_MINUS_SRC_COLOR, GL_ZERO, GL_ONE},
+    {"brighten", GL_SRC_ALPHA, GL_ONE, GL_ZERO, GL_ONE},
+    {"additive", GL_ONE, GL_ONE, GL_ZERO, GL_ONE}};
+
+std::string BlendFuncName() {
+    const auto src = GetInt(0x80C9 /* GL_BLEND_SRC_RGB */);
+    const auto dst = GetInt(0x80C8 /* GL_BLEND_DST_RGB */);
+    const auto srcAlpha = GetInt(0x80CB /* GL_BLEND_SRC_ALPHA */);
+    const auto dstAlpha = GetInt(0x80CA /* GL_BLEND_DST_ALPHA */);
+    const bool adds = GetInt(0x8009 /* GL_BLEND_EQUATION_RGB */) == GL_FUNC_ADD &&
+                      GetInt(0x883D /* GL_BLEND_EQUATION_ALPHA */) == GL_FUNC_ADD;
+    for (const BlendFunc& f : kBlendFuncs) {
+        if (adds && src == GLint(f.src) && dst == GLint(f.dst) && srcAlpha == GLint(f.srcAlpha) &&
+            dstAlpha == GLint(f.dstAlpha))
+            return f.name;
+    }
+    char text[80];
+    std::snprintf(text, sizeof(text), "blend %x %x %x %x%s", src, dst, srcAlpha, dstAlpha,
+                  adds ? "" : ", not added");
+    return text;
+}
+
+// The name of a program for surfaces, or nothing for any other program.
+std::string SurfaceProgram(const UrGLBackend& b, GLint program) {
+    for (const bool mixing : {false, true}) {
+        const std::pair<const char*, GLuint> programs[] = {
+            {"stock", b.ShaderHandle(mixing)},
+            {"soft", b.SoftShaderHandle(mixing)},
+            {"PBR", b.PbrShaderHandle(mixing)},
+            {"stock reflection", b.StockSsrShaderHandle(mixing)},
+            {"PBR reflection", b.PbrSsrShaderHandle(mixing)}};
+        for (const auto& [name, handle] : programs) {
+            if (handle && handle == static_cast<GLuint>(program))
+                return std::string(name) + (mixing ? " mixing" : "");
+        }
+    }
+    return {};
+}
+
+// The enabled vertex attributes as "name format@offset/stride" and a letter for the buffer.
+std::string VertexAttributes() {
+    static constexpr const char* kNames[] = {"P", "N", "D", "S", "T0", "T1"};
+    std::string text;
+    std::vector<GLint> buffers;
+    for (GLuint i = 0; i < 16; ++i) {
+        if (!GetAttribInt(i, 0x8622 /* GL_VERTEX_ATTRIB_ARRAY_ENABLED */)) continue;
+        const GLint size = GetAttribInt(i, 0x8623 /* GL_VERTEX_ATTRIB_ARRAY_SIZE */);
+        const GLint type = GetAttribInt(i, 0x8625 /* GL_VERTEX_ATTRIB_ARRAY_TYPE */);
+        const GLint buffer = GetAttribInt(i, 0x889F /* GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING */);
+        const bool normalized = GetAttribInt(i, 0x886A /* GL_VERTEX_ATTRIB_ARRAY_NORMALIZED */);
+        std::string format = "?";
+        if (type == GL_FLOAT && !normalized) format = std::to_string(size) + "f";
+        if (type == GL_UNSIGNED_BYTE && normalized && size == 4) format = "rgba";
+        if (type == GL_UNSIGNED_BYTE && normalized && size == GLint(GL_BGRA)) format = "bgra";
+        void* offset = nullptr;
+        Queries().GetVertexAttribPointerv(i, 0x8645 /* GL_VERTEX_ATTRIB_ARRAY_POINTER */, &offset);
+        auto owner = std::find(buffers.begin(), buffers.end(), buffer);
+        if (owner == buffers.end()) owner = buffers.insert(owner, buffer);
+        if (!text.empty()) text += ' ';
+        text += i < std::size(kNames) ? std::string(kNames[i]) : 'A' + std::to_string(i);
+        text += ' ' + format + '@' + std::to_string(reinterpret_cast<std::uintptr_t>(offset)) + '/' +
+                std::to_string(GetAttribInt(i, 0x8624 /* GL_VERTEX_ATTRIB_ARRAY_STRIDE */));
+        text += static_cast<char>('a' + (owner - buffers.begin()));
+    }
+    return text;
+}
+
+// Whether the buffers of the enabled attributes hold that many vertices.
+bool ArraysHold(GLint vertices) {
+    constexpr GLenum spare = 0x8F36 /* GL_COPY_READ_BUFFER */; // the renderer never uses it
+    bool enough = true;
+    for (GLuint i = 0; i < 16; ++i) {
+        if (!GetAttribInt(i, 0x8622 /* GL_VERTEX_ATTRIB_ARRAY_ENABLED */)) continue;
+        const GLint size = GetAttribInt(i, 0x8623 /* GL_VERTEX_ATTRIB_ARRAY_SIZE */);
+        const GLint type = GetAttribInt(i, 0x8625 /* GL_VERTEX_ATTRIB_ARRAY_TYPE */);
+        const GLint stride = GetAttribInt(i, 0x8624 /* GL_VERTEX_ATTRIB_ARRAY_STRIDE */);
+        void* offset = nullptr;
+        Queries().GetVertexAttribPointerv(i, 0x8645 /* GL_VERTEX_ATTRIB_ARRAY_POINTER */, &offset);
+        const auto end = static_cast<GLint>(reinterpret_cast<std::uintptr_t>(offset)) +
+                         (vertices - 1) * stride + (type == GL_FLOAT ? 4 * size : 4);
+        gl.BindBuffer(spare, static_cast<GLuint>(
+                                 GetAttribInt(i, 0x889F /* ..._ARRAY_BUFFER_BINDING */)));
+        GLint held = 0;
+        Queries().GetBufferParameteriv(spare, 0x8764 /* GL_BUFFER_SIZE */, &held);
+        enough = enough && end <= held;
+    }
+    gl.BindBuffer(spare, 0);
+    return enough;
+}
+
+// Lines bring all of their modes. The usual ones stay out of the text, except for depth writes.
+std::string LineKind(const UrGLBackend& b) {
+    std::string kind = "lines";
+    if (GetInt(0x0B72 /* GL_DEPTH_WRITEMASK */)) kind += ", depth writes";
+    if (!GetInt(GL_DEPTH_TEST) || GetInt(0x0B74 /* GL_DEPTH_FUNC */) != GL_LEQUAL)
+        kind += ", odd depth test";
+    if (GetInt(GL_CULL_FACE)) kind += ", culled";
+    if (SurfaceProgram(b, GetInt(kCurrentProgram)) == "soft") {
+        const GLint active = GetInt(0x84E0 /* GL_ACTIVE_TEXTURE */);
+        gl.ActiveTexture(GL_TEXTURE0 + kSoftDepthTexUnit);
+        GLint format = 0;
+        Queries().GetTexLevelParameteriv(GL_TEXTURE_2D, 0, 0x1003 /* GL_TEXTURE_INTERNAL_FORMAT */,
+                                         &format);
+        if (format != GL_DEPTH24_STENCIL8 || GetInt(0x8919 /* GL_SAMPLER_BINDING */))
+            kind += ", no scene depth to read";
+        gl.ActiveTexture(static_cast<GLenum>(active));
+    }
+    return kind;
+}
+
+// --- The draws of the shader warm-up ---------------------------------------------------
+
+struct WarmupLayout {
+    const char* name;
+    const char* attributes;
+};
+
+// The vertex layouts of the game that the warm-up covers.
+constexpr WarmupLayout kWarmupLayouts[] = {
+    {"terrain", "P 3f@0/36a N 3f@12/36a D bgra@24/36a T0 2f@28/36a"},
+    {"water", "P 3f@0/36a N 3f@12/36a D rgba@24/36a T0 2f@28/36a"},
+    {"lava", "P 3f@0/44a N 3f@12/44a D bgra@24/44a T0 2f@28/44a T1 2f@36/44a"},
+    {"lightmapped BSP", "P 3f@0/40a N 3f@12/40a T0 2f@24/40a T1 2f@32/40a"},
+    {"skin", "P 3f@0/32a N 3f@12/32a T0 2f@24/32a"},
+    {"dynamic", "P 3f@0/32a D rgba@12/32a T0 2f@16/32a T1 2f@24/32a"},
+    {"projected", "P 3f@0/28a D rgba@12/28a T0 3f@16/28a"},
+    {"sprite", "P 3f@0/24a D rgba@12/24a T0 2f@16/24a"},
+    {"projector", "P 3f@0/36a D rgba@12/36a T0 3f@16/36a T1 2f@28/36a"},
+    {"mesh", "P 3f@0/24a N 3f@12/24a T0 2f@0/8b"},
+    {"mesh, second UV", "P 3f@0/24a N 3f@12/24a T0 2f@0/8b T1 2f@0/8c"},
+    {"lit mesh", "P 3f@0/24a N 3f@12/24a S bgra@0/4b T0 2f@0/8c"},
+    {"lit mesh, second UV", "P 3f@0/24a N 3f@12/24a S bgra@0/4b T0 2f@0/8c T1 2f@0/8d"},
+    {"colored mesh", "P 3f@0/24a N 3f@12/24a D bgra@0/4b S bgra@0/4c T0 2f@0/8d"},
+    {"colored mesh, second UV",
+     "P 3f@0/24a N 3f@12/24a D bgra@0/4b S bgra@0/4c T0 2f@0/8d T1 2f@0/8e"}};
+
+// One draw as text. blends and writes have bit i set for color attachment i.
+std::string WarmupDrawText(GLint colorBits, const std::string& program, const std::string& layout,
+                           const std::string& pass, unsigned blends, unsigned writes,
+                           const std::string& kind) {
+    char attachments[48];
+    std::snprintf(attachments, sizeof(attachments), ", blends %02x, writes %02x, ", blends, writes);
+    return std::to_string(colorBits) + " bits, " + program + ", " + layout + ", " + pass +
+           attachments + kind;
+}
+
+struct WarmupDraw {
+    GLint target;
+    std::string text;
+    std::string format; // of the target
+};
+std::vector<WarmupDraw> g_warmupDraws;
+bool g_strayBlending = false; // turn blending on for every attachment after each masked draw
+using DrawCounts = std::map<std::string, unsigned>;
+
+// The draw that the current state would make.
+std::string CurrentDraw(const UrGLBackend& b, const std::string& layout,
+                        const std::string& kind) {
+    std::string program = SurfaceProgram(b, GetInt(kCurrentProgram));
+    if (program.empty()) program = "another program";
+    const unsigned blends = BlendingAttachments();
+    // TryDisplay() asks for a window with 8 bits.
+    const GLint colorBits =
+        GetInt(kDrawTarget) == 0
+            ? 8
+            : AttachmentInt(GL_COLOR_ATTACHMENT0, 0x8212 /* GL_FRAMEBUFFER_ATTACHMENT_RED_SIZE */);
+    return WarmupDrawText(colorBits, program, layout, blends ? BlendFuncName() : "opaque", blends,
+                          WrittenAttachments(), kind);
+}
+
+// Anything that a warm-up draw should not do becomes part of its text, so that it matches none
+// of the expected ones.
+void RecordWarmupDraw(const std::string& kind, GLsizei vertices) {
+    const std::string attributes = VertexAttributes();
+    std::string layout = "[" + attributes + "]";
+    for (const WarmupLayout& known : kWarmupLayouts) {
+        if (attributes == known.attributes) layout = known.name;
+    }
+    GLint box[4]{};
+    gl.GetIntegerv(0x0C10 /* GL_SCISSOR_BOX */, box);
+    const bool clipped = GetInt(GL_SCISSOR_TEST) && box[2] == 0 && box[3] == 0;
+    g_warmupDraws.push_back(
+        {GetInt(kDrawTarget),
+         CurrentDraw(*g_warmupProbe, layout, kind) + (clipped ? "" : ", visible") +
+             (ArraysHold(vertices) ? "" : ", past the end of a buffer"),
+         TargetFormat()});
+}
+
+// The recorded draws with the names of their targets.
+DrawCounts WarmupDraws(GLint scene, GLint ldr) {
+    DrawCounts draws;
+    for (const WarmupDraw& draw : g_warmupDraws) {
+        const char* const where = draw.target == scene ? "scene, "
+                                  : draw.target == ldr ? "LDR, "
+                                                       : "lost, ";
+        ++draws[where + draw.text];
+    }
+    return draws;
+}
+
+// What the warm-up has to draw, worked out from its design. Every program draws every layout once
+// opaque, once with the scene colors masked off and once per blend function. The stock and PBR
+// programs repeat all of these draws on an RGBA8 target like those of in-game
+// screens: the HUD target, or a scratch one. The draws with depth, culling or stencil modes of
+// their own follow. There are PBR programs only with a texture pack.
+DrawCounts ExpectedWarmup(bool ssr, bool hdr, bool pack, bool soft) {
+    DrawCounts draws;
+    const auto add = [&](bool ldr, const std::string& program, const char* layout,
+                         const char* pass, const char* kind = "indexed") {
+        const bool masked = std::strcmp(pass, "masked") == 0;
+        const bool blended = !masked && std::strcmp(pass, "opaque") != 0;
+        // Attachment 1 takes the reflection data. It never blends, and only the reflection
+        // programs write to it.
+        const unsigned blends = !blended ? 0u : ssr ? 1u : kAllAttachments;
+        unsigned writes = kAllAttachments;
+        if (masked) writes &= ~1u;
+        if (ssr && program.find("reflection") == std::string::npos) writes &= ~2u;
+        ++draws[(ldr ? "LDR, " : "scene, ") +
+                WarmupDrawText(hdr && !ldr ? 16 : 8, program, layout, blended ? pass : "opaque",
+                               blends, writes, kind)];
+    };
+    for (const WarmupLayout& layout : kWarmupLayouts) {
+        for (const bool mixing : {false, true}) {
+            for (const char* name : {"stock", "soft", "PBR", "stock reflection", "PBR reflection"}) {
+                const bool reflection = std::strstr(name, "reflection") != nullptr;
+                if (reflection && !ssr) continue;
+                if (std::strstr(name, "PBR") && !pack) continue;
+                if (std::strcmp(name, "soft") == 0 && !soft) continue;
+                const std::string program = std::string(name) + (mixing ? " mixing" : "");
+                add(false, program, layout.name, "opaque");
+                add(false, program, layout.name, "masked");
+                for (const BlendFunc& f : kBlendFuncs) add(false, program, layout.name, f.name);
+                if (reflection || std::strcmp(name, "soft") == 0) continue;
+                add(true, program, layout.name, "opaque");
+                add(true, program, layout.name, "masked");
+                for (const BlendFunc& f : kBlendFuncs) add(true, program, layout.name, f.name);
+            }
+        }
+    }
+    add(false, "stock mixing", "projector", "additive");
+    add(false, "stock", "projector", "modulate");
+    if (soft) { // particles
+        add(false, "soft", "sprite", "additive");
+        add(false, "soft", "mesh", "additive");
+    }
+    for (const char* receiver : {"terrain", "projected", "lit mesh"}) { // shadows on the world
+        add(false, "stock", receiver, "modulate");
+    }
+    add(false, "stock", "skin", "alpha"); // two-sided skin
+    add(true, "stock mixing", "sprite", "alpha", "arrays"); // overlay
+    add(true, "stock", "skin", "alpha");                    // skinned shadow
+    if (ssr) add(false, "stock reflection", "sprite", "masked", "arrays"); // stencil pass
+    // Lines of the HUD, which has a target of its own with these effects, and sparks in the scene.
+    // Sparks can be opaque or have any blend function, and then either program may draw them.
+    add(ssr || hdr, "stock", "sprite", "opaque", "lines, depth writes");
+    add(false, "stock", "sprite", "opaque", "lines");
+    for (const BlendFunc& f : kBlendFuncs) {
+        add(false, "stock", "sprite", f.name, "lines");
+        if (soft) add(false, "soft", "sprite", f.name, "lines");
+    }
+    return draws;
+}
+
+bool SameDraws(const DrawCounts& drawn, const DrawCounts& expected) {
+    int shown = 0;
+    const auto report = [&shown](const std::string& draw, unsigned got, unsigned wanted) {
+        if (++shown <= 8)
+            std::fprintf(stderr, "drawn %u times instead of %u: %s\n", got, wanted, draw.c_str());
+    };
+    for (const auto& [draw, wanted] : expected) {
+        const auto found = drawn.find(draw);
+        const unsigned got = found == drawn.end() ? 0u : found->second;
+        if (got != wanted) report(draw, got, wanted);
+    }
+    for (const auto& [draw, got] : drawn) {
+        if (expected.find(draw) == expected.end()) report(draw, got, 0);
+    }
+    if (shown > 8) std::fprintf(stderr, "and %d more differences\n", shown - 8);
+    return drawn == expected;
+}
+
+// In place of a warm-up draw. OpenGL lets a draw change the current value of each attribute that it
+// reads from an array.
+bool g_spoilAttributes = false;
+void SpoilAttributes() {
+    for (GLuint i = 1; i < kMaxVertexAttribs; ++i) {
+        if (GetAttribInt(i, 0x8622 /* GL_VERTEX_ATTRIB_ARRAY_ENABLED */))
+            gl.VertexAttrib4f(i, 0.5f, 0.25f, 0.125f, 0.75f);
+    }
+}
+
+// Called before every draw that is not part of the warm-up, with its mode and vertex count.
+std::function<void(GLenum, GLsizei)> g_watchDraw;
+std::function<void()> g_onVertexArray; // called before a vertex array is made
+
+// The warm-up draws from a scratch vertex array, and nothing else does.
+bool IsWarmupDraw() {
+    return g_warmupProbe && g_warmupArray &&
+           GetInt(0x85B5 /* GL_VERTEX_ARRAY_BINDING */) == static_cast<GLint>(g_warmupArray);
+}
+
+void InspectWarmupDraw(bool indexed) {
+    using GetAttrib = void (URGL_APIENTRY*)(GLuint, GLenum, GLint*);
+    const auto get = reinterpret_cast<GetAttrib>(GetGLProc("glGetVertexAttribiv"));
+    const auto attr = [&](VertexAttribFunc f, GLenum field) {
+        GLint value = 0;
+        if (get) get(static_cast<GLuint>(f), field, &value);
+        return value;
+    };
+    constexpr GLenum enabled = 0x8622, size = 0x8623, stride = 0x8624;
+    using F = VertexAttribFunc;
+    if (!attr(F::TexCoord0, enabled)) return;
+    const auto bytes = attr(F::Position, stride);
+    const bool diffuse = attr(F::Diffuse, enabled) != 0;
+    const bool normal = attr(F::Normal, enabled) != 0;
+    const bool uv1 = attr(F::TexCoord1, enabled) != 0;
+    const auto uvSize = attr(F::TexCoord0, size);
+    const bool sprite = bytes == 24 && diffuse && !normal && uvSize == 2 && !uv1;
+    const bool skin = bytes == 32 && !diffuse && normal && uvSize == 2 && !uv1;
+    const bool projector = bytes == 36 && diffuse && !normal && uvSize == 3 && uv1 &&
+                           attr(F::TexCoord1, size) == 2;
+    const bool terrain = bytes == 36 && diffuse && normal && uvSize == 2 && !uv1;
+    const bool mesh = bytes == 24 && !diffuse && normal && !uv1 && uvSize == 2 &&
+                      attr(F::TexCoord0, stride) == 8;
+    const bool projected = bytes == 28 && diffuse && !normal && uvSize == 3 && !uv1;
+    if (!sprite && !skin && !projector && !terrain && !mesh && !projected) return;
+
+    const auto state = [](GLenum param) {
+        GLint value = 0;
+        gl.GetIntegerv(param, &value);
+        return value;
+    };
+    const auto program = static_cast<GLuint>(state(0x8B8D /* GL_CURRENT_PROGRAM */));
+    const auto clipped = [&] {
+        GLint box[4]{};
+        gl.GetIntegerv(0x0C10 /* GL_SCISSOR_BOX */, box);
+        return state(GL_SCISSOR_TEST) && box[2] == 0 && box[3] == 0;
+    };
+    if (!state(GL_BLEND)) {
+        if (!indexed && sprite && program && program == g_warmupProbe->StockSsrShaderHandle() &&
+            state(GL_STENCIL_TEST) && clipped()) {
+            using Query = void (URGL_APIENTRY*)(GLenum, GLuint, GLint*);
+            const auto query = reinterpret_cast<Query>(GetGLProc("glGetIntegeri_v"));
+            CHECK(query != nullptr);
+            GLint scene[4]{}, reflections[4]{};
+            query(0x0C23 /* GL_COLOR_WRITEMASK */, 0, scene);
+            query(0x0C23, 1, reflections);
+            for (int i = 0; i < 4; ++i) CHECK(!scene[i] && reflections[i]);
+            CHECK(!state(GL_CULL_FACE) && state(GL_DEPTH_TEST) && state(0x0B72));
+            CHECK(state(0x0B74 /* GL_DEPTH_FUNC */) == GL_ALWAYS);
+            CHECK(state(0x0B92 /* GL_STENCIL_FUNC */) == GL_NOTEQUAL);
+            CHECK(state(0x0B97 /* GL_STENCIL_REF */) == 1 && state(0x0B93) == 1);
+            CHECK(state(0x0B98 /* GL_STENCIL_WRITEMASK */) == 0);
+            CHECK(state(0x0B96 /* GL_STENCIL_PASS_DEPTH_PASS */) == GL_INCR_WRAP);
+            ++g_reflectionMasks;
+        }
+        return;
+    }
+    const auto src = state(0x80C9 /* GL_BLEND_SRC_RGB */);
+    const auto dst = state(0x80C8 /* GL_BLEND_DST_RGB */);
+    const auto srcAlpha = state(0x80CB /* GL_BLEND_SRC_ALPHA */);
+    const auto dstAlpha = state(0x80CA /* GL_BLEND_DST_ALPHA */);
+    const bool additive = src == GL_ONE && dst == GL_ONE && srcAlpha == GL_ZERO && dstAlpha == GL_ONE;
+    if (projector && indexed) {
+        if (additive && program == g_warmupProbe->ShaderHandle(true)) ++g_addProjectors;
+        if (program == g_warmupProbe->ShaderHandle() && src == GL_DST_COLOR &&
+            dst == GL_SRC_COLOR && srcAlpha == GL_DST_ALPHA && dstAlpha == GL_SRC_ALPHA)
+            ++g_modulateProjectors;
+        return;
+    }
+    if (!state(GL_DEPTH_TEST)) return;
+    const bool writesDepth = state(0x0B72 /* GL_DEPTH_WRITEMASK */) != 0;
+    const bool cull = state(GL_CULL_FACE) != 0;
+    if (indexed && cull && !writesDepth && state(0x0B45 /* GL_CULL_FACE_MODE */) == GL_BACK) {
+        if (program && program == g_warmupProbe->ShaderHandle() && src == GL_DST_COLOR &&
+            dst == GL_SRC_COLOR && srcAlpha == GL_DST_ALPHA && dstAlpha == GL_SRC_ALPHA) {
+            const bool offset = state(GL_POLYGON_OFFSET_FILL) != 0;
+            if (terrain && !offset) ++g_terrainBlends;
+            if (projected && offset) ++g_projectedBlends;
+            if (mesh && !offset && attr(F::Specular, enabled) && attr(F::Specular, stride) == 4)
+                ++g_specularBlends;
+        }
+    }
+    if (indexed && mesh && !attr(F::Specular, enabled) && additive && cull && !writesDepth &&
+        program && program == g_warmupProbe->SoftShaderHandle() && clipped()) {
+        CHECK(state(0x0B45) == GL_BACK && state(0x0B74) == GL_LEQUAL);
+        CHECK(!state(GL_POLYGON_OFFSET_FILL) && !state(GL_STENCIL_TEST));
+        CHECK(state(0x84E0 /* GL_ACTIVE_TEXTURE */) == GLint(GL_TEXTURE0 + kSoftDepthTexUnit));
+        CHECK(state(0x8919 /* GL_SAMPLER_BINDING */) == 0);
+        CHECK(state(GL_TEXTURE_BINDING_2D) != 0);
+        using Query = void (URGL_APIENTRY*)(GLenum, GLint, GLenum, GLint*);
+        const auto query = reinterpret_cast<Query>(GetGLProc("glGetTexLevelParameteriv"));
+        CHECK(query != nullptr);
+        GLint format = 0;
+        query(GL_TEXTURE_2D, 0, 0x1003 /* GL_TEXTURE_INTERNAL_FORMAT */, &format);
+        CHECK(format == GL_DEPTH24_STENCIL8);
+        ++g_meshParticles;
+    }
+    // Draws without modes of their own keep the depth function of the first surface.
+    if (indexed && sprite && additive && !cull && !writesDepth && program &&
+        program == g_warmupProbe->SoftShaderHandle() && clipped() &&
+        state(0x0B74 /* GL_DEPTH_FUNC */) == GL_LEQUAL)
+        ++g_addParticles;
+    const auto target = state(0x8CA6 /* GL_DRAW_FRAMEBUFFER_BINDING */);
+    if (src != GL_SRC_ALPHA || dst != GL_ONE_MINUS_SRC_ALPHA ||
+        srcAlpha != GL_ONE || dstAlpha != GL_ONE_MINUS_SRC_ALPHA) return;
+    if (!indexed && sprite && writesDepth && !cull && program == g_warmupProbe->ShaderHandle(true)) {
+        g_overlayTarget = target;
+        ++g_depthWritingOverlays;
+    }
+    if (indexed && skin && cull && !writesDepth && program == g_warmupProbe->ShaderHandle() &&
+        target == g_overlayTarget && state(0x0B45 /* GL_CULL_FACE_MODE */) == GL_FRONT)
+        ++g_shadowDraws;
+    if (indexed && skin && !cull && !writesDepth && program == g_warmupProbe->ShaderHandle() &&
+        target != g_overlayTarget && clipped() && state(GL_DEPTH_TEST) &&
+        state(0x0B74 /* GL_DEPTH_FUNC */) == GL_LEQUAL)
+        ++g_twoSidedSkins;
+}
+void (*g_realDrawArrays)(GLenum, GLint, GLsizei) = nullptr;
+bool g_checkSsrWarmup = false;
+unsigned g_ssrWarmupDraws = 0;
+void CountOverlayDraws(GLenum mode, GLint first, GLsizei count) {
+    const bool warmup = IsWarmupDraw();
+    if (!warmup && g_watchDraw) g_watchDraw(mode, count);
+    if (mode == GL_LINES) ++g_lineDraws;
+    if (g_checkSsrWarmup) {
+        GLint enabled = 0, box[4]{};
+        gl.GetIntegerv(GL_SCISSOR_TEST, &enabled);
+        gl.GetIntegerv(0x0C10 /* GL_SCISSOR_BOX */, box);
+        CHECK(mode == GL_TRIANGLES && count == 3);
+        CHECK(enabled && box[2] == 0 && box[3] == 0);
+        ++g_ssrWarmupDraws;
+    }
+    if (warmup) {
+        const bool triangle = mode == GL_TRIANGLES && first == 0 && count == 3;
+        const bool line = mode == GL_LINES && first == 0 && count == 2;
+        RecordWarmupDraw(triangle ? "arrays" : line ? LineKind(*g_warmupProbe) : "odd arrays", count);
+        if (triangle) InspectWarmupDraw(false);
+    }
+    if (warmup && g_spoilAttributes) SpoilAttributes();
+    else g_realDrawArrays(mode, first, count);
+}
+void (*g_realDrawBase)(GLenum, GLsizei, GLenum, const void*, GLint) = nullptr;
+void CountLayoutDraws(GLenum mode, GLsizei count, GLenum type, const void* indices, GLint base) {
+    const bool warmup = IsWarmupDraw();
+    if (!warmup && g_watchDraw) g_watchDraw(mode, count);
+    if (count == 3) ++g_layoutDraws;
+    if (warmup) {
+        const bool triangle = mode == GL_TRIANGLES && type == GL_UNSIGNED_SHORT && count == 3;
+        RecordWarmupDraw(triangle && !indices && !base ? "indexed" : "odd indexed", count);
+        if (triangle) InspectWarmupDraw(true);
+    }
+    if (warmup && g_spoilAttributes) SpoilAttributes();
+    else g_realDrawBase(mode, count, type, indices, base);
+    if (warmup && g_strayBlending && !(WrittenAttachments() & 1u)) gl.Enable(GL_BLEND);
+}
+void (*g_realDrawElements)(GLenum, GLsizei, GLenum, const void*) = nullptr;
+void WatchDrawElements(GLenum mode, GLsizei count, GLenum type, const void* indices) {
+    if (IsWarmupDraw()) RecordWarmupDraw("odd elements", count);
+    else if (g_watchDraw) g_watchDraw(mode, count);
+    g_realDrawElements(mode, count, type, indices);
+}
+void (*g_realGenVertexArrays)(GLsizei, GLuint*) = nullptr;
+void WatchGenVertexArrays(GLsizei count, GLuint* arrays) {
+    if (g_onVertexArray) g_onVertexArray();
+    g_realGenVertexArrays(count, arrays);
+    if (g_warmupProbe && !g_warmupArray) g_warmupArray = arrays[0];
+}
+void (*g_realGenBuffers)(GLsizei, GLuint*) = nullptr;
+void WatchGenBuffers(GLsizei count, GLuint* buffers) {
+    g_realGenBuffers(count, buffers);
+    if (g_warmupProbe && g_warmupArray)
+        g_warmupBuffers.insert(g_warmupBuffers.end(), buffers, buffers + count);
+}
+int g_ringAllocations = 0;
 void FailingBufferData(GLenum target, GLsizeiptr size, const void* data, GLenum usage) {
+    if (target == GL_ARRAY_BUFFER && usage == GL_DYNAMIC_DRAW && !data) ++g_ringAllocations;
+    if (g_failLayoutBuffer && target == GL_ARRAY_BUFFER && usage == GL_STATIC_DRAW) {
+        g_injectedError = 0x0505;
+        return;
+    }
     if (g_failUploads && size >= g_failFrom) g_injectedError = 0x0505;
     else g_realBufferData(target, size, data, usage);
 }
@@ -7763,8 +8593,115 @@ GLenum InjectedGetError() {
     g_injectedError = 0;
     return injected ? injected : g_realGetError();
 }
+bool g_failStreamStorage = false;
+bool g_failStreamUpdate = false;
+bool g_failStagingMap = false;
+bool g_failBufferStorage = false, g_failPersistentOnly = false;
+decltype(gl.BufferStorage) g_realBufferStorage = nullptr;
+void TestBufferStorage(GLenum target, GLsizeiptr size, const void* data, GLbitfield flags) {
+    if (g_failBufferStorage && target == GL_PIXEL_UNPACK_BUFFER) {
+        g_injectedError = 0x0505;
+        return;
+    }
+    g_realBufferStorage(target, size, data, flags);
+}
+bool g_failStreamFence = false;
+bool g_holdUploadFences = false;
+unsigned g_failUploadPollAt = 0;
+unsigned g_uploadFences = 0;
+decltype(gl.ClientWaitSync) g_realClientWait = nullptr;
+GLenum TestClientWait(GLsync sync, GLbitfield flags, GLuint64 timeout) {
+    if (g_holdUploadFences) {
+        CHECK(timeout == 0);
+        if (g_failUploadPollAt && !--g_failUploadPollAt) return GL_WAIT_FAILED;
+        return GL_TIMEOUT_EXPIRED;
+    }
+    return g_realClientWait(sync, flags, timeout);
+}
+
+unsigned g_streamAllocations = 0;
+unsigned g_realPersistentStagingMaps = 0;
+unsigned g_realTransientStagingMaps = 0;
+std::size_t g_streamBytes = 0;
+decltype(GLApi::MapBufferRange) g_realMapBufferRange = nullptr;
+decltype(GLApi::FenceSync) g_realFenceSync = nullptr;
+decltype(GLApi::TexStorage2D) g_realTexStorage2D = nullptr;
+decltype(GLApi::TexSubImage2D) g_realTexSubImage2D = nullptr;
+decltype(GLApi::CompressedTexSubImage2D) g_realCompressedTexSubImage2D = nullptr;
+
+void TestTexStorage2D(GLenum target, GLsizei levels, GLenum format, GLsizei w, GLsizei h) {
+    ++g_streamAllocations;
+    if (g_failStreamStorage) g_injectedError = 0x0505;
+    else g_realTexStorage2D(target, levels, format, w, h);
+}
+void TestTexSubImage2D(GLenum target, GLint level, GLint x, GLint y, GLsizei w, GLsizei h,
+                       GLenum format, GLenum type, const void* data) {
+    if (format == GL_BGRA && type == GL_UNSIGNED_BYTE)
+        g_streamBytes += static_cast<std::size_t>(w) * static_cast<std::size_t>(h) * 4;
+    if (g_failStreamUpdate) g_injectedError = 0x0505;
+    else g_realTexSubImage2D(target, level, x, y, w, h, format, type, data);
+}
+void TestCompressedTexSubImage2D(GLenum target, GLint level, GLint x, GLint y, GLsizei w,
+                                 GLsizei h, GLenum format, GLsizei size, const void* data) {
+    g_streamBytes += static_cast<std::size_t>(size);
+    g_realCompressedTexSubImage2D(target, level, x, y, w, h, format, size, data);
+}
+
+void* TestMapBufferRange(GLenum target, GLintptr offset, GLsizeiptr length, GLbitfield access) {
+    if (target == GL_PIXEL_UNPACK_BUFFER) {
+        if (access & GL_MAP_PERSISTENT_BIT) ++g_realPersistentStagingMaps;
+        else ++g_realTransientStagingMaps;
+        if (g_failStagingMap || (g_failPersistentOnly && (access & GL_MAP_PERSISTENT_BIT))) {
+            g_injectedError = 0x0505;
+            return nullptr;
+        }
+    }
+    return g_realMapBufferRange(target, offset, length, access);
+}
+
+GLsync TestFenceSync(GLenum condition, GLbitfield flags) {
+    ++g_uploadFences;
+    if (g_failStreamFence) {
+        g_injectedError = 0x0505;
+        return nullptr;
+    }
+    return g_realFenceSync(condition, flags);
+}
+
 void* FaultyProc(const char* name) {
     void* const real = GetGLProc(name);
+    if (real && std::strcmp(name, "glBufferStorage") == 0) {
+        g_realBufferStorage = reinterpret_cast<decltype(g_realBufferStorage)>(real);
+        return reinterpret_cast<void*>(&TestBufferStorage);
+    }
+    if (std::strcmp(name, "glGetString") == 0) {
+        g_realGetString = reinterpret_cast<decltype(g_realGetString)>(real);
+        return reinterpret_cast<void*>(&TestGetString);
+    }
+    if (std::strcmp(name, "glDrawArrays") == 0) {
+        g_realDrawArrays = reinterpret_cast<decltype(g_realDrawArrays)>(real);
+        return reinterpret_cast<void*>(&CountOverlayDraws);
+    }
+    if (std::strcmp(name, "glDrawElementsBaseVertex") == 0) {
+        g_realDrawBase = reinterpret_cast<decltype(g_realDrawBase)>(real);
+        return reinterpret_cast<void*>(&CountLayoutDraws);
+    }
+    if (std::strcmp(name, "glDrawElements") == 0) {
+        g_realDrawElements = reinterpret_cast<decltype(g_realDrawElements)>(real);
+        return reinterpret_cast<void*>(&WatchDrawElements);
+    }
+    if (std::strcmp(name, "glGenVertexArrays") == 0) {
+        g_realGenVertexArrays = reinterpret_cast<decltype(g_realGenVertexArrays)>(real);
+        return reinterpret_cast<void*>(&WatchGenVertexArrays);
+    }
+    if (std::strcmp(name, "glGenBuffers") == 0) {
+        g_realGenBuffers = reinterpret_cast<decltype(g_realGenBuffers)>(real);
+        return reinterpret_cast<void*>(&WatchGenBuffers);
+    }
+    if (std::strcmp(name, "glCreateShader") == 0) {
+        g_realCreateShader = reinterpret_cast<decltype(g_realCreateShader)>(real);
+        return reinterpret_cast<void*>(&FailingCreateShader);
+    }
     if (std::strcmp(name, "glTexImage2D") == 0) {
         g_realTexImage2D = reinterpret_cast<decltype(g_realTexImage2D)>(real);
         return reinterpret_cast<void*>(&FailingTexImage2D);
@@ -7773,11 +8710,1122 @@ void* FaultyProc(const char* name) {
         g_realBufferData = reinterpret_cast<decltype(g_realBufferData)>(real);
         return reinterpret_cast<void*>(&FailingBufferData);
     }
+    if (std::strcmp(name, "glMapBufferRange") == 0) {
+        g_realMapBufferRange = reinterpret_cast<decltype(g_realMapBufferRange)>(real);
+        return reinterpret_cast<void*>(&TestMapBufferRange);
+    }
+    if (std::strcmp(name, "glClientWaitSync") == 0) {
+        g_realClientWait = reinterpret_cast<decltype(g_realClientWait)>(real);
+        return reinterpret_cast<void*>(&TestClientWait);
+    }
+    if (std::strcmp(name, "glFenceSync") == 0) {
+        g_realFenceSync = reinterpret_cast<decltype(g_realFenceSync)>(real);
+        return reinterpret_cast<void*>(&TestFenceSync);
+    }
+    if (std::strcmp(name, "glTexStorage2D") == 0) {
+        g_realTexStorage2D = reinterpret_cast<decltype(g_realTexStorage2D)>(real);
+        return reinterpret_cast<void*>(&TestTexStorage2D);
+    }
+    if (std::strcmp(name, "glTexSubImage2D") == 0) {
+        g_realTexSubImage2D = reinterpret_cast<decltype(g_realTexSubImage2D)>(real);
+        return reinterpret_cast<void*>(&TestTexSubImage2D);
+    }
+    if (std::strcmp(name, "glCompressedTexSubImage2D") == 0) {
+        g_realCompressedTexSubImage2D =
+            reinterpret_cast<decltype(g_realCompressedTexSubImage2D)>(real);
+        return reinterpret_cast<void*>(&TestCompressedTexSubImage2D);
+    }
     if (std::strcmp(name, "glGetError") == 0) {
         g_realGetError = reinterpret_cast<decltype(g_realGetError)>(real);
         return reinterpret_cast<void*>(&InjectedGetError);
     }
     return real;
+}
+
+void TestSidecarShaderWarmup(UrGLBackend& b) {
+    b.Shutdown();
+    g_allLines.clear();
+    UrGLBackend c(&CaptureAll);
+    CHECK(c.Init(&FaultyProc));
+    c.SetSoftParticles(true, 24.0f);
+    c.SetSidecarPbr(false);
+    c.WarmupShaders(true);
+    c.SetSidecarPbr(true);
+    c.WarmupShaders(false);
+    CHECK(c.SoftShaderHandle() != 0 && c.SoftShaderHandle(true) != 0);
+    c.SetSoftParticles(false, 24.0f);
+    CHECK(c.PbrShaderHandle() == 0);
+    CHECK(c.StockSsrShaderHandle() == 0);
+    CHECK(c.PbrSsrShaderHandle() == 0);
+
+    // A failed optional program must leave the stock draw path usable without retrying.
+    c.SetSsr(true, 0.0f);
+    g_failShaderCreation = true;
+    c.WarmupShaders(true);
+    g_failShaderCreation = false;
+    CHECK(c.Ready() && c.PbrShaderHandle() == 0);
+    CHECK(CountLines("PBR shader init failed") == 1);
+    c.WarmupShaders(true);
+    UploadPbrTextures(c);
+    Begin(c, 0, 0, 0);
+    c.SetMaterial(Pbr(kAlbedo, kFlatN, kOrmSmooth));
+    DrawQuad(c);
+    CHECK(c.ActiveProgramHandle() == c.ShaderHandle());
+    CHECK(c.PbrShaderHandle() == 0);
+    CHECK(c.StockSsrShaderHandle() == 0 && c.PbrSsrShaderHandle() == 0);
+    c.EndFrame();
+
+    // The next context may try both variants again, before the first draw.
+    c.Shutdown();
+    CHECK(c.Init(&FaultyProc));
+    CHECK(c.PbrShaderHandle() == 0);
+    c.WarmupShaders(true);
+    const GLuint plain = c.PbrShaderHandle();
+    const GLuint mixing = c.PbrShaderHandle(true);
+    CHECK(plain != 0 && mixing != 0 && mixing != plain);
+    CHECK(c.StockSsrShaderHandle() == 0 && c.PbrSsrShaderHandle() == 0);
+    c.SetSsr(true, 1.0f);
+    c.WarmupShaders(true);
+    CHECK(c.PbrShaderHandle() == plain && c.PbrShaderHandle(true) == mixing);
+    CHECK(c.StockSsrShaderHandle() != 0);
+    CHECK(c.StockSsrShaderHandle(true) != c.StockSsrShaderHandle());
+    const GLuint pbrSsr = c.PbrSsrShaderHandle();
+    CHECK(pbrSsr != 0 && c.PbrSsrShaderHandle(true) != pbrSsr);
+    CHECK(c.SoftShaderHandle() == 0);
+
+    UploadPbrTextures(c);
+    Begin(c, 0, 0, 0);
+    MaterialDesc glossy = Pbr(kAlbedo, kFlatN, kOrmSmooth);
+    glossy.blendMode = BlendMode::Overwrite;
+    glossy.zWrite = true;
+    glossy.ormChannels = 7;
+    c.SetMaterial(glossy);
+    DrawQuad(c);
+    CHECK(c.ActiveProgramHandle() == pbrSsr);
+    c.EndFrame();
+    c.Shutdown();
+    CHECK(CountLines("GL debug") == 0 && CountLines("GL error") == 0);
+
+    // An invisible pass can cache face and depth modes before warmup. A
+    // two-sided sprite then triggers warmup with both tests disabled.
+    {
+        UrGLBackend probe(&CaptureAll);
+        CHECK(probe.Init(&FaultyProc));
+        probe.SetToneMap(1, 1.0f);
+        probe.SetSidecarPbr(true);
+        g_testVendor = "ATI Technologies Inc.";
+        probe.WarmupShaders(true, true);
+        g_testVendor = nullptr;
+        Begin(probe, 0, 0, 0);
+        probe.State().cullMode = static_cast<int>(CullMode::CW);
+        auto surface = Flat(BlendMode::Invisible);
+        surface.twoSided = false;
+        surface.zWrite = true;
+        probe.SetMaterial(surface);
+        DrawQuad(probe);
+        const auto initial = g_layoutDraws;
+        probe.SetMaterial(Flat());
+        DrawQuad(probe);
+        CHECK(g_layoutDraws > initial);
+        surface.blendMode = BlendMode::Overwrite;
+        probe.SetMaterial(surface);
+        DrawQuad(probe);
+        GLint face = 0, depth = 0;
+        gl.GetIntegerv(0x0B45 /* GL_CULL_FACE_MODE */, &face);
+        gl.GetIntegerv(0x0B74 /* GL_DEPTH_FUNC */, &depth);
+        CHECK(face == GL_BACK);
+        CHECK(depth == GL_ALWAYS);
+        probe.EndFrame();
+        probe.Shutdown();
+    }
+
+    // Only the first frame may pay for SSR. The multisample path also resolves
+    // the reflection mask and adds the reflections to the resolved picture too. The
+    // HUD target takes one more pass. No warmup draw may write into the scene.
+    const auto checkSsr = [](int samples, bool amd, bool sidecars, bool ssr, bool prime) {
+        UrGLBackend probe(&CaptureAll);
+        CHECK(probe.Init(&FaultyProc));
+        probe.SetMsaaSamples(samples);
+        probe.SetSsr(ssr, 1.0f);
+        probe.SetSidecarPbr(true);
+        g_testVendor = amd ? "ATI Technologies Inc." : "NVIDIA Corporation";
+        probe.WarmupShaders(sidecars, prime);
+        g_testVendor = nullptr;
+        // A minimized window may have no render targets at startup.
+        if (samples) {
+            probe.BeginFrame(0, 0);
+            probe.EndFrame();
+        }
+        for (int i = 0; i < 2; ++i) {
+            g_ssrWarmupDraws = 0;
+            g_checkSsrWarmup = true;
+            Begin(probe, 40, 80, 120);
+            g_checkSsrWarmup = false;
+            const bool hud = i == 0 && amd && ssr && prime;
+            const bool warm = hud && sidecars;
+            CHECK(g_ssrWarmupDraws == (hud ? 1u : 0u) + (warm ? (samples ? 4u : 2u) : 0u));
+            GLint box[4]{};
+            gl.GetIntegerv(0x0C10 /* GL_SCISSOR_BOX */, box);
+            CHECK(box[0] == 0 && box[1] == 0 && box[2] == 64 && box[3] == 64);
+            probe.EndFrame();
+        }
+        probe.Shutdown();
+    };
+    checkSsr(0, true, true, true, true);
+    checkSsr(4, true, true, true, true);
+    checkSsr(4, false, true, true, true);
+    checkSsr(4, true, false, true, true);
+    checkSsr(4, true, true, false, true);
+    checkSsr(4, true, true, true, false);
+    CHECK(CountLines("GL debug") == 0 && CountLines("GL error") == 0);
+
+    // Compare every pixel with and without warmup, including a non-default
+    // viewport, a repeated draw, soft particles, and failed scratch storage.
+    const auto render = [&](bool prime, bool fail, bool indexed = false,
+                            bool ssr = false, bool radeon = true, bool hdr = false,
+                            BlendMode firstBlend = BlendMode::Overwrite,
+                            BlendMode secondBlend = BlendMode::Overwrite, bool pack = true,
+                            bool soft = true) {
+        const auto backend = std::make_unique<UrGLBackend>(&CaptureAll);
+        auto& probe = *backend;
+        CHECK(probe.Init(&FaultyProc));
+        probe.SetSsr(ssr, 1.0f);
+        if (hdr) probe.SetToneMap(1, 1.0f);
+        probe.SetSidecarPbr(true);
+        probe.SetSoftParticles(soft, 24.0f);
+        const auto warmup = [&] {
+            g_testVendor = radeon ? "ATI Technologies Inc." : "NVIDIA Corporation";
+            probe.WarmupShaders(pack, prime);
+            g_testVendor = nullptr;
+            if (!pack) CHECK(!probe.PbrShaderHandle() && !probe.PbrSsrShaderHandle());
+        };
+        warmup();
+        UploadPbrTextures(probe);
+        Begin(probe, 40, 80, 120);
+        probe.SetViewport(9, 7, 44, 42);
+        auto surface = pack ? Pbr(kAlbedo, kFlatN, kOrmSmooth) : Textured(kAlbedo);
+        surface.zWrite = ssr;
+        surface.blendMode = firstBlend;
+        surface.ormChannels = 7;
+        probe.SetMaterial(surface);
+        const auto initial = g_layoutDraws;
+        g_overlayTarget = -1;
+        g_shadowDraws = g_depthWritingOverlays = 0;
+        g_meshParticles = g_reflectionMasks = g_twoSidedSkins = 0;
+        g_warmupProbe = backend.get();
+        g_warmupArray = 0;
+        g_addProjectors = g_modulateProjectors = g_addParticles = 0;
+        g_terrainBlends = g_projectedBlends = g_specularBlends = 0;
+        g_warmupDraws.clear();
+        GLint scene = -1; // the target of the surface itself
+        g_watchDraw = [&](GLenum, GLsizei) { scene = GetInt(kDrawTarget); };
+        if (indexed) {
+            const Vertex vertices[]{
+                MakeVertex(-1, 1, 0, kWhite, 0, 0), MakeVertex(1, 1, 0, kWhite, 1, 0),
+                MakeVertex(1, -1, 0, kWhite, 1, 1), MakeVertex(-1, -1, 0, kWhite, 0, 1)};
+            const std::uint16_t order[] = {0, 1, 2, 0, 2, 3};
+            std::int32_t vOff = 0, iOff = 0;
+            const auto vbo = probe.UploadDynamicVertexBuffer(vertices, sizeof(vertices), &vOff);
+            const auto ibo = probe.UploadDynamicIndexBuffer(order, sizeof(order), 2, &iOff);
+            CHECK(vbo && ibo);
+            auto layout = VertexLayout(0, vbo, vOff);
+            layout.streams[0].attribCount = 1; // position only, use every default
+            probe.BindVertexStreams(layout);
+            probe.BindIndexBuffer(0, ibo, 2, 0, iOff);
+            probe.DrawPrimitive(PrimitiveType::TriangleList, 0, 2, 0, 3);
+        } else {
+            g_failLayoutBuffer = fail;
+            DrawQuad(probe);
+            g_failLayoutBuffer = false;
+        }
+        CHECK(probe.ActiveProgramHandle() == (!pack ? probe.ShaderHandle()
+                                              : ssr ? probe.PbrSsrShaderHandle()
+                                                    : probe.PbrShaderHandle()));
+        const auto after = g_layoutDraws;
+        g_warmupProbe = nullptr;
+        g_watchDraw = nullptr;
+        const unsigned expected = prime && !fail && radeon ? 1u : 0u;
+        CHECK(g_depthWritingOverlays == expected);
+        CHECK(g_shadowDraws == expected);
+        // Only these effects have a HUD target. The scratch target must be gone again.
+        if (expected)
+            CHECK((Queries().IsFramebuffer(static_cast<GLuint>(g_overlayTarget)) == GL_TRUE) ==
+                  (ssr || hdr));
+        CHECK(g_twoSidedSkins == expected);
+        CHECK(g_addParticles == (soft ? expected : 0u) && g_meshParticles == g_addParticles);
+        CHECK(g_reflectionMasks == (ssr ? expected : 0u));
+        CHECK(g_terrainBlends == expected && g_projectedBlends == expected &&
+              g_specularBlends == expected);
+        // Each projector blend comes once from the draws for projectors and twice from those that
+        // every layout gets, on the scene and on the RGBA8 target.
+        const unsigned projectors = expected * 3u;
+        CHECK(g_addProjectors == projectors && g_modulateProjectors == projectors);
+        CHECK((after > initial) == (prime && !fail && radeon));
+        if (prime && !fail && radeon) {
+            // Two programs for stock surfaces and two for PBR, each with two more for reflections,
+            // and two for soft particles. In each of the 15 layouts a program draws once opaque,
+            // once masked and once per blend function. The stock and PBR programs repeat all of them
+            // on the RGBA8 target.
+            const unsigned surfaces = pack ? 4 : 2;
+            const unsigned programs = surfaces * (ssr ? 2 : 1) + (soft ? 2 : 0);
+            const unsigned perLayout = programs * (1 + 1 + 8) + surfaces * (1 + 1 + 8);
+            // Seven more have modes of their own: two projectors, three shadow receivers, a
+            // two-sided skin and a skinned shadow. Soft particles add a sprite and a mesh.
+            CHECK(after - initial == 15 * perLayout + 7 + (soft ? 2 : 0));
+        }
+        CHECK(SameDraws(WarmupDraws(scene, g_overlayTarget),
+                        expected ? ExpectedWarmup(ssr, hdr, pack, soft) : DrawCounts{}));
+        const auto first = Read(probe);
+        if (!hdr) EXPECT_PIXEL(first, 1, 1, 40, 80, 120, __LINE__);
+        warmup();
+        auto overlay = Flat();
+        overlay.blendMode = secondBlend;
+        probe.SetMaterial(overlay);
+        QuadDesc q;
+        q.color = kRed;
+        q.x1 = 0.0f;
+        DrawQuad(probe, q);
+        CHECK(g_layoutDraws == after && probe.ActiveProgramHandle() == probe.ShaderHandle());
+        const auto second = Read(probe);
+        if (!hdr && secondBlend == BlendMode::Overwrite)
+            EXPECT_PIXEL(second, 18, 30, 255, 0, 0, __LINE__);
+        CHECK(first.bgra != second.bgra);
+        probe.EndFrame();
+        probe.Shutdown();
+        return std::array{first.bgra, second.bgra};
+    };
+    g_allLines.clear();
+    const auto reference = render(false, false);
+    CHECK(render(true, false) == reference);
+    CHECK(render(true, false, false, false, false) == reference);
+    const auto reflections = render(false, false, false, true);
+    CHECK(render(true, false, false, true) == reflections);
+    const auto hdr = render(false, false, false, true, true, true);
+    CHECK(render(true, false, false, true, true, true) == hdr);
+    const auto modulated = render(false, false, false, false, true, false, BlendMode::Modulate);
+    CHECK(render(true, false, false, false, true, false, BlendMode::Modulate) == modulated);
+    CHECK(modulated[0] != reference[0]);
+    const auto additive = [&](bool prime) {
+        return render(prime, false, false, false, true, false,
+                      BlendMode::Overwrite, BlendMode::Additive);
+    };
+    const auto added = additive(false);
+    CHECK(additive(true) == added);
+    CHECK(added[1] != reference[1]);
+    const auto positionsOnly = render(false, false, true);
+    CHECK(render(true, false, true) == positionsOnly);
+    // The stock programs stall as well, so AMD gets the warm-up without a texture pack too. With
+    // plain settings it goes straight to the window.
+    const auto stock = [&](bool prime, bool ssr, bool hdrScene, bool soft, bool radeon = true) {
+        return render(prime, false, false, ssr, radeon, hdrScene, BlendMode::Overwrite,
+                      BlendMode::Overwrite, false, soft);
+    };
+    const auto plainSettings = stock(false, false, false, false);
+    CHECK(stock(true, false, false, false) == plainSettings);
+    CHECK(stock(true, false, false, false, false) == plainSettings);
+    CHECK(stock(true, true, false, false) == stock(false, true, false, false));
+    CHECK(stock(true, false, true, false) == stock(false, false, true, false));
+    CHECK(stock(true, true, true, true) == stock(false, true, true, true));
+
+    // It runs once per context, and again for the first PBR programs. Both times it ends with
+    // seven surfaces that have modes of their own and ten lines: one of the HUD, one opaque spark
+    // and one spark for each of the eight blend functions.
+    {
+        UrGLBackend probe(&CaptureAll);
+        const auto warmupDraws = [&](bool sidecars, const char* vendor = "ATI Technologies Inc.") {
+            g_testVendor = vendor;
+            probe.WarmupShaders(sidecars, true);
+            g_testVendor = nullptr;
+            Begin(probe, 0, 0, 0);
+            const auto initial = g_layoutDraws + g_lineDraws;
+            DrawQuad(probe);
+            probe.EndFrame();
+            return g_layoutDraws + g_lineDraws - initial;
+        };
+        for (int context = 0; context < 2; ++context) {
+            CHECK(probe.Init(&FaultyProc));
+            probe.SetSidecarPbr(false); // the pack alone must not bring the PBR programs in
+            CHECK(warmupDraws(true) == 15 * 2 * (10 + 10) + 7 + 10);
+            CHECK(warmupDraws(true) == 0 && warmupDraws(false) == 0);
+            CHECK(probe.PbrShaderHandle() == 0);
+            probe.SetSidecarPbr(true);
+            CHECK(warmupDraws(true) == 15 * 4 * (10 + 10) + 7 + 10);
+            CHECK(warmupDraws(true) == 0);
+            probe.Shutdown();
+        }
+        // AMD's drivers name their maker in three ways. Nobody else's driver needs the warm-up.
+        for (const char* const vendor :
+             {"ATI Technologies Inc.", "Advanced Micro Devices, Inc.", "AMD", "Intel"}) {
+            CHECK(probe.Init(&FaultyProc));
+            const unsigned draws = warmupDraws(false, vendor);
+            const unsigned wanted =
+                std::strcmp(vendor, "Intel") == 0 ? 0u : 15u * 2u * (10u + 10u) + 7u + 10u;
+            if (draws != wanted) std::fprintf(stderr, "%s: %u warm-up draws\n", vendor, draws);
+            CHECK(draws == wanted);
+            probe.Shutdown();
+        }
+    }
+    CHECK(CountLines("GL debug") == 0 && CountLines("GL error") == 0);
+    CHECK(render(true, true) == reference);
+    CHECK(CountLines("0x0505") == 1);
+    g_allLines.clear();
+    CHECK(b.Init(&GetGLProc));
+}
+
+// The state that draws and clears depend on, one line per item. The modes of a test that is off
+// are left out, because the renderer sets them again when it turns that test on. Object names
+// differ from one backend to the next, so they are optional.
+std::vector<std::string> DrawState(const UrGLBackend& b, bool names) {
+    std::vector<std::string> lines;
+    const auto add = [&lines](std::string line, std::initializer_list<GLint> values) {
+        for (const GLint value : values) line += ' ' + std::to_string(value);
+        lines.push_back(std::move(line));
+    };
+    const auto addBox = [&add](const char* name, GLenum box) {
+        GLint v[4]{};
+        gl.GetIntegerv(box, v);
+        add(name, {v[0], v[1], v[2], v[3]});
+    };
+    const unsigned blends = BlendingAttachments();
+    lines.push_back("program " + SurfaceProgram(b, GetInt(kCurrentProgram)));
+    add("blending attachments", {static_cast<GLint>(blends)});
+    if (blends) lines.push_back("blend function " + BlendFuncName());
+    add("written attachments", {static_cast<GLint>(WrittenAttachments())});
+    add("depth writes", {GetInt(0x0B72 /* GL_DEPTH_WRITEMASK */)});
+    add("stencil write masks", {GetInt(0x0B98 /* GL_STENCIL_WRITEMASK */),
+                                GetInt(0x8CA5 /* GL_STENCIL_BACK_WRITEMASK */)});
+    add("polygon mode", {GetInt(0x0B40 /* GL_POLYGON_MODE */)});
+    addBox("viewport", 0x0BA2 /* GL_VIEWPORT */);
+    if (GetInt(GL_SCISSOR_TEST)) addBox("scissor", 0x0C10 /* GL_SCISSOR_BOX */);
+    if (GetInt(GL_DEPTH_TEST)) add("depth function", {GetInt(0x0B74 /* GL_DEPTH_FUNC */)});
+    if (GetInt(GL_CULL_FACE)) {
+        add("culling", {GetInt(0x0B45 /* GL_CULL_FACE_MODE */), GetInt(0x0B46 /* GL_FRONT_FACE */)});
+    }
+    if (GetInt(GL_STENCIL_TEST)) {
+        // Function, reference, mask and the three operations.
+        add("stencil front", {GetInt(0x0B92), GetInt(0x0B97), GetInt(0x0B93), GetInt(0x0B94),
+                              GetInt(0x0B95), GetInt(0x0B96)});
+        add("stencil back", {GetInt(0x8800), GetInt(0x8CA3), GetInt(0x8CA4), GetInt(0x8801),
+                             GetInt(0x8802), GetInt(0x8803)});
+    }
+    if (GetInt(GL_POLYGON_OFFSET_FILL)) {
+        add("depth offset", {GetInt(0x8038 /* GL_POLYGON_OFFSET_FACTOR */),
+                             GetInt(0x2A00 /* GL_POLYGON_OFFSET_UNITS */)});
+    }
+    add("line offset, coverage, clip plane",
+        {GetInt(GL_POLYGON_OFFSET_LINE), GetInt(GL_SAMPLE_ALPHA_TO_COVERAGE),
+         GetInt(GL_CLIP_DISTANCE0)});
+    lines.push_back("attributes " + VertexAttributes());
+    for (GLuint i = 1; i < kMaxVertexAttribs; ++i) { // constants in place of missing arrays
+        if (GetAttribInt(i, 0x8622 /* GL_VERTEX_ATTRIB_ARRAY_ENABLED */)) continue;
+        GLfloat v[4]{};
+        Queries().GetVertexAttribfv(i, 0x8626 /* GL_CURRENT_VERTEX_ATTRIB */, v);
+        char text[96];
+        std::snprintf(text, sizeof(text), "attribute %u is %g %g %g %g", i, static_cast<double>(v[0]),
+                      static_cast<double>(v[1]), static_cast<double>(v[2]),
+                      static_cast<double>(v[3]));
+        lines.emplace_back(text);
+    }
+    if (!names) return lines;
+
+    add("program and vertex array", {GetInt(kCurrentProgram),
+                                     GetInt(0x85B5 /* GL_VERTEX_ARRAY_BINDING */)});
+    add("draw and read target", {GetInt(kDrawTarget),
+                                 GetInt(0x8CAA /* GL_READ_FRAMEBUFFER_BINDING */)});
+    add("vertex and index buffer", {GetInt(0x8894 /* GL_ARRAY_BUFFER_BINDING */),
+                                    GetInt(0x8895 /* GL_ELEMENT_ARRAY_BUFFER_BINDING */)});
+    for (GLuint i = 0; i < 4; ++i) {
+        GLint buffer = 0;
+        Queries().GetIntegeri_v(0x8A28 /* GL_UNIFORM_BUFFER_BINDING */, i, &buffer);
+        add("uniform buffer " + std::to_string(i) + " is", {buffer});
+    }
+    const GLint active = GetInt(0x84E0 /* GL_ACTIVE_TEXTURE */);
+    add("active texture", {active});
+    for (GLuint i = 0; i < 16; ++i) {
+        gl.ActiveTexture(GL_TEXTURE0 + i);
+        add("texture unit " + std::to_string(i) + " has",
+            {GetInt(GL_TEXTURE_BINDING_2D), GetInt(0x8514 /* GL_TEXTURE_BINDING_CUBE_MAP */),
+             GetInt(0x9104 /* GL_TEXTURE_BINDING_2D_MULTISAMPLE */),
+             GetInt(0x8919 /* GL_SAMPLER_BINDING */)});
+    }
+    gl.ActiveTexture(static_cast<GLenum>(active));
+    return lines;
+}
+
+bool SameState(const std::vector<std::string>& state, const std::vector<std::string>& wanted) {
+    for (std::size_t i = 0; i < std::max(state.size(), wanted.size()); ++i) {
+        const char* const a = i < state.size() ? state[i].c_str() : "nothing";
+        const char* const b = i < wanted.size() ? wanted[i].c_str() : "nothing";
+        if (std::strcmp(a, b) == 0) continue;
+        std::fprintf(stderr, "GL state: \"%s\" instead of \"%s\"\n", a, b);
+        return false;
+    }
+    return true;
+}
+
+// The warm-up changes most of the GL state. The draw that started it has to find everything as it
+// was, and later draws must not rely on modes that the renderer remembers from before.
+void TestWarmupState(UrGLBackend&) {
+    g_allLines.clear();
+    struct Frame {
+        std::vector<std::vector<std::string>> draws;
+        std::vector<std::uint8_t> pixels;
+    };
+    enum class Fail { Nothing, Buffers, Target };
+    // pack stands for a texture pack and soft particles.
+    const auto render = [](bool ssr, bool hdr, bool prime, Fail fail = Fail::Nothing,
+                           bool pack = true) {
+        const auto owned = std::make_unique<UrGLBackend>(&CaptureAll);
+        UrGLBackend& c = *owned;
+        CHECK(c.Init(&FaultyProc));
+        c.SetSsr(ssr, 1.0f);
+        if (hdr) c.SetToneMap(1, 1.0f);
+        c.SetSidecarPbr(pack);
+        c.SetSoftParticles(pack, 24.0f);
+        g_testVendor = "ATI Technologies Inc.";
+        c.WarmupShaders(pack, prime);
+        g_testVendor = nullptr;
+        UploadPbrTextures(c);
+
+        Frame frame;
+        GLint target = 0;
+        std::vector<std::string> latest; // with the object names
+        std::vector<WarmupDraw> surfaces;
+        g_watchDraw = [&](GLenum mode, GLsizei count) {
+            if (count == 3) return; // a full-screen pass
+            target = GetInt(kDrawTarget);
+            latest = DrawState(c, true);
+            frame.draws.push_back(DrawState(c, false));
+            // "terrain" is the layout of a Vertex, "sprite" that of a LineVertex.
+            surfaces.push_back({target,
+                                mode == GL_LINES ? CurrentDraw(c, "sprite", LineKind(c))
+                                                 : CurrentDraw(c, "terrain", "indexed"),
+                                TargetFormat()});
+        };
+        constexpr std::uint64_t kScreen = 8900;
+        const QuadDesc ahead{-10.0f, -10.0f, 10.0f, 10.0f, 10.0f};
+        const auto draw = [&](const MaterialDesc& material, const QuadDesc& quad) {
+            c.SetMaterial(material);
+            DrawQuad(c, quad);
+        };
+        struct LineVertex {
+            float pos[3];
+            std::uint32_t color; // RGBA
+            float uv[2];
+        };
+        // From one corner of the quad to the other, without indices, as the game draws them.
+        const auto drawLine = [&](const MaterialDesc& material, const QuadDesc& quad) {
+            const LineVertex ends[] = {{{quad.x0, quad.y0, quad.z}, kWhite, {0.0f, 0.0f}},
+                                       {{quad.x1, quad.y1, quad.z}, kWhite, {1.0f, 1.0f}}};
+            std::int32_t offset = 0;
+            const GLuint vbo = c.UploadDynamicVertexBuffer(ends, sizeof(ends), &offset);
+            CHECK(vbo != 0);
+            StreamLayout layout = VertexLayout(0, vbo, offset);
+            StreamBinding& s = layout.streams[0];
+            s.stride = static_cast<std::int32_t>(sizeof(LineVertex));
+            s.attribCount = 0;
+            const auto add = [&s](VertexAttribFunc func, VertexAttribType type, std::size_t off) {
+                s.attribs[s.attribCount++] = {static_cast<std::uint8_t>(func),
+                                              static_cast<std::uint8_t>(type),
+                                              static_cast<std::uint16_t>(off)};
+            };
+            add(VertexAttribFunc::Position, VertexAttribType::Float3, offsetof(LineVertex, pos));
+            add(VertexAttribFunc::Diffuse, VertexAttribType::ColorRGBA, offsetof(LineVertex, color));
+            add(VertexAttribFunc::TexCoord0, VertexAttribType::Float2, offsetof(LineVertex, uv));
+            c.SetMaterial(material);
+            c.BindVertexStreams(layout);
+            c.BindIndexBuffer(0, 0, 2, 0);
+            c.DrawPrimitive(PrimitiveType::LineList, 0, 1, 0, 1);
+        };
+        const auto setModes = [&c](CullMode cull, bool on) {
+            StencilDesc stencil;
+            if (on) { // replace the value by 5, in seven bits
+                stencil.ref = 5;
+                stencil.passOp = 3;
+                stencil.writeMask = 0x7f;
+            }
+            c.SetStencil(stencil);
+            c.State().zBias = on ? 3 : 0;
+            c.State().cullMode = static_cast<int>(cull);
+        };
+        MaterialDesc solid = Flat();
+        solid.twoSided = false;
+        solid.zWrite = true;
+
+        // A loading screen can come first. It is part of the HUD, and the warm-up waits for a
+        // surface of the scene.
+        Begin(c, 40, 80, 120);
+        c.BeginUiPhase();
+        const unsigned drawsBefore = g_layoutDraws + g_lineDraws;
+        draw(Flat(), {});
+        CHECK(g_layoutDraws + g_lineDraws == drawsBefore);
+        c.EndFrame();
+
+        // Before the warm-up the renderer learns a blend function from an in-game screen, and the
+        // other modes from an invisible surface. Neither of them starts the warm-up.
+        Begin(c, 40, 80, 120);
+        c.SetTransform(TransformType::WorldToCamera, Mat4::Identity());
+        c.SetTransform(TransformType::CameraToScreen, MakePerspectiveZ(true, 1.0f, 100.0f));
+        CHECK(c.SetRenderTarget(kScreen, 32, 32));
+        draw(Flat(BlendMode::AlphaBlend), ahead);
+        CHECK(c.SetRenderTarget(0, 0, 0));
+        c.SetViewport(9, 7, 44, 42);
+        setModes(CullMode::CCW, true);
+        MaterialDesc hidden = solid;
+        hidden.blendMode = BlendMode::Invisible;
+        draw(hidden, ahead);
+
+        // The first visible draw starts it, with all of those tests off. In HDR it writes depth,
+        // because the last draws of the warm-up do not. A scratch vertex array is the first thing
+        // that the warm-up makes.
+        setModes(CullMode::CCW, false);
+        std::vector<std::vector<std::string>> before;
+        g_onVertexArray = [&] { before.push_back(DrawState(c, true)); };
+        g_warmupDraws.clear();
+        g_overlayTarget = -1;
+        g_warmupProbe = owned.get();
+        g_warmupArray = 0;
+        g_warmupBuffers.clear();
+        g_failLayoutBuffer = fail == Fail::Buffers;
+        g_failUploads = fail == Fail::Target; // textures, and buffers of this size
+        g_failFrom = g_failUploads ? 1 << 20 : 0;
+        g_spoilAttributes = true; // the draws themselves are part of the test before this one
+        // Blending may even be on for every attachment when the warm-up gets to a blended draw.
+        g_strayBlending = ssr;
+        MaterialDesc first = Flat();
+        first.zWrite = hdr;
+        draw(first, ahead);
+        g_strayBlending = g_spoilAttributes = g_failLayoutBuffer = g_failUploads = false;
+        g_failFrom = 0;
+        g_warmupProbe = nullptr;
+        g_onVertexArray = nullptr;
+        CHECK(before.size() == (prime ? 1u : 0u));
+        if (!before.empty()) CHECK(SameState(latest, before.front()));
+        // Its vertex array and its buffers must be gone again, even if it could not use them.
+        CHECK((g_warmupArray != 0) == prime && g_warmupBuffers.empty() == !prime);
+        CHECK(!Queries().IsVertexArray(g_warmupArray));
+        for (const GLuint buffer : g_warmupBuffers) CHECK(!Queries().IsBuffer(buffer));
+        // It has to end with another blend function than the one that the renderer knows. Otherwise
+        // the next draws could not show that the renderer sets its own again.
+        if (!g_warmupDraws.empty())
+            CHECK(g_warmupDraws.back().text.find(", alpha, blends") == std::string::npos);
+        const GLint scene = target;
+        surfaces.clear();
+
+        // The same modes again, then others.
+        setModes(CullMode::CCW, true);
+        draw(solid, ahead);
+        setModes(CullMode::CCW, false);
+        for (const BlendMode mode :
+             {BlendMode::AlphaBlend, BlendMode::Modulate, BlendMode::Translucent, BlendMode::Darken,
+              BlendMode::Brighten, BlendMode::Premultiplied, BlendMode::Additive}) {
+            draw(Flat(mode), ahead);
+        }
+        setModes(CullMode::CW, false);
+        solid.zTest = true;
+        draw(solid, ahead);
+        MaterialDesc mirror = pack ? Pbr(kAlbedo, kFlatN, kOrmSmooth) : Textured(kAlbedo);
+        mirror.zWrite = true;
+        mirror.ormChannels = 7;
+        draw(mirror, ahead);
+        MaterialDesc smoke = Flat(BlendMode::Additive);
+        smoke.zTest = true;
+        smoke.softParticle = true;
+        draw(smoke, ahead);
+        CHECK(c.ActiveProgramHandle() == (pack ? c.SoftShaderHandle() : c.ShaderHandle()));
+        // Sparks of every style. Some cannot fade near surfaces, and in a scene that soft particles
+        // leave alone none can. The stock program draws those.
+        for (const bool canFade : {true, false}) {
+            c.SetAoEligible(canFade);
+            for (const BlendMode mode :
+                 {BlendMode::Overwrite, BlendMode::Modulate, BlendMode::Darken,
+                  BlendMode::AlphaBlend, BlendMode::AlphaModulate, BlendMode::Premultiplied,
+                  BlendMode::Brighten, BlendMode::Translucent, BlendMode::Additive}) {
+                MaterialDesc sparks = smoke;
+                sparks.blendMode = mode;
+                drawLine(sparks, ahead);
+                const bool fades = pack && canFade && mode != BlendMode::Overwrite &&
+                                   mode != BlendMode::Modulate && mode != BlendMode::Darken;
+                CHECK(c.ActiveProgramHandle() ==
+                      (fades ? c.SoftShaderHandle() : c.ShaderHandle()));
+            }
+        }
+        c.SetAoEligible(true);
+        CHECK(c.SetRenderTarget(kScreen, 32, 32));
+        draw(Flat(BlendMode::Modulate), ahead);
+        draw(solid, ahead);
+        CHECK(c.SetRenderTarget(0, 0, 0));
+        c.BeginUiPhase();
+        c.SetTransform(TransformType::CameraToScreen, Mat4::Identity());
+        draw(Flat(BlendMode::AlphaBlend), {});
+        const GLint hud = target;
+        draw(solid, {});
+        MaterialDesc hudLine = Flat();
+        hudLine.zTest = hudLine.zWrite = true;
+        drawLine(hudLine, {});
+        CHECK(target == hud && surfaces.back().text.ends_with("lines, depth writes"));
+        g_watchDraw = nullptr;
+
+        DrawCounts expected;
+        if (prime && fail != Fail::Buffers) expected = ExpectedWarmup(ssr, hdr, pack, pack);
+        if (fail == Fail::Target) {
+            std::erase_if(expected, [](const auto& d) { return d.first.starts_with("LDR"); });
+        }
+        CHECK(SameDraws(WarmupDraws(scene, g_overlayTarget), expected));
+        if (g_overlayTarget >= 0 && hud != scene) CHECK(g_overlayTarget == hud);
+        // Every surface after the warm-up must find its own program, blending, masks and kind of
+        // target there. An in-game screen cannot if the RGBA8 target failed.
+        for (const WarmupDraw& surface : surfaces) {
+            const bool known = std::any_of(
+                g_warmupDraws.begin(), g_warmupDraws.end(), [&](const WarmupDraw& d) {
+                    return d.text == surface.text && d.format == surface.format;
+                });
+            const bool covered =
+                fail == Fail::Nothing || (fail == Fail::Target && surface.target == scene);
+            if (known == (prime && covered)) continue;
+            std::fprintf(stderr, "%s the warm-up: %s on %s\n", known ? "in" : "not in",
+                         surface.text.c_str(), surface.format.c_str());
+            CHECK(false);
+        }
+        c.EndFrame();
+        frame.pixels = Read(c).bgra;
+        c.Shutdown();
+        return frame;
+    };
+    const auto same = [](const Frame& frame, const Frame& wanted) {
+        CHECK(frame.draws.size() == wanted.draws.size());
+        for (std::size_t i = 0; i < std::min(frame.draws.size(), wanted.draws.size()); ++i) {
+            CHECK(SameState(frame.draws[i], wanted.draws[i]));
+        }
+        CHECK(frame.pixels == wanted.pixels);
+    };
+    // Reflections add a second color attachment.
+    same(render(false, true, true), render(false, true, false));
+    // Plain settings without a texture pack draw straight to the window, the HUD as well.
+    const Frame plain = render(false, false, false, Fail::Nothing, false);
+    same(render(false, false, true, Fail::Nothing, false), plain);
+    const Frame cold = render(true, false, false);
+    same(render(true, false, true), cold);
+    CHECK(CountLines("GL debug") == 0 && CountLines("GL error") == 0);
+    // Nothing may change either when the warm-up cannot get its buffers or its RGBA8 target.
+    same(render(true, false, true, Fail::Buffers), cold);
+    CHECK(CountLines("0x0505") == 1);
+    same(render(false, false, true, Fail::Target, false), plain);
+    CHECK(CountLines("0x0505") == 2 && CountLines("render target FBO incomplete") == 1);
+    g_allLines.clear();
+}
+
+// The full-screen passes of the warm-up. Two of their draws come up late in a game otherwise. One is
+// the last reflection pass into the resolved picture, for mirrors that end a world with MSAA. The
+// other is the composite pass straight to the HUD target. With either FXAA or sharpening on, only
+// frames without a world have that one. The draws of real frames must match the prepared ones.
+void TestPassWarmup(UrGLBackend&) {
+    g_allLines.clear();
+    struct Pass {
+        GLint program, target;
+        std::string text;
+        bool operator==(const Pass&) const = default;
+    };
+    struct Run {
+        std::vector<Pass> warm, world, menu;
+        std::vector<std::string> surface; // what the first surface sees
+        std::vector<std::uint8_t> worldPixels, menuPixels;
+    };
+    const auto clipped = [] {
+        GLint box[4]{};
+        gl.GetIntegerv(0x0C10 /* GL_SCISSOR_BOX */, box);
+        return GetInt(GL_SCISSOR_TEST) && box[2] == 0 && box[3] == 0;
+    };
+    const auto start = [](UrGLBackend& c, bool pack, bool prime) {
+        CHECK(c.Init(&FaultyProc));
+        c.SetSidecarPbr(pack);
+        g_testVendor = "ATI Technologies Inc.";
+        c.WarmupShaders(pack, prime);
+        g_testVendor = nullptr;
+    };
+    const auto run = [&](int samples, bool ssr, bool fxaa, bool sharpen, bool prime) {
+        UrGLBackend c(&CaptureAll);
+        c.SetMsaaSamples(samples);
+        c.SetSsr(ssr, 1.0f);
+        if (ssr) c.SetToneMap(1, 1.0f);
+        c.SetFxaa(fxaa);
+        c.SetSharpen(sharpen ? 0.5f : 0.0f);
+        start(c, true, prime);
+        UploadPbrTextures(c);
+        Run r;
+        std::vector<Pass>* passes = &r.warm;
+        g_watchDraw = [&](GLenum mode, GLsizei count) {
+            if (passes != &r.warm && clipped()) return; // the layouts have a test of their own
+            if (count != 3) {
+                if (r.surface.empty()) r.surface = DrawState(c, false);
+                return;
+            }
+            const unsigned blends = BlendingAttachments();
+            const bool tests = GetInt(GL_DEPTH_TEST) || GetInt(GL_STENCIL_TEST) ||
+                               GetInt(GL_CULL_FACE);
+            char modes[64];
+            std::snprintf(modes, sizeof(modes), ", blends %02x, writes %02x%s%s%s", blends,
+                          WrittenAttachments(), mode == GL_TRIANGLES ? "" : ", odd primitive",
+                          tests ? ", tested" : "",
+                          VertexAttributes().empty() ? "" : ", attributes");
+            const std::string samplesHere = std::to_string(GetInt(0x80A9 /* GL_SAMPLES */));
+            passes->push_back({GetInt(kCurrentProgram), GetInt(kDrawTarget),
+                               TargetFormat() + 'x' + samplesHere + ", " +
+                                   (blends ? BlendFuncName() : "opaque") + modes});
+            CHECK(clipped() == (passes == &r.warm));
+        };
+        // A world that ends with a mirror, then a frame without one.
+        Begin(c, 40, 80, 120);
+        if (!r.warm.empty()) CHECK(GetInt(kCurrentProgram) == 0 && !GetInt(GL_BLEND));
+        GLint box[4]{};
+        gl.GetIntegerv(0x0C10 /* GL_SCISSOR_BOX */, box);
+        CHECK(box[0] == 0 && box[1] == 0 && box[2] == 64 && box[3] == 64);
+        passes = &r.world;
+        c.SetTransform(TransformType::WorldToCamera, Mat4::Identity());
+        c.SetTransform(TransformType::CameraToScreen, MakePerspectiveZ(true, 1.0f, 100.0f));
+        MaterialDesc mirror = Pbr(kAlbedo, kFlatN, kOrmSmooth);
+        mirror.zTest = mirror.zWrite = true;
+        mirror.ormChannels = 7;
+        c.SetMaterial(mirror);
+        DrawQuad(c, {-10.0f, -10.0f, 10.0f, 10.0f, 10.0f});
+        c.EndFrame();
+        r.worldPixels = Read(c).bgra;
+        passes = &r.menu;
+        Begin(c, 40, 80, 120);
+        DrawQuad(c);
+        c.EndFrame();
+        g_watchDraw = nullptr;
+        r.menuPixels = Read(c).bgra;
+        c.Shutdown();
+        return r;
+    };
+    // Textures have type 5890 and renderbuffers 36161. The HUD target has 8 bits per color, 24 of
+    // depth and 8 of stencil. The resolved scene has 16 bits per color in HDR and nothing else. The
+    // reflections are added with ONE, ONE_MINUS_SRC_ALPHA and leave the alpha alone: ZERO, ONE.
+    const std::string hudPass = "5890:8 8 8 8 0 0 0:36161:0 0 0 0 24 8 36161:0 0 0 0 24 8 x0, "
+                                "opaque, blends 00, writes ff";
+    const std::string blend = ", blend 1 303 0 1, blends ff, writes ff";
+    const std::string resolvedPass = "5890:16 16 16 16 0 0 0:0:0:x0" + blend;
+    const std::string multisampledPass = "36161:16 16 16 16 0 0 0:0:0:x4" + blend;
+    const auto check = [&](int samples, bool ssr, bool fxaa, bool sharpen) {
+        const Run with = run(samples, ssr, fxaa, sharpen, true);
+        const Run without = run(samples, ssr, fxaa, sharpen, false);
+        CHECK(without.warm.empty());
+        CHECK(with.worldPixels == without.worldPixels && with.menuPixels == without.menuPixels);
+        CHECK(!with.surface.empty() && SameState(with.surface, without.surface));
+        // One composite pass if there is a HUD target. Reflections take a trace and an apply pass.
+        // With MSAA they also resolve the mask and repeat the apply pass on the resolved picture.
+        const bool hud = ssr || fxaa || sharpen;
+        const std::size_t wanted = (hud ? 1 : 0) + (ssr ? samples ? 4 : 2 : 0);
+        CHECK(with.warm.size() == wanted);
+        if (!hud || with.warm.size() != wanted) return;
+        const auto shows = [](const Pass& pass, const std::string& text) {
+            if (pass.text != text)
+                std::fprintf(stderr, "pass \"%s\" instead of \"%s\"\n", pass.text.c_str(),
+                             text.c_str());
+            return pass.text == text;
+        };
+        const auto times = [](const std::vector<Pass>& passes, const Pass& pass) {
+            return std::count(passes.begin(), passes.end(), pass);
+        };
+        // The frame without a world has this pass and no other. One with a world has it too, unless
+        // exactly one of FXAA and sharpening comes after it.
+        const Pass& composite = with.warm.front();
+        CHECK(shows(composite, hudPass));
+        CHECK(with.menu.size() == 1 && times(with.menu, composite) == 1);
+        CHECK(times(with.world, composite) == (fxaa != sharpen ? 0 : 1));
+        if (!ssr) return;
+        const Pass& apply = with.warm.back();
+        CHECK(shows(apply, resolvedPass));
+        CHECK(times(with.world, apply) == 1);
+        if (!samples) return;
+        const Pass& early = with.warm[3]; // for mirrors with something see-through after them
+        CHECK(shows(early, multisampledPass));
+        CHECK(early.program == apply.program && times(with.world, early) == 0);
+    };
+    check(4, true, true, false);
+    check(0, true, false, true);
+    check(4, true, false, false);
+    check(4, false, false, true);
+    check(0, false, true, false);
+    check(0, false, true, true);
+    check(4, false, false, false);
+
+    // The HUD target can come later, for example when the player turns FXAA on.
+    UrGLBackend c(&CaptureAll);
+    start(c, false, true);
+    std::size_t draws = 0;
+    g_watchDraw = [&](GLenum, GLsizei) { draws += clipped() ? 1 : 0; };
+    for (const std::size_t wanted : {0u, 1u, 1u}) {
+        Begin(c, 40, 80, 120);
+        c.EndFrame();
+        CHECK(draws == wanted);
+        c.SetFxaa(true);
+    }
+    g_watchDraw = nullptr;
+    c.Shutdown();
+    CHECK(CountLines("GL debug") == 0 && CountLines("GL error") == 0);
+    g_allLines.clear();
+}
+
+// With reflections on, attachment 1 takes the reflection data and never blends. AMD builds another
+// variant of a program once blending is on for all attachments together. No surface may be drawn
+// like that, on any target, even if the target has one attachment only.
+void TestReflectionBlending(UrGLBackend&) {
+    g_allLines.clear();
+    constexpr BlendMode kModes[] = {
+        BlendMode::AlphaBlend, BlendMode::AlphaModulate, BlendMode::Translucent, BlendMode::Darken,
+        BlendMode::Brighten, BlendMode::Premultiplied, BlendMode::Additive, BlendMode::Modulate};
+    std::set<std::string> functions;
+    for (const bool hdr : {false, true}) {
+        UrGLBackend c(&CaptureAll);
+        CHECK(c.Init(&FaultyProc));
+        c.SetSidecarPbr(true);
+        UploadPbrTextures(c);
+
+        // Without effects a blended draw turns blending on for every attachment. It stays on into
+        // the next frame, whose first draw has to deal with it.
+        Begin(c, 0, 0, 0);
+        c.SetMaterial(Flat(BlendMode::AlphaBlend));
+        DrawQuad(c);
+        c.EndFrame();
+        c.SetSsr(true, 1.0f);
+        if (hdr) c.SetToneMap(1, 1.0f);
+        Begin(c, 0, 0, 0);
+        CHECK(BlendingAttachments() == kAllAttachments);
+
+        // Counts the blended draws by blend function and returns where they went.
+        const auto blended = [&](const DrawCounts& expected, const std::function<void()>& draws) {
+            DrawCounts seen;
+            std::set<GLint> targets;
+            g_watchDraw = [&](GLenum, GLsizei) {
+                const unsigned blends = BlendingAttachments();
+                if (!blends) return;
+                if (SurfaceProgram(c, GetInt(kCurrentProgram)).empty()) {
+                    // A full-screen pass may: nothing else uses its program.
+                    const GLint second =
+                        AttachmentInt(GL_COLOR_ATTACHMENT1, 0x8CD0 /* ..._OBJECT_TYPE */);
+                    ++seen[second == GL_NONE ? "pass on one attachment" : "pass on two attachments"];
+                    return;
+                }
+                const std::string function = BlendFuncName();
+                functions.insert(function);
+                targets.insert(GetInt(kDrawTarget));
+                ++seen[function + (blends == 1 ? "" : " on the wrong attachments")];
+            };
+            draws();
+            g_watchDraw = nullptr;
+            CHECK(SameDraws(seen, expected));
+            CHECK(targets.size() == 1);
+            return targets.empty() ? -1 : *targets.begin();
+        };
+        QuadDesc quad{-10.0f, -10.0f, 10.0f, 10.0f, 10.0f};
+        const auto everyMode = [&] {
+            for (const BlendMode mode : kModes) {
+                c.SetMaterial(Flat(mode));
+                DrawQuad(c, quad);
+            }
+            // Canvas text and particles come from scratch memory, with another kind of draw.
+            const Vertex corners[] = {MakeVertex(quad.x0, quad.y1, quad.z, kWhite, 0, 0),
+                                      MakeVertex(quad.x1, quad.y1, quad.z, kWhite, 1, 0),
+                                      MakeVertex(quad.x1, quad.y0, quad.z, kWhite, 1, 1),
+                                      MakeVertex(quad.x0, quad.y0, quad.z, kWhite, 0, 1)};
+            std::uint8_t* scratch = nullptr;
+            CHECK(c.LockScratch(&scratch, 4, static_cast<int>(sizeof(Vertex))) == 4 && scratch);
+            if (scratch) std::memcpy(scratch, corners, sizeof(corners));
+            c.UnlockScratch();
+            c.SetMaterial(Flat(BlendMode::AlphaBlend));
+            c.DrawDynQuads(1, static_cast<std::int32_t>(sizeof(Vertex)), 0x01u | 0x02u | 0x04u | 0x10u);
+        };
+        // One draw per mode and the scratch quad. AlphaModulate and Premultiplied are the same.
+        const DrawCounts plain{{"alpha", 2}, {"premultiplied", 2}, {"translucent", 1},
+                               {"darken", 1}, {"brighten", 1}, {"additive", 1}, {"modulate", 1}};
+        DrawCounts world = plain;
+        if (hdr) {
+            world.erase("translucent");
+            world["translucent HDR"] = 1;
+        }
+
+        c.SetTransform(TransformType::WorldToCamera, Mat4::Identity());
+        c.SetTransform(TransformType::CameraToScreen, MakePerspectiveZ(true, 1.0f, 100.0f));
+        const GLint scene = blended(world, everyMode);
+        // The reflections of a mirror are added before the smoke in front of it.
+        const auto smokeOnMirror = [&] {
+            MaterialDesc mirror = Pbr(kAlbedo, kFlatN, kOrmSmooth);
+            mirror.zWrite = true;
+            mirror.ormChannels = 7;
+            c.SetMaterial(mirror);
+            DrawQuad(c, quad);
+            CHECK(c.ActiveProgramHandle() == c.PbrSsrShaderHandle());
+            c.SetMaterial(Flat(BlendMode::AlphaBlend));
+            DrawQuad(c, quad);
+        };
+        CHECK(blended({{"alpha", 1}, {"pass on one attachment", 1}}, smokeOnMirror) == scene);
+
+        constexpr std::uint64_t kScreen = 8901;
+        CHECK(c.SetRenderTarget(kScreen, 32, 32)); // a new target
+        const GLint offscreen = blended(plain, everyMode);
+        CHECK(c.SetRenderTarget(0, 0, 0));
+        CHECK(blended(world, everyMode) == scene);
+        CHECK(c.SetRenderTarget(kScreen, 32, 32)); // the same one again
+        CHECK(blended(plain, everyMode) == offscreen);
+        CHECK(c.SetRenderTarget(0, 0, 0));
+
+        c.BeginUiPhase();
+        CHECK(c.InUiPhase());
+        c.SetTransform(TransformType::CameraToScreen, Mat4::Identity());
+        quad = QuadDesc{};
+        const GLint hud = blended(plain, everyMode);
+        CHECK(scene != offscreen && scene != hud && offscreen != hud);
+        c.EndFrame();
+        c.Shutdown();
+    }
+    // These are the functions that the warm-up has to cover, no more and no less.
+    std::set<std::string> known;
+    for (const BlendFunc& f : kBlendFuncs) known.insert(f.name);
+    CHECK(functions == known);
+    CHECK(CountLines("GL debug") == 0 && CountLines("GL error") == 0);
+    g_allLines.clear();
+}
+
+void TestDynamicWarmup(UrGLBackend&) {
+    UrGLBackend c(&CaptureAll);
+    CHECK(c.Init(&FaultyProc));
+    const std::vector<std::uint8_t> vertices(2u * 1024u * 1024u);
+    const std::vector<std::uint8_t> indices(1024u * 1024u);
+    std::int32_t offset = -1;
+    g_ringAllocations = 0;
+    Begin(c, 0, 0, 0);
+    CHECK(g_ringAllocations == 6);
+    for (int i = 0; i < 4; ++i) {
+        CHECK(c.UploadDynamicVertexBuffer(vertices.data(), vertices.size(), &offset) && !offset);
+        CHECK(c.UploadDynamicIndexBuffer(indices.data(), indices.size(), 2, &offset) && !offset);
+        CHECK(g_ringAllocations == (i == 3 ? 8 : 6));
+    }
+    c.EndFrame();
+    c.Shutdown();
+
+    // The caller can bind this upload during the first frame. Check its contents,
+    // not just the handle, since orphaning would leave the handle unchanged.
+    CHECK(c.Init(&FaultyProc));
+    const std::array<std::uint8_t, 4> early{17, 40, 190, 23};
+    const auto handle = c.UploadDynamicVertexBuffer(early.data(), early.size(), &offset);
+    CHECK(handle && !offset);
+    g_ringAllocations = 0;
+    Begin(c, 0, 0, 0);
+    CHECK(g_ringAllocations == 5);
+    using ReadBufferFn = void (*)(GLenum, GLintptr, GLsizeiptr, void*);
+    const auto readBuffer = reinterpret_cast<ReadBufferFn>(GetGLProc("glGetBufferSubData"));
+    CHECK(readBuffer);
+    std::array<std::uint8_t, 4> saved{};
+    gl.BindBuffer(GL_ARRAY_BUFFER, handle);
+    readBuffer(GL_ARRAY_BUFFER, 0, saved.size(), saved.data());
+    CHECK(saved == early);
+    c.EndFrame();
+    c.Shutdown();
+
+    // Failed spare slots retry on demand when the simulated memory shortage ends.
+    CHECK(c.Init(&FaultyProc));
+    const auto first = c.UploadDynamicVertexBuffer(vertices.data(), 32, &offset);
+    CHECK(first && !offset);
+    g_failFrom = 1 << 20;
+    g_failUploads = true;
+    Begin(c, 0, 0, 0);
+    CHECK(c.UploadDynamicVertexBuffer(vertices.data(), 32, &offset) == first && offset == 32);
+    CHECK(!c.UploadDynamicVertexBuffer(vertices.data(), vertices.size(), &offset));
+    CHECK(!c.UploadDynamicIndexBuffer(indices.data(), indices.size(), 2, &offset));
+    g_failUploads = false;
+    g_failFrom = 0;
+    CHECK(c.UploadDynamicVertexBuffer(vertices.data(), vertices.size(), &offset) && !offset);
+    CHECK(c.UploadDynamicIndexBuffer(indices.data(), indices.size(), 2, &offset) && !offset);
+    c.EndFrame();
+    c.Shutdown();
+}
+
+// A large mesh in one map must not set the working size for every later map.
+void TestDynamicOverflowAfterFlush(UrGLBackend&) {
+    UrGLBackend c(&CaptureAll);
+    CHECK(c.Init(&FaultyProc));
+    using IsBufferFn = GLboolean (*)(GLuint);
+    const auto isBuffer = reinterpret_cast<IsBufferFn>(GetGLProc("glIsBuffer"));
+    CHECK(isBuffer);
+    constexpr int mib = 1024 * 1024;
+    const std::vector<std::uint8_t> data(2 * mib, 17);
+    for (bool smallLast : {true, false}) {
+        Begin(c, 0, 0, 0);
+        std::array<GLuint, 6> vertices{}, indices{};
+        std::int32_t offset = -1;
+        for (std::size_t i = 0; i < vertices.size(); ++i) {
+            const bool small = smallLast && i + 1 == vertices.size();
+            vertices[i] = c.UploadDynamicVertexBuffer(data.data(), small ? 64 : 2 * mib, &offset);
+            CHECK(vertices[i] && !offset);
+            c.BindVertexStreams(VertexLayout(0, vertices[i], offset));
+            indices[i] = c.UploadDynamicIndexBuffer(data.data(), small ? 16 : mib, 2, &offset);
+            CHECK(indices[i] && !offset);
+            c.BindIndexBuffer(0, indices[i], 2, 0, offset);
+            c.PushState();
+        }
+        const auto live = [&](const auto& names) {
+            return std::count_if(names.begin(), names.end(), isBuffer);
+        };
+        c.FlushAllResources();
+        CHECK(live(vertices) == 6 && live(indices) == 6);
+        for (std::size_t i = 0; i < vertices.size(); ++i) c.PopState();
+        c.EndFrame();
+        Begin(c, 0, 0, 0);
+        std::printf("post-flush pool: %d vertex and %d index buffers\n",
+                    static_cast<int>(live(vertices)), static_cast<int>(live(indices)));
+        CHECK(live(vertices) == 3 && live(indices) == 3);
+        const auto vb = c.UploadDynamicVertexBuffer(data.data(), 64, &offset);
+        CHECK(vb && (smallLast ? vb == vertices.back() && offset == 64 : offset == 0));
+        const auto ib = c.UploadDynamicIndexBuffer(data.data(), 16, 2, &offset);
+        CHECK(ib && (smallLast ? ib == indices.back() && offset == 16 : offset == 0));
+        c.EndFrame();
+    }
+    c.Shutdown();
+}
+
+void TestDynamicRingAfterFlush(UrGLBackend&) {
+    UrGLBackend c(&CaptureAll);
+    CHECK(c.Init(&FaultyProc));
+    using SizeFn = void (*)(GLenum, GLenum, GLint*);
+    const auto query = reinterpret_cast<SizeFn>(GetGLProc("glGetBufferParameteriv"));
+    CHECK(query);
+    const auto capacity = [&](GLuint handle) {
+        constexpr GLenum bufferSize = 0x8764;
+        GLint bytes = 0;
+        gl.BindBuffer(GL_ARRAY_BUFFER, handle);
+        query(GL_ARRAY_BUFFER, bufferSize, &bytes);
+        return bytes;
+    };
+    constexpr GLint mib = 1024 * 1024;
+    const std::vector<std::uint8_t> data(8 * mib, 23);
+    std::int32_t offset = -1;
+    Begin(c, 0, 0, 0);
+    const auto largeVb = c.UploadDynamicVertexBuffer(data.data(), 8 * mib, &offset);
+    CHECK(largeVb && !offset);
+    const auto largeIb = c.UploadDynamicIndexBuffer(data.data(), 4 * mib, 2, &offset);
+    CHECK(largeIb && !offset);
+    c.EndFrame();
+    c.FlushAllResources();
+    // Existing uploads must survive until their slots are safe to rotate.
+    CHECK(capacity(largeVb) == 8 * mib && capacity(largeIb) == 4 * mib);
+    Begin(c, 0, 0, 0);
+    bool sawVb = false, sawIb = false;
+    for (int i = 0; i < 4; ++i) {
+        const auto vb = c.UploadDynamicVertexBuffer(data.data(), 2 * mib, &offset);
+        CHECK(vb && !offset);
+        const auto ib = c.UploadDynamicIndexBuffer(data.data(), mib, 2, &offset);
+        CHECK(ib && !offset);
+        const GLint v = capacity(vb), j = capacity(ib);
+        if (i == 0) std::printf("post-flush dynamic buffers: %d and %d bytes\n", v, j);
+        CHECK(v == 2 * mib && j == mib);
+        sawVb |= largeVb == vb;
+        sawIb |= largeIb == ib;
+    }
+    CHECK(sawVb && sawIb);
+    c.EndFrame();
+    c.Shutdown();
 }
 
 // A texture the driver had no memory for must not be cached as if it were there.
@@ -7794,6 +9842,7 @@ void TestFailedUploadIsRetried(UrGLBackend&) {
         CHECK(CountLines("0x0505") == 1);
         // Not hammered: the next draws neither decode, upload nor log it again.
         CHECK(c.IsTextureCached(19751, 1));
+        CHECK(c.ResourceCached(19751));
         CHECK(UploadSolid(c, 19751, 10, 200, 30) == 0);
         CHECK(CountLines("0x0505") == 1);
         g_failUploads = false;
@@ -7801,6 +9850,7 @@ void TestFailedUploadIsRetried(UrGLBackend&) {
         GLuint tex = 0;
         for (int frame = 0; frame < 120 && !tex; ++frame) {
             Begin(c, 0, 0, 0);
+            CHECK(c.ResourceCached(19751) == c.IsTextureCached(19751, 1));
             tex = UploadSolid(c, 19751, 10, 200, 30);
             if (tex) {
                 c.SetMaterial(Textured(19751));
@@ -7810,6 +9860,34 @@ void TestFailedUploadIsRetried(UrGLBackend&) {
         }
         CHECK(tex != 0);
         EXPECT_PIXEL(Read(c), 32, 32, 10, 200, 30, __LINE__);
+
+        // The base level fits. Adding the next smaller level needs new storage.
+        for (bool cube : {false, true}) {
+            TextureUploadDesc d{};
+            d.cacheId = cube ? 19753 : 19752;
+            d.width = d.height = 2;
+            d.revision = d.numMips = 1;
+            d.isCubemap = cube;
+            std::array<std::uint8_t, 16> pixels{};
+            for (auto& face : d.mips) {
+                face[0] = {pixels.data(), 16, 2, 2};
+                face[1] = {pixels.data(), 4, 1, 1};
+            }
+            const auto send = [&] { return cube ? c.UploadCubemap(d) : c.UploadTexture2D(d); };
+            CHECK(send() != 0);
+            d.revision = d.numMips = 2;
+            g_failExtraMips = true;
+            CHECK(send() == 0);
+            g_failExtraMips = false;
+            CHECK(!c.LookupTexture(d.cacheId));
+            CHECK(c.IsTextureCached(d.cacheId, 2) && c.ResourceCached(d.cacheId));
+            for (int frame = 0; frame < 60; ++frame) {
+                Begin(c, 0, 0, 0);
+                c.EndFrame();
+            }
+            CHECK(!c.IsTextureCached(d.cacheId, 2) && !c.ResourceCached(d.cacheId));
+            CHECK(send() != 0 && c.IsTextureCached(d.cacheId, 2));
+        }
 
         // Buffers: nothing may be drawn from storage that was never allocated.
         const std::vector<std::uint8_t> bytes(64, 0);
@@ -7822,6 +9900,8 @@ void TestFailedUploadIsRetried(UrGLBackend&) {
         CHECK(!c.IsBufferCached(501, 1, false, bytes.size()));
         CHECK(c.UploadIndexBuffer(502, 1, bytes.data(), bytes.size(), 2) == 0);
         CHECK(!c.IsBufferCached(502, 1, true, bytes.size()));
+        CHECK(!c.ResourceCached(501) && !c.ResourceCached(502));
+        CHECK(!c.LookupBuffer(501, false) && !c.LookupBuffer(502, true));
         CHECK(c.UploadDynamicVertexBuffer(big.data(), big.size(), &offset) == 0);
         CHECK(c.UploadDynamicIndexBuffer(big.data(), big.size(), 2, &offset) == 0);
         // Small uploads still fit in the slot the ring stayed on.
@@ -7831,6 +9911,7 @@ void TestFailedUploadIsRetried(UrGLBackend&) {
         CHECK(c.IsBufferCached(501, 1, false, bytes.size()));
         CHECK(c.UploadIndexBuffer(502, 1, bytes.data(), bytes.size(), 2) != 0);
         CHECK(c.IsBufferCached(502, 1, true, bytes.size()));
+        CHECK(c.ResourceCached(501) && c.ResourceCached(502));
         CHECK(c.UploadDynamicVertexBuffer(big.data(), big.size(), &offset) != 0 && offset == 0);
         CHECK(c.UploadDynamicIndexBuffer(big.data(), big.size(), 2, &offset) != 0 && offset == 0);
         // The other slots still have to grow, and that can fail too.
@@ -7860,6 +9941,675 @@ void TestFailedUploadIsRetried(UrGLBackend&) {
         c.Shutdown();
     }
     g_allLines.clear();
+}
+
+GLenum g_fakeStagingPoll = GL_ALREADY_SIGNALED;
+unsigned g_fakeStagingMaps = 0, g_fakeStagingSyncDeletes = 0;
+unsigned g_fakePersistentAllocations = 0, g_fakePersistentMaps = 0, g_fakeStagingUnmaps = 0;
+unsigned g_failPersistentMapAt = 0;
+GLint g_fakeStagingMinorVersion = 3;
+bool g_fakeStagingStorageProc = false, g_fakeStagingStorageExt = false;
+constexpr std::size_t kTestStagingCapacity = 1024 * 1024;
+constexpr GLbitfield kPersistentMapFlags =
+    GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT;
+void* StreamingFakeProc(const char* name) {
+    static const GLApi fake = [] {
+        GLApi api = FakeGL();
+        api.GetIntegerv = [](GLenum name, GLint* out) {
+            *out = name == GL_MAJOR_VERSION ? 4 :
+                name == GL_MINOR_VERSION ? g_fakeStagingMinorVersion :
+                name == GL_NUM_EXTENSIONS && g_fakeStagingStorageExt ? 1 : 0;
+        };
+        api.GetStringi = [](GLenum, GLuint) {
+            return reinterpret_cast<const GLubyte*>("GL_ARB_buffer_storage");
+        };
+        api.MapBufferRange = [](GLenum target, GLintptr offset, GLsizeiptr length, GLbitfield flags)
+            -> void* {
+            CHECK(target == GL_PIXEL_UNPACK_BUFFER && offset == 0);
+            if (flags & GL_MAP_PERSISTENT_BIT) {
+                static std::array<std::uint8_t, kTestStagingCapacity> mapped{};
+                CHECK(flags == kPersistentMapFlags);
+                CHECK(length == static_cast<GLsizeiptr>(mapped.size()));
+                return ++g_fakePersistentMaps == g_failPersistentMapAt ? nullptr : mapped.data();
+            }
+            static std::array<std::uint8_t, 64> bytes{};
+            CHECK(flags == (GL_MAP_WRITE_BIT | GL_MAP_UNSYNCHRONIZED_BIT));
+            CHECK(length > 0 && length <= static_cast<GLsizeiptr>(bytes.size()));
+            ++g_fakeStagingMaps;
+            return bytes.data();
+        };
+        api.UnmapBuffer = [](GLenum target) {
+            CHECK(target == GL_PIXEL_UNPACK_BUFFER);
+            ++g_fakeStagingUnmaps;
+            return GL_TRUE;
+        };
+        api.FenceSync = [](GLenum condition, GLbitfield flags) {
+            CHECK(condition == GL_SYNC_GPU_COMMANDS_COMPLETE && flags == 0);
+            return reinterpret_cast<GLsync>(static_cast<std::uintptr_t>(gNextGlId++));
+        };
+        api.ClientWaitSync = [](GLsync fence, GLbitfield flags, GLuint64 timeout) {
+            CHECK(fence && flags == GL_SYNC_FLUSH_COMMANDS_BIT && timeout == 0);
+            return g_fakeStagingPoll;
+        };
+        api.DeleteSync = [](GLsync fence) {
+            CHECK(fence);
+            ++g_fakeStagingSyncDeletes;
+        };
+        return api;
+    }();
+    if (std::strcmp(name, "glBufferStorage") == 0 && g_fakeStagingStorageProc) {
+        static const decltype(GLApi::BufferStorage) allocate =
+            [](GLenum target, GLsizeiptr length, const void* data, GLbitfield flags) {
+                CHECK(target == GL_PIXEL_UNPACK_BUFFER &&
+                      length == static_cast<GLsizeiptr>(kTestStagingCapacity));
+                CHECK(!data && flags == (kPersistentMapFlags | GL_CLIENT_STORAGE_BIT));
+                ++g_fakePersistentAllocations;
+            };
+        return reinterpret_cast<void*>(allocate);
+    }
+    return FindGLProc(fake, name);
+}
+
+void CheckStreamedTexturePixels(UrGLBackend& c, GLuint externalPbo, std::uint64_t& nextId,
+                                bool checkRevision = false) {
+    using Status = UrGLBackend::StreamResult;
+    using ReadTextureFn = void(URGL_APIENTRY*)(GLenum, GLint, GLenum, GLenum, void*);
+    const auto readTexture = reinterpret_cast<ReadTextureFn>(GetGLProc("glGetTexImage"));
+    CHECK(readTexture != nullptr);
+    if (!readTexture) return;
+    for (TexFormat format : {TexFormat::RGBA8, TexFormat::BC4, TexFormat::BC5, TexFormat::BC7,
+                             TexFormat::DXT1, TexFormat::DXT3, TexFormat::DXT5}) {
+        const bool s3tc = format == TexFormat::DXT1 || format == TexFormat::DXT3 ||
+                          format == TexFormat::DXT5;
+        if (s3tc && !c.SupportsS3tc()) continue;
+        const bool compressed = format != TexFormat::RGBA8;
+        const std::size_t blockBytes = format == TexFormat::BC4 || format == TexFormat::DXT1
+            ? 8 : 16;
+        constexpr int levels = 4;
+        std::array<std::vector<std::uint8_t>, levels> source;
+        TextureUploadDesc d{};
+        d.cacheId = nextId++;
+        d.revision = 1;
+        d.width = 9;
+        d.height = 11;
+        d.numMips = levels;
+        d.format = format;
+        d.uClamp = TexClamp::Clamp;
+
+        std::size_t totalBytes = 0;
+        for (int m = 0; m < levels; ++m) {
+            const int w = std::max(1, d.width >> m);
+            const int h = std::max(1, d.height >> m);
+            auto& data = source[static_cast<std::size_t>(m)];
+            if (compressed) {
+                const int blocks = ((w + 3) / 4) * ((h + 3) / 4);
+                data.assign(static_cast<std::size_t>(blocks) * blockBytes, 0);
+                for (int i = 0; i < blocks; ++i) {
+                    auto* block = data.data() + static_cast<std::size_t>(i) * blockBytes;
+                    const auto color = static_cast<std::uint8_t>(40 + i * 13 + m * 10);
+                    block[0] = color;
+                    block[1] = static_cast<std::uint8_t>(25 + m * 36);
+                    if (format == TexFormat::BC7) {
+                        block[0] = 0x40; // mode 6
+                        block[2] = color;
+                    } else if (blockBytes == 16) {
+                        block[8] = color;
+                        block[9] = static_cast<std::uint8_t>(125 - m * 20);
+                    }
+                }
+            } else {
+                data.resize(static_cast<std::size_t>(w * h) * 4);
+                for (std::size_t i = 0; i < data.size(); ++i)
+                    data[i] = static_cast<std::uint8_t>((i * 31 + m * 23) % 256);
+            }
+            d.mips[0][m] = {data.data(), data.size(), w, h};
+            totalBytes += data.size();
+        }
+        const GLuint control = c.UploadTexture2D(d);
+        CHECK(control != 0);
+
+        d.cacheId = nextId++;
+        const std::size_t budget = compressed ? 3 * blockBytes + 5 : 53;
+        const unsigned allocationsBefore = g_streamAllocations;
+        std::size_t sent = 0;
+        auto status = Status::Pending;
+        int steps = 0;
+        const auto getInteger = [](GLenum state) {
+            GLint value = 0;
+            gl.GetIntegerv(state, &value);
+            return value;
+        };
+        while (status == Status::Pending && steps < 256) {
+            CHECK(!c.ResourceCached(d.cacheId));
+            CHECK(!c.LookupTexture(d.cacheId) && !c.IsTextureCached(d.cacheId, d.revision));
+            Begin(c, 0, 0, 0);
+            const auto previousBinding = getInteger(GL_TEXTURE_BINDING_2D);
+            gl.BindTexture(GL_TEXTURE_2D, control);
+            gl.PixelStorei(GL_UNPACK_ALIGNMENT, 8);
+            gl.PixelStorei(GL_UNPACK_ROW_LENGTH, 16);
+            gl.PixelStorei(GL_UNPACK_SKIP_ROWS, 1);
+            gl.PixelStorei(GL_UNPACK_SKIP_PIXELS, 2);
+            gl.BindBuffer(GL_PIXEL_UNPACK_BUFFER, externalPbo);
+
+            // The description is resupplied every frame with fresh, short-lived byte storage.
+            const auto bytesThisFrame = source;
+            for (int m = 0; m < levels; ++m)
+                d.mips[0][m].data = bytesThisFrame[static_cast<std::size_t>(m)].data();
+            g_streamBytes = 0;
+            status = c.StreamTexture2D(d, budget);
+            CHECK(g_streamBytes <= budget);
+            // This tight test loop has no display interval. Let a real transfer
+            // finish when a nonblocking fence poll made no progress.
+            if (status == Status::Pending && !g_streamBytes) gl.Finish();
+            sent += g_streamBytes;
+            ++steps;
+            CHECK(getInteger(GL_TEXTURE_BINDING_2D) == static_cast<GLint>(control));
+            CHECK(getInteger(GL_UNPACK_ALIGNMENT) == 8);
+            CHECK(getInteger(GL_UNPACK_ROW_LENGTH) == 16);
+            CHECK(getInteger(GL_UNPACK_SKIP_ROWS) == 1);
+            CHECK(getInteger(GL_UNPACK_SKIP_PIXELS) == 2);
+            CHECK(getInteger(GL_PIXEL_UNPACK_BUFFER_BINDING) == static_cast<GLint>(externalPbo));
+            gl.BindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+            gl.PixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+            gl.PixelStorei(GL_UNPACK_SKIP_ROWS, 0);
+            gl.PixelStorei(GL_UNPACK_SKIP_PIXELS, 0);
+            gl.BindTexture(GL_TEXTURE_2D, static_cast<GLuint>(previousBinding));
+            gl.PixelStorei(GL_UNPACK_ALIGNMENT, 1);
+            c.EndFrame();
+        }
+        CHECK(steps > 1 && status == Status::Ready && sent == totalBytes);
+        CHECK(g_streamAllocations == allocationsBefore + 1);
+        const GLuint streamed = c.LookupTexture(d.cacheId);
+        CHECK(streamed != 0 && c.ResourceCached(d.cacheId) && c.IsTextureCached(d.cacheId, 1));
+        if (!control || !streamed) continue;
+
+        GLint previous = 0, packAlignment = 4;
+        gl.GetIntegerv(GL_TEXTURE_BINDING_2D, &previous);
+        gl.GetIntegerv(GL_PACK_ALIGNMENT, &packAlignment);
+        gl.PixelStorei(GL_PACK_ALIGNMENT, 1);
+        for (int m = 0; m < levels; ++m) {
+            const auto size = static_cast<std::size_t>(d.mips[0][m].width * d.mips[0][m].height) * 4;
+            std::vector<std::uint8_t> expected(size), actual(size);
+            gl.BindTexture(GL_TEXTURE_2D, control);
+            readTexture(GL_TEXTURE_2D, m, GL_BGRA, GL_UNSIGNED_BYTE, expected.data());
+            gl.BindTexture(GL_TEXTURE_2D, streamed);
+            readTexture(GL_TEXTURE_2D, m, GL_BGRA, GL_UNSIGNED_BYTE, actual.data());
+            CHECK(actual == expected);
+            if (!compressed) CHECK(actual == source[static_cast<std::size_t>(m)]);
+        }
+        // A later full upload must replace immutable storage. If a mip fails,
+        // callers must still be able to read the previous complete revision.
+        if (checkRevision && (format == TexFormat::RGBA8 || format == TexFormat::BC4)) {
+            const auto pixels = [&](GLuint handle) {
+                std::vector<std::uint8_t> result(static_cast<std::size_t>(d.width * d.height) * 4);
+                gl.BindTexture(GL_TEXTURE_2D, handle);
+                readTexture(GL_TEXTURE_2D, 0, GL_BGRA, GL_UNSIGNED_BYTE, result.data());
+                return result;
+            };
+            const auto before = pixels(streamed);
+            for (int m = 0; m < levels; ++m) {
+                auto& data = source[static_cast<std::size_t>(m)];
+                data[0] ^= 0xff;
+                d.mips[0][m].data = data.data();
+            }
+            d.revision = 2;
+            if (!compressed) {
+                g_failExtraMips = true;
+                CHECK(!c.UploadTexture2D(d));
+                g_failExtraMips = false;
+                CHECK(c.IsTextureCached(d.cacheId, 1) && !c.IsTextureCached(d.cacheId, 2));
+                CHECK(c.LookupTexture(d.cacheId) == streamed && pixels(streamed) == before);
+            }
+            const GLuint updated = c.UploadTexture2D(d);
+            CHECK(updated && updated != streamed && c.IsTextureCached(d.cacheId, 2));
+            CHECK(!c.IsTextureCached(d.cacheId, 1) && c.LookupTexture(d.cacheId) == updated);
+            if (updated) {
+                const auto after = pixels(updated);
+                CHECK(after != before);
+                if (!compressed) CHECK(after == source[0]);
+            }
+        }
+        gl.BindTexture(GL_TEXTURE_2D, static_cast<GLuint>(previous));
+        gl.PixelStorei(GL_PACK_ALIGNMENT, packAlignment);
+        CHECK(gl.GetError() == 0);
+    }
+}
+
+void CheckCompressedUploads(UrGLBackend& c, GLuint externalPbo, std::uint64_t& nextId) {
+    using ReadFn = void(URGL_APIENTRY*)(GLenum, GLint, void*);
+    const auto read = reinterpret_cast<ReadFn>(GetGLProc("glGetCompressedTexImage"));
+    CHECK(read != nullptr);
+    if (!read) return;
+    using Status = UrGLBackend::StreamResult;
+    TextureUploadDesc d{};
+    d.revision = 1;
+    d.width = d.height = 64;
+    d.numMips = 2;
+    d.format = TexFormat::BC5;
+    std::array<std::uint8_t, 4096> base{};
+    std::array<std::uint8_t, 1024> tail{};
+    d.mips[0][0] = {base.data(), base.size(), 64, 64};
+    d.mips[0][1] = {tail.data(), tail.size(), 32, 32};
+
+    gl.Finish();
+    const auto fences = g_uploadFences;
+    std::array<GLuint, 3> textures{};
+    for (unsigned i = 0; i < textures.size(); ++i) {
+        d.cacheId = nextId++;
+        base.fill(static_cast<std::uint8_t>(11 + i));
+        tail.fill(static_cast<std::uint8_t>(91 + i));
+        textures[i] = c.UploadTexture2D(d);
+        CHECK(textures[i] != 0);
+        GLint binding = -1;
+        gl.GetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING, &binding);
+        CHECK(binding == 0);
+        g_holdUploadFences = true;
+    }
+    // The third upload must fall back immediately. Sidecars still have a slot.
+    CHECK(g_uploadFences == fences + 2);
+    d.cacheId = nextId++;
+    CHECK(c.StreamTexture2D(d, 4096) == Status::Pending);
+    CHECK(g_uploadFences == fences + 3);
+    // Slot zero is busy. A failed poll of the independent upload in slot
+    // one may retire that slot, but must not cancel the first stream batch.
+    g_failUploadPollAt = 2;
+    CHECK(c.StreamTexture2D(d, 4096) == Status::Pending);
+    CHECK(g_failUploadPollAt == 0);
+    g_failUploadPollAt = 0;
+    g_holdUploadFences = false;
+    gl.Finish();
+    CHECK(c.StreamTexture2D(d, 8192) == Status::Ready);
+    for (unsigned i = 0; i < textures.size(); ++i) {
+        gl.BindTexture(GL_TEXTURE_2D, textures[i]);
+        decltype(base) actualBase{};
+        decltype(tail) actualTail{};
+        read(GL_TEXTURE_2D, 0, actualBase.data());
+        read(GL_TEXTURE_2D, 1, actualTail.data());
+        base.fill(static_cast<std::uint8_t>(11 + i));
+        tail.fill(static_cast<std::uint8_t>(91 + i));
+        CHECK(actualBase == base && actualTail == tail);
+    }
+    gl.BindTexture(GL_TEXTURE_2D, 0);
+
+    // A caller-owned unpack buffer makes the input pointer a byte offset.
+    gl.BindBuffer(GL_PIXEL_UNPACK_BUFFER, externalPbo);
+    gl.BufferData(GL_PIXEL_UNPACK_BUFFER, base.size() + 16, nullptr, GL_STREAM_DRAW);
+    gl.BufferSubData(GL_PIXEL_UNPACK_BUFFER, 16, base.size(), base.data());
+    d.cacheId = nextId++;
+    d.numMips = 1;
+    d.mips[0][0].data = reinterpret_cast<const void*>(16);
+    const auto fromOffset = c.UploadTexture2D(d);
+    CHECK(fromOffset != 0);
+    GLint binding = 0;
+    gl.GetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING, &binding);
+    CHECK(binding == static_cast<GLint>(externalPbo));
+    CHECK(g_uploadFences == fences + 4);
+    gl.BindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+    gl.BindTexture(GL_TEXTURE_2D, fromOffset);
+    decltype(base) data{};
+    read(GL_TEXTURE_2D, 0, data.data());
+    CHECK(data == base);
+    gl.BindTexture(GL_TEXTURE_2D, 0);
+
+    d.cacheId = nextId++;
+    d.mips[0][0].data = base.data();
+    g_failStreamFence = true;
+    const auto unfenced = c.UploadTexture2D(d);
+    g_failStreamFence = false;
+    CHECK(unfenced && c.LookupTexture(d.cacheId) == unfenced);
+    CHECK(g_uploadFences == fences + 5);
+    CHECK(g_injectedError == 0 && gl.GetError() == 0);
+}
+
+void TestStreamedTextures(UrGLBackend&) {
+    using Status = UrGLBackend::StreamResult;
+    g_allLines.clear();
+    UrGLBackend c(&CaptureAll);
+    CHECK(c.Init(&FaultyProc));
+    GLuint externalPbo = 0;
+    gl.GenBuffers(1, &externalPbo);
+    gl.BindBuffer(GL_PIXEL_UNPACK_BUFFER, externalPbo);
+    gl.BufferData(GL_PIXEL_UNPACK_BUFFER, 256, nullptr, GL_STREAM_DRAW);
+    gl.BindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+    constexpr std::uint64_t idBase = 0xF5DC000000000000ull;
+    std::uint64_t nextId = idBase;
+    CheckStreamedTexturePixels(c, externalPbo, nextId, true);
+    CHECK(CountLines("0x0505") == 1); // injected failure replacing an immutable texture
+    g_allLines.clear();
+
+    GLint major = 0, minor = 0, extensionCount = 0;
+    gl.GetIntegerv(GL_MAJOR_VERSION, &major);
+    gl.GetIntegerv(GL_MINOR_VERSION, &minor);
+    gl.GetIntegerv(GL_NUM_EXTENSIONS, &extensionCount);
+    bool supportsStorage = major > 4 || (major == 4 && minor >= 4);
+    for (GLint i = 0; i < extensionCount && !supportsStorage; ++i) {
+        const auto* ext = reinterpret_cast<const char*>(gl.GetStringi(GL_EXTENSIONS, i));
+        supportsStorage = ext && std::strcmp(ext, "GL_ARB_buffer_storage") == 0;
+    }
+    if (supportsStorage && gl.BufferStorage) {
+        c.Shutdown();
+        CHECK(c.Init(&FaultyProc));
+        const auto persistentMaps = g_realPersistentStagingMaps;
+        const auto transientMaps = g_realTransientStagingMaps;
+        gl.BindBuffer(GL_PIXEL_UNPACK_BUFFER, externalPbo);
+        c.WarmupTextureStreaming();
+        GLint binding = 0;
+        gl.GetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING, &binding);
+        CHECK(binding == static_cast<GLint>(externalPbo));
+        gl.BindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+        CheckStreamedTexturePixels(c, externalPbo, nextId);
+        CHECK(g_realPersistentStagingMaps == persistentMaps + 3);
+        CHECK(g_realTransientStagingMaps == transientMaps);
+        c.Shutdown();
+        CHECK(c.Init(&FaultyProc));
+        c.WarmupTextureStreaming();
+        // UT2004 starts geometry, textures and the scene before the first present.
+        for (int i = 0; i < 3; ++i) Begin(c, 0, 0, 0);
+        TextureUploadDesc loading{};
+        loading.cacheId = nextId++;
+        loading.revision = 1;
+        loading.width = loading.height = 64;
+        loading.numMips = 1;
+        loading.format = TexFormat::BC5;
+        std::array<std::uint8_t, 4096> pixels{};
+        loading.mips[0][0] = {pixels.data(), pixels.size(), 64, 64};
+        const auto fences = g_uploadFences;
+        CHECK(c.UploadTexture2D(loading) != 0);
+        CHECK(g_uploadFences == fences);
+        g_injectedError = 0x0500; // still checked at the first EndFrame
+        c.EndFrame();
+        CHECK(g_injectedError == 0);
+        Begin(c, 0, 0, 0);
+        c.EndFrame();
+        CheckCompressedUploads(c, externalPbo, nextId);
+        CHECK(CountLines("0x0505") == 1); // failed fence after a successful upload
+        g_allLines.clear();
+        // Lose the first slot, then fail either step of its replacement.
+        // Read every streamed mip back through the real GL implementation.
+        for (bool failStorage : {false, true}) {
+            c.Shutdown();
+            CHECK(c.Init(&FaultyProc));
+            c.WarmupTextureStreaming();
+            TextureUploadDesc lost{};
+            std::array<std::uint8_t, 16> data{};
+            lost.cacheId = nextId++;
+            lost.width = lost.height = 2;
+            lost.revision = lost.numMips = 1;
+            lost.mips[0][0] = {data.data(), data.size(), 2, 2};
+            g_failStreamFence = true;
+            CHECK(c.StreamTexture2D(lost, 16) == Status::Failed);
+            g_failStreamFence = false;
+            const auto before = g_realTransientStagingMaps;
+            g_failBufferStorage = failStorage;
+            g_failPersistentOnly = !failStorage;
+            CheckStreamedTexturePixels(c, externalPbo, nextId);
+            g_failBufferStorage = g_failPersistentOnly = false;
+            CHECK(g_realTransientStagingMaps > before);
+        }
+        CHECK(CountLines("0x0505") == 4); // two lost fences and two failed replacements
+        g_allLines.clear();
+        c.Shutdown();
+        CHECK(c.Init(&FaultyProc));
+    }
+
+    TextureUploadDesc d{};
+    std::array<std::uint8_t, 16> pixels{};
+    d.cacheId = nextId++;
+    d.width = d.height = 2;
+    d.revision = d.numMips = 1;
+    d.mips[0][0] = {pixels.data(), pixels.size(), 2, 2};
+
+    CHECK(c.StreamTexture2D(d, 7) == Status::Failed);
+    auto malformed = d;
+    malformed.mips[0][0].size--;
+    CHECK(c.StreamTexture2D(malformed, 16) == Status::Failed);
+    CHECK(!c.ResourceCached(d.cacheId));
+
+    const GLuint priorBinding = UploadSolid(c, nextId++, 20, 40, 60);
+    CHECK(priorBinding != 0);
+    gl.BindTexture(GL_TEXTURE_2D, priorBinding);
+    gl.PixelStorei(GL_UNPACK_ALIGNMENT, 8);
+    gl.PixelStorei(GL_UNPACK_ROW_LENGTH, 10);
+    gl.BindBuffer(GL_PIXEL_UNPACK_BUFFER, externalPbo);
+    const auto checkBindings = [priorBinding, externalPbo] {
+        GLint value = 0;
+        gl.GetIntegerv(GL_TEXTURE_BINDING_2D, &value);
+        CHECK(value == static_cast<GLint>(priorBinding));
+        gl.GetIntegerv(GL_UNPACK_ALIGNMENT, &value);
+        CHECK(value == 8);
+        gl.GetIntegerv(GL_UNPACK_ROW_LENGTH, &value);
+        CHECK(value == 10);
+        gl.GetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING, &value);
+        CHECK(value == static_cast<GLint>(externalPbo));
+    };
+
+    g_failStreamStorage = true;
+    CHECK(c.StreamTexture2D(d, 8) == Status::Failed);
+    g_failStreamStorage = false;
+    checkBindings();
+    CHECK(!c.ResourceCached(d.cacheId));
+    CHECK(c.StreamTexture2D(d, 8) == Status::Pending);
+    g_failStreamUpdate = true;
+    CHECK(c.StreamTexture2D(d, 8) == Status::Failed);
+    g_failStreamUpdate = false;
+    checkBindings();
+    CHECK(!c.ResourceCached(d.cacheId));
+    g_failStagingMap = true;
+    CHECK(c.StreamTexture2D(d, 16) == Status::Failed);
+    g_failStagingMap = false;
+    checkBindings();
+    g_failStreamFence = true;
+    CHECK(c.StreamTexture2D(d, 16) == Status::Failed);
+    g_failStreamFence = false;
+    checkBindings();
+    CHECK(!c.ResourceCached(d.cacheId));
+
+    auto status = c.StreamTexture2D(d, 16);
+    CHECK(status == Status::Pending && !c.ResourceCached(d.cacheId));
+    // The real fence is polled with a zero timeout. A busy loop can exhaust
+    // thousands of attempts before the driver gets scheduled.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (status == Status::Pending && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        status = c.StreamTexture2D(d, 16);
+    }
+    CHECK(status == Status::Ready && c.ResourceCached(d.cacheId));
+    CHECK(CountLines("0x0505") == 4);
+    checkBindings();
+    gl.PixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    gl.PixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+    gl.BindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+    gl.DeleteBuffers(1, &externalPbo);
+    CHECK(gl.GetError() == 0);
+    c.Shutdown();
+    g_allLines.clear();
+
+    // Hold every fence unsignaled and verify a full staging ring skips a frame.
+    CHECK(c.Init(&StreamingFakeProc));
+    g_fakeStagingPoll = GL_TIMEOUT_EXPIRED;
+    auto taller = d;
+    std::array<std::uint8_t, 32> tallerPixels{};
+    taller.cacheId = nextId++;
+    taller.height = 4;
+    taller.mips[0][0] = {tallerPixels.data(), tallerPixels.size(), 2, 4};
+    const auto mapsBefore = g_fakeStagingMaps;
+    for (int i = 0; i < 3; ++i) CHECK(c.StreamTexture2D(taller, 8) == Status::Pending);
+    CHECK(g_fakeStagingMaps == mapsBefore + 3);
+    CHECK(c.StreamTexture2D(taller, 8) == Status::Pending);
+    CHECK(g_fakeStagingMaps == mapsBefore + 3 && !c.ResourceCached(taller.cacheId));
+    g_fakeStagingPoll = GL_ALREADY_SIGNALED;
+    CHECK(c.StreamTexture2D(taller, 8) == Status::Pending);
+    CHECK(g_fakeStagingMaps == mapsBefore + 4 && !c.ResourceCached(taller.cacheId));
+    g_fakeStagingPoll = GL_TIMEOUT_EXPIRED;
+    CHECK(c.StreamTexture2D(taller, 8) == Status::Pending);
+    CHECK(g_fakeStagingMaps == mapsBefore + 4 && !c.ResourceCached(taller.cacheId));
+    g_fakeStagingPoll = GL_WAIT_FAILED;
+    CHECK(c.StreamTexture2D(taller, 8) == Status::Failed);
+    CHECK(!c.ResourceCached(taller.cacheId));
+    g_fakeStagingPoll = GL_ALREADY_SIGNALED;
+    c.Shutdown();
+
+    // A fake context lets us check exact deletes when the real context would be gone.
+    CHECK(c.Init(&StreamingFakeProc));
+    CHECK(c.StreamTexture2D(d, 8) == Status::Pending);
+    CHECK(!c.UploadTexture2D(d));
+    auto other = d;
+    other.cacheId = nextId++;
+    CHECK(c.StreamTexture2D(other, 8) == Status::Failed);
+    CHECK(c.StreamTexture2D(d, 8) == Status::Pending);
+    CHECK(c.StreamTexture2D(d, 8) == Status::Ready);
+    CHECK(c.StreamTexture2D(other, 8) == Status::Pending);
+    auto changed = other;
+    ++changed.revision;
+    CHECK(c.StreamTexture2D(changed, 8) == Status::Failed);
+    CHECK(!c.ResourceCached(other.cacheId));
+    CHECK(c.StreamTexture2D(other, 8) == Status::Pending);
+    int deletes = gGlDeletes;
+    c.CancelStream();
+    c.CancelStream();
+    CHECK(gGlDeletes == deletes + 1 && !c.ResourceCached(other.cacheId));
+
+    CHECK(c.StreamTexture2D(other, 8) == Status::Pending);
+    deletes = gGlDeletes;
+    c.FlushResource(other.cacheId);
+    CHECK(gGlDeletes == deletes + 1 && !c.ResourceCached(other.cacheId));
+    CHECK(c.StreamTexture2D(other, 8) == Status::Pending);
+    deletes = gGlDeletes;
+    const auto syncDeletes = g_fakeStagingSyncDeletes;
+    c.FlushAllResources();
+    CHECK(g_fakeStagingSyncDeletes == syncDeletes);
+    CHECK(gGlDeletes == deletes + 2 && !c.ResourceCached(other.cacheId) &&
+          !c.ResourceCached(d.cacheId));
+
+    CHECK(c.StreamTexture2D(other, 8) == Status::Pending);
+    deletes = gGlDeletes;
+    const auto lostContextSyncDeletes = g_fakeStagingSyncDeletes;
+    CHECK(!c.Init(nullptr));
+    CHECK(g_fakeStagingSyncDeletes == lostContextSyncDeletes);
+    c.CancelStream();
+    CHECK(!c.ResourceCached(other.cacheId) && gGlDeletes == deletes);
+    CHECK(c.Init(&StreamingFakeProc));
+    CHECK(c.StreamTexture2D(other, 8) == Status::Pending);
+    CHECK(c.StreamTexture2D(other, 8) == Status::Pending);
+    CHECK(c.StreamTexture2D(other, 8) == Status::Ready);
+    CHECK(c.ResourceCached(other.cacheId));
+    CHECK(c.StreamTexture2D(d, 8) == Status::Pending);
+    c.Shutdown();
+    CHECK(!c.ResourceCached(other.cacheId) && !c.ResourceCached(d.cacheId));
+    g_allLines.clear();
+}
+
+void TestPersistentTextureStaging(UrGLBackend&) {
+    using Status = UrGLBackend::StreamResult;
+    UrGLBackend c;
+    TextureUploadDesc d{};
+    std::array<std::uint8_t, 32> pixels{};
+    d.cacheId = 0xF5DD000000000001ull;
+    d.width = 2;
+    d.height = 4;
+    d.revision = d.numMips = 1;
+    d.mips[0][0] = {pixels.data(), pixels.size(), 2, 4};
+
+    // On GL 4.3, a loader symbol alone cannot authorize persistent mapping.
+    g_fakeStagingMinorVersion = 3;
+    g_fakeStagingStorageProc = true;
+    g_fakeStagingStorageExt = false;
+    CHECK(c.Init(&StreamingFakeProc));
+    unsigned allocations = g_fakePersistentAllocations;
+    c.WarmupTextureStreaming();
+    CHECK(g_fakePersistentAllocations == allocations);
+    auto transient = g_fakeStagingMaps;
+    CHECK(c.StreamTexture2D(d, 8) == Status::Pending);
+    CHECK(g_fakeStagingMaps == transient + 1);
+    c.Shutdown();
+
+    // Advertised support with a missing entry point must still boot and use the fallback.
+    g_fakeStagingStorageProc = false;
+    g_fakeStagingStorageExt = true;
+    CHECK(c.Init(&StreamingFakeProc));
+    c.WarmupTextureStreaming();
+    CHECK(g_fakePersistentAllocations == allocations);
+    transient = g_fakeStagingMaps;
+    CHECK(c.StreamTexture2D(d, 8) == Status::Pending);
+    CHECK(g_fakeStagingMaps == transient + 1);
+    c.Shutdown();
+
+    // Failing halfway through warmup discards even the successfully mapped first slot.
+    g_fakeStagingStorageProc = true;
+    CHECK(c.Init(&StreamingFakeProc));
+    g_failPersistentMapAt = g_fakePersistentMaps + 2;
+    auto deletes = gGlDeletes;
+    c.WarmupTextureStreaming();
+    CHECK(g_fakePersistentAllocations == allocations + 2 && gGlDeletes == deletes + 2);
+    g_failPersistentMapAt = 0;
+    allocations = g_fakePersistentAllocations;
+    c.WarmupTextureStreaming();
+    CHECK(g_fakePersistentAllocations == allocations);
+    transient = g_fakeStagingMaps;
+    CHECK(c.StreamTexture2D(d, 8) == Status::Pending);
+    CHECK(g_fakeStagingMaps == transient + 1);
+    c.Shutdown();
+
+    for (const bool core : {false, true}) {
+        g_fakeStagingMinorVersion = core ? 4 : 3;
+        g_fakeStagingStorageExt = !core;
+        CHECK(c.Init(&StreamingFakeProc));
+        allocations = g_fakePersistentAllocations;
+        auto maps = g_fakePersistentMaps;
+        transient = g_fakeStagingMaps;
+        const auto unmaps = g_fakeStagingUnmaps;
+        c.WarmupTextureStreaming();
+        c.WarmupTextureStreaming();
+        CHECK(g_fakePersistentAllocations == allocations + 3 && g_fakePersistentMaps == maps + 3);
+
+        g_fakeStagingPoll = GL_TIMEOUT_EXPIRED;
+        for (int i = 0; i < 3; ++i) CHECK(c.StreamTexture2D(d, 8) == Status::Pending);
+        CHECK(c.StreamTexture2D(d, 8) == Status::Pending);
+        CHECK(!c.ResourceCached(d.cacheId));
+        const auto syncDeletes = g_fakeStagingSyncDeletes;
+        deletes = gGlDeletes;
+        c.FlushAllResources();
+        CHECK(gGlDeletes == deletes + 1 && g_fakeStagingSyncDeletes == syncDeletes);
+        CHECK(c.StreamTexture2D(d, 8) == Status::Pending);
+        CHECK(g_fakePersistentMaps == maps + 3 && g_fakeStagingMaps == transient);
+
+        g_fakeStagingPoll = GL_ALREADY_SIGNALED;
+        for (int i = 0; i < 4; ++i) CHECK(c.StreamTexture2D(d, 8) == Status::Pending);
+        g_fakeStagingPoll = GL_TIMEOUT_EXPIRED;
+        CHECK(c.StreamTexture2D(d, 8) == Status::Pending && !c.ResourceCached(d.cacheId));
+        g_fakeStagingPoll = GL_ALREADY_SIGNALED;
+        CHECK(c.StreamTexture2D(d, 8) == Status::Ready && c.ResourceCached(d.cacheId));
+        CHECK(g_fakePersistentAllocations == allocations + 3);
+        CHECK(g_fakePersistentMaps == maps + 3 && g_fakeStagingMaps == transient);
+        CHECK(g_fakeStagingUnmaps == unmaps);
+
+        // Lose a slot and fail its persistent replacement. The next texture
+        // should finish via a transient map without losing its first batch.
+        auto replacement = d;
+        ++replacement.cacheId;
+        CHECK(c.StreamTexture2D(replacement, 32) == Status::Pending);
+        g_fakeStagingPoll = GL_WAIT_FAILED;
+        CHECK(c.StreamTexture2D(replacement, 32) == Status::Failed);
+        g_fakeStagingPoll = GL_ALREADY_SIGNALED;
+        g_failPersistentMapAt = g_fakePersistentMaps + 1;
+        CHECK(c.StreamTexture2D(replacement, 32) == Status::Pending);
+        g_failPersistentMapAt = 0;
+        CHECK(g_fakeStagingMaps == transient + 1 && g_fakeStagingUnmaps == unmaps + 1);
+        CHECK(c.StreamTexture2D(replacement, 32) == Status::Ready && c.ResourceCached(replacement.cacheId));
+
+        if (core) {
+            deletes = gGlDeletes;
+            const auto lostSyncDeletes = g_fakeStagingSyncDeletes;
+            CHECK(!c.Init(nullptr));
+            c.Shutdown();
+            CHECK(gGlDeletes == deletes && g_fakeStagingSyncDeletes == lostSyncDeletes);
+        } else {
+            c.Shutdown();
+            CHECK(!c.ResourceCached(d.cacheId));
+        }
+    }
+    g_fakeStagingMinorVersion = 3;
+    g_fakeStagingStorageProc = g_fakeStagingStorageExt = false;
 }
 
 // GTAO and SSR belong to the solid surfaces. Smoke, glass and coronas in front of them keep their
@@ -8091,6 +10841,31 @@ void TestEffectsStayBehindForeground(UrGLBackend& b) {
         EXPECT_PIXEL(img, 12, 44, 255, 255, 255, __LINE__, 1); // cover
         CHECK(img.At(26, 44).r > img.At(26, 44).g + 40);        // first mirror
         CHECK(img.At(48, 44).r > img.At(48, 44).g + 40);        // later mirror
+
+        // After the first transparent mesh, finish the second mirror before drawing the
+        // surface and its shine. Letting the shine go first stalls some AMD drivers.
+        begin(msaa, false, true);
+        b.SetMaterial(solid());
+        DrawQuad(b, QuadDesc{-100.0f, -10.0f, 100.0f, 100.0f, 80.0f, kRed});
+        mirror(-100.0f, 0.0f, -10.0f);
+        coverLowerHalf(BlendMode::Additive, 0xff000000u);
+        mirror(0.0f, 100.0f, -10.0f);
+        MaterialDesc overlay = Textured(kBlackTex);
+        overlay.mode = MaterialMode::Shader;
+        overlay.blendMode = BlendMode::AlphaBlend;
+        overlay.zTest = overlay.overlayPassTwoSided = true;
+        overlay.zWrite = overlay.useVertexColor = false;
+        overlay.stages[2].texCacheId = kShineTex;
+        overlay.stages[2].isValid = overlay.specularPass = true;
+        b.SetMaterial(overlay);
+        const int beforeOverlay = g_drawArraysCalls;
+        DrawQuad(b, QuadDesc{5.0f, -20.0f, 20.0f, 20.0f, 15.0f});
+        CHECK(g_drawArraysCalls - beforeOverlay > 2); // SSR plus the two Shader draws
+        b.EndFrame();
+        const Image covered = Read(b);
+        EXPECT_PIXEL(covered, 48, 44, 64, 64, 64, __LINE__, 2);
+        CHECK(covered.At(26, 44).r > covered.At(26, 44).g + 40);
+        CHECK(covered.At(38, 44).r > covered.At(38, 44).g + 40);
     }
     ResetPostEffects(b);
 }
@@ -8519,8 +11294,10 @@ int main() {
     }
 
     const char* require = std::getenv("URGL_REQUIRE_GL_TEST");
-    const bool required =
-        require && (std::strcmp(require, "1") == 0 || std::strcmp(require, "true") == 0);
+    const bool required = std::getenv("URGL_TEST_RENDER_NODE") ||
+        (require && (std::strcmp(require, "1") == 0 || std::strcmp(require, "true") == 0));
+    // Local CPU-only machines may lack EGL. A required GPU run must fail here
+    // instead of reporting a pass without executing any pixel comparisons.
     if (!CreateContext()) {
         if (required) {
             std::fprintf(stderr, "ERROR: headless GL 4.3+ context unavailable and required\n");
@@ -8543,6 +11320,10 @@ int main() {
     };
     const Test tests[] = {{"lazy optional shaders and zero resize", TestLazyOptionalShadersAndZeroResize},
                           {"lifecycle", TestLifecycle},
+                          {"sidecar shader warmup", TestSidecarShaderWarmup},
+                          {"GL state after the warmup", TestWarmupState},
+                          {"full-screen passes of the warmup", TestPassWarmup},
+                          {"blending with reflections", TestReflectionBlending},
                           {"grade only", TestGradeOnly},
                           {"projector", TestProjector},
                           {"projector surface", TestProjectorSurface},
@@ -8610,7 +11391,12 @@ int main() {
                           {"no-smooth keeps mipmaps", TestNoSmoothKeepsMipmaps},
                           {"diagnostics log", TestDiagnosticsLog},
                           {"anisotropy from environment", TestAnisotropyFromEnvironment},
+                          {"dynamic buffer warmup", TestDynamicWarmup},
+                          {"dynamic buffers after flush", TestDynamicRingAfterFlush},
+                          {"dynamic overflow after flush", TestDynamicOverflowAfterFlush},
                           {"failed upload is retried", TestFailedUploadIsRetried},
+                          {"streamed textures", TestStreamedTextures},
+                          {"persistent texture staging", TestPersistentTextureStaging},
                           {"particle material", TestParticleMaterial},
                           {"global color needs a ColorModifier", TestGlobalColorNeedsColorModifier},
                           {"combiner tree", TestCombinerTree},
@@ -8625,6 +11411,8 @@ int main() {
             CloseLibraries();
             return 1;
         }
+        // Share the live backend to expose state left by an earlier draw. Drain the
+        // GL errors after each case so the report names the case that produced them.
         for (const Test& test : tests) {
             const int before = g_failures;
             test.run(backend);

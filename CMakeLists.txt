@@ -15,10 +15,12 @@ else()
     add_compile_options("-ffile-prefix-map=${CMAKE_SOURCE_DIR}=.")
 endif()
 
-add_library(urgl_core STATIC src/gl/gl_loader.cpp src/gl/gl_shaders.cpp src/gl/gl_backend.cpp
+set(URGL_CORE_SOURCES src/gl/gl_loader.cpp src/gl/gl_shaders.cpp src/gl/gl_backend.cpp
     src/gl/sidecar_pbr.cpp src/gl/urgl_config.cpp)
+find_package(Threads REQUIRED)
+add_library(urgl_core STATIC ${URGL_CORE_SOURCES})
 set_target_properties(urgl_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
-target_link_libraries(urgl_core PUBLIC ${CMAKE_DL_LIBS})
+target_link_libraries(urgl_core PUBLIC Threads::Threads ${CMAKE_DL_LIBS})
 
 if(WIN32)
     if(NOT MSVC)
@@ -77,6 +79,12 @@ else()
             "UT2004 libraries not found in ${UT2004_SYSTEM_DIR}; UrGLDrv.so will not be built")
     endif()
 
+    # The same shared code for UT99 469, with the brightness curve of that game.
+    add_library(urgl_core_ut99 STATIC ${URGL_CORE_SOURCES})
+    set_target_properties(urgl_core_ut99 PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    target_compile_definitions(urgl_core_ut99 PUBLIC URGL_UT99_469)
+    target_link_libraries(urgl_core_ut99 PUBLIC Threads::Threads ${CMAKE_DL_LIBS})
+
     set(UT99_SYSTEM_DIR "$ENV{HOME}/Games/ut99-469/System" CACHE PATH
         "UT99 v469f Linux System directory (read only, used for linking)")
 
@@ -99,7 +107,7 @@ else()
             -static-libstdc++ -static-libgcc -Wl,--exclude-libs,ALL
             $<$<CONFIG:Release>:-Wl,-s>)
         target_link_libraries(UrGLDrv_UT99 PRIVATE
-            urgl_core -l:Core.so -l:Engine.so "${URGL_UT99_SDL3_LIB}" ${CMAKE_DL_LIBS})
+            urgl_core_ut99 -l:Core.so -l:Engine.so "${URGL_UT99_SDL3_LIB}" ${CMAKE_DL_LIBS})
     else()
         message(WARNING
             "UT99 libraries not found in ${UT99_SYSTEM_DIR}; ut99/UrGLDrv.so will not be built")
@@ -112,14 +120,14 @@ else()
     add_test(NAME abi_layout COMMAND test_abi_layout)
 
     add_executable(test_ut99_abi_layout tests/test_ut99_abi_layout.cpp)
-    target_link_libraries(test_ut99_abi_layout PRIVATE urgl_core)
+    target_link_libraries(test_ut99_abi_layout PRIVATE urgl_core_ut99)
     add_test(NAME ut99_abi_layout COMMAND test_ut99_abi_layout)
 
     add_executable(test_ut99_draw tests/test_ut99_draw.cpp)
     target_compile_options(test_ut99_draw PRIVATE -fno-rtti)
     # The adapter checks the size of the engine class symbol with dladdr1.
     target_link_options(test_ut99_draw PRIVATE -rdynamic)
-    target_link_libraries(test_ut99_draw PRIVATE urgl_core)
+    target_link_libraries(test_ut99_draw PRIVATE urgl_core_ut99)
     add_test(NAME ut99_draw COMMAND test_ut99_draw)
 
     add_executable(test_ut2004_device tests/test_ut2004_device.cpp
@@ -128,10 +136,23 @@ else()
     target_link_options(test_ut2004_device PRIVATE -rdynamic) # for dladdr1, as above
     target_link_libraries(test_ut2004_device PRIVATE urgl_core)
     add_test(NAME ut2004_device COMMAND test_ut2004_device)
+    if(URGL_SDL3_LIB)
+        foreach(shot IN ITEMS linux_screenshot linux_screenshot_fallback linux_screenshot_stored)
+            add_executable(test_${shot} tests/test_linux_screenshot.cpp)
+            target_link_libraries(test_${shot} PRIVATE ${CMAKE_DL_LIBS})
+            add_test(NAME ${shot} COMMAND test_${shot} "${URGL_SDL3_LIB}")
+        endforeach()
+        target_compile_definitions(test_linux_screenshot_fallback PRIVATE URGL_SCREENSHOT_SDL_ONLY)
+        target_compile_definitions(test_linux_screenshot_stored PRIVATE
+            URGL_SCREENSHOT_SDL_ONLY URGL_SCREENSHOT_STORED_ONLY)
+    endif()
 
     add_executable(test_sidecar_pbr tests/test_sidecar_pbr.cpp)
     target_link_libraries(test_sidecar_pbr PRIVATE urgl_core)
     add_test(NAME sidecar_pbr COMMAND test_sidecar_pbr)
+
+    add_executable(test_frame_timing tests/test_frame_timing.cpp)
+    add_test(NAME frame_timing COMMAND test_frame_timing)
 
     add_executable(test_config tests/test_config.cpp)
     target_link_libraries(test_config PRIVATE urgl_core)
@@ -149,8 +170,29 @@ else()
 
     add_executable(test_gl_backend_headless tests/test_gl_backend_headless.cpp)
     target_link_libraries(test_gl_backend_headless PRIVATE urgl_core ${CMAKE_DL_LIBS})
+    # Let the loader own EGL for the lifetime of this test process. Repeatedly
+    # unloading Mesa loses driver-global allocations, even with no renderer.
+    # Keep the runtime-only fallback for builders without EGL at configure time.
+    find_library(URGL_TEST_EGL NAMES EGL libEGL.so.1)
+    if(URGL_TEST_EGL)
+        target_link_libraries(test_gl_backend_headless PRIVATE "${URGL_TEST_EGL}")
+        target_compile_definitions(test_gl_backend_headless PRIVATE URGL_TEST_LINK_EGL=1)
+    endif()
     add_test(NAME gl_backend_headless COMMAND test_gl_backend_headless)
     set_tests_properties(gl_backend_headless PROPERTIES SKIP_RETURN_CODE 77)
+
+    # The last step of a frame, with the shared code of either game.
+    foreach(game IN ITEMS ut2004 ut99)
+        add_executable(test_present_${game} tests/test_present.cpp)
+        target_link_libraries(test_present_${game} PRIVATE
+            $<IF:$<STREQUAL:${game},ut99>,urgl_core_ut99,urgl_core> ${CMAKE_DL_LIBS})
+        if(URGL_TEST_EGL)
+            target_link_libraries(test_present_${game} PRIVATE "${URGL_TEST_EGL}")
+            target_compile_definitions(test_present_${game} PRIVATE URGL_TEST_LINK_EGL=1)
+        endif()
+        add_test(NAME present_${game} COMMAND test_present_${game})
+        set_tests_properties(present_${game} PROPERTIES SKIP_RETURN_CODE 77)
+    endforeach()
 
     # The scripts run with the python3 on PATH. FindPython3 may pick another install.
     find_program(URGL_PYTHON3 python3)

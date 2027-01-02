@@ -1,6 +1,6 @@
 # UrGLDrv
 
-[![Release v0.3.7](https://img.shields.io/badge/release-v0.3.7-FFB61C?style=flat-square&labelColor=111111)](https://github.com/urpackage-org/UrGLDrv/releases)
+[![Release v0.3.8](https://img.shields.io/badge/release-v0.3.8-FFB61C?style=flat-square&labelColor=111111)](https://github.com/urpackage-org/UrGLDrv/releases)
 [![ModDB](https://img.shields.io/badge/ModDB-UrGLDrv-FFB61C?style=flat-square&labelColor=111111)](https://www.moddb.com/games/unreal-tournament-2004/downloads/urgldrv-v036-opengl-43-pbrhdr-renderer-ut2004-ut99)
 [![Bug Audit CI](https://github.com/urpackage-org/UrGLDrv/actions/workflows/bug-audit-ci.yml/badge.svg)](https://github.com/urpackage-org/UrGLDrv/actions/workflows/bug-audit-ci.yml)
 ![OpenGL 4.3+ Core](https://img.shields.io/badge/OpenGL-4.3%2B%20Core-26D9B8?style=flat-square&labelColor=111111)
@@ -11,7 +11,23 @@ An open-source OpenGL 4.3+ Core render device (`UrGLDrv.UrGLRenderDevice`) for U
 
 UrGLDrv drops in next to stock `OpenGLDrv` with zero external libraries and zero vendor-specific GL extensions. It keeps stock visual parity across maps and mods while adding optional modern rendering: split stock and PBR shaders, drop-in `.zip` and `.upbr` PBR texture packs, Parallax Occlusion Mapping, `GL_RGBA16F` HDR with Neutral/ACES/AgX tone mapping, tunable linear bloom, and clean HUD separation, soft particles, GTAO contact shadows, screen-space reflections, FXAA, and AMD FidelityFX CAS sharpening. Original `.utx` and `.u` packages stay untouched, so online checksums remain valid.
 
-> **Status (v0.3.7):**
+## Changes in v0.3.8
+
+On Windows with AMD graphics, UT2004 could freeze in the middle of a match, with or without PBR textures. In two fullscreen `DM-Rankin` matches with a texture pack on our AMD laptop, the longest freeze with v0.3.7 took 2.27 seconds. In two matches with v0.3.8 the longest frame took just under 0.1 seconds. Without a texture pack, v0.3.7 froze for 0.48 seconds in one of two matches, and v0.3.8 had no freeze in two.
+
+UT2004 still pauses for a moment when several bots join at once, because the game loads their files then. With a texture pack, v0.3.8 paused for just under 0.1 seconds in our matches, and for up to 0.14 seconds on the first start after an update from v0.3.7. The stock renderer paused for 0.04 to 0.17 seconds.
+
+The longest freezes most likely came from the AMD driver, which rebuilt a shader the first time something on screen used it in a new way. UT2004 now builds its shaders at startup and, with an AMD driver on Windows, runs through those uses once, out of sight, before it shows the first 3D picture. We recorded what the game drew on all 131 stock maps in its Linux version, and this step covers all of it, except with the new setting `AlphaToCoverage=True`. A custom map or mod can still use something new. Because of this step, the first start takes about half a second longer at the default settings, and 2 to 4 seconds longer with the recommended preset and a texture pack.
+
+UT2004 also loads PBR textures in the background by default. The original texture stays visible while its replacement loads. Set `StreamSidecars=False` under `[UrGLDrv.UrGLRenderDevice]` in `System/UrGLDrv.ini` to load replacements synchronously.
+
+This release also fixes textures that kept an old picture after the game changed them, and fixes shutdown during a resolution change. UT99 v436 no longer crashes when its fullscreen window is closed from outside, as Alt+F4 and the taskbar do, while Bloom, SSR or GTAO is on. We saw and tested this only with an AMD driver. The new setting `AlphaToCoverage=True` smooths cut-out edges such as hair, grates and leaves when MSAA is on.
+
+PBR packs can now describe eyes, hair, cloth and clear coats with `EyeProfile`, `HairProfile`, `Sheen` and `Clearcoat` in `UrGLDrv_Materials.ini`. The studio light for PBR character previews (`MenuPreviewPBR`) now also works in UT99's Player Setup.
+
+On Linux, running fullscreen below your monitor's native resolution now fills the screen instead of sitting in the lower-left corner, matching stock scaling (smooth in UT2004, sharp nearest-neighbor in UT99) while keeping `SHOT` at the game's chosen resolution. UT99 v469 brightness now matches the stock OpenGL curve, including stock's `GammaOffset` of `0.1`, across Linux x64, Win64, and Win32.
+
+> **Previous release results (v0.3.7)**
 > - UT2004: live-verified with 0 GL errors across all 3 targets: Linux x86_64 (OldUnreal v3374), Windows x86_64 (OldUnreal v3374), and Windows x86 (Retail / Steam v3369). Replayed next to stock `OpenGLDrv`, 11 scenes reach `0.978–0.999` SSIM (v0.3.6: `0.915–0.991`).
 > - UT99: live-verified with 0 GL errors across all 4 targets: OldUnreal v469f (Linux x86_64, Windows x86_64, Windows x86) and Classic Retail v436 (Windows x86), with measured stock renderer parity (`0.9999` SSIM on UWindow, `0.997–0.9996` SSIM across 7 replayed 3D scenes, v0.3.6: `0.971–0.995`; `OneXBlending`, multi-octave `DetailMax`, `MacroTexture` 1X, v469f `RealtimeChangeCount` / v436 `bRealtimeChanged`, `Brightness * 2.0` gamma, `TEXF_BC4`/`BC5`/`BC7`/`R8`/`RG8`/`RGBA8_`, `Draw2DLine`/`Draw2DPoint`, UnrealEd viewport/hit-picking), UWindow menus, WarpZone portals, mirrors, F9 screenshots, and `TexturesPBR/` baked-light PBR with `_E` emissive maps.
 > - GPU support: requires OpenGL 4.3+ Core (AMD GCN+, NVIDIA GTX 400+, Intel Haswell HD 4200+ / Iris Xe / Arc). Uses standard OpenGL with zero vendor extensions and Khronos `glslangValidator`-verified GLSL 430 Core shaders (26 stages, 24 linked programs). Live-tested on AMD GPUs (Linux and Windows) and Mesa `llvmpipe`; NVIDIA and Intel feedback is welcome.
@@ -103,7 +119,7 @@ Measured live via `URGL_FPS_LOG=1` on OldUnreal UT2004 v3374 (0 GL errors with a
 | Map | `UrGLDrv v0.3.3` (Fast-Path) | `UrGLDrv v0.3.3` (Modern Visuals: 4x MSAA + Neutral HDR + Bloom) |
 | :--- | :---: | :---: |
 | `DM-Rankin` | **242.7 FPS** | **110.2 FPS** |
-| `ONS-Torlan` | **132.8 FPS** | **67.5 FPS** |
+| `ONS-Torlan` (measured with v0.3.0, without HDR) | **132.8 FPS** | **67.5 FPS** |
 
 ## Building
 
@@ -157,8 +173,10 @@ This outputs `build_win64\UrGLDrv.dll`, `build_win32\UrGLDrv.dll`, `build_ut99_w
    | UT99 v469f (OldUnreal), 64-bit Linux | `ut99-linux-x64-v469f.tar.gz` | `build/ut99/UrGLDrv.so` |
 
    Not sure which one you have? Start the game once and open `UT2004.log` or `UnrealTournament.log` in its `System` folder. The line `Init: Version:` shows the version. UT99 v469f exists as a 32-bit and a 64-bit Windows game, and both use the `System` folder. The line `Init: Memory total:` tells them apart: `Virt=4095M` or less means 32-bit, and a much longer number such as `Virt=134217727M` means 64-bit.
+
+   Both Linux versions need glibc 2.38 or newer, like v0.3.7 (`ldd --version` shows yours). Ubuntu 22.04, Linux Mint 21, Debian 12 and RHEL 9 are too old and cannot load the driver. Ubuntu 24.04, Debian 13 and Fedora 40 are new enough.
 2. Copy the driver and `UrGLDrv.int` into your game's `System/` folder. If you built the driver yourself, take `System/UrGLDrv.int` for UT2004 and `System/ut99/UrGLDrv.int` for UT99.
-3. Enable the driver in your game INI:
+3. Open your game INI and write down the old value. Then enable the driver:
    - UT2004 (`UT2004.ini`): under `[Engine.Engine]`, set `RenderDevice=UrGLDrv.UrGLRenderDevice`
    - UT99 (`UnrealTournament.ini`): under `[Engine.Engine]`, set `GameRenderDevice=UrGLDrv.UrGLRenderDevice` and `WindowedRenderDevice=UrGLDrv.UrGLRenderDevice`
 
@@ -171,7 +189,15 @@ RenderDevice=UrGLDrv.UrGLRenderDevice
 ; WindowedRenderDevice=UrGLDrv.UrGLRenderDevice
 ```
 
-4. Launch the game. To go back later, restore the old value, for example `D3DDrv.D3DRenderDevice` or `OpenGLDrv.OpenGLRenderDevice`.
+4. Launch the game.
+
+### Remove UrGLDrv
+
+1. Close the game.
+2. Put the old value back in the same INI, for example `D3DDrv.D3DRenderDevice` or `OpenGLDrv.OpenGLRenderDevice`. UT99 has two of these lines.
+3. Delete the driver, `UrGLDrv.int` and, if there is one, `UrGLDrv.ini` from the `System` folder. On Linux, `UrGLDrv.ini` can also be in `~/.ut2004/System/` or `~/.utpg/System/`.
+
+If you have added lines of your own under `[UrGLDrv.UrGLRenderDevice]` in `UT2004.ini` or `UnrealTournament.ini`, they stay there and do no harm.
 
 ### If UrGLDrv does not load
 
@@ -180,8 +206,25 @@ UT99 v469f then starts with its software renderer. UT99 v436 and UT2004 stop wit
 - `Can't find file for package UrGLDrv` or `Load failed: 193` (`not a valid Win32 application`): the driver is not in the `System` folder, the download was damaged, or a 32-bit driver sits in a 64-bit game or the other way round. Compare your game with the table above and download the matching file again.
 - `this UrGLDrv.dll is made for ... and does not fit this game`: the driver belongs to another game or another version. Take the one from the table.
 
+### If UT2004 shows only part of the picture
+
+When Windows scales your screen above 100 percent, UT2004's window comes out at the wrong size and you see only part of the picture. The stock OpenGL renderer does the same, so the problem comes from the game. You can check the scale in Windows under Settings -> System -> Display. To fix it:
+
+1. Right-click `UT2004.exe` in the game's `System` folder and choose Properties.
+2. Open the Compatibility tab and click "Change high DPI settings".
+3. Tick "Override high DPI scaling behavior" and choose "Application".
+4. Click OK in both windows and start the game again.
+
+On a 1920x1200 screen at 150 percent, the window measured 1950x1230 without this setting and 1920x1200 with it. We have only tested this with UT2004.
+
+### If UT2004 takes long to start
+
+On Windows with an AMD driver, UT2004 draws everything it may need once, out of sight, before it shows the first 3D picture: each vertex format with each blending mode and color mask. This gives the driver a chance to finish shader work that would otherwise interrupt play. It happens at every start, with or without a texture pack, and takes longest when the shader cache is empty. With the recommended preset and a pack, the 64-bit game then showed its first picture after 10.7 and 12.9 seconds on our laptop, and a later start took 2.5 seconds. The log of the 32-bit game shows about 20 and 22 seconds for starting up and preparing meshes on a first start.
+
+After you change effects such as HDR, MSAA or reflections, the next start can take longer than a first start, once per change. In our test program it took 5 to 9 seconds longer than a start with an empty shader cache.
+
 > **Multiplayer, menu, and hybrid laptop notes:**
-> - UT2004's in-game Video menu uses a hardcoded renderer list in `GUI2K4.u`, so editing `RenderDevice=` in `UT2004.ini` is the reliable way to enable UrGLDrv. Because UrGLDrv modifies no `.u` packages, it works on standard and OldUnreal v3374 multiplayer servers (legacy 2004 AntiTCC servers that enforce a hardcoded renderer whitelist may still require a stock renderer).
+> - UT2004's in-game Video menu uses a hardcoded renderer list in `GUI2K4.u`, so editing `RenderDevice=` in `UT2004.ini` is the reliable way to enable UrGLDrv. UrGLDrv changes no `.u` packages, so it should also work on standard and OldUnreal v3374 servers, but we have not tested online play. Old servers with the AntiTCC anti-cheat may accept only stock renderers.
 > - Windows laptops (Intel + NVIDIA / AMD hybrid graphics): Windows often launches classic `UT2004.exe` and `UnrealTournament.exe` on the integrated GPU. For full performance, add the game `.exe` under Settings -> System -> Display -> Graphics and pick High Performance.
 
 ## Configuration
@@ -213,6 +256,7 @@ MSAA=4
 Anisotropy=16
 SidecarPBR=True
 SidecarDiffuse=True
+StreamSidecars=True
 POM=True
 POMScale=0.035
 SpecularAA=True
@@ -248,6 +292,7 @@ Sharpen=0.25
 | `UseVSync` | `URGL_VSYNC` | `False` | `True`/`False` (vertical sync). |
 | `Anisotropy` | `URGL_ANISOTROPY` | `8` | `1` to `16` (anisotropic filtering, clamped to driver max). |
 | `SidecarPBR` | `URGL_SIDECAR_PBR` | `True` | `True`/`False` (load `TexturesPBR/` sidecars, `.zip`/`.upbr` packs, and `UrGLDrv_Materials.ini`). |
+| `StreamSidecars` | `URGL_STREAM_SIDECARS` | `True` | UT2004 loads sidecars in the background and uploads up to 1 MiB each time the engine locks the renderer, usually once per frame. With buffer storage support, the driver keeps three 1 MiB upload buffers mapped and skips busy buffers. Older drivers use temporary mappings. Stock textures stay visible until the material is ready. Set to `False` for synchronous loading. |
 | `SidecarDiffuse` | `URGL_SIDECAR_DIFFUSE` | `True` | `True`/`False` (enable `_D` high-resolution diffuse replacement; preserves stock alpha/mask). |
 | `MenuPreviewPBR` | `URGL_MENU_PREVIEW_PBR` | `True` | `True`/`False` (camera-relative 3-point studio PBR lighting for 3D UI/menu previews in UT2004 Character Select and UT99 Player Setup). |
 | `AlphaToCoverage` | `URGL_ALPHA_TO_COVERAGE` | `False` | `True`/`False` (smooth MSAA alpha-to-coverage edges on hair, grates, and foliage cutouts when `MSAA` >= 2). |
@@ -286,13 +331,16 @@ Up to v0.3.6, UT99 and the Linux version of UT2004 kept them in `UrGLDrv.ini`. I
 | `URGL_SIDECAR_DIR` | `../TexturesPBR` | Override path to the `TexturesPBR/` sidecar directory. |
 | `URGL_GL_DEBUG` | `0` | Enable OpenGL `KHR_debug` error logging in the game log (`1`/`0`). |
 | `URGL_FPS_LOG` | `0` | Log an FPS summary when the renderer shuts down (`1`/`0`). |
-| `URGL_DUMP_PATH` | unset | Write one frame to this file as a PPM picture. Nothing is dumped while it is unset. |
+| `URGL_DUMP_PATH` | unset | Save one frame as a PPM image. Leave unset to disable. On Linux, choose a new filename in an existing directory. Use an absolute or relative path without symlinks or parent (`..`) components. |
 | `URGL_DUMP_FRAME` | `90` | Which frame `URGL_DUMP_PATH` saves, counted from the start of the game. |
+| `URGL_SHOT_DIR` | unset | Only for UT2004 on Linux with SDL 3.4 or newer: the absolute path of an existing folder where the `SHOT` command saves its PNG pictures. |
 | `URGL_TRACE_DRAWS` | `0` | Log draw calls on frame `URGL_TRACE_FRAME` (default `30`) for debugging (`1`/`0`). |
 
 ## Sidecar `TexturesPBR/` format and packs
 
 Place loose sidecar textures or `.zip`/`.upbr` archive packs inside `<GameDir>/TexturesPBR/`, either flat (`<TexName>_N.dds`) or grouped by package (`<PackageName>/<TexName>_N.dds`). Archive entries may optionally sit inside a leading `TexturesPBR/` folder.
+
+With PBR on and sidecars present, UT2004 also builds the PBR shaders at startup, so it starts a little later. The original textures can appear for a moment when you enter a map or see a new material. UT99 loads its sidecars as before.
 
 Packs load in alphabetical order so later packs override earlier ones. Each pack can ship its own `UrGLDrv_Materials.ini` at the archive root (or under `TexturesPBR/UrGLDrv_Materials.ini`). Loose texture files and loose `UrGLDrv_Materials.ini` files always take priority over packs.
 
@@ -309,7 +357,7 @@ Packs load in alphabetical order so later packs override earlier ones. Each pack
 | `_H` | Height map for Parallax Occlusion Mapping (packed into ORM alpha) | `.dds` (BC4, DXT1/3/5, raw), `.tga` |
 | `_E` | Emissive map (BC7 uses alpha mask; DXT/TGA derive mask from RGB peak) | `.dds` (BC7, DXT1/3/5, raw), `.tga` |
 
-Compressed DDS files (`BC4`/`BC5`/`BC7` and multi-mip `DXT1`/`DXT3`/`DXT5`, legacy FourCC or `DX10` extended headers) upload directly to the GPU with their full mip chain, cutting `.upbr` archive sizes by 80–97% and GPU VRAM usage by 4x–8x. Use `python3 scripts/pack_upbr.py <TexturesPBR_dir> -o <pack.upbr>` to convert a loose PBR folder into a compressed `.upbr` pack with BC5 normals and packed `_ORM`/`_ORMH` maps.
+Compressed DDS files (`BC4`/`BC5`/`BC7` and multi-mip `DXT1`/`DXT3`/`DXT5`, legacy FourCC or `DX10` extended headers) upload directly to the GPU with their full mip chain. They need a quarter to an eighth of the GPU memory of uncompressed textures. Use `python3 scripts/pack_upbr.py <TexturesPBR_dir> -o <pack.upbr>` to convert a loose PBR folder into a compressed `.upbr` pack with BC5 normals and packed `_ORM`/`_ORMH` maps.
 
 The packer writes DXT1 for opaque diffuse and RGB `_ORM` maps, and DXT5 for alpha-bearing diffuse, emissive, and `_ORMH` maps. Supply height as a separate `_H` map or as alpha in an explicit `_ORMH` source. For a skin mask in `_ORM` alpha, set `SkinMaskInOrmAlpha=True` in the input folder's `UrGLDrv_Materials.ini`. Use `[TexName]` for flat input or `[Package.TexName]` for a package-specific override in its subfolder. The packer preserves that alpha using DXT5. It scales high-depth grayscale samples from 0–65535 to 0–255.
 
@@ -375,9 +423,25 @@ UrGLDrv separates its platform-independent OpenGL 4.3+ Core backend (`src/gl/`) 
 - [x] v0.3.5: `MenuPreviewPBR` studio lighting for the character previews in UT2004's menus.
 - [x] v0.3.6: no more blank white start in UT99 v469f-rc7, the nearest display mode when the wanted one does not exist, and a safer start and shutdown on Windows.
 - [x] v0.3.7: a bug hunt through the whole renderer in both games, with more than 90 fixes: lamp light, material order, terrain, projectors and dynamic lightmaps in UT2004, detail textures, light and engine options in UT99, fullscreen mode and lost contexts on Windows, and texture packs. See [docs/findings.md](docs/findings.md).
+- [x] v0.3.8: a step at the start of UT2004 against freezes with AMD's Windows driver, PBR textures that load in the background, material keys for eyes, hair, cloth and clear coats, studio light for PBR previews in UT99's Player Setup, Linux fullscreen scaling below native monitor size, stock UT99 v469 brightness curve parity, a safe shutdown during display changes in both games, and no more crash when the fullscreen window of UT99 v436 is closed from outside.
 
 ## License
 
 UrGLDrv is licensed under the Mozilla Public License 2.0 (MPL-2.0). See [LICENSE](LICENSE) for full terms. You can bundle compiled UrGLDrv binaries with UT2004, UT99, or mod packs, while changes to UrGLDrv's own source files remain open-source.
+
+### Third-party notices
+
+Two optional effects are based on code under the MIT License:
+
+- AgX tone mapping (`ToneMap=2`): Copyright (c) 2024 Missing Deadlines (Benjamin Wrensch). Based on AgX by Troy Sobotka.
+- Contrast-adaptive sharpening (`Sharpen`), after AMD FidelityFX CAS: Copyright (c) 2017-2019 Advanced Micro Devices, Inc. All rights reserved.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+The ACES curve (`ToneMap=1`) is Krzysztof Narkowicz's fit, which he released under CC0.
 
 Part of the [urPackage](https://urpackage.net) project.

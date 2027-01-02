@@ -49,7 +49,7 @@ jobs:
           URGL_REQUIRE_SCRIPT_TESTS: "1"
           ASAN_OPTIONS: detect_leaks=1:strict_string_checks=1:abort_on_error=1
           UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
-        run: ctest --test-dir build-san --no-tests=error -E "^gl_backend_headless$" --output-on-failure --verbose
+        run: ctest --test-dir build-san --no-tests=error -E "^(gl_backend_headless|present_ut2004|present_ut99)$" --output-on-failure --verbose
 
   linux-gl-headless:
     name: Linux Headless OpenGL 4.3+ + UBSan (Mesa llvmpipe)
@@ -69,20 +69,21 @@ jobs:
             -DCMAKE_CXX_FLAGS="-O2 -fsanitize=undefined -fno-omit-frame-pointer -Wall -Wextra -Werror -Wno-unused-parameter" \
             -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=undefined"
 
-      - name: Build headless OpenGL 4.5 test
-        run: cmake --build build-gl --target test_gl_backend_headless --parallel
+      - name: Build headless OpenGL 4.5 tests
+        run: cmake --build build-gl --target test_gl_backend_headless test_present_ut2004 test_present_ut99 --parallel
 
       - name: Run headless OpenGL 4.5 shader & pixel tests (Mesa llvmpipe + UBSan)
         env:
           LIBGL_ALWAYS_SOFTWARE: "1"
           URGL_REQUIRE_GL_TEST: "1"
-          # llvmpipe caches machine code, and with a cache from another runner this test died of an
-          # illegal instruction. So nothing is kept. "nopt" leaves out most of LLVM's optimizer, which
-          # took nearly all of the time here: the test draws many tiny pictures.
-          MESA_SHADER_CACHE_DISABLE: "true"
+          # Use a fresh per-job shader cache so llvmpipe never inherits another runner's machine code
+          # while still reusing compiled shaders across the three headless GL tests.
+          MESA_SHADER_CACHE_DIR: ${{ runner.temp }}/mesa-shader-cache
           GALLIVM_PERF: nopt
           UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
-        run: ctest --test-dir build-gl --no-tests=error -R "^gl_backend_headless$" --output-on-failure --verbose
+        run: |
+          mkdir -p "$MESA_SHADER_CACHE_DIR"
+          ctest --test-dir build-gl --no-tests=error -R "^(gl_backend_headless|present_ut2004|present_ut99)$" --output-on-failure --verbose
 
   linux-clang-tidy:
     name: Linux Static Analysis (clang-tidy)
@@ -121,15 +122,15 @@ jobs:
             "07|cdb|tests/test_gl_backend_headless.cpp" \
             "08|cdb|tests/test_parser_fuzz.cpp" \
             "09|abi|src/abi/linux_3374/UrGLRenderDevice.cpp" \
-            "10|abi|src/abi/ut99_469_linux/UrGLRenderDevice.cpp" \
+            "10|abi|src/abi/ut99_469_linux/UrGLRenderDevice.cpp|-DURGL_UT99_469" \
           | xargs -P "$(nproc)" -I {} bash -euo pipefail -c '
-              IFS="|" read -r idx mode file <<< "$1"
+              IFS="|" read -r idx mode file define <<< "$1"
               log="$TMP_LOG_DIR/${idx}.log"
               status=0
               if [[ "$mode" == "cdb" ]]; then
                 clang-tidy -p build-tidy --checks="$TIDY_CHECKS" --warnings-as-errors="$TIDY_ERRORS" "$file" >"$log" 2>&1 || status=$?
               else
-                clang-tidy --checks="$TIDY_CHECKS" --warnings-as-errors="$TIDY_ERRORS" "$file" -- -std=c++20 -fno-rtti >"$log" 2>&1 || status=$?
+                clang-tidy --checks="$TIDY_CHECKS" --warnings-as-errors="$TIDY_ERRORS" "$file" -- -std=c++20 -fno-rtti $define >"$log" 2>&1 || status=$?
               fi
               printf "%s|%s\n" "$status" "$file" > "$TMP_LOG_DIR/${idx}.meta"
               exit "$status"

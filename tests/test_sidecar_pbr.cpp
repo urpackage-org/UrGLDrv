@@ -1,14 +1,19 @@
 // Sidecar loader: name parsing, TGA/DDS decode, ORM packing, INI and lookup caching.
 // Every file is created in a fresh temp directory; real game folders are never touched.
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <initializer_list>
+#include <mutex>
 #include <new>
 #include <string>
+#include <thread>
+#include <utility>
 #include <vector>
 
 #include "test_temp_dir.h"
@@ -40,7 +45,9 @@ Bytes Tga(int type, int w, int h, int bpp, int descriptor, std::initializer_list
     Bytes out(18, 0);
     out[2] = static_cast<std::uint8_t>(type);
     out[12] = static_cast<std::uint8_t>(w);
+    out[13] = static_cast<std::uint8_t>(w >> 8);
     out[14] = static_cast<std::uint8_t>(h);
+    out[15] = static_cast<std::uint8_t>(h >> 8);
     out[16] = static_cast<std::uint8_t>(bpp);
     out[17] = static_cast<std::uint8_t>(descriptor);
     for (int v : body) out.push_back(static_cast<std::uint8_t>(v));
@@ -462,6 +469,264 @@ void TestRetryAfterForget(const fs::path& dir) {
     const auto partial = store.Resolve(2, "Pkg", "All", partly);
     CHECK(partial.diffuseId && !partial.normalId && calls == 6);
     CHECK(store.Resolve(3, "Pkg", "All", partly).diffuseId == partial.diffuseId);
+}
+
+using TransferStatus = SidecarStore::TransferStatus;
+
+template <class Done>
+bool PumpStreamUntil(SidecarStore& store, const SidecarStore::StreamUploadFn& upload, Done done) {
+    using namespace std::chrono_literals;
+    const auto deadline = std::chrono::steady_clock::now() + 3s;
+    do {
+        if (!store.PumpUploads(upload)) return false;
+        if (done()) return true;
+        std::this_thread::sleep_for(1ms);
+    } while (std::chrono::steady_clock::now() < deadline);
+    return false;
+}
+
+bool UsesStock(const SidecarLookupResult& value) {
+    return !value.diffuseId && !value.normalId && !value.ormId && !value.emissiveId &&
+           !value.ini.roughness && !value.ini.metallic;
+}
+
+void TestStreamingPublication(const fs::path& dir, bool failEmissive) {
+    const fs::path root = dir / (failEmissive ? "StreamingFailure" : "StreamingPublication");
+    fs::create_directories(root);
+    const fs::path ini = root / "Materials.ini";
+    std::ofstream(ini) << "[Pkg.Skin]\nRoughness=0.25\n[Pkg.IniOnly]\nMetallic=0.75\n";
+    WriteFile(root / "Skin_N.tga", Tga(2, 1, 1, 24, 0, {1, 2, 3}));
+    WriteFile(root / "Skin_E.tga", Tga(2, 1, 1, 24, 0, {4, 5, 6}));
+
+    SidecarStore store;
+    store.Configure(root, {ini});
+    store.EnableStreaming(false);
+    if (!store.Streaming()) {
+        CHECK(store.Streaming());
+        return;
+    }
+    const auto renderThread = std::this_thread::get_id();
+    const auto syncUpload = [](std::uint64_t, const SidecarTextureData&) {
+        CHECK(false);
+        return false;
+    };
+    CHECK(UsesStock(store.Resolve(1, "Pkg", "Skin", syncUpload, true, false)));
+    CHECK(UsesStock(store.Resolve(2, "PKG", "skin", syncUpload, true, false)));
+    CHECK(UsesStock(store.Resolve(3, "Pkg", "IniOnly", syncUpload)));
+    std::uint64_t normal = 0;
+    std::uint64_t emissive = 0;
+    bool releaseNormal = false;
+    bool releaseEmissive = false;
+    const auto upload = [&](std::uint64_t id, const SidecarTextureData* map, bool u, bool v) {
+        CHECK(std::this_thread::get_id() == renderThread);
+        CHECK(id >= kSidecarCacheIdBase && u && !v);
+        CHECK(store.Find(1) && UsesStock(*store.Find(1)));
+        if (!map || map->mips.empty() || map->mips[0].bytes.empty()) {
+            CHECK(false);
+            return TransferStatus::Failed;
+        }
+        const auto blue = map->mips[0].bytes[0];
+        CHECK(blue == 1 || blue == 4);
+        auto& slot = blue == 1 ? normal : emissive;
+        CHECK(!slot || slot == id);
+        slot = id;
+        if (blue == 1) return releaseNormal ? TransferStatus::Ready : TransferStatus::Pending;
+        if (!releaseEmissive) return TransferStatus::Pending;
+        return failEmissive ? TransferStatus::Failed : TransferStatus::Ready;
+    };
+    CHECK(PumpStreamUntil(store, upload, [&] { return normal != 0; }));
+    CHECK(!emissive && store.Find(1) && UsesStock(*store.Find(1)));
+    releaseNormal = true;
+    CHECK(PumpStreamUntil(store, upload, [&] { return emissive != 0; }));
+    CHECK(emissive != normal && store.Find(1) && UsesStock(*store.Find(1)));
+    releaseEmissive = true;
+    // FIFO publication of the INI-only material proves both earlier draws have finished.
+    CHECK(PumpStreamUntil(store, upload, [&] {
+        const auto* marker = store.Find(3);
+        return marker && marker->ini.metallic == 0.75f;
+    }));
+    const auto* iniOnly = store.Find(3);
+    CHECK(iniOnly && !iniOnly->diffuseId && !iniOnly->normalId && !iniOnly->ormId &&
+          !iniOnly->emissiveId);
+    for (const auto id : {1, 2}) {
+        const auto* hit = store.Find(id);
+        CHECK(hit && hit->normalId == normal && hit->emissiveId == (failEmissive ? 0 : emissive) &&
+              hit->ini.roughness == 0.25f);
+    }
+    if (!failEmissive) return;
+
+    const auto rejected = emissive;
+    emissive = 0;
+    failEmissive = false;
+    store.Forget(1);
+    CHECK(UsesStock(store.Resolve(1, "Pkg", "Skin", syncUpload, true, false)));
+    CHECK(PumpStreamUntil(store, upload, [&] {
+        const auto* hit = store.Find(1);
+        return hit && hit->normalId && hit->emissiveId && hit->ini.roughness == 0.25f;
+    }));
+    CHECK(emissive && emissive != rejected);
+    for (const auto id : {1, 2}) {
+        const auto* retried = store.Find(id);
+        CHECK(retried && retried->normalId == normal && retried->emissiveId == emissive &&
+              retried->ini.roughness == 0.25f);
+    }
+}
+
+void TestStreamingCancellation(const fs::path& dir) {
+    using namespace std::chrono_literals;
+    const fs::path root = dir / "StreamingCancellation";
+    fs::create_directories(root);
+    for (const auto* name : {"Set_D.tga", "Set_N.tga", "Set_ORM.tga"}) {
+        WriteFile(root / name, Tga(2, 1, 1, 24, 0, {7, 8, 9}));
+    }
+    WriteFile(root / "Old_N.tga", Tga(2, 1, 1, 24, 0, {1, 2, 3}));
+    WriteFile(root / "New_N.tga", Tga(2, 1, 1, 24, 0, {4, 5, 6}));
+    SidecarStore store;
+    store.Configure(root, {});
+    store.EnableStreaming(false);
+    if (!store.Streaming()) {
+        CHECK(store.Streaming());
+        return;
+    }
+    const auto syncUpload = [](std::uint64_t, const SidecarTextureData&) {
+        CHECK(false);
+        return false;
+    };
+    store.Resolve(1, "Pkg", "Old", syncUpload, true, false);
+    std::uint64_t oldId = 0;
+    const auto pause = [&](std::uint64_t id, const SidecarTextureData* map, bool u, bool v) {
+        CHECK(map && u && !v);
+        oldId = id;
+        return TransferStatus::Pending;
+    };
+    CHECK(PumpStreamUntil(store, pause, [&] { return oldId != 0; }));
+    store.Forget(1);
+    CHECK(!store.Find(1));
+    CHECK(UsesStock(store.Resolve(1, "Pkg", "New", syncUpload, false, true)));
+
+    int cancellations = 0;
+    std::uint64_t newId = 0;
+    std::uint8_t expectedBlue = 4;
+    const auto replace = [&](std::uint64_t id, const SidecarTextureData* map, bool u, bool v) {
+        if (!map) {
+            CHECK(id == oldId);
+            ++cancellations;
+            return TransferStatus::Failed;
+        }
+        CHECK(id != oldId && !u && v && !map->mips.empty() && !map->mips[0].bytes.empty() &&
+              map->mips[0].bytes[0] == expectedBlue);
+        newId = id;
+        return TransferStatus::Ready;
+    };
+    const auto published = [&] {
+        const auto* hit = store.Find(1);
+        return hit && hit->normalId != 0;
+    };
+    CHECK(PumpStreamUntil(store, replace, published));
+    CHECK(cancellations == 1 && newId && store.Find(1) && store.Find(1)->normalId == newId);
+
+    store.Forget(1);
+    store.Resolve(1, "Pkg", "Old", syncUpload, true, false);
+    oldId = 0;
+    CHECK(PumpStreamUntil(store, pause, [&] { return oldId != 0; }));
+    // Bound Clear itself, since a missed wakeup would otherwise hang the executable.
+    std::mutex mutex;
+    std::condition_variable wake;
+    bool cleared = false;
+    std::thread watchdog([&] {
+        std::unique_lock lock(mutex);
+        if (!wake.wait_for(lock, 5s, [&] { return cleared; })) {
+            std::fprintf(stderr, "Timed out clearing a blocked sidecar transfer\n");
+            std::abort();
+        }
+    });
+    store.Clear();
+    {
+        std::lock_guard lock(mutex);
+        cleared = true;
+    }
+    wake.notify_one();
+    watchdog.join();
+
+    CHECK(!store.Streaming() && !store.Find(1));
+    store.EnableStreaming(false);
+    CHECK(store.Streaming());
+    store.Resolve(1, "Pkg", "New", syncUpload, false, true);
+    CHECK(PumpStreamUntil(store, replace, published));
+    CHECK(cancellations == 1 && newId && store.Find(1) && store.Find(1)->normalId == newId);
+
+    // The second engine ID already waiting for this name must survive the first one's eviction.
+    store.Forget(1);
+    CHECK(UsesStock(store.Resolve(1, "Pkg", "Old", syncUpload, true, false)));
+    oldId = 0;
+    CHECK(PumpStreamUntil(store, pause, [&] { return oldId != 0; }));
+    CHECK(UsesStock(store.Resolve(2, "Pkg", "Old", syncUpload, false, true)));
+    store.Forget(1);
+    CHECK(!store.Find(1));
+    expectedBlue = 1;
+    newId = 0;
+    CHECK(PumpStreamUntil(store, replace, [&] {
+        const auto* hit = store.Find(2);
+        return hit && hit->normalId != 0;
+    }));
+    CHECK(cancellations == 2 && newId && store.Find(2) && store.Find(2)->normalId == newId);
+    CHECK(!store.Find(1));
+
+    // Cancelling the first map must not cache the remaining maps as missing.
+    store.Resolve(3, "Pkg", "Set", syncUpload, true, false);
+    oldId = 0;
+    CHECK(PumpStreamUntil(store, pause, [&] { return oldId != 0; }));
+    store.Resolve(4, "Pkg", "Set", syncUpload, false, true);
+    store.Forget(3);
+    expectedBlue = 7;
+    CHECK(PumpStreamUntil(store, replace, [&] {
+        const auto* hit = store.Find(4);
+        return hit && hit->diffuseId != 0;
+    }));
+    const auto* hit = store.Find(4);
+    CHECK(cancellations == 3 && !store.Find(3));
+    CHECK(hit && hit->normalId && hit->ormId);
+}
+
+void TestStreamingFallback(const fs::path& dir) {
+    const fs::path root = dir / "StreamingFallback";
+    fs::create_directories(root);
+    WriteFile(root / "First_N.tga", Tga(2, 1, 1, 24, 0, {1, 2, 3}));
+    WriteFile(root / "Second_N.tga", Tga(2, 1, 1, 24, 0, {4, 5, 6}));
+    SidecarStore store;
+    store.Configure(root, {});
+    store.EnableStreaming(false);
+    if (!store.Streaming()) {
+        CHECK(false);
+        return;
+    }
+    store.Resolve(1, "Pkg", "First", {});
+    std::uint64_t committed = 0;
+    const auto ready = [&](std::uint64_t id, const SidecarTextureData*, bool, bool) {
+        committed = id;
+        return TransferStatus::Ready;
+    };
+    CHECK(PumpStreamUntil(store, ready, [&] {
+        return committed && store.Find(1) && store.Find(1)->normalId == committed;
+    }));
+
+    // A throwing upload must wake the blocked worker and keep existing GL IDs reusable.
+    store.Resolve(2, "Pkg", "Second", {});
+    bool parked = false;
+    CHECK(PumpStreamUntil(store, [&](auto...) {
+        parked = true;
+        return TransferStatus::Pending;
+    }, [&] { return parked; }));
+    CHECK(!store.PumpUploads([](auto...) -> TransferStatus { throw std::bad_alloc(); }));
+    store.EnableStreaming(false);
+    CHECK(!store.Streaming());
+    int calls = 0;
+    const auto upload = [&](std::uint64_t, const SidecarTextureData&) {
+        ++calls;
+        return true;
+    };
+    CHECK(store.Resolve(1, "Pkg", "First", upload).normalId == committed && calls == 0);
+    CHECK(store.Resolve(2, "Pkg", "Second", upload).normalId != 0 && calls == 1);
 }
 
 // _S is inverted into roughness, and only when there is no _R.
@@ -1296,6 +1561,7 @@ void TestCompressedAndPackedOrm(const fs::path& dir) {
     //    (b) Corrupt rank-3 _ORMH does NOT fall back to rank-1 _ORMH over valid rank-2 _ORM.
     //    (c) Corrupt loose _H does NOT merge an older pack's _H into a newer _ORM.
     //    (d) Broken loose _R + older pack _A yields to newer pack _ORM.
+    //    (e) The packed map still wins when both valid maps have the same rank.
     {
         std::uint8_t blk[16]{};
         WriteBits128(blk, 0, 7, 0x40u); // mode 6
@@ -1327,11 +1593,14 @@ void TestCompressedAndPackedOrm(const fs::path& dir) {
     WriteFile(cxRoot / "02_mid.upbr",
               BuildZip({{"Pkg/OrmhInv_ORM.dds", bc7OrmOpaque, 0, {}},
                         {"Pkg/StaleH_ORM.tga", midOrmTga, 0, {}},
-                        {"Pkg/OldSplit_ORM.dds", bc7OrmOpaque, 0, {}}}));
+                        {"Pkg/OldSplit_ORM.dds", bc7OrmOpaque, 0, {}},
+                        {"Pkg/Tie_ORM.dds", bc7OrmOpaque, 0, {}},
+                        {"Pkg/Tie_A.dds", oldA, 0, {}}}));
     WriteFile(cxRoot / "03_bad.upbr",
               BuildZip({{"Pkg/OrmhInv_ORMH.dds", Bytes{0x44, 0x44, 0x53, 0x20}, 0, {}}}));
     WriteFile(cxRoot / "Pkg" / "StaleH_H.dds", Bytes{0x44, 0x44, 0x53, 0x20});
     WriteFile(cxRoot / "Pkg" / "OldSplit_R.dds", Bytes{0x44, 0x44, 0x53, 0x20});
+    WriteFile(cxRoot / "Pkg" / "Tie_R.dds", Bytes{0x44, 0x44, 0x53, 0x20});
 
     SidecarStore cxStore;
     cxStore.Configure(cxRoot, {});
@@ -1349,6 +1618,9 @@ void TestCompressedAndPackedOrm(const fs::path& dir) {
     // Corrupt loose _R + pack-1 _A yields to pack-2 BC7 _ORM.
     const SidecarLookupResult& oldSplit = cxStore.Resolve(302, "Pkg", "OldSplit", cxUpFn);
     CHECK(oldSplit.ormId && cxUps[oldSplit.ormId].format == SidecarPixelFormat::BC7);
+    const SidecarLookupResult& tie = cxStore.Resolve(303, "Pkg", "Tie", cxUpFn);
+    CHECK(tie.ormId && cxUps[tie.ormId].format == SidecarPixelFormat::BC7 &&
+          tie.ormChannels == (kOrmHasAo | kOrmHasRoughness | kOrmHasMetallic));
 }
 
 void TestCharacterOverrides() {
@@ -1394,7 +1666,31 @@ void TestCharacterOverrides() {
     }
 }
 
-void TestCutoutMips() {
+void TestOddMips() {
+    for (const auto& [w, h] : {std::pair{3, 1}, std::pair{1, 3}}) {
+        Image line{w, h, Bytes{0, 0, 0, 255, 0, 0, 0, 255, 255, 0, 0, 255}};
+        CHECK(BuildMipChain(line).at(1).bgra == Bytes({85, 0, 0, 255}));
+    }
+    // A 5-to-2 reduction splits the middle column between the two output texels.
+    Image middle{5, 1, Bytes(5 * 4, 0)};
+    middle.bgra[2 * 4] = 255;
+    CHECK(BuildMipChain(middle).at(1).bgra == Bytes({51, 0, 0, 0, 51, 0, 0, 0}));
+
+    Image edge{5, 5, Bytes(5 * 5 * 4, 0)};
+    for (int i = 0; i < 5; ++i) {
+        edge.bgra[(4 * 5 + i) * 4 + 3] = 255;
+        edge.bgra[(i * 5 + 4) * 4 + 3] = 255;
+    }
+    const auto mips = BuildMipChain(edge);
+    CHECK(mips.size() == 3);
+    const Bytes expected{0, 0, 0, 0, 0, 0, 0, 102, 0, 0, 0, 102, 0, 0, 0, 163};
+    CHECK(mips.at(1).width == 2 && mips.at(1).height == 2 && mips.at(1).bgra == expected);
+    CHECK(mips.back().bgra == Bytes({0, 0, 0, 92}));
+    DownsampleToMaxDimension(edge, 2);
+    CHECK(edge.bgra == expected);
+}
+
+void TestCutoutMips(const fs::path& dir) {
     Image img{32, 32, std::vector<std::uint8_t>(32 * 32 * 4, 255)};
     for (int alpha : {255, 0}) {
         for (std::size_t i = 3; i < img.bgra.size(); i += 4)
@@ -1414,11 +1710,14 @@ void TestCutoutMips() {
             img.bgra[(y * 32 + x) * 4 + 3] = strand ? 255 : 0;
         }
     }
-    const auto coverage = [](const Image& mip) {
+    const auto coveredPixels = [](const Image& mip) {
         int count = 0;
         for (std::size_t i = 3; i < mip.bgra.size(); i += 4)
             if (mip.bgra[i] >= 128) ++count;
-        return static_cast<float>(count) / static_cast<float>(mip.width * mip.height);
+        return count;
+    };
+    const auto coverage = [&](const Image& mip) {
+        return static_cast<float>(coveredPixels(mip)) / static_cast<float>(mip.width * mip.height);
     };
     const auto kept = BuildMipChain(img, true);
     const auto box = BuildMipChain(img, false);
@@ -1432,6 +1731,65 @@ void TestCutoutMips() {
         const float error = std::abs(coverage(kept[i]) - target);
         CHECK(error <= 0.05f && error < std::abs(coverage(box[i]) - target));
     }
+
+    // Add a solid quadrant. Only the half-covered texels need to cross the threshold.
+    for (int y = 16; y < 32; ++y)
+        for (int x = 16; x < 32; ++x) img.bgra[(y * 32 + x) * 4 + 3] = 255;
+    const auto solid = BuildMipChain(img, true);
+    const Image& first = solid.at(1);
+    std::printf("Cutout mip: solid=%d dense=%d sparse=%d\n",
+                first.bgra.back(), first.bgra[3], first.bgra[15 * 4 + 3]);
+    // The first mip has one texel for every four source texels.
+    CHECK(first.width * 2 == img.width && first.height * 2 == img.height);
+    CHECK(4 * coveredPixels(first) == coveredPixels(img));
+    CHECK(first.bgra.back() == 255 && first.bgra[3] == 191 && first.bgra[15 * 4 + 3] < 128);
+
+    for (const float cutoff : {0.0f, 0.3f, 0.6f, 0.75f, 1.0f}) {
+        const auto custom = BuildMipChain(img, true, cutoff);
+        const auto& pixels = custom.at(1).bgra;
+        CHECK(pixels.back() == 255);
+        if (cutoff > 0.0f && cutoff < 1.0f) {
+            CHECK(pixels[3] > cutoff * 255.0f && pixels[15 * 4 + 3] <= cutoff * 255.0f);
+        } else {
+            CHECK(pixels == BuildMipChain(img, false).at(1).bgra);
+        }
+    }
+
+    // A package override must reach the CPU mip generator before the diffuse upload.
+    const auto root = dir / "Cutout";
+    fs::create_directories(root / "Pkg");
+    Bytes tga = Tga(2, 32, 32, 32, 0x28, {});
+    tga.insert(tga.end(), img.bgra.begin(), img.bgra.end());
+    WriteFile(root / "Pkg" / "Hair_D.tga", tga);
+    constexpr int wide = 4096;
+    Bytes wideTga = Tga(2, wide, 32, 32, 0x28, {});
+    for (std::size_t y = 0; y < 32; ++y) {
+        const auto row = img.bgra.begin() + y * 32 * 4;
+        for (int x = 0; x < wide; x += 32)
+            wideTga.insert(wideTga.end(), row, row + 32 * 4);
+    }
+    WriteFile(root / "Pkg" / "WideHair_D.tga", wideTga);
+    const auto ini = root / "Materials.ini";
+    std::ofstream(ini) << "[Pkg.Hair]\nAlphaCutout=0.75\n[Pkg.WideHair]\nAlphaCutout=0.75\n";
+    SidecarStore store;
+    store.Configure(root, {ini});
+    const auto& result = store.Resolve(1, "Pkg", "Hair",
+        [&](std::uint64_t, const SidecarTextureData& data) {
+            CHECK(data.mips.at(1).bytes == BuildMipChain(img, true, 0.75f).at(1).bgra);
+            return true;
+        });
+    CHECK(result.diffuseId != 0 && result.ini.alphaCutout == 0.75f);
+    const auto& wideResult = store.Resolve(2, "Pkg", "WideHair",
+        [&](std::uint64_t, const SidecarTextureData& data) {
+            constexpr bool capped = sizeof(void*) == 4;
+            CHECK(data.mips.front().width == (capped ? wide / 2 : wide));
+            const auto& firstMip = data.mips.at(capped ? 0 : 1);
+            CHECK(firstMip.width == wide / 2 && firstMip.height == 16);
+            CHECK(firstMip.bytes[3] == 192 && firstMip.bytes[15 * 4 + 3] == 128);
+            CHECK(firstMip.bytes.back() == 255 && data.hasAlpha);
+            return true;
+        });
+    CHECK(wideResult.diffuseId && wideResult.ini.alphaCutout == 0.75f);
 
     // Continuous smooth-alpha gradient (translucent glass/fade) must NOT be coverage-scaled.
     Image smooth{32, 32, std::vector<std::uint8_t>(32 * 32 * 4, 255)};
@@ -1818,12 +2176,17 @@ int main() {
     TestOrm();
     TestIni();
     TestCharacterOverrides();
-    TestCutoutMips();
+    TestOddMips();
 
     const auto dir = MakeTestDir("urgl-sidecar-");
+    TestCutoutMips(dir);
     TestMaterialBooleans(dir);
     TestStore(dir);
     TestRetryAfterForget(dir);
+    TestStreamingPublication(dir, false);
+    TestStreamingPublication(dir, true);
+    TestStreamingCancellation(dir);
+    TestStreamingFallback(dir);
     TestSpecular(dir);
     TestZipAndDiffuseHeight(dir);
     TestPackLimits(dir);

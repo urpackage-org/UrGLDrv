@@ -9,6 +9,7 @@ const char* LoadGL(GLApi& api, GetProcFn getProc) {
     if (!api.name) return "gl" #name;
     URGL_FUNCTIONS(URGL_LOAD)
 #undef URGL_LOAD
+    api.BufferStorage = reinterpret_cast<decltype(api.BufferStorage)>(getProc("glBufferStorage"));
     return nullptr;
 }
 
