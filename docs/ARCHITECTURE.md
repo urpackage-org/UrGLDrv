@@ -5,23 +5,26 @@
 ```
 src/
 ├── gl/          # Platform/version-independent C++20 + OpenGL 4.3+ Core
+│   ├── frame_timing.h         # Per-frame swap/slow-frame timing helpers
 │   ├── gl_loader.{h,cpp}      # Minimal GL 4.3+ proc loader (SDL_GL_GetProcAddress / wglGetProcAddress)
 │   ├── gl_types.h             # Shared draw, material, light, and vertex descriptors
-│   ├── gl_shaders.{h,cpp}     # GLSL 430 Core shaders (26 stages, 24 linked programs)
-│   ├── gl_backend.{h,cpp}     # FBO/MRT targets, MSAA, HDR/tone map, bloom, GTAO, SSR, FXAA/CAS, UBOs, ring buffers
-│   ├── sidecar_pbr.{h,cpp}    # TexturesPBR/ loose + .zip/.upbr loader (RFC 1951 Inflate + CRC-32) + UrGLDrv_Materials.ini
+│   ├── gl_shaders.{h,cpp}     # GLSL 430 Core shaders (27 stages, 25 linked programs)
+│   ├── gl_backend.{h,cpp}     # FBO/MRT targets, MSAA, HDR/tone map, bloom, GTAO, SSR, FXAA/CAS, AMD layout warmup, UBOs, ring buffers
+│   ├── sidecar_pbr.{h,cpp}    # TexturesPBR/ loose + .zip/.upbr loader (RFC 1951 Inflate + CRC-32), async worker streaming + UrGLDrv_Materials.ini
 │   └── urgl_config.{h,cpp}    # INI + URGL_* environment override parser
 └── abi/
-    ├── linux_3374/            # UT2004 OldUnreal v3374 Linux x86_64 (Itanium ABI + SDL3 + material_translate)
+    ├── device_lifetime.h      # Thread-local nested DeviceCall lifetime & deferred teardown guards
+    ├── linux_frame_dump.h     # Safe O_NOFOLLOW/O_EXCL Linux frame dump helper
+    ├── linux_3374/            # UT2004 OldUnreal v3374 Linux x86_64 (Itanium ABI + SDL3 + device_impl.h + material_translate + screenshot.h)
     ├── win64_3374/            # UT2004 OldUnreal v3374 Windows x86_64 (MSVC ABI + WGL)
-    ├── win32_3369/            # UT2004 Retail/Steam v3369 Windows x86 (MSVC ABI + WGL + shared win32_platform)
-    ├── ut99_469_linux/        # UT99 OldUnreal v469f Linux x86_64 (Itanium ABI + SDL3)
+    ├── win32_3369/            # UT2004 Retail/Steam v3369 Windows x86 (MSVC ABI + WGL + shared win32_platform + win32_mode_select.h)
+    ├── ut99_469_linux/        # UT99 OldUnreal v469f Linux x86_64 (Itanium ABI + SDL3 + device_impl.h)
     └── ut99_469_win/          # UT99 OldUnreal v469f Win64/Win32 + Classic Retail v436 Win32 (/DURGL_UT99_436)
 ```
 
 All seven targets share the same `urgl_core` OpenGL 4.3+ Core backend and `TexturesPBR/` sidecar loader with zero external runtime libraries and zero vendor-specific GL extensions.
 
-## Rendering pipeline (v0.3.0)
+## Rendering pipeline (v0.3.8)
 
 ### FBO and MRT layout (`UrGLBackend`)
 
@@ -46,7 +49,7 @@ When any offscreen stage is active, `CreateSceneTargets()` allocates only the ta
 | `readback_` (`hdrFbo`, `ldrFbo`) | Lazily allocated full-res `GL_RGBA16F`/`GL_RGBA8` | Non-destructive mid-frame `ReadPixels()` compositing without mutating live scene or segment state. |
 | `copyFbo_` | Full-res color RBO | Saved post-composite copy so `ReadPixels()` works reliably after `SwapBuffers`. |
 
-### Shader stages and linked programs (26 stages, 24 programs)
+### Shader stages and linked programs (27 stages, 25 programs)
 
 All shaders compile as strict `#version 430 core` with zero `#extension` directives and are verified offline by `scripts/validate_shaders.py` via Khronos `glslangValidator`.
 
@@ -59,7 +62,7 @@ All shaders compile as strict `#version 430 core` with zero `#extension` directi
 
 Each kind is linked twice (`ShaderPair`). The twin with `URGL_MIX` also evaluates a material's combiner nodes and expression references, and `NeedsMixing()` picks it per draw. That code needs so many registers that one program for everything cost weak GPUs about a quarter of their speed, although only a few materials use it.
 
-14 fullscreen-triangle post-process programs sharing `kPostVertexShaderSrc`:
+14 fullscreen-triangle post-process program kinds sharing `kPostVertexShaderSrc` (15 linked programs validated by `scripts/validate_shaders.py`, which checks `composite` twice — base UT2004 and `URGL_UT99_469` — alongside the 10 scene programs for 25 linked programs total):
 - `composite`, `bright`, `blur`
 - `gtao`, `gtaoBlur`, `gtaoApply`, `gtaoBlock`, `gtaoMark`
 - `depthResolve`
@@ -72,7 +75,7 @@ All three UBOs are checked with `static_assert` at compile time and uploaded onl
 
 - `ViewFogUBO` (224 bytes): `view`, `proj`, `camWorldPos`, `fogParams`, `fogColor`, `viewFlags` (`flipY`, `fogEnabled`, `clipPlaneEnabled`, `hdrScene`), `clipPlane`, and `upDir` (offset 208; `xyz` = lighting-space up vector, `w` = SSR max roughness `0.35`).
 - `ObjectLightUBO` (592 bytes): `model`, `ambientColor`, `globalColor`, `lightFlags`, `objectFlags` (offset 112; `x` = lightmap UV slot, `y` = `bicubicLightmaps`), 8 dynamic lights (`lightPos` with the fade constant in `w`, `lightDir` with the spot cutoff in `w`, `lightColor` with the fade slope in `w`, `lightEnabled`, `lightDirectional`), and `lightmapBounds` (offset 576; atlas chart `minUV`/`maxUV` clamp).
-- `MaterialUBO` (1168 bytes): 8 texture stage matrices and constant colors, `constantColor`, `colorModTint`, `matParams` (`alphaRef`, `detailScale`, `alphaCutout`, `flipNormalY`), stage metadata flags, `matFlags0..3` (`matFlags3` at offset 736), `pbrParams`, nested combiner AST (`combineOps`, `combineArgs`, `extraConstColors`, `exprRefs`, `combineInfo` at offset 1104), `fxParams` (offset 1120; `POMScale`, UT99 `detailScaleV`, skin wrap, IBL strength), `fxParams2` (offset 1136; `softParticleDepth`, `emissiveScale`), and `rimParams` (offset 1152; `rimColor * rimStrength`, `rimPower`).
+- `MaterialUBO` (1216 bytes): 8 texture stage matrices and constant colors, `constantColor`, `colorModTint`, `matParams` (`alphaRef`, `detailScale`, `alphaCutout`, `flipNormalY`), stage metadata flags, `matFlags0..3` (`matFlags3` at offset 736), `pbrParams`, nested combiner AST (`combineOps`, `combineArgs`, `extraConstColors`, `exprRefs`, `combineInfo` at offset 1104), `fxParams` (offset 1120; `POMScale`, UT99 `detailScaleV`, skin wrap, IBL strength), `fxParams2` (offset 1136; `softParticleDepth`, `emissiveScale`), `rimParams` (offset 1152; `rimColor * rimStrength`, `rimPower`), and `charParams0..2` (offset 1168; `EyeProfile`/`EyeAmbientLift`, `HairProfile`/`HairShift`, `Sheen`/`SheenColor`/`SheenRoughness`, `Clearcoat`/`ClearcoatRoughness`).
 
 ### Zero-dependency `.zip` / `.upbr` pack loader (`src/gl/sidecar_pbr.{h,cpp}`)
 
@@ -93,8 +96,8 @@ All three UBOs are checked with `static_assert` at compile time and uploaded onl
    - Half-res GTAO trace -> horizontal and vertical bilateral blur in `gtao_[2]` -> full-res multiplicative apply into `scene_.colorOnlyFbo`.
    - MSAA color resolve + sample-0 gbuf resolve (`post_.ssrResolve`) -> half-res SSR trace into `ssr_` -> full-res premultiplied apply into `scene_.colorOnlyFbo`.
    - `ClearSceneGbuf()` so reflection masks never leak across depth-cleared segments.
-4. `BeginUiPhase()`: triggered on the first affine/orthographic HUD draw after perspective geometry (or at `EndFrame()` if no HUD draws occurred). Resolves MSAA color, runs optional half-res bloom bright-pass + H/V Gaussian blur (scissored to perspective viewport bounds to prevent letterbox bleed), composites HDR + bloom + ACES/AgX tone mapping into LDR, runs optional HUD-protected `FXAA` and `CAS` via `ldr_`, writes the result into `ui_.fbo`, and blits depth/stencil from `scene_.fbo` to `ui_.fbo`. All subsequent HUD and menu draws render directly into `ui_.fbo` in LDR.
-5. `EndFrame()`: applies live Brightness/Contrast/Gamma via `GradeTexture(0, ui_.colorTex)` to FBO 0 (or `CompositeFromScene(0, true)` when `ui_.fbo` is inactive), then blits FBO 0 to `copyFbo_` for post-present `ReadPixels()`.
+4. `BeginUiPhase()`: triggered on the first affine/orthographic HUD draw after perspective geometry (or at `EndFrame()` if no HUD draws occurred). Resolves MSAA color, runs optional half-res bloom bright-pass + H/V Gaussian blur (scissored to perspective viewport bounds to prevent letterbox bleed), composites HDR + bloom + Neutral HDR (`ToneMap=3`) / ACES (`1`) / AgX (`2`) tone mapping into LDR, runs optional HUD-protected `FXAA` and `CAS` via `ldr_`, writes the result into `ui_.fbo`, and blits depth/stencil from `scene_.fbo` to `ui_.fbo`. All subsequent HUD and menu draws render directly into `ui_.fbo` in LDR (with `MenuPreviewPBR` studio lighting for 3D Character Select / Player Setup previews in both UT2004 and UT99).
+5. `EndFrame()`: applies live Brightness/Contrast/Gamma (including UT99 v469's stock `GammaOffset=0.1` curve) via `GradeTexture(presentFbo, ui_.colorTex)` (or `CompositeFromScene(presentFbo, true)` when `ui_.fbo` is inactive), blits to `copyFbo_` for post-present `ReadPixels()`, and on Linux runs `StretchToWindow()` when fullscreen viewport dimensions are below `SDL_GetWindowSizeInPixels()` (`GL_LINEAR` in UT2004, `GL_NEAREST` in UT99, keeping `SHOT` at render resolution). On Windows with AMD drivers in UT2004, `WarmupVertexLayouts()` primes known vertex-layout/blend/color-mask/target combinations into an empty scissor before the first 3D draw so common driver variant rebuilds happen at load instead of stalling mid-match (unseen custom-map layouts can still compile on first encounter).
 
 If any offscreen framebuffer fails completeness checks in `PrepareSceneTargets()`, UrGLDrv degrades step by step without crashing and caches the failed config so it is not retried every frame:
 
@@ -161,7 +164,7 @@ full -> drop SSR -> drop GTAO -> drop soft particles -> drop FXAA/CAS -> drop MS
 
 ## Verification and automated testing
 
-- Unit and ABI tests: `ctest` runs 12 tests on Linux (`abi_layout`, `ut99_abi_layout`, `ut99_draw`, `ut2004_device`, `sidecar_pbr`, `config`, `material_translate`, `parser_fuzz`, `gl_backend_headless`, `script_results`, `pack_upbr`, `package_release`). `scripts/test_win.bat` builds and runs the portable ones on Windows with MSVC x64 and x86, plus `test_win_abi_layout`, `test_win_wgl` against the real driver, `test_win_window` and `test_win_setres` for fullscreen switches with stand-in game windows, `test_win_load`, which loads the finished DLLs without a game, and `test_win_imports`, which checks that the v436 driver refuses the v469f engine.
-- Shader compliance: `scripts/validate_shaders.py` validates all 26 embedded GLSL 430 Core shader stages and all 24 linked programs with Khronos `glslangValidator`.
-- Static and dynamic analysis: GitHub Actions CI runs ASan + UBSan + LSan, Mesa `llvmpipe` headless OpenGL + UBSan, parallel `clang-tidy`, CodeQL, and Windows MSVC x64/x86 builds and tests on every push.
-- Live offscreen smoke suite: `scripts/smoke_test_linux.sh` tests UT2004 (`DM-Rankin`, `ONS-Torlan`) and UT99 (`DM-Deck16][`, `CTF-Coret`, `DM-Fractal`) inside `bwrap` read-only sandboxes under `gamescope --backend headless` with `URGL_GL_DEBUG=1`.
+- Unit and ABI tests: `ctest` runs 18 tests on Linux (`abi_layout`, `ut99_abi_layout`, `ut99_draw`, `ut2004_device`, `linux_screenshot`, `linux_screenshot_fallback`, `linux_screenshot_stored`, `sidecar_pbr`, `frame_timing`, `config`, `material_translate`, `parser_fuzz`, `gl_backend_headless` [83 GL cases], `present_ut2004`, `present_ut99`, `script_results`, `pack_upbr`, `package_release`). `scripts/test_win.bat` builds and runs 11 tests on MSVC x64 and 14 tests on MSVC x86 (including `test_win_abi_layout`, `test_win_wgl`, `test_win_window`, `test_win_setres`, `test_win_load`, and `test_win_imports`).
+- Shader compliance: `scripts/validate_shaders.py` validates all 27 embedded GLSL 430 Core shader stages and all 25 linked programs with Khronos `glslangValidator`.
+- Static and dynamic analysis: GitHub Actions CI runs ASan + UBSan + LSan, Mesa `llvmpipe` headless OpenGL + UBSan, parallel `clang-tidy`, CodeQL (`0` open alerts on `master`), and Windows MSVC x64/x86 builds and tests on pushes to `master`/`main` and pull requests.
+- Live offscreen smoke suite: `scripts/smoke_test_linux.sh` tests UT2004 (`DM-Rankin`, `ONS-Torlan`) and UT99 (`DM-Deck16][`, `CTF-Coret`, `DM-Fractal`, `CityIntro`) inside `bwrap` read-only sandboxes under `gamescope --backend headless` with `URGL_GL_DEBUG=1`.

@@ -27,49 +27,73 @@ PBR packs can now describe eyes, hair, cloth and clear coats with `EyeProfile`, 
 
 On Linux, running fullscreen below your monitor's native resolution now fills the screen instead of sitting in the lower-left corner, matching stock scaling (smooth in UT2004, sharp nearest-neighbor in UT99) while keeping `SHOT` at the game's chosen resolution. UT99 v469 brightness now matches the stock OpenGL curve, including stock's `GammaOffset` of `0.1`, across Linux x64, Win64, and Win32.
 
-> **Previous release results (v0.3.7)**
-> - UT2004: live-verified with 0 GL errors across all 3 targets: Linux x86_64 (OldUnreal v3374), Windows x86_64 (OldUnreal v3374), and Windows x86 (Retail / Steam v3369). Replayed next to stock `OpenGLDrv`, 11 scenes reach `0.978–0.999` SSIM (v0.3.6: `0.915–0.991`).
-> - UT99: live-verified with 0 GL errors across all 4 targets: OldUnreal v469f (Linux x86_64, Windows x86_64, Windows x86) and Classic Retail v436 (Windows x86), with measured stock renderer parity (`0.9999` SSIM on UWindow, `0.997–0.9996` SSIM across 7 replayed 3D scenes, v0.3.6: `0.971–0.995`; `OneXBlending`, multi-octave `DetailMax`, `MacroTexture` 1X, v469f `RealtimeChangeCount` / v436 `bRealtimeChanged`, `Brightness * 2.0` gamma, `TEXF_BC4`/`BC5`/`BC7`/`R8`/`RG8`/`RGBA8_`, `Draw2DLine`/`Draw2DPoint`, UnrealEd viewport/hit-picking), UWindow menus, WarpZone portals, mirrors, F9 screenshots, and `TexturesPBR/` baked-light PBR with `_E` emissive maps.
-> - GPU support: requires OpenGL 4.3+ Core (AMD GCN+, NVIDIA GTX 400+, Intel Haswell HD 4200+ / Iris Xe / Arc). Uses standard OpenGL with zero vendor extensions and Khronos `glslangValidator`-verified GLSL 430 Core shaders (26 stages, 24 linked programs). Live-tested on AMD GPUs (Linux and Windows) and Mesa `llvmpipe`; NVIDIA and Intel feedback is welcome.
+> **Release verification (v0.3.8)**
+> - UT2004: live-verified with 0 GL errors across all 3 targets: Linux x86_64 (OldUnreal v3374), Windows x86_64 (OldUnreal v3374), and Windows x86 (Retail / Steam v3369). Across 20 deterministic UT2004 A/B scenes (menus, maps, water, projectors, vehicles, characters, weapons, and combat), the 16 deterministic static scenes match stock at `0.9957–1.0000` SSIM (`42.20–81.89 dB` PSNR), and the 4 live-actor/camera-texture scenes pass visual review.
+> - UT99: live-verified with 0 GL errors across all 4 targets: OldUnreal v469f (Linux x86_64, Windows x86_64, Windows x86) and Classic Retail v436 (Windows x86), passing all 14 deterministic UT99 A/B scenes (UWindow, WarpZone portals, mirrors, volumetric fog, skyboxes, weapons, characters, and `CityIntro`), stock v469 `GammaOffset=0.1` brightness parity (`0.10–0.87 / 255` across all 10 brightness steps on Linux x64, Win64, and Win32), clean external window close on v436 (`21/21` tries), and `TexturesPBR/` baked-light PBR with `_E` emissive maps and `MenuPreviewPBR`.
+> - Automated gates and GPU support: requires OpenGL 4.3+ Core (AMD GCN+, NVIDIA GTX 400+, Intel Haswell HD 4200+ / Iris Xe / Arc) with zero vendor extensions. Verified with Khronos `glslangValidator` (`27` GLSL 430 Core stages, `25` linked programs), `18/18` Linux Release and ASan/UBSan CTests, `83/83` headless GL tests on Mesa `llvmpipe` and RX 9070 XT, `11/11` Win64 and `14/14` Win32 tests, `34/34` A/B scenes, `79/79` visual-effect checks, `3,000,000+` parser fuzz runs, `15/15` Windows and `20/20` Linux clean-room archive launches, and `0` open CodeQL alerts on `master`. Live-tested on AMD GPUs (Linux and Windows) and Mesa `llvmpipe`; NVIDIA and Intel feedback is welcome.
 
 ## Screenshots
 
-All shots below were captured live at native **4K (`3840x2160`)** on Linux x86_64 (`AMD Radeon RX 9070 XT`, `URGL_GL_DEBUG=1`, 0 GL errors). Every comparison pairs stock `OpenGLDrv` on the left with `UrGLDrv v0.3.4` on the right using drop-in `TexturesPBR/` character and artist-faithful inverse-rendered map packs, Neutral HDR (`ToneMap=3`), 4x MSAA, linear bloom, GTAO, SSR, and FidelityFX CAS. Stock `.utx` and `.u` packages were left untouched. Drag the interactive 4K before/after sliders live on [urpackage.net/#urgldrv](https://urpackage.net/#urgldrv).
+All shots below were captured live at native **4K (`3840x2160`)** on Linux x86_64 (`AMD Radeon RX 9070 XT`, `URGL_GL_DEBUG=1`, 0 GL errors) using the shipped **UrGLDrv v0.3.8** binaries. Every comparison pairs stock `OpenGLDrv` on the left with `UrGLDrv v0.3.8` on the right using drop-in `TexturesPBR/` character and map packs, Neutral HDR (`ToneMap=3`), 4x MSAA, linear bloom, GTAO, SSR, and FidelityFX CAS (plus `AlphaToCoverage=True` on UT2004). Native 1:1 / 3x detail crops sit beside the full 4K frames to show surface relief, skin shading, metal highlights, and cutout edges directly. Stock `.utx` and `.u` packages were left untouched. Drag the interactive 4K and zoomed-in before/after sliders live on [urpackage.net/#urgldrv](https://urpackage.net/#urgldrv).
 
-### Unreal Tournament 2004: Iconic Characters (4K, Stock vs UrGLDrv v0.3.4)
+### Unreal Tournament 2004: Characters (4K & 1:1 Close-Ups, Stock vs UrGLDrv v0.3.8)
 
-![UT2004 Akasha and Matrix 4K Stock vs UrGLDrv](docs/screenshots/ut2004-akasha-matrix-4k-sbs.jpg)
-*Akasha and Matrix in `DM-Rankin` with both character `.upbr` packs and full map PBR loaded (`2,500` sidecar textures, ~172 FPS at 4K). Left runs stock `OpenGLDrv`; right runs UrGLDrv v0.3.4 with Neutral HDR (`ToneMap=3`), `SkinMaskInOrmAlpha` matte skin, brushed GGX metal, and normal-mapped brick and rafters behind them.*
+![UT2004 Akasha and Matrix 4K Stock vs UrGLDrv v0.3.8](docs/screenshots/ut2004-akasha-matrix-4k-sbs.jpg)
+*Akasha and Matrix in `DM-Rankin` with both character `.upbr` packs and full map PBR loaded (`2,500` sidecar textures, `142` FPS average at 4K). Left runs stock `OpenGLDrv`; right runs UrGLDrv v0.3.8 with Neutral HDR (`ToneMap=3`), `SkinMaskInOrmAlpha` matte skin, brushed GGX metal, and normal-mapped brick and rafters behind them.*
 
-| Akasha & Matrix (Back, 4K Stock vs UrGLDrv) | Lauren & Reaper (Front, 4K Stock vs UrGLDrv) |
+| Akasha 1:1 4K Close-Up (Skin Scatter & Necris PBR) | Matrix 1:1 4K Close-Up (GGX Metal & Emissive Bloom) |
+| :---: | :---: |
+| ![UT2004 Akasha 1:1 4K Close-Up](docs/screenshots/ut2004-akasha-closeup-zoom-sbs.jpg) | ![UT2004 Matrix 1:1 4K Close-Up](docs/screenshots/ut2004-matrix-closeup-zoom-sbs.jpg) |
+
+| Akasha & Matrix (Back, 4K Stock vs UrGLDrv v0.3.8) | Lauren & Reaper (Front, 4K Stock vs UrGLDrv v0.3.8) |
 | :---: | :---: |
 | ![UT2004 Akasha and Matrix Back 4K](docs/screenshots/ut2004-akasha-matrix-back-4k-sbs.jpg) | ![UT2004 Lauren and Reaper 4K](docs/screenshots/ut2004-reaper-lauren-4k-sbs.jpg) |
 
-### Unreal Tournament 2004: Iconic Maps (4K Full Map PBR, Stock vs UrGLDrv v0.3.4)
-
-![UT2004 DM-Deck17 4K Stock vs UrGLDrv](docs/screenshots/dm-deck17-4k-sbs.jpg)
-*`DM-Deck17` at 4K with full map `TexturesPBR/` sidecars: GGX specular reflections across the diamond-plate floor, overhead linear bloom, hazard striping, and zero HUD clutter.*
-
-| DM-Rankin (4K Stock vs UrGLDrv Full Map PBR) | ONS-Torlan (4K Stock vs UrGLDrv Full Map PBR) |
+| Lauren 1:1 4K Close-Up (Neutral HDR Skin & Armor) | Reaper 1:1 4K Close-Up (Normal Relief & Steel PBR) |
 | :---: | :---: |
-| ![DM-Rankin 4K](docs/screenshots/dm-rankin-4k-sbs.jpg) | ![ONS-Torlan 4K](docs/screenshots/ons-torlan-4k-sbs.jpg) |
+| ![UT2004 Lauren 1:1 4K Close-Up](docs/screenshots/ut2004-lauren-closeup-zoom-sbs.jpg) | ![UT2004 Reaper 1:1 4K Close-Up](docs/screenshots/ut2004-reaper-closeup-zoom-sbs.jpg) |
 
-### Unreal Tournament (1999): Iconic Maps and `CityIntro` (4K AI-Upscaled PBR, Stock vs UrGLDrv v0.3.4)
+### Unreal Tournament 2004: Maps (4K & 3x Detail Crops, Stock vs UrGLDrv v0.3.8)
 
-![UT99 CityIntro 4K Stock vs UrGLDrv](docs/screenshots/ut99-cityintro-4k-sbs.jpg)
-*Unreal Tournament (1999) `CityIntro` at 4K: stock `OpenGLDrv` on the left vs UrGLDrv v0.3.4 with artist-faithful AI-upscaled `TexturesPBR/` normal and roughness maps, 4x MSAA, bloom, and Neutral HDR on the right.*
-
-| DM-Deck16][ (4K Stock vs UrGLDrv) | CTF-Coret (4K Stock vs UrGLDrv) |
+| DM-Deck17 (Full 4K Stock vs UrGLDrv v0.3.8) | DM-Deck17 (3x 4K Detail: Diamond-Plate Floor & Bloom) |
 | :---: | :---: |
-| ![UT99 DM-Deck16 4K](docs/screenshots/ut99-dm-deck16-4k-sbs.jpg) | ![UT99 CTF-Coret 4K](docs/screenshots/ut99-ctf-coret-4k-sbs.jpg) |
+| ![UT2004 DM-Deck17 4K](docs/screenshots/dm-deck17-4k-sbs.jpg) | ![UT2004 DM-Deck17 3x 4K Detail](docs/screenshots/dm-deck17-zoom-sbs.jpg) |
 
-| DM-Gothic (4K Stock vs UrGLDrv) | CTF-Face: Facing Worlds (4K Stock vs UrGLDrv) |
+| DM-Rankin (Full 4K Stock vs UrGLDrv v0.3.8) | DM-Rankin (3x 4K Detail: Brickwork, Wood & GTAO) |
 | :---: | :---: |
-| ![UT99 DM-Gothic 4K](docs/screenshots/ut99-dm-gothic-4k-sbs.jpg) | ![UT99 CTF-Face 4K](docs/screenshots/ut99-ctf-face-4k-sbs.jpg) |
+| ![DM-Rankin 4K](docs/screenshots/dm-rankin-4k-sbs.jpg) | ![DM-Rankin 3x 4K Detail](docs/screenshots/dm-rankin-zoom-sbs.jpg) |
 
-| DM-HyperBlast (4K Stock vs UrGLDrv) | Liandri Arena (`CityIntro`, 4K Stock vs UrGLDrv) |
+| ONS-Torlan (Full 4K Stock vs UrGLDrv v0.3.8) | ONS-Torlan (3x 4K Detail: `AlphaToCoverage` Foliage & PBR Pad) |
 | :---: | :---: |
-| ![UT99 DM-HyperBlast 4K](docs/screenshots/ut99-dm-hyperblast-4k-sbs.jpg) | ![UT99 Liandri Arena 4K](docs/screenshots/ut99-liandri-arena-4k-sbs.jpg) |
+| ![ONS-Torlan 4K](docs/screenshots/ons-torlan-4k-sbs.jpg) | ![ONS-Torlan 3x 4K Detail](docs/screenshots/ons-torlan-zoom-sbs.jpg) |
+
+### Unreal Tournament (1999): Maps & `CityIntro` (4K & 3x Detail Crops, Stock vs UrGLDrv v0.3.8)
+
+![UT99 CityIntro 4K Stock vs UrGLDrv v0.3.8](docs/screenshots/ut99-cityintro-4k-sbs.jpg)
+*Unreal Tournament (1999) `CityIntro` at 4K: stock `OpenGLDrv` on the left vs UrGLDrv v0.3.8 with `TexturesPBR/` normal and roughness maps, 4x MSAA, bloom, and Neutral HDR on the right.*
+
+| DM-Deck16][ (Full 4K Stock vs UrGLDrv v0.3.8) | DM-Deck16][ (3x 4K Detail: Riveted Plating & Ramps) |
+| :---: | :---: |
+| ![UT99 DM-Deck16 4K](docs/screenshots/ut99-dm-deck16-4k-sbs.jpg) | ![UT99 DM-Deck16 3x 4K Detail](docs/screenshots/ut99-dm-deck16-zoom-sbs.jpg) |
+
+| CTF-Coret (Full 4K Stock vs UrGLDrv v0.3.8) | CTF-Coret (3x 4K Detail: Octagonal Floor & Emblem Relief) |
+| :---: | :---: |
+| ![UT99 CTF-Coret 4K](docs/screenshots/ut99-ctf-coret-4k-sbs.jpg) | ![UT99 CTF-Coret 3x 4K Detail](docs/screenshots/ut99-ctf-coret-zoom-sbs.jpg) |
+
+| DM-Gothic (Full 4K Stock vs UrGLDrv v0.3.8) | DM-Gothic (3x 4K Detail: Carved Stone & Velvet Carpet) |
+| :---: | :---: |
+| ![UT99 DM-Gothic 4K](docs/screenshots/ut99-dm-gothic-4k-sbs.jpg) | ![UT99 DM-Gothic 3x 4K Detail](docs/screenshots/ut99-dm-gothic-zoom-sbs.jpg) |
+
+| CTF-Face (Full 4K Stock vs UrGLDrv v0.3.8) | CTF-Face (3x 4K Detail: Spire & Sandstone Masonry) |
+| :---: | :---: |
+| ![UT99 CTF-Face 4K](docs/screenshots/ut99-ctf-face-4k-sbs.jpg) | ![UT99 CTF-Face 3x 4K Detail](docs/screenshots/ut99-ctf-face-zoom-sbs.jpg) |
+
+| DM-HyperBlast (Full 4K Stock vs UrGLDrv v0.3.8) | DM-HyperBlast (3x 4K Detail: Hull Plating & Bridge Glow) |
+| :---: | :---: |
+| ![UT99 DM-HyperBlast 4K](docs/screenshots/ut99-dm-hyperblast-4k-sbs.jpg) | ![UT99 DM-HyperBlast 3x 4K Detail](docs/screenshots/ut99-dm-hyperblast-zoom-sbs.jpg) |
+
+![UT99 Liandri Arena 4K Stock vs UrGLDrv v0.3.8](docs/screenshots/ut99-liandri-arena-4k-sbs.jpg)
+*Liandri Arena (`CityIntro`, 4K Stock vs UrGLDrv v0.3.8): normal-mapped riveted wall trim, specular hex-floor lighting, and 4x MSAA edges.*
 
 ## Features
 
@@ -91,35 +115,49 @@ All shots below were captured live at native **4K (`3840x2160`)** on Linux x86_6
 
 ## Performance benchmarks
 
-### Linux x86_64, v0.3.7
+### Linux x86_64, v0.3.8
 
-Milliseconds per picture, so less is better. The test stands at five fixed spots of each map without bots and takes the time at every buffer swap, without vsync and without the game's frame cap. Each number is the median of the quieter run. Stock is the `OpenGLDrv` of OldUnreal UT2004 v3374 and UT99 v469f. "All effects" means 4x MSAA, ACES HDR, bloom, GTAO, SSR, soft particles, sharpening and 16x anisotropic filtering, without a texture pack.
+Measured directly on the shipped Linux v0.3.8 archives (`0` GL errors, two passes per mode, `340` steady frames per pass after `60` warmup frames, median of the quieter pass with lower p99, vsync and frame cap off, no texture pack). Milliseconds per frame (lower is better), with equivalent median FPS in parentheses. Stock is `OpenGLDrv` from OldUnreal UT2004 v3374 and UT99 v469f. "All effects" enables 4x MSAA, ACES HDR (`ToneMap=1`), bloom, GTAO, SSR, soft particles, CAS sharpening (`0.25`), and 16x anisotropic filtering.
 
-AMD Radeon 610M, the small graphics part inside a desktop Ryzen processor, at 1280x720:
+**AMD Radeon 610M** (integrated GPU inside Ryzen 7 9800X3D) at `1280x720`:
 
-| Map | Stock `OpenGLDrv` | v0.3.6 | v0.3.7 | v0.3.7, all effects |
+| Map | Stock `OpenGLDrv` | `UrGLDrv v0.3.8` (default) | `UrGLDrv v0.3.8` (all effects) |
+| :--- | :---: | :---: | :---: |
+| UT2004 `DM-Rankin` | `1.24 ms` (805 FPS) | `2.46 ms` (406 FPS) | `11.10 ms` (90 FPS) |
+| UT2004 `ONS-Torlan` | `1.32 ms` (757 FPS) | `6.59 ms` (152 FPS) | `11.75 ms` (85 FPS) |
+| UT2004 `DM-Antalus` | `1.26 ms` (795 FPS) | `6.36 ms` (157 FPS) | `13.17 ms` (76 FPS) |
+| UT99 `DM-Deck16][` | `1.76 ms` (570 FPS) | `2.03 ms` (493 FPS) | `7.14 ms` (140 FPS) |
+| UT99 `CTF-Coret` | `0.92 ms` (1,089 FPS) | `2.18 ms` (460 FPS) | `7.60 ms` (132 FPS) |
+| UT99 `DM-Gothic` | `1.74 ms` (574 FPS) | `2.08 ms` (481 FPS) | `7.42 ms` (135 FPS) |
+
+**AMD Radeon RX 9070 XT** at native **4K (`3840x2160`)** (headless Gamescope):
+
+| Map | Stock `OpenGLDrv` | `UrGLDrv v0.3.8` (default) | `UrGLDrv v0.3.8` (all effects) |
+| :--- | :---: | :---: | :---: |
+| UT2004 `DM-Rankin` | `0.99 ms` (1,014 FPS) | `1.79 ms` (559 FPS) | `3.69 ms` (271 FPS) |
+| UT2004 `ONS-Torlan` | `1.78 ms` (563 FPS) | `1.90 ms` (526 FPS) | `4.30 ms` (232 FPS) |
+| UT2004 `DM-Antalus` | `1.42 ms` (703 FPS) | `1.53 ms` (653 FPS) | `3.97 ms` (252 FPS) |
+| UT99 `DM-Deck16][` | `0.81 ms` (1,229 FPS) | `1.03 ms` (969 FPS) | `2.66 ms` (376 FPS) |
+| UT99 `CTF-Coret` | `0.99 ms` (1,014 FPS) | `1.18 ms` (846 FPS) | `2.91 ms` (343 FPS) |
+| UT99 `DM-Gothic` | `1.16 ms` (863 FPS) | `1.34 ms` (749 FPS) | `3.03 ms` (330 FPS) |
+
+- **4K timedemos with PBR (`RX 9070 XT`):** Across three short replays on `DM-Rankin` / `ONS-Torlan`, median FPS reached `877 / 762` with stock `OpenGLDrv`, `251 / 222` with the Modern preset, `318 / 269` with Balanced (`200 / 148` with 626 PBR textures), and `338 / 265` with Fast 4K (`223 / 159` with 626 PBR textures).
+- **Background PBR streaming (`StreamSidecars=True`):** Across `39,563` UT2004 frames at 4K on the RX 9070 XT, per-frame texture updates peaked at `1.30 ms`, replacing single-frame synchronous bursts of `298.67 MiB` (`DM-Rankin`) and `229.33 MiB` (`ONS-Torlan`).
+- **Extended Linux UT2004 soak (`33,409–33,893` frames):** Play mean `1.06–1.08 ms`, p99 `1.67–1.83 ms`, p99.9 `2.23–2.34 ms`, and RSS `400–405 MiB` (median RSS change `-0.5%` vs v0.3.7 across two paired runs: `+1.8%` and `-2.9%`).
+
+### Windows x64 and x86, v0.3.8 (AMD Radeon Integrated Graphics, `1920x1200` fullscreen)
+
+Measured on an AMD Radeon laptop in fullscreen `DM-Rankin` matches with 8 bots joined by 8 more, using an external timer from end-of-swap to end-of-swap (after the first 60 frames). `UrGLDrv` ran with the recommended Modern Visuals preset and a PBR texture pack; stock `OpenGLDrv` ran without either.
+
+| Renderer & setup | Matches | Frames >= 100 ms | Longest frame | Average FPS |
 | :--- | :---: | :---: | :---: | :---: |
-| UT2004 `DM-Rankin` | 1.29 | 4.86 | 4.60 | 10.8 |
-| UT2004 `ONS-Torlan` | 1.33 | 5.96 | 5.25 | 10.4 |
-| UT2004 `DM-Antalus` | 1.18 | 4.98 | 4.52 | 10.3 |
-| UT99 `DM-Deck16][` | 1.50 | 2.05 | 1.98 | 6.62 |
-| UT99 `CTF-Coret` | 1.66 | 1.56 | 1.56 | 6.29 |
-| UT99 `DM-Gothic` | 1.58 | 1.50 | 1.49 | 6.39 |
+| Stock `OpenGLDrv` (no pack) | 6 | 1, 0, 1, 0, 0, 0 | `173 ms` (worst of 6) | `182–297 FPS` |
+| `UrGLDrv v0.3.7` (preset + PBR pack) | 2 | 5 and 4 | `217` and `2,269 ms` | `28.6–29.3 FPS` |
+| **`UrGLDrv v0.3.8` (preset + PBR pack)** | **2** | **0** | **`85` and `97 ms`** | **`37.4–39.6 FPS`** |
 
-- On a weak card the stock renderer of UT2004 is still much quicker. v0.3.7 needs 5 to 12 % less time than v0.3.6 there, and up to 6 % more with all effects.
-- In matches with 16 bots on that card, the normal picture needs 2 to 13 % less time than in v0.3.6. All effects together take as long as before on `ONS-Torlan`, 8 to 13 % more on `DM-Antalus` and `DM-Rankin`, and 21 % more on `DM-Deck17`. Smoke and glass between moving players split the contact shadows into up to four rounds per picture there.
-- In UT99, UrGLDrv is about 6 % quicker than stock on two of the three maps and about a third slower on `DM-Deck16][`.
-- On a Radeon RX 9070 XT at 4K, the three UT2004 maps take the same time as in v0.3.6 or up to 6 % less. With all effects they run at 260 to 280 pictures per second. That is 12 to 13 % slower than v0.3.6 on two maps and 3 % quicker on the third: contact shadows and reflections no longer darken or cover smoke and glass, and that takes extra work.
-- Per picture, the game's main thread has 6 to 22 % less work than with the stock renderer in UT2004, and 21 to 45 % more in UT99.
-
-### Windows x86_64, AMD Radeon Integrated Graphics (1280x720, `UseVSync=False`)
-
-Measured live via `URGL_FPS_LOG=1` on OldUnreal UT2004 v3374 (0 GL errors with a live OpenGL debug context):
-
-| Map | `UrGLDrv v0.3.3` (Fast-Path) | `UrGLDrv v0.3.3` (Modern Visuals: 4x MSAA + Neutral HDR + Bloom) |
-| :--- | :---: | :---: |
-| `DM-Rankin` | **242.7 FPS** | **110.2 FPS** |
-| `ONS-Torlan` (measured with v0.3.0, without HDR) | **132.8 FPS** | **67.5 FPS** |
+- **No-pack pacing and other targets:** At default settings without a PBR pack, `UrGLDrv v0.3.8` had `0` frames >= 100 ms across two Win64 `DM-Rankin` matches (longest frame `37` and `43 ms` during bot joins, vs one `483 ms` freeze on v0.3.7). In the renderer's own swap-to-swap log with a PBR pack, the longest frame was `100` and `112 ms` on Win64 `DM-Rankin`, `76 ms` on Win64 `ONS-Torlan`, and `69 ms` on Win32 v3369 `DM-Rankin`.
+- **Startup to first 3D frame (Win64):** Empty shader cache took `3.70–4.02 s` at defaults (`2.18 s` warm) and `10.74–12.86 s` with the preset and a PBR pack (`2.47 s` warm; `11.14–12.07 s` on the first launch after updating from v0.3.7).
+- **144-map fast-travel memory (Win64):** From map change 12 to 144, private memory rose `+19.0 MiB` on `UrGLDrv v0.3.8` vs `+18.8 MiB` on stock `OpenGLDrv`. See [docs/findings.md](docs/findings.md) for traces and methodology.
 
 ## Building
 
