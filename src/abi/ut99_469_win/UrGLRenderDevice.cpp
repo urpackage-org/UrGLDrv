@@ -1621,9 +1621,15 @@ void SyncViewportBrightness(UViewport* viewport, urgl::UrGLBackend& backend) {
     if (!client) return;
     const FLOAT brightness = ReadOffset<FLOAT>(client, kUClientBrightnessOffset);
     if (!std::isfinite(brightness) || brightness < 0.0f || brightness > 4.0f) return;
+#if defined(URGL_UT99_436)
     // UT99 Brightness maps to gamma = Brightness * 2.0 in stock OpenGLDrv (0.5 -> 1.0 identity).
     const float gamma = std::clamp(brightness * 2.0f, 0.5f, 2.5f);
     backend.SetColorCorrection(0.5f, 0.5f, gamma);
+#else
+    // Stock 469 limits 2 x Brightness to 0.05 .. 2.99. The composite shader holds the curve.
+    backend.SetColorCorrection(std::clamp(brightness, 0.025f, 1.495f), 0.5f,
+                               1.0f + urgl::kUt99GammaOffset);
+#endif
 }
 
 void DestroyContext(DeviceState& s) {
@@ -1633,7 +1639,14 @@ void DestroyContext(DeviceState& s) {
         s.gl.Destroy(); // a set-up that was cut short may still hold the window
         return;
     }
-    if (s.gl.MakeCurrent()) {
+#if defined(URGL_UT99_436)
+    // In UT99 436, AMD's 32-bit driver crashes when a context ends right after its objects were
+    // deleted. Nothing else shares them, so they can go with the context.
+    constexpr bool deleteObjects = false;
+#else
+    constexpr bool deleteObjects = true;
+#endif
+    if (s.gl.MakeCurrent() && deleteObjects) {
         s.backend.Shutdown();
     } else {
         s.backend.FlushDiagnostics();

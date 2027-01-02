@@ -166,22 +166,46 @@ bool DecodeDxtMip(ETextureFormat fmt, int w, int h, const void* raw, std::size_t
     return true;
 }
 
-struct RawUnloadItem {
-    FTexture* tex = nullptr;
-    INT mip = 0;
-};
+// Every successful raw read pins an engine mip until upload completes.
+// Recording a pin must never allocate, even if decoding the next face fails.
+class RawMips {
+    struct Item { FTexture* tex; INT mip; };
+    std::array<Item, urgl::kMaxCubemapFaces * urgl::kMaxTexMips> items_;
+    std::size_t first_ = 0, count_ = 0;
 
-void UnloadRawMips(std::vector<RawUnloadItem>& items) {
-    for (const RawUnloadItem& item : items) {
-        if (item.tex) item.tex->UnloadRawTextureData(item.mip);
+public:
+    RawMips() = default;
+    RawMips(const RawMips&) = delete;
+    RawMips& operator=(const RawMips&) = delete;
+
+    void* Read(FTexture* tex, INT mip) {
+        if (count_ == items_.size()) return nullptr;
+        void* data = tex->GetRawTextureData(mip);
+        if (data) items_[count_++] = {tex, mip};
+        return data;
     }
-    items.clear();
-}
+
+    void Release() {
+        while (first_ < count_) {
+            const auto& item = items_[first_++];
+            item.tex->UnloadRawTextureData(item.mip);
+        }
+        first_ = count_ = 0;
+    }
+
+    ~RawMips() {
+        // During unwinding keep the original exception and try each remaining
+        // unload once, even if an engine callback itself throws.
+        while (first_ < count_) {
+            try { Release(); } catch (...) {}
+        }
+    }
+};
 
 int CollectFaceMips(FTexture* tex, std::size_t faceIdx, bool useRaw, bool decodeDxt,
                     ETextureFormat expectedRawFmt,
                     urgl::TextureUploadDesc& desc, std::deque<std::vector<std::uint8_t>>& tempBufs,
-                    std::vector<RawUnloadItem>& toUnload, int* outBaseW, int* outBaseH,
+                    RawMips& toUnload, int* outBaseW, int* outBaseH,
                     bool* outRawFailedOnFirst) {
     if (outRawFailedOnFirst) *outRawFailedOnFirst = false;
     if (!tex) return 0;
@@ -223,12 +247,11 @@ int CollectFaceMips(FTexture* tex, std::size_t faceIdx, bool useRaw, bool decode
                 if (outMip == 0 && outRawFailedOnFirst) *outRawFailedOnFirst = true;
                 break;
             }
-            void* raw = tex->GetRawTextureData(m);
+            void* raw = toUnload.Read(tex, m);
             if (!raw) {
                 if (outMip == 0 && outRawFailedOnFirst) *outRawFailedOnFirst = true;
                 break;
             }
-            toUnload.push_back({tex, m});
             if (IsDxt(fmt) && DxtMipTruncated(tex, m, raw, sz)) break;
             if (decodeDxt) {
                 auto& buf = tempBufs.emplace_back();
@@ -1960,7 +1983,7 @@ CachedTexRef CacheBaseTexture(urgl::UrGLBackend& backend, FBaseTexture* baseTex)
     }
 
     std::deque<std::vector<std::uint8_t>> tempBufs;
-    std::vector<RawUnloadItem> toUnload;
+    RawMips toUnload;
 
     if (FCubemap* cube = baseTex->GetCubemapInterface()) {
         std::array<FTexture*, urgl::kMaxCubemapFaces> faces{};
@@ -2014,17 +2037,17 @@ CachedTexRef CacheBaseTexture(urgl::UrGLBackend& backend, FBaseTexture* baseTex)
         bool rawFail = false;
         populateCube(canTryRaw, &minMips, &rawFail);
         if (canTryRaw && rawFail) {
-            UnloadRawMips(toUnload);
+            toUnload.Release();
             std::memset(desc.mips, 0, sizeof(desc.mips));
             tempBufs.clear();
             populateCube(false, &minMips, &rawFail);
         }
         if (minMips <= 0) {
-            UnloadRawMips(toUnload);
+            toUnload.Release();
             return {};
         }
         backend.UploadCubemap(desc);
-        UnloadRawMips(toUnload);
+        toUnload.Release();
         return {cacheId, true, backend.IsTextureCached(cacheId, revision)};
     }
 
@@ -2038,7 +2061,7 @@ CachedTexRef CacheBaseTexture(urgl::UrGLBackend& backend, FBaseTexture* baseTex)
                                &outW, &outH, &rawFail);
     bool usedRaw = canTryRaw;
     if (canTryRaw && rawFail) {
-        UnloadRawMips(toUnload);
+        toUnload.Release();
         std::memset(desc.mips, 0, sizeof(desc.mips));
         tempBufs.clear();
         usedRaw = false;
@@ -2046,7 +2069,7 @@ CachedTexRef CacheBaseTexture(urgl::UrGLBackend& backend, FBaseTexture* baseTex)
                                &rawFail);
     }
     if (mips <= 0) {
-        UnloadRawMips(toUnload);
+        toUnload.Release();
         return {};
     }
 
@@ -2056,7 +2079,7 @@ CachedTexRef CacheBaseTexture(urgl::UrGLBackend& backend, FBaseTexture* baseTex)
     desc.isCubemap = false;
     desc.format = usedRaw ? rawUploadFmt : urgl::TexFormat::RGBA8;
     backend.UploadTexture2D(desc);
-    UnloadRawMips(toUnload);
+    toUnload.Release();
     // One that the driver refused counts as cached until its retry, here as in the draws after this
     // one. It keeps its place in the material, where the backend sees that it is missing.
     return {cacheId, false, backend.IsTextureCached(cacheId, revision)};

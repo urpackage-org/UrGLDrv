@@ -46,6 +46,7 @@ int contextDestroys = 0;
 int libraryUnloads = 0;
 void (*onUnload)() = nullptr;
 bool failCreate = false, failBind = false;
+GLfloat grade[3]{}; // brightness, contrast, gamma of the last pass
 
 GLApi SpyGL() {
     GLApi gl = FakeGL();
@@ -79,6 +80,9 @@ GLApi SpyGL() {
         lastDrawWroteDepth = depthMask;
         if (mode == GL_TRIANGLES && count == 6) tileTargets.push_back(drawTarget);
     };
+    gl.Uniform4fv = [](GLint, GLsizei count, const GLfloat* v) {
+        if (count == 3) std::copy_n(v, 3, grade); // only the last pass sets three at once
+    };
     return gl;
 }
 } // namespace
@@ -109,7 +113,11 @@ bool SDL_GL_MakeCurrent(SDL_Window*, SDL_GLContextState*) { return !failBind; }
 bool SDL_GL_SwapWindow(SDL_Window*) { return true; }
 const char* SDL_GetError() { return "Unexpected SDL error"; }
 void (*SDL_GL_GetProcAddress(const char* proc))() {
-    static const auto gl = SpyGL();
+    static const auto gl = [] {
+        auto api = SpyGL();
+        api.BlitFramebuffer = &RecordBlit;
+        return api;
+    }();
     return reinterpret_cast<void (*)()>(FindGLProc(gl, proc));
 }
 
@@ -285,6 +293,32 @@ void TestEndFlash() {
     flash(neutral, {0, 0, 0, 1}, 1, 0.5f);
     flash({0.5f, 0.5f, 0.5f, 1}, {}, 1, 0.5f);
     flash(neutral, {0.0001f, 0, 0, 0}, 1, 0.5001f);
+}
+
+// Like stock: a blocky stretch, and twice the brightness limited to 0.05 .. 2.99.
+void TestWindowAndBrightness() {
+    Fixture f;
+    DeviceUnlock(&f.device, 0);
+    alignas(FLOAT) BYTE client[kUClientBrightnessOffset + sizeof(FLOAT)]{};
+    const void* address = client;
+    std::memcpy(reinterpret_cast<BYTE*>(&f.viewport) + kUObjectOuterOffset, &address, sizeof(address));
+    const struct {
+        int w, h;
+        FLOAT set, used;
+    } cases[] = {{3840, 2160, 0.7f, 0.7f}, {320, 200, 0.5f, 0.5f}, {640, 480, 0.0f, 0.025f}, {0, 0, 2.0f, 1.495f}};
+    for (const auto& c : cases) {
+        std::memcpy(client + kUClientBrightnessOffset, &c.set, sizeof(c.set));
+        windowWidth = c.w;
+        windowHeight = c.h;
+        f.lock();
+        lastBlit = {};
+        DeviceUnlock(&f.device, 0);
+        CHECK(lastBlit.width == (c.w ? c.w : 640) && lastBlit.height == (c.h ? c.h : 480));
+        CHECK(lastBlit.filter == GL_NEAREST);
+        CHECK(std::fabs(grade[0] - c.used) < 1e-6f && std::fabs(grade[1] - 0.5f) < 1e-6f &&
+              std::fabs(grade[2] - 1.1f) < 1e-6f);
+    }
+    windowWidth = windowHeight = 0;
 }
 
 void TestDeviceSettings() {
@@ -1357,6 +1391,7 @@ int main() {
         else ++var;
     }
     TestEndFlash();
+    TestWindowAndBrightness();
     TestDeviceSettings();
     TestReentrantExit();
     TestFrameDump();

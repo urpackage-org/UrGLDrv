@@ -54,11 +54,11 @@ cmake -S . -B build-san \
 cmake --build build-san --parallel
 ASAN_OPTIONS="detect_leaks=1:strict_string_checks=1:abort_on_error=1" \
 UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1" \
-    ctest --test-dir build-san --no-tests=error -E "^gl_backend_headless$" --output-on-failure
+    ctest --test-dir build-san --no-tests=error -E "^(gl_backend_headless|present_ut2004|present_ut99)$" --output-on-failure
 URGL_REQUIRE_GL_TEST=1 \
-ASAN_OPTIONS="detect_leaks=0:strict_string_checks=1:abort_on_error=1" \
+ASAN_OPTIONS="detect_leaks=1:strict_string_checks=1:abort_on_error=1" \
 UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1" \
-    ctest --test-dir build-san --no-tests=error -R "^gl_backend_headless$" --output-on-failure
+    ctest --test-dir build-san --no-tests=error -R "^(gl_backend_headless|present_ut2004|present_ut99)$" --output-on-failure
 
 if [[ "$RUN_TIDY" -eq 1 ]]; then
     echo "=== [extra] Parallel clang-tidy ==="
@@ -86,15 +86,15 @@ if [[ "$RUN_TIDY" -eq 1 ]]; then
         "07|cdb|tests/test_gl_backend_headless.cpp" \
         "08|cdb|tests/test_parser_fuzz.cpp" \
         "09|abi|src/abi/linux_3374/UrGLRenderDevice.cpp" \
-        "10|abi|src/abi/ut99_469_linux/UrGLRenderDevice.cpp" \
+        "10|abi|src/abi/ut99_469_linux/UrGLRenderDevice.cpp|-DURGL_UT99_469" \
     | xargs -P "$(nproc)" -I {} bash -euo pipefail -c '
-        IFS="|" read -r idx mode file <<< "$1"
+        IFS="|" read -r idx mode file define <<< "$1"
         log="$TMP_LOG_DIR/${idx}.log"
         status=0
         if [[ "$mode" == "cdb" ]]; then
             clang-tidy -p build-tidy --checks="$TIDY_CHECKS" --warnings-as-errors="$TIDY_ERRORS" "$file" >"$log" 2>&1 || status=$?
         else
-            clang-tidy --checks="$TIDY_CHECKS" --warnings-as-errors="$TIDY_ERRORS" "$file" -- -std=c++20 -fno-rtti >"$log" 2>&1 || status=$?
+            clang-tidy --checks="$TIDY_CHECKS" --warnings-as-errors="$TIDY_ERRORS" "$file" -- -std=c++20 -fno-rtti $define >"$log" 2>&1 || status=$?
         fi
         printf "%s|%s\n" "$status" "$file" > "$TMP_LOG_DIR/${idx}.meta"
         exit "$status"

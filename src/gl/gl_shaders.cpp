@@ -1707,6 +1707,7 @@ void main() {
 )GLSL";
 
 // Stock UT2004 Brightness/Contrast/Gamma, with optional additive bloom and ACES/AgX tone mapping.
+// The UT99 469 builds set URGL_UT99_469 and get the brightness curve of that game instead.
 const char* kCompositeFragmentShaderSrc = R"GLSL(
 #version 430 core
 
@@ -1816,9 +1817,26 @@ void main() {
         rgb = clamp(rgb, 0.0, 1.0);
     }
 
-    float C = mix(0.25, 1.75, uContrast);
+)GLSL"
+#if defined(URGL_UT99_469)
+R"GLSL(
+    // Above 1, w lifts dark and medium colours and leaves full ones alone, so nothing burns out.
+    // Below 1 it scales every colour down. uContrast has no meaning in this game.
+    float w = clamp(2.0 * uBrightness, 0.0, 3.0);
+    float m = max(rgb.r, max(rgb.g, rgb.b));
+    if (w > 1.0) {
+        rgb = min(rgb * (1.0 + (1.0 - m) * (w - 1.0)), 1.0);
+    } else {
+        rgb *= w;
+    }
+    rgb = clamp(rgb, 0.0, 1.0);
+)GLSL"
+#else
+R"GLSL(    float C = mix(0.25, 1.75, uContrast);
     rgb = clamp((rgb - 0.5) * C + uBrightness, 0.0, 1.0);
-    rgb = pow(rgb, vec3(1.0 / max(uGamma, 0.05)));
+)GLSL"
+#endif
+R"GLSL(    rgb = pow(rgb, vec3(1.0 / max(uGamma, 0.05)));
     fragColor = vec4(rgb, 1.0);
 }
 )GLSL";
@@ -2443,6 +2461,11 @@ void LogMsg(ShaderProgram::LogFn log, const char* msg) {
 }
 
 } // namespace
+
+#if defined(URGL_UT99_469)
+// Stock's GammaOffset as the game's Default.ini sets it.
+const float kUt99GammaOffset = 0.1f;
+#endif
 
 GLuint ShaderProgram::CompileStage(const GLApi& gl, GLenum stage, const char* source, LogFn log) {
     const GLuint shader = gl.CreateShader(stage);

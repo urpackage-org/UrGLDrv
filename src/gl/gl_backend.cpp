@@ -323,32 +323,32 @@ void UrGLBackend::DrainDebugMessages() {
 }
 
 void UrGLBackend::CountFrame() {
-    const auto now = std::chrono::steady_clock::now();
-    if (fpsWarmup_ < kFpsWarmupFrames) {
-        ++fpsWarmup_;
-    } else {
-        const double seconds = std::chrono::duration<double>(now - fpsLast_).count();
-        // Skip >1s stalls (map loads, alt-tab) so they don't skew frame stats.
-        if (seconds > 0.0 && seconds < 1.0) {
-            const double ms = seconds * 1000.0;
-            fpsMinMs_ = fpsFrames_ ? std::min(fpsMinMs_, ms) : ms;
-            fpsMaxMs_ = std::max(fpsMaxMs_, ms);
-            fpsSeconds_ += seconds;
-            ++fpsFrames_;
-        }
+    const auto now = FrameTiming::Clock::now();
+    const auto event = timing_.Record(now, frameCounter_);
+    if (event == FrameTiming::Event::Slow) {
+        Log("UrGLDrv: FPS slow frame: %.3f ms ending at frame %llu (%.3fs since first frame)",
+            timing_.lastMs, static_cast<unsigned long long>(frameCounter_),
+            std::chrono::duration<double>(now - timing_.first).count());
+    } else if (event == FrameTiming::Event::Gap) {
+        Log("UrGLDrv: FPS gap: %.1f ms ending at frame %llu (excluded from summary)",
+            timing_.lastMs, static_cast<unsigned long long>(frameCounter_));
     }
-    fpsLast_ = now;
 }
 
 void UrGLBackend::LogFpsSummary() {
-    if (fpsFrames_ && fpsSeconds_ > 0.0) {
-        Log("UrGLDrv: FPS summary: %.1f avg (%llu frames in %.2fs, min/max frame %.1f/%.1f ms)",
-            static_cast<double>(fpsFrames_) / fpsSeconds_,
-            static_cast<unsigned long long>(fpsFrames_), fpsSeconds_, fpsMinMs_, fpsMaxMs_);
+    const auto& t = timing_;
+    if (t.slow) {
+        Log("UrGLDrv: FPS slow frames: %llu (100 to <1000 ms), worst %.3f ms at frame %llu "
+            "(%.3fs since first frame)", static_cast<unsigned long long>(t.slow), t.maxMs,
+            static_cast<unsigned long long>(t.worstFrame),
+            std::chrono::duration<double>(t.worst - t.first).count());
     }
-    fpsWarmup_ = 0;
-    fpsFrames_ = 0;
-    fpsSeconds_ = fpsMinMs_ = fpsMaxMs_ = 0.0;
+    if (t.frames && t.seconds > 0.0) {
+        Log("UrGLDrv: FPS summary: %.1f avg (%llu frames in %.2fs, min/max frame %.1f/%.1f ms)",
+            static_cast<double>(t.frames) / t.seconds,
+            static_cast<unsigned long long>(t.frames), t.seconds, t.minMs, t.maxMs);
+    }
+    timing_ = {};
 }
 
 void UrGLBackend::FlushDiagnostics() {
@@ -522,16 +522,21 @@ bool UrGLBackend::EnsureShaderPair(ShaderPair& pair, bool pbr, bool soft, bool s
 void UrGLBackend::WarmupShaders(bool sidecarsActive, bool warmVertexLayouts) {
     if (!ready_) return;
     PrepareSceneTargets(/*shadersOnly=*/true);
-    if (!sidecarPbr_ || !sidecarsActive) return;
-    const bool firstLink = !pbrShader_.attempted;
-    if (EnsurePbrShader() && warmVertexLayouts && firstLink) {
+    const bool pbr = sidecarPbr_ && sidecarsActive;
+    const bool reflections = ssrEnabled_ && ssrStrength_ > 0.0f;
+    const bool newPbr = pbr && !pbrShader_.attempted && EnsurePbrShader();
+    // The stock programs stall as well, so this does not wait for a texture pack.
+    if (warmVertexLayouts && (newPbr || !layoutWarmupRequested_)) {
+        layoutWarmupRequested_ = true;
         const auto* vendor = reinterpret_cast<const char*>(gl_.GetString(GL_VENDOR));
         layoutWarmupPending_ = vendor && (std::strstr(vendor, "ATI Technologies") ||
                                            std::strstr(vendor, "Advanced Micro Devices") ||
                                            std::strstr(vendor, "AMD"));
-        ssrWarmupPending_ = layoutWarmupPending_ && ssrEnabled_ && ssrStrength_ > 0.0f;
+        // Only PBR surfaces are traced.
+        ssrWarmupPending_ = layoutWarmupPending_ && reflections && PbrShaderHandle();
+        compositeWarmupPending_ = layoutWarmupPending_;
     }
-    if (ssrEnabled_ && ssrStrength_ > 0.0f && StockSsrShaderHandle()) EnsurePbrSsrShader();
+    if (pbr && reflections && StockSsrShaderHandle()) EnsurePbrSsrShader();
 }
 
 bool UrGLBackend::HasSsrCaps() const {
@@ -594,12 +599,12 @@ bool UrGLBackend::InitPipelineObjects() {
     gl_.GenBuffers(1, &uboMaterial_);
 
     // Triple-buffered streaming dynamic ring buffers (rotate on wrap so saved slices stay valid).
-    // They start out full, so each slot gets its storage from RotateDynamicRing, which checks it.
+    // Start full so the first upload picks a checked slot even before BeginFrame.
     dynVboIndex_ = 0;
-    dynVboSlotSizes_.assign(kRingSlots, 0);
+    dynVboSlots_.assign(kRingSlots, {});
     dynVboOffset_ = dynVboCapacity_ = kDynVboInitialCapacity;
     dynIboIndex_ = 0;
-    dynIboSlotSizes_.assign(kRingSlots, 0);
+    dynIboSlots_.assign(kRingSlots, {});
     dynIboOffset_ = dynIboCapacity_ = kDynIboInitialCapacity;
 
     // Prebuild quad index buffer for up to kMaxQuads quads (uint32 indices).
@@ -798,6 +803,10 @@ bool UrGLBackend::Init(GetProcFn getProc) {
     debugEnabled_ = false;
     copyFbo_ = copyRbo_ = 0;
     width_ = height_ = 0;
+#if !defined(_WIN32)
+    windowWidth_ = windowHeight_ = 0;
+    smoothStretch_ = true;
+#endif
     presented_ = false;
     presentedFromUiFbo_ = false;
     scene_ = SceneTargets{};
@@ -839,8 +848,8 @@ bool UrGLBackend::Init(GetProcFn getProc) {
     // Drop stale handles from any lost context without calling glDelete*.
     textureStream_ = {};
     textureStagingBuffers_ = {};
-    layoutWarmupPending_ = false;
-    ssrWarmupPending_ = false;
+    layoutWarmupRequested_ = layoutWarmupPending_ = false;
+    ssrWarmupPending_ = compositeWarmupPending_ = false;
     textureStagingWarmupAttempted_ = usePersistentTextureStaging_ = false;
     vboCache_.clear();
     iboCache_.clear();
@@ -850,6 +859,7 @@ bool UrGLBackend::Init(GetProcFn getProc) {
     vao_ = 0;
     dynVbo_.clear();
     dynVboIndex_ = 0;
+    trimDynamicRings_ = false;
     dynIbo_.clear();
     dynIboIndex_ = 0;
     quadIbo_ = 0;
@@ -986,6 +996,14 @@ void UrGLBackend::SetColorCorrection(float brightness, float contrast, float gam
     contrast_ = contrast;
     gamma_ = gamma;
 }
+
+#if !defined(_WIN32)
+void UrGLBackend::SetWindowSize(int width, int height, bool smooth) {
+    windowWidth_ = std::max(width, 0);
+    windowHeight_ = std::max(height, 0);
+    smoothStretch_ = smooth;
+}
+#endif
 
 void UrGLBackend::SetMsaaSamples(int samples) {
     msaaSamples_ = std::max(samples, 0);
@@ -1277,7 +1295,14 @@ void UrGLBackend::PrepareSceneTargets(bool shadersOnly) {
     const bool gradeIsIdentity = std::fabs(brightness_ - 0.5f) < 1e-4f &&
                                  std::fabs(contrast_ - 0.5f) < 1e-4f &&
                                  std::fabs(gamma_ - 1.0f) < 1e-4f;
+#if defined(_WIN32)
     const bool needGrade = !gradeIsIdentity;
+#else
+    // A picture that gets stretched needs a target of its own, like one that is graded. A smaller
+    // window would cut it off, and after the stretch the window's buffer no longer holds the
+    // picture that a frame without a clear draws on.
+    const bool needGrade = !gradeIsIdentity || NeedsStretch();
+#endif
     const bool anyRequested = samples > 0 || hdr || requestBloom || softParticles_ ||
                               requestGtao || requestSsr || fxaaEnabled_ || (sharpen_ > 0.0f) ||
                               needGrade;
@@ -1857,10 +1882,18 @@ void UrGLBackend::ApplyEffectsBeforeForeground(bool sprites) {
         }
         break;
     }
-    // Meshes with a see-through section are often mixed with solid ones: these only start the
-    // first pass, so that the others are left for particles and sprites.
+    // Most see-through meshes can only start the first pass. On AMD, drawing a Shader's
+    // additive shine while a later mirror is pending can stall the first use of that draw.
+    // Finish the mirror first, keeping the last pass for particles and sprites.
     const bool particle = sprites || affineMvp_ || mat.softParticle;
-    if (segmentEarlyPasses_ >= (particle ? kMaxEarlyPasses : 1)) return;
+    if (segmentEarlyPasses_ >= kMaxEarlyPasses) return;
+    if (!particle && segmentEarlyPasses_ > 0) {
+        if (segmentEarlyPasses_ != 1 || !segmentHasSsrCandidate_ ||
+            mat.mode != MaterialMode::Shader || !mat.specularPass || mat.modulateSpecular2X ||
+            !UsableOverlays(mat, ReadableStages(mat)).specular) {
+            return;
+        }
+    }
     // Leave the sky zone alone: its camera is far from the one of the world.
     if (!EyesWithin(segmentDrawEye_, segmentEye_, 1.0f)) return;
     if (hasLastWorldEye_ && !EyesWithin(segmentEye_, lastWorldEye_, kMaxWorldEyeStep)) return;
@@ -2106,9 +2139,14 @@ void UrGLBackend::CompositeFromScene(GLuint dstFbo, bool applyGrade, GLuint srcC
     gl_.DrawArrays(GL_TRIANGLES, 0, 3);
 }
 
-void UrGLBackend::GradeTexture(GLuint dstFbo, GLuint srcTex) {
+void UrGLBackend::GradeTexture(GLuint dstFbo, GLuint srcTex, bool warmup) {
     DisableAlphaToCoverage();
-    gl_.Disable(GL_SCISSOR_TEST);
+    if (warmup) {
+        gl_.Enable(GL_SCISSOR_TEST);
+        gl_.Scissor(0, 0, 0, 0);
+    } else {
+        gl_.Disable(GL_SCISSOR_TEST);
+    }
     gl_.Disable(GL_DEPTH_TEST);
     gl_.Disable(GL_STENCIL_TEST);
     gl_.Disable(GL_BLEND);
@@ -2436,6 +2474,10 @@ void UrGLBackend::Shutdown() {
     debugEnabled_ = false;
     ready_ = false;
     width_ = height_ = 0;
+#if !defined(_WIN32)
+    windowWidth_ = windowHeight_ = 0;
+    smoothStretch_ = true;
+#endif
     DrainDebugMessages();
     LogFpsSummary();
 }
@@ -2514,19 +2556,31 @@ void UrGLBackend::BeginFrame(int w, int h) {
     viewFogDirty_ = objectLightDirty_ = materialDirty_ = true;
     viewFogUploaded_ = objectLightUploaded_ = materialUploaded_ = false;
     if (ready_) {
+        if (frameCounter_ == 1) {
+            PrimeDynamicRing(dynVbo_, dynVboSlots_, kDynVboInitialCapacity);
+            PrimeDynamicRing(dynIbo_, dynIboSlots_, kDynIboInitialCapacity);
+        }
         // Rotate and orphan dynamic ring buffers at frame start only if >75% consumed.
         if (!dynVbo_.empty() && dynVboCapacity_ > 0 &&
             dynVboOffset_ > (dynVboCapacity_ * 3u) / 4u &&
-            RotateDynamicRing(dynVbo_, dynVboSlotSizes_, dynVboIndex_, dynVboCapacity_, 0)) {
+            RotateDynamicRing(dynVbo_, dynVboSlots_, dynVboIndex_, dynVboCapacity_, 0)) {
             dynVboOffset_ = 0;
         }
         if (!dynIbo_.empty() && dynIboCapacity_ > 0 &&
             dynIboOffset_ > (dynIboCapacity_ * 3u) / 4u &&
-            RotateDynamicRing(dynIbo_, dynIboSlotSizes_, dynIboIndex_, dynIboCapacity_, 0)) {
+            RotateDynamicRing(dynIbo_, dynIboSlots_, dynIboIndex_, dynIboCapacity_, 0)) {
             dynIboOffset_ = 0;
         }
 
         PrepareSceneTargets();
+        // With either FXAA or sharpening on, the composite pass goes straight to the HUD target
+        // only in frames without a world: loading screens and menus. On AMD its first use there
+        // can stall as well. Prime it once, as soon as there is a HUD target.
+        if (compositeWarmupPending_ && ui_.fbo) {
+            compositeWarmupPending_ = false;
+            GradeTexture(ui_.fbo, scene_.colorTex, /*warmup=*/true);
+            gl_.UseProgram(0);
+        }
         // On AMD the first real reflection draw can stall the driver even after linking.
         // Prime the actual targets once, before the normal frame bindings replace ours.
         if (ssrWarmupPending_ && width_ > 0 && height_ > 0) {
@@ -2538,6 +2592,14 @@ void UrGLBackend::BeginFrame(int w, int h) {
                 warm.warmup = true;
                 RunSegmentPostPasses(scene_.colorOnlyFbo, scene_.colorTex,
                                      /*resolveColorBeforeSsr=*/false, warm, Mat4::Identity());
+                // With MSAA, mirrors that end the world get their reflections in the resolved
+                // picture, which is another kind of target. Repeat the last pass there.
+                if (scene_.multisampled && scene_.resolveFbo) {
+                    gl_.BindFramebuffer(GL_FRAMEBUFFER, scene_.resolveFbo);
+                    gl_.Enable(GL_BLEND);
+                    gl_.DrawArrays(GL_TRIANGLES, 0, 3);
+                    gl_.Disable(GL_BLEND);
+                }
                 gl_.UseProgram(0);
             }
         }
@@ -2552,6 +2614,27 @@ void UrGLBackend::BeginFrame(int w, int h) {
 
         if (vao_) {
             gl_.BindVertexArray(vao_);
+            if (trimDynamicRings_) {
+                // A flush can occur between upload and draw. Only now are the
+                // previous frame's bindings gone and the owning VAO current.
+                const auto trim = [this](auto& names, auto& slots, std::size_t& index) {
+                    if (names.size() <= kRingSlots) return;
+                    // Keep the current buffer and its offset together, including
+                    // when BeginFrame just rotated into an overflow slot.
+                    if (index >= kRingSlots) {
+                        std::swap(names[index], names[kRingSlots - 1]);
+                        std::swap(slots[index], slots[kRingSlots - 1]);
+                        index = kRingSlots - 1;
+                    }
+                    gl_.DeleteBuffers(static_cast<GLsizei>(names.size() - kRingSlots),
+                                      names.data() + kRingSlots);
+                    names.resize(kRingSlots);
+                    slots.resize(kRingSlots);
+                };
+                trim(dynVbo_, dynVboSlots_, dynVboIndex_);
+                trim(dynIbo_, dynIboSlots_, dynIboIndex_);
+                trimDynamicRings_ = false;
+            }
             for (GLuint loc = 0; loc < static_cast<GLuint>(kMaxVertexAttribs); ++loc) {
                 gl_.DisableVertexAttribArray(loc);
             }
@@ -2697,9 +2780,37 @@ void UrGLBackend::Clear(bool useColor, float r, float g, float b, float a, bool 
     }
 }
 
+#if !defined(_WIN32)
+bool UrGLBackend::NeedsStretch() const {
+    return ready_ && copyFbo_ && windowWidth_ > 0 && windowHeight_ > 0 &&
+           (windowWidth_ != width_ || windowHeight_ != height_);
+}
+
+// Last step of a frame: the finished picture over the whole window.
+void UrGLBackend::StretchToWindow() {
+    if (!NeedsStretch()) return;
+    gl_.Disable(GL_SCISSOR_TEST); // blits are scissored too
+    gl_.ColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    gl_.BindFramebuffer(GL_READ_FRAMEBUFFER, presentedFromUiFbo_ ? ui_.fbo : copyFbo_);
+    gl_.BindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+    gl_.BlitFramebuffer(0, 0, width_, height_, 0, 0, windowWidth_, windowHeight_,
+                        GL_COLOR_BUFFER_BIT, smoothStretch_ ? GL_LINEAR : GL_NEAREST);
+    gl_.BindFramebuffer(GL_FRAMEBUFFER, 0);
+    gl_.Enable(GL_SCISSOR_TEST);
+    glState_.fboValid = false;
+    glState_.valid = false;
+}
+#endif
+
 void UrGLBackend::EndFrame() {
     bool skipCopyBlit = false;
     presentedFromUiFbo_ = false;
+#if defined(_WIN32)
+    constexpr GLuint presentFbo = 0;
+#else
+    // A picture that gets stretched goes to the copy first, or a smaller window cuts it off.
+    const GLuint presentFbo = NeedsStretch() ? copyFbo_ : 0;
+#endif
     if (ready_ && scene_.fbo) {
         if (ui_.fbo) {
             if (!uiPhase_) {
@@ -2712,17 +2823,19 @@ void UrGLBackend::EndFrame() {
                                        std::fabs(contrast_ - 0.5f) < 1e-4f &&
                                        std::fabs(gamma_ - 1.0f) < 1e-4f;
             if (identityGrade) {
-                gl_.Disable(GL_SCISSOR_TEST);
-                gl_.BindFramebuffer(GL_READ_FRAMEBUFFER, ui_.fbo);
-                gl_.BindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
-                gl_.BlitFramebuffer(0, 0, width_, height_, 0, 0, width_, height_,
-                                    GL_COLOR_BUFFER_BIT, GL_NEAREST);
-                gl_.BindFramebuffer(GL_FRAMEBUFFER, 0);
-                glState_.fboValid = false;
+                if (!presentFbo) {
+                    gl_.Disable(GL_SCISSOR_TEST);
+                    gl_.BindFramebuffer(GL_READ_FRAMEBUFFER, ui_.fbo);
+                    gl_.BindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+                    gl_.BlitFramebuffer(0, 0, width_, height_, 0, 0, width_, height_,
+                                        GL_COLOR_BUFFER_BIT, GL_NEAREST);
+                    gl_.BindFramebuffer(GL_FRAMEBUFFER, 0);
+                    glState_.fboValid = false;
+                }
                 presentedFromUiFbo_ = true;
                 skipCopyBlit = true;
             } else {
-                GradeTexture(0, ui_.colorTex);
+                GradeTexture(presentFbo, ui_.colorTex);
             }
         } else {
             if (segmentHasPerspective_) {
@@ -2731,10 +2844,19 @@ void UrGLBackend::EndFrame() {
                 FlushSegmentEffects(/*endingInDepthClear=*/false);
                 state_.offscreenTarget = savedOffscreen;
             }
-            CompositeFromScene(0, /*applyGrade=*/true);
+            CompositeFromScene(presentFbo, /*applyGrade=*/true);
         }
         RestoreDrawState();
+#if !defined(_WIN32)
+        if (presentFbo) skipCopyBlit = true;
+#endif
     }
+#if !defined(_WIN32)
+    // If no offscreen scene target exists and the window is smaller than the render size, FBO 0
+    // only holds the clipped window area; avoid stretching unwritten copyRbo_ memory over it.
+    const bool canStretch = scene_.fbo != 0 || !NeedsStretch() ||
+                            (windowWidth_ >= width_ && windowHeight_ >= height_);
+#endif
     if (ready_ && copyFbo_ && !skipCopyBlit) {
         gl_.Disable(GL_SCISSOR_TEST); // blits are scissored too
         gl_.BindFramebuffer(GL_READ_FRAMEBUFFER, 0);
@@ -2745,6 +2867,9 @@ void UrGLBackend::EndFrame() {
         glState_.fboValid = false;
         gl_.Enable(GL_SCISSOR_TEST);
     }
+#if !defined(_WIN32)
+    if (canStretch) StretchToWindow();
+#endif
     presented_ = true;
     // UT2004 may begin several precache passes before the first EndFrame.
     if (ready_ && !hasCompletedFrame_) {
@@ -3111,7 +3236,22 @@ bool UrGLBackend::StateDrawsFrom(GLuint buffer) const {
     return uses(state_) || std::any_of(stack_.begin(), stack_.end(), uses);
 }
 
-bool UrGLBackend::RotateDynamicRing(std::vector<GLuint>& ring, std::vector<std::size_t>& slotSizes,
+// Allocate the normal working set on the loading frame. An upload before BeginFrame
+// can already own a slot. Leave it intact and let larger uploads grow as usual.
+void UrGLBackend::PrimeDynamicRing(const std::vector<GLuint>& ring,
+                                   std::vector<DynamicSlot>& slots, std::size_t capacity) {
+    CheckGLErrors("an earlier call");
+    for (std::size_t i = 0; i < ring.size(); ++i) {
+        if (slots[i].size || !ring[i]) continue;
+        gl_.BindBuffer(GL_ARRAY_BUFFER, ring[i]);
+        gl_.BufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(capacity), nullptr, GL_DYNAMIC_DRAW);
+        // A failed slot stays empty. Rotation will check the allocation again on demand.
+        if (CheckGLErrors("dynamic buffer warmup")) break;
+        slots[i] = {capacity, true};
+    }
+}
+
+bool UrGLBackend::RotateDynamicRing(std::vector<GLuint>& ring, std::vector<DynamicSlot>& slots,
                                     std::size_t& index, std::size_t& capacity,
                                     std::size_t sizeBytes) {
     // Orphaning drops a buffer's contents, so step over every slot the live or a pushed state
@@ -3128,26 +3268,29 @@ bool UrGLBackend::RotateDynamicRing(std::vector<GLuint>& ring, std::vector<std::
     const std::size_t wanted = std::max(capacity, AlignUp16(sizeBytes));
     const bool added = next == index;
     if (added) next = ring.size();
-    const bool newStorage = added || wanted != slotSizes[next];
+    const bool newStorage = added || wanted != slots[next].size;
     if (newStorage) CheckGLErrors("an earlier call");
     if (added) {
-        slotSizes.push_back(0); // first: if the other one runs out of memory, a size too many is fine
+        slots.emplace_back(); // first: if the other one runs out of memory, a size too many is fine
         ring.push_back(0);
         gl_.GenBuffers(1, &ring[next]);
     }
     gl_.BindBuffer(GL_ARRAY_BUFFER, ring[next]);
-    gl_.BufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(wanted), nullptr, GL_DYNAMIC_DRAW);
+    // A primed slot has never been used. Orphan only after it has held real data.
+    if (newStorage || !slots[next].unused) {
+        gl_.BufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(wanted), nullptr, GL_DYNAMIC_DRAW);
+    }
     if (newStorage && CheckGLErrors("a dynamic buffer upload")) {
         // Stay on the current slot. Whatever slot is picked next gets its storage again.
-        slotSizes[next] = 0;
+        slots[next] = {};
         if (added) {
             gl_.DeleteBuffers(1, &ring[next]);
             ring.pop_back();
-            slotSizes.pop_back();
+            slots.pop_back();
         }
         return false;
     }
-    slotSizes[next] = wanted;
+    slots[next] = {wanted, false};
     index = next;
     capacity = wanted;
     return true;
@@ -3161,7 +3304,7 @@ GLuint UrGLBackend::UploadDynamicVertexBuffer(const void* data, std::size_t size
 
     std::size_t offset = AlignUp16(dynVboOffset_);
     if (offset + sizeBytes > dynVboCapacity_) {
-        if (!RotateDynamicRing(dynVbo_, dynVboSlotSizes_, dynVboIndex_, dynVboCapacity_,
+        if (!RotateDynamicRing(dynVbo_, dynVboSlots_, dynVboIndex_, dynVboCapacity_,
                                sizeBytes)) {
             return 0;
         }
@@ -3209,7 +3352,7 @@ GLuint UrGLBackend::UploadDynamicIndexBuffer(const void* data, std::size_t sizeB
 
     std::size_t offset = AlignUp16(dynIboOffset_);
     if (offset + sizeBytes > dynIboCapacity_) {
-        if (!RotateDynamicRing(dynIbo_, dynIboSlotSizes_, dynIboIndex_, dynIboCapacity_,
+        if (!RotateDynamicRing(dynIbo_, dynIboSlots_, dynIboIndex_, dynIboCapacity_,
                                sizeBytes)) {
             return 0;
         }
@@ -4158,6 +4301,11 @@ bool UrGLBackend::ResourceCached(std::uint64_t cacheId) const {
 void UrGLBackend::FlushAllResources() {
     CancelStream();
     // Keep the staging buffers and fences across map travel and other cache flushes.
+    // Drop the previous map's upload limits. Keep existing storage and offsets
+    // until rotation can safely replace each slot, including pending uploads.
+    dynVboCapacity_ = std::min(dynVboCapacity_, kDynVboInitialCapacity);
+    dynIboCapacity_ = std::min(dynIboCapacity_, kDynIboInitialCapacity);
+    trimDynamicRings_ = dynVbo_.size() > kRingSlots || dynIbo_.size() > kRingSlots;
     glState_.layout.streamCount = 0;
     if (ready_) {
         for (auto& [id, buf] : vboCache_) {
@@ -4307,12 +4455,14 @@ void UrGLBackend::ApplyRenderState(bool writeGbuf) {
     }
     const bool blendEnabled =
         (mat.blendMode != BlendMode::Invisible && mat.blendMode != BlendMode::Overwrite);
-    const bool splitBlend =
-        scene_.active.ssr && !state_.offscreenTarget && !uiPhase_ && gl_.Enablei && gl_.Disablei;
+    // Attachment 1 never blends. Keep that true for HUD and offscreen targets as well: AMD builds
+    // a separate program variant once blending has been enabled for all attachments together.
+    const bool splitBlend = scene_.active.ssr && gl_.Enablei && gl_.Disablei;
     if (!valid || glState_.blendEnabled != blendEnabled ||
         (blendEnabled && splitBlend && !glState_.blend1Disabled)) {
         if (blendEnabled) {
             if (splitBlend) {
+                if (!valid) gl_.Disable(GL_BLEND); // a post pass may have enabled both
                 gl_.Enablei(GL_BLEND, 0);
                 gl_.Disablei(GL_BLEND, 1);
                 glState_.blend1Disabled = true;
@@ -5046,11 +5196,12 @@ std::uint32_t UrGLBackend::ReadableStages(const MaterialDesc& mat) const {
 
 // On some Windows GL drivers linking a program does not generate its native
 // vertex-fetch variants. First use of a new stream layout can block submission
-// for a second or more. Exercise the UT2004 layouts once with real UBOs and
-// the scene framebuffer, before the first visible draw. Never wait for the GPU.
+// for a second or more. Exercise the UT2004 layouts once with every linked
+// program, real UBOs and the scene framebuffer, before the first visible draw.
+// Never wait for the GPU.
 void UrGLBackend::WarmupVertexLayouts() {
     layoutWarmupPending_ = false;
-    if (!quadIbo_ || !sidecarPbr_ || !PbrShaderHandle()) return;
+    if (!quadIbo_) return;
 
     // Use a scratch VAO. The live VAO owns the game's pointers and index buffer.
     CheckGLErrors("an earlier call");
@@ -5061,13 +5212,15 @@ void UrGLBackend::WarmupVertexLayouts() {
     std::array<GLuint, 5> buffers{};
     gl_.GenVertexArrays(1, &vao);
     gl_.GenBuffers(static_cast<GLsizei>(buffers.size()), buffers.data());
+    constexpr std::uint64_t scratchTarget = ~0ull;
     const auto cleanup = [&] {
+        FlushResource(scratchTarget);
         gl_.BindBuffer(GL_ARRAY_BUFFER, static_cast<GLuint>(previous));
         gl_.DeleteBuffers(static_cast<GLsizei>(buffers.size()), buffers.data());
         if (vao) gl_.DeleteVertexArrays(1, &vao);
     };
-    // Three identical vertices per stream, at most 40 bytes per vertex.
-    const std::array<std::uint8_t, 3 * 40> zeros{};
+    // Three identical vertices per stream, at most 44 bytes per vertex.
+    const std::array<std::uint8_t, 3 * 44> zeros{};
     for (GLuint buffer : buffers) {
         if (!buffer || !vao) break;
         gl_.BindBuffer(GL_ARRAY_BUFFER, buffer);
@@ -5080,6 +5233,11 @@ void UrGLBackend::WarmupVertexLayouts() {
     }
 
     const CachedGLState saved = glState_;
+    // In-game screens and player shadows are RGBA8 textures, whatever the scene is.
+    // The HUD target is one as well. Without it, make one like theirs for the warmup.
+    GLuint ldrFbo = ui_.fbo;
+    if (!ldrFbo && EnsureRenderTarget(scratchTarget, 256, 256))
+        ldrFbo = rtCache_[scratchTarget].fbo;
     gl_.BindVertexArray(vao);
     gl_.BindBuffer(GL_ELEMENT_ARRAY_BUFFER, quadIbo_);
     glState_.layout.streamCount = 0;
@@ -5095,6 +5253,7 @@ void UrGLBackend::WarmupVertexLayouts() {
     };
     const auto beginBlend = [&] {
         if (scene_.active.ssr && gl_.Enablei && gl_.Disablei) {
+            gl_.Disable(GL_BLEND);
             gl_.Enablei(GL_BLEND, 0);
             gl_.Disablei(GL_BLEND, 1);
         } else {
@@ -5103,15 +5262,23 @@ void UrGLBackend::WarmupVertexLayouts() {
         gl_.BlendEquationSeparate(GL_FUNC_ADD, GL_FUNC_ADD);
         gl_.DepthMask(GL_FALSE);
     };
-    const bool warmLdr = saved.boundFbo && scene_.active.hdr && ui_.fbo;
+    // Every blend function that ApplyRenderState can set.
+    static constexpr GLenum kWarmBlends[][4] = {
+        {GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA},
+        {GL_ONE, GL_ONE, GL_ZERO, GL_ONE},
+        {GL_ONE, GL_ONE, GL_ONE, GL_ONE_MINUS_SRC_ALPHA},
+        {GL_ONE, GL_ONE_MINUS_SRC_COLOR, GL_ONE, GL_ONE_MINUS_SRC_ALPHA},
+        {GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA},
+        {GL_SRC_ALPHA, GL_ONE, GL_ZERO, GL_ONE},
+        {GL_ZERO, GL_ONE_MINUS_SRC_COLOR, GL_ZERO, GL_ONE},
+        {GL_DST_COLOR, GL_SRC_COLOR, GL_DST_ALPHA, GL_SRC_ALPHA},
+    };
     const auto prime = [&] {
         BindVertexLayout(layout, nullptr, nullptr);
         // The quad buffer starts with 32-bit indices 0,1,2. Its first three
         // 16-bit words also address only vertices in these buffers.
         const auto draw = [&] {
-            gl_.DrawElementsBaseVertex(GL_TRIANGLES, 3, GL_UNSIGNED_INT, nullptr, 0);
             gl_.DrawElementsBaseVertex(GL_TRIANGLES, 3, GL_UNSIGNED_SHORT, nullptr, 0);
-            gl_.DrawArrays(GL_TRIANGLES, 0, 3);
         };
         for (const ShaderPair* pair : {&stockShader_, &softShader_, &pbrShader_,
                                        &stockSsrShader_, &pbrSsrShader_}) {
@@ -5124,29 +5291,39 @@ void UrGLBackend::WarmupVertexLayouts() {
             for (GLuint program : {pair->plain.Handle(), pair->mixing.Handle()}) {
                 if (!program) continue;
                 gl_.UseProgram(program);
-                // The driver specializes opaque and alpha-blended terrain separately.
+                // A program loaded from AMD's shader cache is rebuilt from source, for up to
+                // 1.8 seconds, when it meets a blend mode, color mask or vertex layout that was
+                // never cached. Cover each one while the fresh program is cheap to specialize.
                 gl_.Disable(GL_BLEND);
                 gl_.DepthMask(GL_TRUE);
                 draw();
+                if (gl_.ColorMaski) {
+                    gl_.ColorMaski(0, GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+                    draw(); // BlendMode::Invisible
+                    gl_.ColorMaski(0, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+                }
                 beginBlend();
+                for (const auto& f : kWarmBlends) {
+                    gl_.BlendFuncSeparate(f[0], f[1], f[2], f[3]);
+                    draw();
+                }
                 gl_.BlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE,
                                       GL_ONE_MINUS_SRC_ALPHA);
-                draw();
-                // Torlan's mixed static meshes also hit an additive variant.
-                if (pair == &stockShader_ || pair == &pbrShader_) {
-                    gl_.BlendFuncSeparate(GL_ONE, GL_ONE, GL_ZERO, GL_ONE);
-                    draw();
-                    gl_.BlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE,
-                                          GL_ONE_MINUS_SRC_ALPHA);
-                }
-                // An HDR world can still render into RGBA8 for in-game screens.
-                // Use the existing LDR target with an empty scissor.
-                if (warmLdr && (pair == &stockShader_ || pair == &pbrShader_)) {
-                    gl_.BindFramebuffer(GL_FRAMEBUFFER, ui_.fbo);
-                    draw();
+                if (ldrFbo && (pair == &stockShader_ || pair == &pbrShader_)) {
+                    gl_.BindFramebuffer(GL_FRAMEBUFFER, ldrFbo);
+                    beginBlend();
+                    for (const auto& f : kWarmBlends) {
+                        gl_.BlendFuncSeparate(f[0], f[1], f[2], f[3]);
+                        draw();
+                    }
                     gl_.Disable(GL_BLEND);
                     gl_.DepthMask(GL_TRUE);
                     draw();
+                    if (gl_.ColorMaski) { // in-game screens have invisible surfaces as well
+                        gl_.ColorMaski(0, GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+                        draw();
+                        gl_.ColorMaski(0, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+                    }
                     gl_.BindFramebuffer(GL_FRAMEBUFFER, saved.boundFbo);
                 }
             }
@@ -5166,6 +5343,12 @@ void UrGLBackend::WarmupVertexLayouts() {
     // Terrain, lightmapped BSP and skinned vertices.
     stream(36, {position, normal, attr(F::Diffuse, T::Color, 24), attr(F::TexCoord0, T::Float2, 28)});
     prime();
+    // Water and banners have their colors in RGBA order, some lava and pipes a second UV.
+    stream(36, {position, normal, attr(F::Diffuse, T::ColorRGBA, 24), attr(F::TexCoord0, T::Float2, 28)});
+    prime();
+    stream(44, {position, normal, attr(F::Diffuse, T::Color, 24), attr(F::TexCoord0, T::Float2, 28),
+                attr(F::TexCoord1, T::Float2, 36)});
+    prime();
     stream(40, {position, normal, uv, attr(F::TexCoord1, T::Float2, 32)});
     prime();
     stream(32, {position, normal, uv});
@@ -5176,6 +5359,9 @@ void UrGLBackend::WarmupVertexLayouts() {
     stream(28, {position, color, attr(F::TexCoord0, T::Float3, 16)});
     prime();
     stream(24, {position, color, attr(F::TexCoord0, T::Float2, 16)});
+    prime();
+    // Projectors use a three-component projected UV plus a second UV.
+    stream(36, {position, color, attr(F::TexCoord0, T::Float3, 16), attr(F::TexCoord1, T::Float2, 28)});
     prime();
     // Static mesh attributes arrive in separate color and UV streams.
     for (int colors = 0; colors <= 2; ++colors) {
@@ -5218,11 +5404,9 @@ void UrGLBackend::WarmupVertexLayouts() {
             gl_.BlendFuncSeparate(GL_ONE, GL_ONE, GL_ZERO, GL_ONE);
             gl_.DrawElementsBaseVertex(GL_TRIANGLES, 3, GL_UNSIGNED_SHORT, nullptr, 0);
         }
-        if (warmLdr) {
-            // HUD and shadow targets use global blending, unlike the SSR scene.
-            gl_.BindFramebuffer(GL_FRAMEBUFFER, ui_.fbo);
-            gl_.Enable(GL_BLEND);
-            gl_.BlendEquationSeparate(GL_FUNC_ADD, GL_FUNC_ADD);
+        if (ldrFbo) {
+            gl_.BindFramebuffer(GL_FRAMEBUFFER, ldrFbo);
+            beginBlend();
             gl_.BlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE,
                                   GL_ONE_MINUS_SRC_ALPHA);
             gl_.DepthMask(GL_TRUE);
@@ -5243,6 +5427,141 @@ void UrGLBackend::WarmupVertexLayouts() {
         }
     }
 
+    // AMD can stall on the first modulated shadows after a short visit
+    // to a map. Prime the three observed receiver layouts on the scene FBO.
+    layout.streamCount = 0;
+    gl_.Enable(GL_CULL_FACE);
+    gl_.CullFace(GL_BACK);
+    gl_.Disable(GL_POLYGON_OFFSET_FILL);
+    beginBlend();
+    stream(36, {position, normal, attr(F::Diffuse, T::Color, 24), attr(F::TexCoord0, T::Float2, 28)});
+    gl_.UseProgram(ShaderHandle());
+    gl_.BlendFuncSeparate(GL_DST_COLOR, GL_SRC_COLOR, GL_DST_ALPHA, GL_SRC_ALPHA);
+    if (BindVertexLayout(layout, nullptr, nullptr))
+        gl_.DrawElementsBaseVertex(GL_TRIANGLES, 3, GL_UNSIGNED_SHORT, nullptr, 0);
+
+    layout.streamCount = 0;
+    stream(28, {position, color, attr(F::TexCoord0, T::Float3, 16)});
+    gl_.Enable(GL_POLYGON_OFFSET_FILL);
+    if (BindVertexLayout(layout, nullptr, nullptr))
+        gl_.DrawElementsBaseVertex(GL_TRIANGLES, 3, GL_UNSIGNED_SHORT, nullptr, 0);
+    gl_.Disable(GL_POLYGON_OFFSET_FILL);
+
+    layout.streamCount = 0;
+    stream(24, {position, normal});
+    stream(4, {attr(F::Specular, T::Color, 0)});
+    stream(8, {attr(F::TexCoord0, T::Float2, 0)});
+    if (BindVertexLayout(layout, nullptr, nullptr))
+        gl_.DrawElementsBaseVertex(GL_TRIANGLES, 3, GL_UNSIGNED_SHORT, nullptr, 0);
+
+    // The first invisible stencil pass on Rankin writes only to the SSR target.
+    // The empty scissor above keeps this draw off both the scene and the stencil.
+    if (scene_.active.ssr && StockSsrShaderHandle() && saved.boundFbo == scene_.fbo) {
+        layout.streamCount = 0;
+        stream(24, {position, color, attr(F::TexCoord0, T::Float2, 16)});
+        if (BindVertexLayout(layout, nullptr, nullptr)) {
+            gl_.DepthFunc(GL_ALWAYS);
+            gl_.DepthMask(GL_TRUE);
+            gl_.Disable(GL_BLEND);
+            gl_.Disable(GL_CULL_FACE);
+            gl_.ColorMaski(0, GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+            gl_.ColorMaski(1, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+            gl_.Enable(GL_STENCIL_TEST);
+            gl_.StencilFuncSeparate(GL_FRONT_AND_BACK, GL_NOTEQUAL, 1, 1u);
+            gl_.StencilOpSeparate(GL_FRONT_AND_BACK, GL_KEEP, GL_KEEP, GL_INCR_WRAP);
+            gl_.StencilMask(0u);
+            gl_.UseProgram(StockSsrShaderHandle());
+            gl_.DrawArrays(GL_TRIANGLES, 0, 3);
+            gl_.Disable(GL_STENCIL_TEST);
+            gl_.StencilMask(saved.stencil.writeMask);
+            gl_.ColorMaski(0, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+            gl_.ColorMaski(1, GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+        }
+    }
+
+    // A two-sided skinned mesh in combat uses the stock alpha pass with
+    // depth reads only. The generic prime above inherits the first draw's
+    // culling mode. Exercise this variant on the scene, not the shadow FBO.
+    if (saved.boundFbo == scene_.fbo) {
+        layout.streamCount = 0;
+        stream(32, {position, normal, uv});
+        if (BindVertexLayout(layout, nullptr, nullptr)) {
+            gl_.Disable(GL_CULL_FACE);
+            gl_.DepthFunc(GL_LEQUAL);
+            beginBlend();
+            gl_.BlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE,
+                                  GL_ONE_MINUS_SRC_ALPHA);
+            gl_.UseProgram(ShaderHandle());
+            gl_.DrawElementsBaseVertex(GL_TRIANGLES, 3, GL_UNSIGNED_SHORT, nullptr, 0);
+        }
+    }
+
+    // Additive mesh particles have a separate UV stream and use scene depth
+    // on unit 14. The sprite draw above has neither this layout nor this binding.
+    if (softParticles_ && depthResolve_.tex && SoftShaderHandle() &&
+        scene_.fbo && saved.boundFbo == scene_.fbo) {
+        layout.streamCount = 0;
+        stream(24, {position, normal});
+        stream(8, {attr(F::TexCoord0, T::Float2, 0)});
+        if (BindVertexLayout(layout, nullptr, nullptr)) {
+            gl_.ActiveTexture(GL_TEXTURE0 + kSoftDepthTexUnit);
+            gl_.BindTexture(GL_TEXTURE_2D, depthResolve_.tex);
+            gl_.BindSampler(kSoftDepthTexUnit, 0);
+            gl_.DepthFunc(GL_LEQUAL);
+            gl_.Enable(GL_CULL_FACE);
+            gl_.CullFace(GL_BACK);
+            beginBlend();
+            gl_.BlendFuncSeparate(GL_ONE, GL_ONE, GL_ZERO, GL_ONE);
+            gl_.UseProgram(SoftShaderHandle());
+            gl_.DrawElementsBaseVertex(GL_TRIANGLES, 3, GL_UNSIGNED_SHORT, nullptr, 0);
+            gl_.BindTexture(GL_TEXTURE_2D, saved.boundTex2D[kSoftDepthTexUnit]);
+            gl_.BindSampler(kSoftDepthTexUnit, saved.boundSampler[kSoftDepthTexUnit]);
+            gl_.ActiveTexture(GL_TEXTURE0 + saved.activeTexUnit);
+        }
+    }
+
+    // Lines have the sprite layout and no indices. Those of the HUD are opaque and go where
+    // the rest of it goes: to its own target or, if it has none, to the scene.
+    layout.streamCount = 0;
+    stream(24, {position, color, attr(F::TexCoord0, T::Float2, 16)});
+    if (BindVertexLayout(layout, nullptr, nullptr)) {
+        gl_.Disable(GL_CULL_FACE);
+        gl_.Enable(GL_DEPTH_TEST);
+        gl_.DepthFunc(GL_LEQUAL);
+        gl_.Disable(GL_BLEND);
+        gl_.DepthMask(GL_TRUE);
+        gl_.UseProgram(ShaderHandle());
+        if (ui_.fbo) gl_.BindFramebuffer(GL_FRAMEBUFFER, ui_.fbo);
+        gl_.DrawArrays(GL_LINES, 0, 2);
+        if (ui_.fbo) gl_.BindFramebuffer(GL_FRAMEBUFFER, saved.boundFbo);
+
+        // Sparks go into the scene and only read its depth. Mods can give them every style, also
+        // the opaque one. With soft particles on, sparks that fade near surfaces have the soft
+        // program, and the others keep the stock one.
+        gl_.DepthMask(GL_FALSE);
+        gl_.DrawArrays(GL_LINES, 0, 2);
+        const GLuint soft = softParticles_ && depthResolve_.tex ? SoftShaderHandle() : 0u;
+        if (soft) {
+            gl_.ActiveTexture(GL_TEXTURE0 + kSoftDepthTexUnit);
+            gl_.BindTexture(GL_TEXTURE_2D, depthResolve_.tex);
+            gl_.BindSampler(kSoftDepthTexUnit, 0);
+        }
+        beginBlend();
+        for (const GLuint program : {ShaderHandle(), soft}) {
+            if (!program) continue;
+            gl_.UseProgram(program);
+            for (const auto& f : kWarmBlends) {
+                gl_.BlendFuncSeparate(f[0], f[1], f[2], f[3]);
+                gl_.DrawArrays(GL_LINES, 0, 2);
+            }
+        }
+        if (soft) {
+            gl_.BindTexture(GL_TEXTURE_2D, saved.boundTex2D[kSoftDepthTexUnit]);
+            gl_.BindSampler(kSoftDepthTexUnit, saved.boundSampler[kSoftDepthTexUnit]);
+            gl_.ActiveTexture(GL_TEXTURE0 + saved.activeTexUnit);
+        }
+    }
+
     // Current generic attributes belong to the context, not the VAO. Draws
     // with arrays enabled can leave these values undefined for later draws
     // whose streams omit the corresponding attributes.
@@ -5251,6 +5570,8 @@ void UrGLBackend::WarmupVertexLayouts() {
     gl_.VertexAttrib4f(static_cast<GLuint>(F::TexCoord1), 0.0f, 0.0f, 0.0f, 1.0f);
     gl_.BindVertexArray(vao_);
     gl_.UseProgram(saved.program);
+    gl_.BindTexture(GL_TEXTURE_2D, saved.boundTex2D[saved.activeTexUnit]);
+    gl_.StencilMask(saved.stencil.writeMask);
     glState_ = saved;
     // ApplyRenderState skips these modes while the corresponding test is
     // disabled. Force the next draw that enables it to restore the mode.

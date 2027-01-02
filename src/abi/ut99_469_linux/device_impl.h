@@ -717,6 +717,7 @@ bool SDL_GL_DestroyContext(SDL_GLContextState* context);
 bool SDL_GL_MakeCurrent(SDL_Window* window, SDL_GLContextState* context);
 bool SDL_GL_SetSwapInterval(int interval);
 bool SDL_GL_SwapWindow(SDL_Window* window);
+bool SDL_GetWindowSizeInPixels(SDL_Window* window, int* w, int* h);
 void (*SDL_GL_GetProcAddress(const char* proc))(void);
 const char* SDL_GetError(void);
 
@@ -1655,9 +1656,9 @@ void SyncViewportBrightness(UViewport* viewport, urgl::UrGLBackend& backend) {
     if (!client) return;
     const FLOAT brightness = ReadOffset<FLOAT>(client, kUClientBrightnessOffset);
     if (!std::isfinite(brightness) || brightness < 0.0f || brightness > 4.0f) return;
-    // UT99 Brightness maps to gamma = Brightness * 2.0 in stock OpenGLDrv (0.5 -> 1.0 identity).
-    const float gamma = std::clamp(brightness * 2.0f, 0.5f, 2.5f);
-    backend.SetColorCorrection(0.5f, 0.5f, gamma);
+    // Stock 469 limits 2 x Brightness to 0.05 .. 2.99. The composite shader holds the curve.
+    backend.SetColorCorrection(std::clamp(brightness, 0.025f, 1.495f), 0.5f,
+                               1.0f + urgl::kUt99GammaOffset);
 }
 
 void SetSdlGlAttributes() {
@@ -2170,6 +2171,11 @@ void DeviceLock(UUrGLRenderDevice* self, FPlane flashScale, FPlane flashFog, FPl
         s.flashFog = flashFog;
         s.flashPending = true;
         s.frameActive = true;
+        int windowW = 0, windowH = 0;
+        if (!s.window || !SDL_GetWindowSizeInPixels(s.window, &windowW, &windowH)) {
+            windowW = windowH = 0;
+        }
+        s.backend.SetWindowSize(windowW, windowH, /*smooth=*/false); // as the stock renderer
         s.backend.BeginFrame(s.width, s.height);
         const bool clearColor = (renderLockFlags & LOCKR_ClearScreen) != 0;
         s.backend.Clear(clearColor, Clamp01(screenClear.X), Clamp01(screenClear.Y),
@@ -2269,6 +2275,11 @@ void DeviceUnlock(UUrGLRenderDevice* self, UBOOL blit) {
         }
         FlushBatch(s);
         DeviceEndFlash(self);
+        int windowW = 0, windowH = 0;
+        if (!s.window || !SDL_GetWindowSizeInPixels(s.window, &windowW, &windowH)) {
+            windowW = windowH = 0;
+        }
+        s.backend.SetWindowSize(windowW, windowH, /*smooth=*/false); // as the stock renderer
         s.backend.EndFrame();
         MaybeDumpFrame(s, self->Viewport);
         if (blit && s.window) {

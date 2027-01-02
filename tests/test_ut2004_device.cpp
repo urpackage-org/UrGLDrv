@@ -69,6 +69,7 @@ void (*SDL_GL_GetProcAddress(const char* proc))() {
         api.Clear = [](urgl::GLbitfield mask) {
             if (mask == urgl::GL_COLOR_BUFFER_BIT) ++blackClears;
         };
+        api.BlitFramebuffer = &RecordBlit;
         return api;
     }();
     return reinterpret_cast<void (*)()>(FindGLProc(gl, proc));
@@ -391,6 +392,21 @@ void TestRepeatedInit() {
     CHECK(liveContexts == 1);
 }
 
+// The renderer learns the size of the window and stretches smoothly, like stock.
+void TestWindowSize() {
+    const auto f = std::make_unique<Fixture>();
+    const int sizes[][2] = {{3840, 2160}, {320, 200}, {640, 200}, {640, 480}, {0, 0}};
+    for (const auto& [w, h] : sizes) {
+        windowWidth = w;
+        windowHeight = h;
+        CHECK(f->lock());
+        lastBlit = {};
+        DevicePresent(&f->device, &f->viewport);
+        CHECK(lastBlit.width == (w ? w : 640) && lastBlit.height == (h ? h : 480));
+        CHECK((lastBlit.filter == urgl::GL_LINEAR) == (h != 0 && h != 480));
+    }
+}
+
 void TestLostContext() {
     const auto f = std::make_unique<Fixture>();
     f->loseContext();
@@ -481,6 +497,7 @@ int main() {
     TestDestroyDuringExit();
     TestPassiveCallbacksAfterExit();
     TestRepeatedInit();
+    TestWindowSize();
     TestLostContext();
     TestFailedContextSetup();
     TestLitSphere();

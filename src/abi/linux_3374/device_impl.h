@@ -32,6 +32,7 @@
 #include "../linux_frame_dump.h"
 #include "../win32_3369/win32_mode_select.h"
 #include "material_translate.h"
+#include "screenshot.h"
 
 // --- SDL3 (the copy shipped with the game) ----------------------------------
 extern "C" {
@@ -46,6 +47,7 @@ bool SDL_GL_DestroyContext(SDL_GLContextState* context);
 bool SDL_GL_MakeCurrent(SDL_Window* window, SDL_GLContextState* context);
 bool SDL_GL_SetSwapInterval(int interval);
 bool SDL_GL_SwapWindow(SDL_Window* window);
+bool SDL_GetWindowSizeInPixels(SDL_Window* window, int* w, int* h);
 void (*SDL_GL_GetProcAddress(const char* proc))(void);
 const char* SDL_GetError(void);
 // Leading fields of SDL_DisplayMode; only pointers returned by SDL are read.
@@ -446,6 +448,7 @@ struct DeviceState {
     bool pendingFlushAll = false;
     std::vector<std::uint64_t> pendingFlushIds;
     FRenderCaps caps = kRenderCaps;
+    urgl_linux::Screenshots screenshots;
 };
 
 constexpr std::size_t kMaxPendingFlushIds = 256;
@@ -868,8 +871,9 @@ std::wstring DisplayResolutions() {
     return out;
 }
 
-// Only GETRES is ours; returning 0 leaves every other command to the engine.
-UBOOL DeviceExec(UUrGLRenderDevice*, const TCHAR* cmd, FOutputDevice* ar) {
+UBOOL DeviceExec(UUrGLRenderDevice* self, const TCHAR* cmd, FOutputDevice* ar) {
+    if (self && !DeviceCall::Active(self) && self->Device && self->Device->hasMode &&
+        self->Device->context && self->Device->screenshots.Request(cmd)) return 1;
     if (!IsGetResCommand(cmd)) return 0;
     if (ar) ar->Logf(L"%s", DisplayResolutions().c_str());
     return 1;
@@ -895,6 +899,9 @@ FRenderInterface* DeviceLock(UUrGLRenderDevice* self, UViewport* viewport, BYTE*
     SyncViewportGamma(viewport, s.backend);
     ReplayPendingFlushes(s);
     urgl_linux::PumpSidecars(s.backend, s.sidecars, s.config.streamSidecars);
+    int windowW = 0, windowH = 0;
+    if (!SDL_GetWindowSizeInPixels(window, &windowW, &windowH)) windowW = windowH = 0;
+    s.backend.SetWindowSize(windowW, windowH, /*smooth=*/true); // as the stock renderer
     s.backend.BeginFrame(ViewportInt(viewport, kViewportSizeXOffset),
                          ViewportInt(viewport, kViewportSizeYOffset));
     s.renderInterface.SetCurrentViewport(viewport);
@@ -955,8 +962,15 @@ void DevicePresent(UUrGLRenderDevice* self, UViewport* viewport) {
     if (call.Cancelled() || !window || !SDL_GL_MakeCurrent(window, s.context) ||
         call.Cancelled()) return;
     s.window = window;
+    int windowW = 0, windowH = 0;
+    if (!SDL_GetWindowSizeInPixels(window, &windowW, &windowH)) windowW = windowH = 0;
+    s.backend.SetWindowSize(windowW, windowH, /*smooth=*/true); // as the stock renderer
     s.backend.EndFrame();
     MaybeDumpFrame(s, viewport);
+    if (!s.screenshots.Present(s.backend, ViewportInt(viewport, kViewportSizeXOffset),
+                               ViewportInt(viewport, kViewportSizeYOffset)))
+        Log("UrGLDrv: failed to capture PNG");
+    if (call.Cancelled()) return;
     SDL_GL_SwapWindow(window);
 }
 

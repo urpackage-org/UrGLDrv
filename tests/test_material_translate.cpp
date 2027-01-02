@@ -212,6 +212,9 @@ void TestCompositeLightmap(UrGLBackend& backend) {
 
 struct FakeDxt : FakeTexture {
     ETextureFormat format = TEXF_DXT1;
+    struct ReadFailed {};
+    bool interrupt = false;
+    bool failUnload = false;
     INT levels = 1;
     int unloads = 0;
     BYTE blocks[2][64]{};
@@ -224,13 +227,17 @@ struct FakeDxt : FakeTexture {
     UBOOL IsValidMip(INT mip) override { return mip >= 0 && mip < levels; }
     UTexture* GetUTexture() override { return reinterpret_cast<UTexture*>(owner); }
     void* GetRawTextureData(INT mip) override {
+        if (interrupt) throw ReadFailed{};
         // Linux FStaticTexture exposes the loaded byte count in UTexture::Mips.
         void* bytes = layout == OtherBytes ? owner : blocks[mip];
         WriteOffset<FArray>(owner, 0x100, {layout == NoMips ? nullptr : mips, levels, levels});
         WriteOffset<FArray>(mips[mip], 0x30, {bytes, sizes[mip], sizes[mip]});
         return blocks[mip];
     }
-    void UnloadRawTextureData(INT) override { ++unloads; }
+    void UnloadRawTextureData(INT) override {
+        ++unloads;
+        if (failUnload) throw 1;
+    }
 };
 
 struct FakeDxtCube : FakeBaseTexture<FCubemap> {
@@ -293,6 +300,23 @@ void TestDxtFallback(UrGLBackend& backend) {
 
     FakeDxtCube cube;
     cube.cacheId = 0x7200;
+    // A failure on the last face must return all earlier raw mips to the engine.
+    cube.faces[5].interrupt = true;
+    cube.faces[1].failUnload = true;
+    gUploads.clear();
+    bool interrupted = false;
+    try {
+        CacheBaseTexture(backend, &cube);
+    } catch (const FakeDxt::ReadFailed&) {
+        interrupted = true;
+    }
+    CHECK(interrupted && gUploads.empty());
+    for (int i = 0; i < 6; ++i) {
+        CHECK(cube.faces[i].unloads == (i < 5 ? 1 : 0));
+        cube.faces[i].unloads = 0;
+    }
+    cube.faces[5].interrupt = false;
+    cube.faces[1].failUnload = false;
     for (int i = 0; i < 6; ++i) cube.faces[i].blocks[0][0] = static_cast<BYTE>(i);
     gUploads.clear();
     const auto ref = CacheBaseTexture(backend, &cube);

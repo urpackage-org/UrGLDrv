@@ -369,7 +369,7 @@ run_ut99_default_fullscreen() {
     local log="$sb/out/UnrealTournament.log"
     local runlog="$sb/out/run.log"
     echo "[UT99] default fullscreen CityIntro (stock defaults, GL_DEBUG=1)..."
-    if ! URGL_SMOKE_MSAA=0 URGL_SMOKE_BLOOM=0 URGL_SMOKE_FRAME=150 \
+    if ! URGL_SMOKE_MSAA=0 URGL_SMOKE_BLOOM=0 URGL_SMOKE_FRAME=1200 \
             run_sandboxed_game "$UT99_DIR" "$sb" "$ppm" "$log" "$runlog" \
             ./ut-bin-sandbox -nohomedir -nosound -forcelogflush \
             -ini=UnrealTournament.ini -userini=User.ini -log="$log"; then

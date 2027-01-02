@@ -96,6 +96,8 @@ struct Game {
     bool fullscreen = false; // asked for in the last ResizeViewport
     urgl_win32::FullscreenSnapshot display{}; // no owner: the desktop's own mode
     bool switchesRight = true;
+    int contextsEnded = 0;
+    int deletesBefore = 0;   // gGlDeletes when the last context ended
     INT isOpenGL = 0;        // as a Direct3D or Pixomatic driver leaves them
     INT isPixomatic = 1;
 } game;
@@ -237,7 +239,13 @@ bool urgl_win32::FakeWglContext::MakeCurrent(void* window) {
     return game.hasOpenGL && IsBoundTo(window);
 }
 bool urgl_win32::FakeWglContext::Rebind(void*) { return false; }
-void urgl_win32::FakeWglContext::Destroy() { window_ = context_ = nullptr; }
+void urgl_win32::FakeWglContext::Destroy() {
+    if (context_) {
+        ++game.contextsEnded;
+        game.deletesBefore = gGlDeletes;
+    }
+    window_ = context_ = nullptr;
+}
 void urgl_win32::FakeWglContext::SetSwapInterval(int) {}
 bool urgl_win32::FakeWglContext::Swap() { return true; }
 
@@ -472,8 +480,30 @@ void Run() {
     DeviceReadPixels(device, nullptr, &pixel);
 #endif
     CHECK(!game.exitOnWindow && !device->Device && !game.display.owner);
-    CHECK(SetRes(device, viewport, 640, 480, true));
-    DeleteDevice(device);
+
+    // A context ends with the renderer or when the game has a new window. Its objects go before it,
+    // except in v436, where AMD's driver would crash. Either way the next context starts anew.
+    for (const bool newWindow : {false, true, false}) {
+        CHECK(SetRes(device, viewport, 640, 480, true));
+        CHECK(device->Device && device->Device->gl.HasContext() && device->Device->backend.Ready());
+        gGlDeletes = game.contextsEnded = 0;
+        if (newWindow) {
+            DestroyWindow(game.window);
+            OpenGameWindow();
+            CHECK(SetRes(device, viewport, 640, 480, true));
+            CHECK(device->Device && device->Device->gl.HasContext() &&
+                  device->Device->backend.Ready());
+        } else {
+            DeleteDevice(device);
+            CHECK(!device->Device);
+        }
+        CHECK(game.contextsEnded == 1);
+#if defined(URGL_UT99_436)
+        CHECK(game.deletesBefore == 0);
+#else
+        CHECK(game.deletesBefore > 0);
+#endif
+    }
 #else
     for (int op = 0; op != 3; ++op) {
         game.exitOnWindow = device;

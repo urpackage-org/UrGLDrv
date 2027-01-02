@@ -10,6 +10,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "frame_timing.h"
 #include "gl_loader.h"
 #include "gl_shaders.h"
 #include "gl_types.h"
@@ -73,6 +74,7 @@ public:
 
     bool Init(GetProcFn getProc);
     // Compile configured effects and active sidecar programs after Init(), with the context current.
+    // warmVertexLayouts: AMD drivers also get every vertex layout before the first visible draw.
     void WarmupShaders(bool sidecarsActive, bool warmVertexLayouts = false);
     void WarmupTextureStreaming();
     // Releases GL objects. Call while the context is still current.
@@ -137,6 +139,13 @@ public:
                bool useStencil, std::uint32_t stencil);
     // Call just before swapping: keeps a copy so ReadPixels works after present.
     void EndFrame();
+#if !defined(_WIN32)
+    // Size of the game's window in pixels, 0 x 0 if unknown. Both Linux games can cover the
+    // screen with their window and still draw a smaller picture. EndFrame() then stretches the
+    // finished picture over the whole window, smooth or in hard blocks. ReadPixels() keeps
+    // returning the picture in its own size.
+    void SetWindowSize(int width, int height, bool smooth);
+#endif
     // Clears the default framebuffer to opaque black without advancing frame counters.
     void ClearDefaultFramebufferBlack();
     // out_bgra must hold w*h*4 bytes. flipped=false gives top row first.
@@ -433,8 +442,9 @@ private:
         GLuint ldrTex = 0;
     };
 
-    static constexpr std::size_t kDynVboInitialCapacity = 8u * 1024u * 1024u;
-    static constexpr std::size_t kDynIboInitialCapacity = 2u * 1024u * 1024u;
+    // Three vertex/index pairs start at 9 MiB total. Larger uploads grow on demand.
+    static constexpr std::size_t kDynVboInitialCapacity = 2u * 1024u * 1024u;
+    static constexpr std::size_t kDynIboInitialCapacity = 1u * 1024u * 1024u;
     // 0..3 trilinear, 4 linearClamp, 5..8 nearest texel but mipmapped, 9 nearestClamp.
     // 0..3 and 5..8 are ordered by wrap mode: WW/WC/CW/CC.
     static constexpr std::size_t kSamplerCount = 10;
@@ -468,7 +478,7 @@ private:
     void RunCas(GLuint dstFbo, GLuint srcTex);
     void CompositeFromScene(GLuint dstFbo, bool applyGrade, GLuint srcColorTex = 0,
                             bool resolveMsaa = true);
-    void GradeTexture(GLuint dstFbo, GLuint srcTex);
+    void GradeTexture(GLuint dstFbo, GLuint srcTex, bool warmup = false); // empty scissor
     void CheckUiPhaseTransition();
     bool HasValidVertexLayout(const StreamLayout& layout) const;
     bool EnsureShaderPair(ShaderPair& pair, bool pbr, bool soft, bool ssr, const char* failure);
@@ -486,7 +496,13 @@ private:
     bool HasWorldScene() const;
     bool DrawsHdrScene() const;
     bool StateDrawsFrom(GLuint buffer) const;
-    bool RotateDynamicRing(std::vector<GLuint>& ring, std::vector<std::size_t>& slotSizes,
+    struct DynamicSlot {
+        std::size_t size = 0;
+        bool unused = false;
+    };
+    void PrimeDynamicRing(const std::vector<GLuint>& ring, std::vector<DynamicSlot>& slots,
+                          std::size_t capacity);
+    bool RotateDynamicRing(std::vector<GLuint>& ring, std::vector<DynamicSlot>& slots,
                            std::size_t& index, std::size_t& capacity, std::size_t sizeBytes);
     bool FillStaticBuffer(BufferEntry& entry, std::int32_t revision, const void* data,
                           std::size_t sizeBytes);
@@ -536,12 +552,8 @@ private:
     unsigned debugLogged_ = 0;
 
     // URGL_FPS_LOG=1
-    static constexpr unsigned kFpsWarmupFrames = 60;
     bool fpsLog_ = false;
-    unsigned fpsWarmup_ = 0;
-    std::uint64_t fpsFrames_ = 0;
-    std::chrono::steady_clock::time_point fpsLast_{};
-    double fpsSeconds_ = 0.0, fpsMinMs_ = 0.0, fpsMaxMs_ = 0.0;
+    FrameTiming timing_{};
 
     // URGL_TRACE_DRAWS=1 (single-frame draw trace on frame URGL_TRACE_FRAME, default 30)
     bool traceDraws_ = false;
@@ -553,8 +565,10 @@ private:
     int anisotropy_ = 8;
     float lodBias_ = -0.5f;
     bool sidecarPbr_ = true;
+    bool layoutWarmupRequested_ = false; // once per context
     bool layoutWarmupPending_ = false;
     bool ssrWarmupPending_ = false;
+    bool compositeWarmupPending_ = false;
     bool sidecarDiffuse_ = true;
     bool menuPreviewPbr_ = true;
     bool alphaToCoverage_ = false;
@@ -577,6 +591,12 @@ private:
     bool presented_ = false;
     bool hasCompletedFrame_ = false;
     bool presentedFromUiFbo_ = false;
+#if !defined(_WIN32)
+    bool NeedsStretch() const;
+    void StretchToWindow();
+    int windowWidth_ = 0, windowHeight_ = 0;
+    bool smoothStretch_ = true;
+#endif
 
     float brightness_ = 0.5f, contrast_ = 0.5f, gamma_ = 1.0f;
     int msaaSamples_ = 0;
@@ -650,17 +670,17 @@ private:
     ShaderPair softShader_;
     GLuint vao_ = 0;
     // Dynamic ring slots: kRingSlots to start with, plus one whenever saved states pin them all.
-    // SlotSizes is the storage behind each one, 0 after a failed upload.
     static constexpr int kRingSlots = 3;
     std::vector<GLuint> dynVbo_;
-    std::vector<std::size_t> dynVboSlotSizes_;
+    std::vector<DynamicSlot> dynVboSlots_;
     std::size_t dynVboIndex_ = 0;
     std::size_t dynVboCapacity_ = 0;
     std::size_t dynVboOffset_ = 0;
     std::int32_t lastDynVboOffset_ = 0;
     bool dynVboLegacyPending_ = false;
+    bool trimDynamicRings_ = false;
     std::vector<GLuint> dynIbo_;
-    std::vector<std::size_t> dynIboSlotSizes_;
+    std::vector<DynamicSlot> dynIboSlots_;
     std::size_t dynIboIndex_ = 0;
     std::size_t dynIboCapacity_ = 0;
     std::size_t dynIboOffset_ = 0;
