@@ -78,7 +78,9 @@ jobs:
           fi
 
           if [[ "$should_release" == "true" ]]; then
-            if ref_json="$(gh api "repos/${REPO}/git/ref/tags/${tag}" 2>/dev/null)"; then
+            ref_err="$(mktemp)"
+            trap 'rm -f "$ref_err"' EXIT
+            if ref_json="$(gh api "repos/${REPO}/git/ref/tags/${tag}" 2>"$ref_err")"; then
               obj_type="$(printf '%s' "$ref_json" | jq -r '.object.type')"
               obj_sha="$(printf '%s' "$ref_json" | jq -r '.object.sha')"
               if [[ "$obj_type" == "tag" ]]; then
@@ -86,10 +88,16 @@ jobs:
               else
                 checkout_sha="$obj_sha"
               fi
-            elif [[ -n "$TARGET_SHA" ]]; then
-              checkout_sha="$TARGET_SHA"
+            elif grep -qiE '404|not found' "$ref_err"; then
+              if [[ -n "$TARGET_SHA" ]]; then
+                checkout_sha="$TARGET_SHA"
+              else
+                echo "::error::Tag ${tag} does not exist in ${REPO}"
+                exit 1
+              fi
             else
-              echo "::error::Tag ${tag} does not exist in ${REPO}"
+              cat "$ref_err" >&2
+              echo "::error::Failed to inspect tag ${tag} in ${REPO}"
               exit 1
             fi
 
