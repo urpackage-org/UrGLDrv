@@ -39,7 +39,7 @@ jobs:
 
       # Setting RELEASE_PLEASE_TOKEN lets Release Please PRs trigger Bug Audit CI checks
       # (and triggers release.yml via the pushed tag instead of workflow_call).
-      - uses: googleapis/release-please-action@5c625bfb5d1ff62eadeeb3772007f7f66fdcf071 # v4.4.1
+      - uses: googleapis/release-please-action@27f1e904f8f8f51ba798e71484ab92895a74d0dc # v5.0.4
         id: release
         with:
           token: ${{ secrets.RELEASE_PLEASE_TOKEN || github.token }}

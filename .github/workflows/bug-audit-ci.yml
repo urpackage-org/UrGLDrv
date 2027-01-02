@@ -19,7 +19,7 @@ jobs:
     name: Linux ASan + UBSan + CPU/Fuzz Tests
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Validate GLSL 4.30 Core shaders (Khronos glslangValidator)
         run: |
@@ -55,7 +55,7 @@ jobs:
     name: Linux Headless OpenGL 4.3+ + UBSan (Mesa llvmpipe)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Mesa llvmpipe EGL runtime
         run: |
@@ -89,7 +89,7 @@ jobs:
     name: Linux Static Analysis (clang-tidy)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install clang-tidy
         run: |
@@ -170,7 +170,7 @@ jobs:
               call scripts\build_ut99_436_win32.bat || exit /b 1
               call scripts\test_win.bat || exit /b 1
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Setup MSVC (${{ matrix.arch }})
         uses: ilammy/msvc-dev-cmd@v1
@@ -182,7 +182,7 @@ jobs:
         run: ${{ matrix.scripts }}
 
       - name: Upload built Windows DLLs (${{ matrix.arch }})
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: windows-dlls-${{ matrix.arch }}
           retention-days: 7
@@ -198,7 +198,7 @@ jobs:
     name: Linux Release Build & CI Stub Link (Ubuntu 22.04)
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install optional PNG header for Linux screenshot encoder
         run: |
