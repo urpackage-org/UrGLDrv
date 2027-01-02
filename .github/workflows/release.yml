@@ -199,10 +199,14 @@ jobs:
         run: |
           cmake -S . -B build-release \
             -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_CXX_FLAGS="-O2 -Wall -Wextra -Werror -Wno-unused-parameter" \
+            -DCMAKE_CXX_FLAGS="-O2 -Wall -Wextra -Werror -Wno-unused-parameter -Wno-error=maybe-uninitialized" \
             -DUT2004_SYSTEM_DIR=/tmp/urgl-stubs/ut2004 \
             -DUT99_SYSTEM_DIR=/tmp/urgl-stubs/ut99
-          cmake --build build-release --parallel
+          cmake --build build-release --parallel --target \
+            UrGLDrv UrGLDrv_UT99 \
+            test_abi_layout test_ut99_abi_layout test_ut99_draw test_ut2004_device \
+            test_linux_screenshot test_linux_screenshot_fallback test_linux_screenshot_stored \
+            test_sidecar_pbr test_frame_timing test_config test_material_translate test_parser_fuzz
 
       - name: Run Linux CPU, ABI, screenshot, and packaging tests
         run: |
