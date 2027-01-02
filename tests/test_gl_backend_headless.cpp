@@ -9175,7 +9175,8 @@ void TestWarmupState(UrGLBackend&) {
     // pack stands for a texture pack and soft particles.
     const auto render = [](bool ssr, bool hdr, bool prime, Fail fail = Fail::Nothing,
                            bool pack = true) {
-        UrGLBackend c(&CaptureAll);
+        const auto owned = std::make_unique<UrGLBackend>(&CaptureAll);
+        UrGLBackend& c = *owned;
         CHECK(c.Init(&FaultyProc));
         c.SetSsr(ssr, 1.0f);
         if (hdr) c.SetToneMap(1, 1.0f);
@@ -9282,7 +9283,7 @@ void TestWarmupState(UrGLBackend&) {
         g_onVertexArray = [&] { before.push_back(DrawState(c, true)); };
         g_warmupDraws.clear();
         g_overlayTarget = -1;
-        g_warmupProbe = &c;
+        g_warmupProbe = owned.get();
         g_warmupArray = 0;
         g_warmupBuffers.clear();
         g_failLayoutBuffer = fail == Fail::Buffers;
