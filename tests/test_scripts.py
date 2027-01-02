@@ -4,6 +4,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import signal
 from pathlib import Path
 import subprocess
@@ -26,6 +27,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 import ab_deterministic as deterministic
 import ab_parity_test as ab
+import build_linux_ci_stubs as linux_stubs
 import parity_soak_and_bench as soak
 
 
@@ -595,6 +597,65 @@ else:
         result = self.run_smoke_check("check_ppm_nonblank", str(self.black))
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("screenshot looks blank", result.stderr)
+
+
+class BuildLinuxCiStubs(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.out = Path(self.temp.name)
+
+    def test_builds_all_six_stubs_with_sonames_and_sdl3_version_node(self):
+        if not sys.platform.startswith("linux"):
+            self.skipTest("Linux ELF stub test")
+        built = linux_stubs.build_all_stubs(self.out)
+        self.assertEqual(len(built), 6)
+        expected = {
+            ("ut2004", "Core.so"),
+            ("ut2004", "Engine.so"),
+            ("ut2004", "libSDL3.so.0"),
+            ("ut99", "Core.so"),
+            ("ut99", "Engine.so"),
+            ("ut99", "libSDL3.so.0"),
+        }
+        self.assertEqual({(p.parent.name, p.name) for p in built}, expected)
+
+        for stub in linux_stubs.STUB_LIBRARIES:
+            path = self.out / stub.subdir / stub.soname
+            self.assertTrue(path.is_file(), path)
+            dyn = subprocess.check_output(["readelf", "-d", str(path)], text=True)
+            self.assertIn(f"Library soname: [{stub.soname}]", dyn)
+            self.assertNotIn("(NEEDED)", dyn)
+
+            syms = subprocess.check_output(["readelf", "--wide", "--dyn-syms", str(path)], text=True)
+            for fn in stub.functions:
+                expected_name = f"{fn}@@{stub.version_node}" if stub.version_node else fn
+                self.assertRegex(
+                    syms,
+                    rf"\bFUNC\s+GLOBAL\s+DEFAULT\s+\d+\s+{re.escape(expected_name)}\b",
+                )
+            for obj in stub.objects:
+                self.assertRegex(
+                    syms,
+                    rf"\b{obj.size}\s+OBJECT\s+GLOBAL\s+DEFAULT\s+\d+\s+{re.escape(obj.name)}\b",
+                )
+            if stub.soname == "libSDL3.so.0":
+                self.assertNotIn("SDL_SavePNG_IO", syms)
+
+    def test_rejects_invalid_stub_definitions(self):
+        bad_fn = linux_stubs.StubLibrary("ut2004", "Core.so", functions=("bad;name",))
+        with self.assertRaises(ValueError):
+            linux_stubs.render_stub_c(bad_fn)
+        bad_ver = linux_stubs.StubLibrary(
+            "ut2004", "libSDL3.so.0", functions=("SDL_free",), version_node="SDL3 { }"
+        )
+        with self.assertRaises(ValueError):
+            linux_stubs.render_version_script(bad_ver)
+        dup = linux_stubs.StubLibrary(
+            "ut2004", "Core.so", functions=("GLog",), objects=(linux_stubs.ObjectSymbol("GLog", 8),)
+        )
+        with self.assertRaises(ValueError):
+            linux_stubs.render_stub_c(dup)
 
 
 if __name__ == "__main__":

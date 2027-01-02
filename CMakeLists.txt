@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(UrGLDrv LANGUAGES CXX)
+project(UrGLDrv VERSION 0.3.8 LANGUAGES CXX) # x-release-please-version
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)

@@ -193,3 +193,45 @@ jobs:
             build_ut99_win64/UrGLDrv.dll
             build_ut99_win32/UrGLDrv.dll
             build_ut99_436_win32/UrGLDrv.dll
+
+  linux-release-stubs:
+    name: Linux Release Build & CI Stub Link (Ubuntu 22.04)
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install optional PNG header for Linux screenshot encoder
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libpng-dev
+
+      - name: Build clean-room Linux CI stubs and link both Release .so targets
+        run: |
+          set -euo pipefail
+          python3 scripts/build_linux_ci_stubs.py --out-dir /tmp/urgl-stubs
+          cmake -S . -B build-stubs \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CXX_FLAGS="-O2 -Wall -Wextra -Werror -Wno-unused-parameter" \
+            -DUT2004_SYSTEM_DIR=/tmp/urgl-stubs/ut2004 \
+            -DUT99_SYSTEM_DIR=/tmp/urgl-stubs/ut99
+          cmake --build build-stubs --parallel
+          ctest --test-dir build-stubs --no-tests=error \
+            -E "^(gl_backend_headless|present_ut2004|present_ut99|script_results|pack_upbr)$" \
+            --output-on-failure
+          for so in build-stubs/UrGLDrv.so build-stubs/ut99/UrGLDrv.so; do
+            dyn="$(readelf -d "$so")"
+            for req in '\[Core\.so\]' '\[Engine\.so\]' '\[libSDL3\.so\.0\]'; do
+              printf '%s\n' "$dyn" | grep -Eq "NEEDED.*${req}"
+            done
+            ver="$(readelf --wide --version-info "$so")"
+            [[ "$ver" == *"SDL3_0.0.0"* ]]
+          done
+          python3 - <<'PY'
+          from pathlib import Path
+          import sys
+          sys.path.insert(0, "scripts")
+          import package_release as pr
+          by_lib = {t.library: t for t in pr.TARGETS}
+          for rel in ("UrGLDrv.so", "ut99/UrGLDrv.so"):
+              pr.check_library(by_lib[rel], (Path("build-stubs") / rel).read_bytes())
+          PY
