@@ -18,13 +18,13 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Optional tag to build and attach (leave empty for a workflow-artifact dry run)"
+        description: "Optional tag to build and attach (must be run from refs/tags/<tag>; leave empty for a workflow-artifact dry run)"
         type: string
         required: false
         default: ""
 
 concurrency:
-  group: release-${{ inputs.tag || github.ref }}
+  group: release-${{ inputs.tag || (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/') && github.ref_name) || format('dryrun-{0}-{1}', github.ref_name, github.run_id) }}
   cancel-in-progress: false
 
 permissions:
@@ -155,7 +155,7 @@ jobs:
               build_ut99_win32/UrGLDrv.dll
               build_ut99_436_win32/UrGLDrv.dll
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ needs.prepare.outputs.checkout_sha }}
           persist-credentials: false
@@ -170,7 +170,7 @@ jobs:
         run: ${{ matrix.scripts }}
 
       - name: Upload Windows DLLs (${{ matrix.arch }})
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: windows-dlls-${{ matrix.arch }}
           retention-days: 7
@@ -182,7 +182,7 @@ jobs:
     needs: prepare
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ needs.prepare.outputs.checkout_sha }}
           persist-credentials: false
@@ -246,7 +246,7 @@ jobs:
           PY
 
       - name: Upload Linux .so artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: linux-so
           retention-days: 7
@@ -262,20 +262,20 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ needs.prepare.outputs.checkout_sha }}
           persist-credentials: false
 
       - name: Download Windows DLLs
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: windows-dlls-*
           path: staging/windows
           merge-multiple: true
 
       - name: Download Linux .so binaries
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: linux-so
           path: staging/linux
@@ -298,7 +298,7 @@ jobs:
           cat dist/SHA256SUMS.txt
 
       - name: Upload packaged release bundle
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release-archives
           retention-days: 14
@@ -315,14 +315,32 @@ jobs:
       id-token: write
       attestations: write
     steps:
+      - name: Checkout release upload script
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.prepare.outputs.checkout_sha }}
+          persist-credentials: false
+          sparse-checkout: scripts/upload_release_assets.py
+          sparse-checkout-cone-mode: false
+
+      - name: Verify release is absent or still a draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          python3 scripts/upload_release_assets.py check-draft \
+            --repo "$REPO" \
+            --tag "$TAG"
+
       - name: Download packaged release bundle
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: release-archives
           path: dist
 
       - name: Attest build provenance
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
         with:
           subject-path: |
             dist/UrGLDrv-*
@@ -331,31 +349,25 @@ jobs:
       - name: Attach assets to draft GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
           TAG: ${{ needs.prepare.outputs.tag }}
           CHECKOUT_SHA: ${{ needs.prepare.outputs.checkout_sha }}
           IS_PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
-          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
         run: |
           set -euo pipefail
-          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ || "$TAG" == *".."* ]]; then
-            echo "::error::Invalid release tag format: $TAG"
-            exit 1
+          args=(
+            upload
+            --repo "$REPO"
+            --tag "$TAG"
+            --sha "$CHECKOUT_SHA"
+            --title "UrGLDrv $TAG"
+            --dist-dir dist
+            --run-id "$RUN_ID"
+            --run-attempt "$RUN_ATTEMPT"
+          )
+          if [[ "$IS_PRERELEASE" == "true" ]]; then
+            args+=(--prerelease)
           fi
-          if [[ ! "$CHECKOUT_SHA" =~ ^[0-9a-f]{40}$ ]]; then
-            echo "::error::Invalid commit SHA: $CHECKOUT_SHA"
-            exit 1
-          fi
-          if rel_json="$(gh release view "$TAG" --repo "$REPO" --json isDraft 2>/dev/null)"; then
-            is_draft="$(printf '%s' "$rel_json" | jq -r '.isDraft')"
-            if [[ "$is_draft" != "true" ]]; then
-              echo "::error::Release ${TAG} is already published; refusing to overwrite published assets"
-              exit 1
-            fi
-            gh release upload "$TAG" dist/* --repo "$REPO" --clobber
-          else
-            args=(--repo "$REPO" --target "$CHECKOUT_SHA" --draft --generate-notes --title "UrGLDrv $TAG")
-            if [[ "$IS_PRERELEASE" == "true" ]]; then
-              args+=(--prerelease)
-            fi
-            gh release create "$TAG" dist/* "${args[@]}"
-          fi
+          python3 scripts/upload_release_assets.py "${args[@]}"

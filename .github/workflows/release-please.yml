@@ -24,17 +24,32 @@ jobs:
     outputs:
       release_created: ${{ steps.release.outputs.release_created }}
       tag_name: ${{ steps.release.outputs.tag_name }}
+      uses_custom_token: ${{ steps.token_mode.outputs.uses_custom_token }}
     steps:
-      - uses: googleapis/release-please-action@5c625bfb5d1ff62eadeeb3772007f7f66fdcf071 # v4
+      - name: Detect custom Release Please token
+        id: token_mode
+        env:
+          CUSTOM_TOKEN: ${{ secrets.RELEASE_PLEASE_TOKEN }}
+        run: |
+          if [ -n "$CUSTOM_TOKEN" ]; then
+            echo "uses_custom_token=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "uses_custom_token=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      # Setting RELEASE_PLEASE_TOKEN lets Release Please PRs trigger Bug Audit CI checks
+      # (and triggers release.yml via the pushed tag instead of workflow_call).
+      - uses: googleapis/release-please-action@5c625bfb5d1ff62eadeeb3772007f7f66fdcf071 # v4.4.1
         id: release
         with:
+          token: ${{ secrets.RELEASE_PLEASE_TOKEN || github.token }}
           config-file: .release-please-config.json
           manifest-file: .release-please-manifest.json
 
   release:
     name: Build & Attach Release Assets
     needs: release-please
-    if: ${{ needs.release-please.outputs.release_created == 'true' }}
+    if: ${{ needs.release-please.outputs.release_created == 'true' && needs.release-please.outputs.uses_custom_token != 'true' }}
     permissions:
       contents: write
       id-token: write

@@ -29,7 +29,7 @@ jobs:
 
       - name: Install what the script tests need
         run: |
-          sudo apt-get install -y --no-install-recommends python3-numpy python3-pil imagemagick
+          sudo apt-get install -y --no-install-recommends python3-numpy python3-pil python3-yaml imagemagick
           # ImageMagick 6 calls the program `convert`. It takes the same options.
           command -v magick || sudo ln -s "$(command -v convert)" /usr/local/bin/magick
 
