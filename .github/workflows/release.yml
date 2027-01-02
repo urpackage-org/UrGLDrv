@@ -1,0 +1,381 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_call:
+    inputs:
+      tag:
+        description: "Release tag to build and attach (for example v0.3.9)"
+        type: string
+        required: true
+      target_sha:
+        description: "Commit SHA to build when called from Release Please before tag propagation"
+        type: string
+        required: false
+        default: ""
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Optional tag to build and attach (must be run from refs/tags/<tag>; leave empty for a workflow-artifact dry run)"
+        type: string
+        required: false
+        default: ""
+
+concurrency:
+  group: release-${{ inputs.tag || (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/') && github.ref_name) || format('dryrun-{0}-{1}', github.ref_name, github.run_id) }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    name: Resolve Release Ref
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+      checkout_sha: ${{ steps.resolve.outputs.checkout_sha }}
+      should_release: ${{ steps.resolve.outputs.should_release }}
+      prerelease: ${{ steps.resolve.outputs.prerelease }}
+    steps:
+      - name: Validate tag and resolve immutable commit SHA
+        id: resolve
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          INPUT_TAG: ${{ inputs.tag }}
+          TARGET_SHA: ${{ inputs.target_sha }}
+          GIT_SHA: ${{ github.sha }}
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          tag=""
+          should_release="false"
+
+          if [[ -n "$INPUT_TAG" ]]; then
+            tag="$INPUT_TAG"
+            should_release="true"
+          elif [[ "$EVENT_NAME" == "push" && "$REF_TYPE" == "tag" ]]; then
+            tag="$REF_NAME"
+            should_release="true"
+          else
+            tag="v0.0.0-dev.${GIT_SHA:0:7}"
+            should_release="false"
+          fi
+
+          if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ || "$tag" == *".."* ]]; then
+            echo "::error::Invalid release tag format: $tag"
+            exit 1
+          fi
+
+          if [[ -n "$TARGET_SHA" && ! "$TARGET_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Invalid target_sha format: $TARGET_SHA"
+            exit 1
+          fi
+
+          if [[ "$should_release" == "true" ]]; then
+            ref_err="$(mktemp)"
+            trap 'rm -f "$ref_err"' EXIT
+            if ref_json="$(gh api "repos/${REPO}/git/ref/tags/${tag}" 2>"$ref_err")"; then
+              obj_type="$(printf '%s' "$ref_json" | jq -r '.object.type')"
+              obj_sha="$(printf '%s' "$ref_json" | jq -r '.object.sha')"
+              if [[ "$obj_type" == "tag" ]]; then
+                checkout_sha="$(gh api "repos/${REPO}/git/tags/${obj_sha}" --jq '.object.sha')"
+              else
+                checkout_sha="$obj_sha"
+              fi
+            elif grep -qiE '404|not found' "$ref_err"; then
+              if [[ -n "$TARGET_SHA" ]]; then
+                checkout_sha="$TARGET_SHA"
+              else
+                echo "::error::Tag ${tag} does not exist in ${REPO}"
+                exit 1
+              fi
+            else
+              cat "$ref_err" >&2
+              echo "::error::Failed to inspect tag ${tag} in ${REPO}"
+              exit 1
+            fi
+
+            if [[ ! "$checkout_sha" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "::error::Could not resolve commit SHA for ${tag}: ${checkout_sha}"
+              exit 1
+            fi
+
+            # Attestations bind to github.sha; refuse to attest a different commit.
+            if [[ "$checkout_sha" != "$GIT_SHA" ]]; then
+              echo "::error::Resolved commit ${checkout_sha} for ${tag} does not match workflow commit ${GIT_SHA}. Run workflow_dispatch from refs/tags/${tag}."
+              exit 1
+            fi
+          else
+            checkout_sha="$GIT_SHA"
+          fi
+
+          prerelease="false"
+          if [[ "$tag" == *-* ]]; then
+            prerelease="true"
+          fi
+
+          {
+            echo "tag=${tag}"
+            echo "checkout_sha=${checkout_sha}"
+            echo "should_release=${should_release}"
+            echo "prerelease=${prerelease}"
+          } >> "$GITHUB_OUTPUT"
+
+  build-windows:
+    name: Build Windows (${{ matrix.arch }})
+    needs: prepare
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            scripts: |
+              call scripts\build_win_core.bat || exit /b 1
+              set "URGL_CORE_LIB=build_core_win_x64\urgl_core.lib"
+              call scripts\build_win64.bat || exit /b 1
+              call scripts\build_ut99_win64.bat || exit /b 1
+              call scripts\test_win.bat || exit /b 1
+              if not exist "build_win64\UrGLDrv.dll" exit /b 1
+              if not exist "build_ut99_win64\UrGLDrv.dll" exit /b 1
+            artifact_paths: |
+              build_win64/UrGLDrv.dll
+              build_ut99_win64/UrGLDrv.dll
+          - arch: x86
+            scripts: |
+              call scripts\build_win_core.bat || exit /b 1
+              set "URGL_CORE_LIB=build_core_win_x86\urgl_core.lib"
+              call scripts\build_win32.bat || exit /b 1
+              call scripts\build_ut99_win32.bat || exit /b 1
+              call scripts\build_ut99_436_win32.bat || exit /b 1
+              call scripts\test_win.bat || exit /b 1
+              if not exist "build_win32\UrGLDrv.dll" exit /b 1
+              if not exist "build_ut99_win32\UrGLDrv.dll" exit /b 1
+              if not exist "build_ut99_436_win32\UrGLDrv.dll" exit /b 1
+            artifact_paths: |
+              build_win32/UrGLDrv.dll
+              build_ut99_win32/UrGLDrv.dll
+              build_ut99_436_win32/UrGLDrv.dll
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.prepare.outputs.checkout_sha }}
+          persist-credentials: false
+
+      - name: Setup MSVC (${{ matrix.arch }})
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1
+        with:
+          arch: ${{ matrix.arch }}
+
+      - name: Build and verify Windows DLLs (${{ matrix.arch }})
+        shell: cmd
+        run: ${{ matrix.scripts }}
+
+      - name: Upload Windows DLLs (${{ matrix.arch }})
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: windows-dlls-${{ matrix.arch }}
+          retention-days: 7
+          if-no-files-found: error
+          path: ${{ matrix.artifact_paths }}
+
+  build-linux:
+    name: Build Linux x64 (Ubuntu 22.04)
+    needs: prepare
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.prepare.outputs.checkout_sha }}
+          persist-credentials: false
+
+      - name: Install optional PNG header for Linux screenshot encoder
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libpng-dev
+
+      - name: Generate clean-room Linux CI link stubs
+        run: python3 scripts/build_linux_ci_stubs.py --out-dir /tmp/urgl-stubs
+
+      - name: Configure and build Release Linux targets and CPU tests
+        run: |
+          cmake -S . -B build-release \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CXX_FLAGS="-O2 -Wall -Wextra -Werror -Wno-unused-parameter -Wno-error=maybe-uninitialized" \
+            -DUT2004_SYSTEM_DIR=/tmp/urgl-stubs/ut2004 \
+            -DUT99_SYSTEM_DIR=/tmp/urgl-stubs/ut99
+          cmake --build build-release --parallel --target \
+            UrGLDrv UrGLDrv_UT99 \
+            test_abi_layout test_ut99_abi_layout test_ut99_draw test_ut2004_device \
+            test_linux_screenshot test_linux_screenshot_fallback test_linux_screenshot_stored \
+            test_sidecar_pbr test_frame_timing test_config test_material_translate test_parser_fuzz
+
+      - name: Run Linux CPU, ABI, screenshot, and packaging tests
+        run: |
+          ctest --test-dir build-release --no-tests=error \
+            -E "^(gl_backend_headless|present_ut2004|present_ut99|script_results|pack_upbr)$" \
+            --output-on-failure
+
+      - name: Verify ELF metadata and absence of sanitizers
+        run: |
+          set -euo pipefail
+          for so in build-release/UrGLDrv.so build-release/ut99/UrGLDrv.so; do
+            echo "=== $so ==="
+            dyn="$(readelf -d "$so")"
+            printf '%s\n' "$dyn" | grep -E 'NEEDED|SONAME|RUNPATH'
+            for req in '\[Core\.so\]' '\[Engine\.so\]' '\[libSDL3\.so\.0\]'; do
+              printf '%s\n' "$dyn" | grep -Eq "NEEDED.*${req}"
+            done
+            if printf '%s\n' "$dyn" | grep -Eqi 'libasan|libubsan|libstdc\+\+|libgcc_s'; then
+              echo "::error::Unexpected runtime dependency in $so"
+              exit 1
+            fi
+            ver="$(readelf --wide --version-info "$so")"
+            if [[ "$ver" != *"SDL3_0.0.0"* ]]; then
+              echo "::error::Missing SDL3_0.0.0 symbol version in $so"
+              exit 1
+            fi
+          done
+          python3 - <<'PY'
+          from pathlib import Path
+          import sys
+          sys.path.insert(0, "scripts")
+          import package_release as pr
+          by_lib = {t.library: t for t in pr.TARGETS}
+          for rel in ("UrGLDrv.so", "ut99/UrGLDrv.so"):
+              pr.check_library(by_lib[rel], (Path("build-release") / rel).read_bytes())
+          print("OK: check_library passed for both Linux targets")
+          PY
+
+      - name: Upload Linux .so artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: linux-so
+          retention-days: 7
+          if-no-files-found: error
+          path: |
+            build-release/UrGLDrv.so
+            build-release/ut99/UrGLDrv.so
+
+  package:
+    name: Package Release Archives
+    needs: [prepare, build-windows, build-linux]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.prepare.outputs.checkout_sha }}
+          persist-credentials: false
+
+      - name: Download Windows DLLs
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: windows-dlls-*
+          path: staging/windows
+          merge-multiple: true
+
+      - name: Download Linux .so binaries
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: linux-so
+          path: staging/linux
+
+      - name: Package release archives and SHA256SUMS.txt
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ || "$TAG" == *".."* ]]; then
+            echo "::error::Invalid release tag format: $TAG"
+            exit 1
+          fi
+          python3 scripts/package_release.py \
+            --version "$TAG" \
+            --windows-dir staging/windows \
+            --linux-dir staging/linux \
+            --out-dir dist
+          ls -la dist
+          cat dist/SHA256SUMS.txt
+
+      - name: Upload packaged release bundle
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-archives
+          retention-days: 14
+          if-no-files-found: error
+          path: dist/*
+
+  package-and-release:
+    name: Attest & Attach Release Assets
+    needs: [prepare, package]
+    if: ${{ needs.prepare.outputs.should_release == 'true' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Checkout release upload script
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.prepare.outputs.checkout_sha }}
+          persist-credentials: false
+          sparse-checkout: scripts/upload_release_assets.py
+          sparse-checkout-cone-mode: false
+
+      - name: Verify release is absent or still a draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          python3 scripts/upload_release_assets.py check-draft \
+            --repo "$REPO" \
+            --tag "$TAG"
+
+      - name: Download packaged release bundle
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-archives
+          path: dist
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with:
+          subject-path: |
+            dist/UrGLDrv-*
+            dist/SHA256SUMS.txt
+
+      - name: Attach assets to draft GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          CHECKOUT_SHA: ${{ needs.prepare.outputs.checkout_sha }}
+          IS_PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          args=(
+            upload
+            --repo "$REPO"
+            --tag "$TAG"
+            --sha "$CHECKOUT_SHA"
+            --title "UrGLDrv $TAG"
+            --dist-dir dist
+            --run-id "$RUN_ID"
+            --run-attempt "$RUN_ATTEMPT"
+          )
+          if [[ "$IS_PRERELEASE" == "true" ]]; then
+            args+=(--prerelease)
+          fi
+          python3 scripts/upload_release_assets.py "${args[@]}"

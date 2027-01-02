@@ -229,6 +229,17 @@ RenderDevice=UrGLDrv.UrGLRenderDevice
 
 4. Launch the game.
 
+### Verifying downloads
+
+Every release ships with `SHA256SUMS.txt`. CI-built releases also include GitHub build provenance attestations. Check a downloaded archive before copying it into your game folder:
+
+```bash
+sha256sum -c SHA256SUMS.txt --ignore-missing
+gh attestation verify <file> --owner urpackage-org
+```
+
+Use `--repo urpackage-org/UrGLDrv` instead of `--owner urpackage-org` to restrict verification to this repository.
+
 ### Remove UrGLDrv
 
 1. Close the game.

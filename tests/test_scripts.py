@@ -4,6 +4,8 @@ import contextlib
 import io
 import json
 import os
+import re
+import shutil
 import signal
 from pathlib import Path
 import subprocess
@@ -12,6 +14,11 @@ import tempfile
 import time
 import unittest
 from unittest.mock import Mock, patch
+
+try:
+    import yaml
+except ImportError:
+    yaml = None
 
 try:
     import numpy  # noqa: F401
@@ -26,7 +33,10 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 import ab_deterministic as deterministic
 import ab_parity_test as ab
+import build_linux_ci_stubs as linux_stubs
+import package_release
 import parity_soak_and_bench as soak
+import upload_release_assets as upload_assets
 
 
 class ScriptResults(unittest.TestCase):
@@ -595,6 +605,1152 @@ else:
         result = self.run_smoke_check("check_ppm_nonblank", str(self.black))
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("screenshot looks blank", result.stderr)
+
+
+class BuildLinuxCiStubs(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.out = Path(self.temp.name)
+
+    def test_builds_all_six_stubs_with_sonames_and_sdl3_version_node(self):
+        if not sys.platform.startswith("linux"):
+            self.skipTest("Linux ELF stub test")
+        if shutil.which("readelf") is None:
+            self.skipTest("readelf not available")
+        built = linux_stubs.build_all_stubs(self.out)
+        self.assertEqual(len(built), 6)
+        expected = {
+            ("ut2004", "Core.so"),
+            ("ut2004", "Engine.so"),
+            ("ut2004", "libSDL3.so.0"),
+            ("ut99", "Core.so"),
+            ("ut99", "Engine.so"),
+            ("ut99", "libSDL3.so.0"),
+        }
+        self.assertEqual({(p.parent.name, p.name) for p in built}, expected)
+
+        for stub in linux_stubs.STUB_LIBRARIES:
+            path = self.out / stub.subdir / stub.soname
+            self.assertTrue(path.is_file(), path)
+            dyn = subprocess.check_output(["readelf", "-d", str(path)], text=True)
+            self.assertIn(f"Library soname: [{stub.soname}]", dyn)
+            self.assertNotIn("(NEEDED)", dyn)
+
+            syms = subprocess.check_output(["readelf", "--wide", "--dyn-syms", str(path)], text=True)
+            for fn in stub.functions:
+                expected_name = f"{fn}@@{stub.version_node}" if stub.version_node else fn
+                self.assertRegex(
+                    syms,
+                    rf"\bFUNC\s+GLOBAL\s+DEFAULT\s+\d+\s+{re.escape(expected_name)}\b",
+                )
+            for obj in stub.objects:
+                self.assertRegex(
+                    syms,
+                    rf"\b{obj.size}\s+OBJECT\s+GLOBAL\s+DEFAULT\s+\d+\s+{re.escape(obj.name)}\b",
+                )
+            if stub.soname == "libSDL3.so.0":
+                self.assertNotIn("SDL_SavePNG_IO", syms)
+
+    def test_rejects_invalid_stub_definitions(self):
+        bad_fn = linux_stubs.StubLibrary("ut2004", "Core.so", functions=("bad;name",))
+        with self.assertRaises(ValueError):
+            linux_stubs.render_stub_c(bad_fn)
+        bad_ver = linux_stubs.StubLibrary(
+            "ut2004", "libSDL3.so.0", functions=("SDL_free",), version_node="SDL3 { }"
+        )
+        with self.assertRaises(ValueError):
+            linux_stubs.render_version_script(bad_ver)
+        dup = linux_stubs.StubLibrary(
+            "ut2004", "Core.so", functions=("GLog",), objects=(linux_stubs.ObjectSymbol("GLog", 8),)
+        )
+        with self.assertRaises(ValueError):
+            linux_stubs.render_stub_c(dup)
+
+
+class FakeGitHubCLI:
+    """In-memory mock of `gh` enforcing GitHub Release asset uniqueness and no `--clobber`."""
+
+    def __init__(
+        self,
+        *,
+        exists: bool = False,
+        is_draft: bool = True,
+        release_id: int = 4242,
+        initial_assets: list[dict] | None = None,
+        view_error: tuple[int, str] | None = None,
+        view_hook=None,
+        list_hook=None,
+        get_asset_hook=None,
+        fail_upload_on_call: int | None = None,
+        leave_starter_on_failed_upload: bool = False,
+        fail_patch_predicate=None,
+        ambiguous_patch_predicate=None,
+        size_override: dict[str, int] | None = None,
+        paginate_chunk_size: int | None = None,
+    ):
+        self.exists = exists
+        self.is_draft = is_draft
+        self.release_id = release_id
+        self.view_error = view_error
+        self.view_hook = view_hook
+        self.list_hook = list_hook
+        self.get_asset_hook = get_asset_hook
+        self.fail_upload_on_call = fail_upload_on_call
+        self.leave_starter_on_failed_upload = leave_starter_on_failed_upload
+        self.fail_patch_predicate = fail_patch_predicate
+        self.ambiguous_patch_predicate = ambiguous_patch_predicate
+        self.size_override = dict(size_override or {})
+        self.paginate_chunk_size = paginate_chunk_size
+        self.commands: list[list[str]] = []
+        self.view_calls = 0
+        self.list_calls = 0
+        self.upload_calls = 0
+        self.assets: dict[int, dict] = {}
+        self.next_id = 100
+        for asset in initial_assets or []:
+            self.assets[asset["id"]] = dict(asset)
+            self.next_id = max(self.next_id, asset["id"] + 1)
+
+    def __call__(self, cmd):
+        cmd_list = list(cmd)
+        self.commands.append(cmd_list)
+        if "--clobber" in cmd_list:
+            raise AssertionError(f"Destructive --clobber passed to gh: {cmd_list}")
+        if cmd_list[:3] == ["gh", "release", "view"]:
+            self.view_calls += 1
+            if self.view_hook is not None:
+                self.view_hook(self.view_calls, self)
+            if self.view_error is not None:
+                rc, err = self.view_error
+                return upload_assets.CommandResult(rc, "", err)
+            if not self.exists:
+                return upload_assets.CommandResult(1, "", "release not found\n")
+            fields = cmd_list[cmd_list.index("--json") + 1].split(",")
+            payload = {}
+            if "isDraft" in fields:
+                payload["isDraft"] = self.is_draft
+            if "databaseId" in fields:
+                payload["databaseId"] = self.release_id
+            return upload_assets.CommandResult(0, json.dumps(payload), "")
+
+        if cmd_list[:3] == ["gh", "release", "create"]:
+            if self.exists:
+                return upload_assets.CommandResult(1, "", "release already exists\n")
+            repo_idx = cmd_list.index("--repo")
+            file_args = cmd_list[4:repo_idx]
+            self.exists = True
+            self.is_draft = "--draft" in cmd_list
+            for file_arg in file_args:
+                p = Path(file_arg)
+                asset_id = self.next_id
+                self.next_id += 1
+                self.assets[asset_id] = {
+                    "id": asset_id,
+                    "name": p.name,
+                    "size": p.stat().st_size,
+                    "state": "uploaded",
+                }
+            return upload_assets.CommandResult(0, "https://github.com/example/repo/releases/tag/v1\n", "")
+
+        if cmd_list[:3] == ["gh", "release", "upload"]:
+            self.upload_calls += 1
+            repo_idx = cmd_list.index("--repo")
+            file_args = cmd_list[4:repo_idx]
+            if self.fail_upload_on_call is not None and self.upload_calls == self.fail_upload_on_call:
+                if self.leave_starter_on_failed_upload and file_args:
+                    p = Path(file_args[0])
+                    asset_id = self.next_id
+                    self.next_id += 1
+                    self.assets[asset_id] = {
+                        "id": asset_id,
+                        "name": p.name,
+                        "size": 0,
+                        "state": "starter",
+                    }
+                return upload_assets.CommandResult(1, "", "HTTP 502: Bad Gateway\n")
+            for file_arg in file_args:
+                p = Path(file_arg)
+                if any(a["name"] == p.name for a in self.assets.values()):
+                    return upload_assets.CommandResult(1, "", f"HTTP 422: already_exists ({p.name})\n")
+                asset_id = self.next_id
+                self.next_id += 1
+                self.assets[asset_id] = {
+                    "id": asset_id,
+                    "name": p.name,
+                    "size": p.stat().st_size,
+                    "state": "uploaded",
+                }
+            return upload_assets.CommandResult(0, "", "")
+
+        if cmd_list[:2] == ["gh", "api"]:
+            if "--paginate" in cmd_list and cmd_list[2].endswith(f"/releases/{self.release_id}/assets"):
+                self.list_calls += 1
+                if self.list_hook is not None:
+                    hook_res = self.list_hook(self.list_calls, self)
+                    if hook_res is not None:
+                        return hook_res
+                rows = []
+                for asset in sorted(self.assets.values(), key=lambda a: a["id"]):
+                    row = dict(asset)
+                    if row["name"] in self.size_override:
+                        row["size"] = self.size_override[row["name"]]
+                    rows.append(row)
+                if self.paginate_chunk_size and rows:
+                    chunks = [
+                        json.dumps(rows[i:i + self.paginate_chunk_size])
+                        for i in range(0, len(rows), self.paginate_chunk_size)
+                    ]
+                    return upload_assets.CommandResult(0, "".join(chunks), "")
+                return upload_assets.CommandResult(0, json.dumps(rows), "")
+
+            if cmd_list[2:4] == ["-X", "PATCH"]:
+                asset_id = int(cmd_list[4].rsplit("/", 1)[-1])
+                name_field = cmd_list[cmd_list.index("-f") + 1]
+                assert name_field.startswith("name=")
+                new_name = name_field[len("name="):]
+                if self.fail_patch_predicate and self.fail_patch_predicate(asset_id, new_name):
+                    return upload_assets.CommandResult(1, "", f"HTTP 500: simulated PATCH failure for {new_name}\n")
+                if asset_id not in self.assets:
+                    return upload_assets.CommandResult(1, "", f"HTTP 404: asset {asset_id} not found\n")
+                for other_id, other in self.assets.items():
+                    if other_id != asset_id and other["name"] == new_name:
+                        return upload_assets.CommandResult(1, "", f"HTTP 422: already_exists ({new_name})\n")
+                self.assets[asset_id]["name"] = new_name
+                if self.ambiguous_patch_predicate and self.ambiguous_patch_predicate(asset_id, new_name):
+                    return upload_assets.CommandResult(
+                        1, "", f"HTTP 502: connection reset after server applied PATCH to {new_name}\n"
+                    )
+                return upload_assets.CommandResult(0, json.dumps(self.assets[asset_id]), "")
+
+            if cmd_list[2:4] == ["-X", "DELETE"]:
+                asset_id = int(cmd_list[4].rsplit("/", 1)[-1])
+                if asset_id not in self.assets:
+                    return upload_assets.CommandResult(1, "", f"HTTP 404: asset {asset_id} not found\n")
+                del self.assets[asset_id]
+                return upload_assets.CommandResult(0, "", "")
+
+            if len(cmd_list) == 3 and "/releases/assets/" in cmd_list[2]:
+                asset_id = int(cmd_list[2].rsplit("/", 1)[-1])
+                if self.get_asset_hook is not None:
+                    hook_res = self.get_asset_hook(asset_id, self)
+                    if hook_res is not None:
+                        return hook_res
+                if asset_id not in self.assets:
+                    return upload_assets.CommandResult(1, "", f"HTTP 404: asset {asset_id} not found\n")
+                return upload_assets.CommandResult(0, json.dumps(self.assets[asset_id]), "")
+
+        raise AssertionError(f"Unexpected gh command in test: {cmd_list}")
+
+
+class UploadReleaseAssetsTests(unittest.TestCase):
+    REPO = "urpackage-org/UrGLDrv"
+    TAG = "v0.3.9"
+    SHA = "a" * 40
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.dist = Path(self.temp.name) / "dist"
+        self.dist.mkdir()
+
+    def write_dist_files(self, mapping: dict[str, bytes]) -> None:
+        for name, data in mapping.items():
+            (self.dist / name).write_bytes(data)
+
+    def run_cli(self, argv: list[str], runner: FakeGitHubCLI) -> tuple[int, str, str]:
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            rc = upload_assets.main(argv, runner=runner)
+        return rc, stdout.getvalue(), stderr.getvalue()
+
+    def upload_argv(self, *, tag: str = TAG, prerelease: bool = False, run_id: str = "9001", attempt: str = "2"):
+        argv = [
+            "upload",
+            "--repo", self.REPO,
+            "--tag", tag,
+            "--sha", self.SHA,
+            "--title", f"UrGLDrv {tag}",
+            "--dist-dir", str(self.dist),
+            "--run-id", run_id,
+            "--run-attempt", attempt,
+        ]
+        if prerelease:
+            argv.append("--prerelease")
+        return argv
+
+    def test_check_draft_states(self):
+        # Missing release -> pass
+        gh = FakeGitHubCLI(exists=False)
+        rc, out, _ = self.run_cli(["check-draft", "--repo", self.REPO, "--tag", self.TAG], gh)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("does not exist yet", out)
+
+        # Existing draft -> pass
+        gh = FakeGitHubCLI(exists=True, is_draft=True)
+        rc, out, _ = self.run_cli(["check-draft", "--repo", self.REPO, "--tag", self.TAG], gh)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("is a draft", out)
+
+        # Published release -> fail with ::error::
+        gh = FakeGitHubCLI(exists=True, is_draft=False)
+        rc, out, _ = self.run_cli(["check-draft", "--repo", self.REPO, "--tag", self.TAG], gh)
+        self.assertNotEqual(rc, 0)
+        self.assertIn("::error::", out)
+        self.assertIn("already published", out)
+
+        # API/auth error -> fail (must NOT be misclassified as missing release)
+        gh = FakeGitHubCLI(view_error=(1, "HTTP 401: Bad credentials\n"))
+        rc, out, _ = self.run_cli(["check-draft", "--repo", self.REPO, "--tag", self.TAG], gh)
+        self.assertNotEqual(rc, 0)
+        self.assertIn("::error::", out)
+        self.assertIn("Bad credentials", out)
+
+    def test_upload_fresh_create_and_prerelease_flag(self):
+        self.write_dist_files({
+            "SHA256SUMS.txt": b"checksums\n",
+            "UrGLDrv-v0.3.9-ut99-win64-v469f.zip": b"ut99",
+            "UrGLDrv-v0.3.9-ut2004-win64-v3374.zip": b"ut2004",
+        })
+        for tag, prerelease in (("v0.3.9", False), ("v0.3.9-rc.1", True)):
+            with self.subTest(tag=tag, prerelease=prerelease):
+                gh = FakeGitHubCLI(exists=False)
+                rc, out, _ = self.run_cli(self.upload_argv(tag=tag, prerelease=prerelease), gh)
+                self.assertEqual(rc, 0, out)
+                create_cmd = [c for c in gh.commands if c[:3] == ["gh", "release", "create"]]
+                self.assertEqual(len(create_cmd), 1)
+                cmd = create_cmd[0]
+                self.assertNotIn("--clobber", cmd)
+                self.assertIn("--draft", cmd)
+                self.assertIn("--generate-notes", cmd)
+                self.assertEqual("--prerelease" in cmd, prerelease)
+                repo_idx = cmd.index("--repo")
+                uploaded_names = [Path(p).name for p in cmd[4:repo_idx]]
+                self.assertEqual(
+                    uploaded_names,
+                    [
+                        "UrGLDrv-v0.3.9-ut2004-win64-v3374.zip",
+                        "UrGLDrv-v0.3.9-ut99-win64-v469f.zip",
+                        "SHA256SUMS.txt",
+                    ],
+                )
+
+    def test_upload_draft_update_lifecycle_and_promotion_order(self):
+        self.write_dist_files({
+            "SHA256SUMS.txt": b"new-checksums-data\n",
+            "UrGLDrv-v0.3.9-ut2004-linux-x64-v3374.tar.gz": b"new-linux-bytes",
+            "UrGLDrv-v0.3.9-ut2004-win64-v3374.zip": b"new-win64-bytes-longer",
+            "UrGLDrv-v0.3.9-ut99-linux-x64-v469f.tar.gz": b"brand-new-asset",
+        })
+        initial_assets = [
+            {"id": 10, "name": "UrGLDrv-v0.3.9-ut2004-linux-x64-v3374.tar.gz", "size": 5, "state": "uploaded"},
+            {"id": 11, "name": "UrGLDrv-v0.3.9-ut2004-win64-v3374.zip", "size": 6, "state": "uploaded"},
+            {"id": 12, "name": "SHA256SUMS.txt", "size": 7, "state": "uploaded"},
+        ]
+        gh = FakeGitHubCLI(
+            exists=True,
+            is_draft=True,
+            initial_assets=initial_assets,
+            paginate_chunk_size=2,
+        )
+        rc, out, _ = self.run_cli(self.upload_argv(run_id="777", attempt="3"), gh)
+        self.assertEqual(rc, 0, out)
+
+        # Zero --clobber anywhere and every upload used staging-<run_id>-<attempt>-<8hex>-<name>.
+        upload_cmds = [c for c in gh.commands if c[:3] == ["gh", "release", "upload"]]
+        self.assertEqual(len(upload_cmds), 4)
+        nonces = set()
+        for cmd in upload_cmds:
+            self.assertNotIn("--clobber", cmd)
+            staged_name = Path(cmd[4]).name
+            m = re.match(r"^staging-777-3-([0-9a-f]{8})-", staged_name)
+            self.assertIsNotNone(m, staged_name)
+            nonces.add(m.group(1))
+            self.assertFalse(staged_name.startswith("."))
+        self.assertEqual(len(nonces), 1)
+        nonce = next(iter(nonces))
+
+        # Verify phase order and that EVERY mutating PATCH and DELETE is immediately preceded by a draft view.
+        view_indices = [i for i, c in enumerate(gh.commands) if c[:3] == ["gh", "release", "view"]]
+        upload_indices = [i for i, c in enumerate(gh.commands) if c[:3] == ["gh", "release", "upload"]]
+        list_indices = [i for i, c in enumerate(gh.commands) if "--paginate" in c]
+        patch_indices = [i for i, c in enumerate(gh.commands) if c[2:4] == ["-X", "PATCH"]]
+        delete_indices = [i for i, c in enumerate(gh.commands) if c[2:4] == ["-X", "DELETE"]]
+
+        self.assertEqual(len(list_indices), 3)
+        self.assertLess(list_indices[0], view_indices[1])
+        self.assertLess(view_indices[1], min(upload_indices))
+        self.assertLess(max(upload_indices), list_indices[1])
+        self.assertLess(list_indices[1], min(patch_indices))
+        self.assertLess(max(patch_indices), list_indices[2])
+        self.assertLess(list_indices[2], min(delete_indices))
+        for mut_idx in upload_indices + patch_indices + delete_indices:
+            self.assertEqual(
+                gh.commands[mut_idx - 1][:3],
+                ["gh", "release", "view"],
+                f"Expected draft check immediately before mutation {gh.commands[mut_idx]}",
+            )
+        # Every Phase 4 DELETE must also verify live asset name via GET /releases/assets/<id> right beforehand.
+        for del_idx in delete_indices:
+            self.assertEqual(gh.commands[del_idx - 2][:2], ["gh", "api"])
+            self.assertIn("/releases/assets/", gh.commands[del_idx - 2][2])
+            self.assertEqual(len(gh.commands[del_idx - 2]), 3)
+
+        # Verify exact PATCH sequence: backup old -> promote new per binary, SHA256SUMS.txt strictly last.
+        patch_targets = [
+            (int(gh.commands[i][4].rsplit("/", 1)[-1]), gh.commands[i][gh.commands[i].index("-f") + 1][5:])
+            for i in patch_indices
+        ]
+        self.assertEqual(
+            [name for _aid, name in patch_targets],
+            [
+                f"backup-777-3-{nonce}-UrGLDrv-v0.3.9-ut2004-linux-x64-v3374.tar.gz",
+                "UrGLDrv-v0.3.9-ut2004-linux-x64-v3374.tar.gz",
+                f"backup-777-3-{nonce}-UrGLDrv-v0.3.9-ut2004-win64-v3374.zip",
+                "UrGLDrv-v0.3.9-ut2004-win64-v3374.zip",
+                "UrGLDrv-v0.3.9-ut99-linux-x64-v469f.tar.gz",
+                f"backup-777-3-{nonce}-SHA256SUMS.txt",
+                "SHA256SUMS.txt",
+            ],
+        )
+        # Only the 3 backed-up original IDs were deleted.
+        deleted_ids = [int(gh.commands[i][4].rsplit("/", 1)[-1]) for i in delete_indices]
+        self.assertEqual(deleted_ids, [10, 11, 12])
+
+        # Live assets now match exact new sizes with zero staging/backup leftovers.
+        final_by_name = {a["name"]: a for a in gh.assets.values()}
+        self.assertEqual(
+            {name: a["size"] for name, a in final_by_name.items()},
+            {
+                "UrGLDrv-v0.3.9-ut2004-linux-x64-v3374.tar.gz": len(b"new-linux-bytes"),
+                "UrGLDrv-v0.3.9-ut2004-win64-v3374.zip": len(b"new-win64-bytes-longer"),
+                "UrGLDrv-v0.3.9-ut99-linux-x64-v469f.tar.gz": len(b"brand-new-asset"),
+                "SHA256SUMS.txt": len(b"new-checksums-data\n"),
+            },
+        )
+
+    def test_upload_empty_draft_from_release_please(self):
+        self.write_dist_files({
+            "UrGLDrv-v0.3.9-ut2004-win64-v3374.zip": b"win64-bytes",
+            "SHA256SUMS.txt": b"sums\n",
+        })
+        gh = FakeGitHubCLI(exists=True, is_draft=True, initial_assets=[])
+        rc, out, _ = self.run_cli(self.upload_argv(run_id="101", attempt="1"), gh)
+        self.assertEqual(rc, 0, out)
+        # Zero backup deletions on an initially empty draft; SHA256SUMS.txt promoted last.
+        self.assertFalse(any(c[2:4] == ["-X", "DELETE"] for c in gh.commands))
+        patch_names = [
+            c[c.index("-f") + 1][5:] for c in gh.commands if c[2:4] == ["-X", "PATCH"]
+        ]
+        self.assertEqual(patch_names, ["UrGLDrv-v0.3.9-ut2004-win64-v3374.zip", "SHA256SUMS.txt"])
+        self.assertEqual(
+            {a["name"]: a["size"] for a in gh.assets.values()},
+            {"UrGLDrv-v0.3.9-ut2004-win64-v3374.zip": len(b"win64-bytes"), "SHA256SUMS.txt": len(b"sums\n")},
+        )
+
+    def test_upload_draft_upload_failure_leaves_originals_intact_and_cleans_staging(self):
+        self.write_dist_files({
+            "UrGLDrv-v0.3.9-a.zip": b"new-a",
+            "UrGLDrv-v0.3.9-b.zip": b"new-b",
+            "SHA256SUMS.txt": b"new-sums",
+        })
+        originals = [
+            {"id": 1, "name": "UrGLDrv-v0.3.9-a.zip", "size": 100, "state": "uploaded"},
+            {"id": 2, "name": "UrGLDrv-v0.3.9-b.zip", "size": 200, "state": "uploaded"},
+            {"id": 3, "name": "SHA256SUMS.txt", "size": 300, "state": "uploaded"},
+        ]
+        gh = FakeGitHubCLI(
+            exists=True,
+            is_draft=True,
+            initial_assets=originals,
+            fail_upload_on_call=2,
+            leave_starter_on_failed_upload=True,
+        )
+        rc, out, _ = self.run_cli(self.upload_argv(run_id="555", attempt="1"), gh)
+        self.assertNotEqual(rc, 0)
+        self.assertIn("::error::", out)
+        # No PATCHes attempted; originals 100% untouched; all staging assets (including starter) deleted.
+        self.assertFalse(any(c[2:4] == ["-X", "PATCH"] for c in gh.commands))
+        self.assertEqual(sorted(gh.assets.values(), key=lambda a: a["id"]), originals)
+
+    def test_upload_draft_size_mismatch_cleans_staging_and_leaves_originals_intact(self):
+        self.write_dist_files({
+            "UrGLDrv-v0.3.9-a.zip": b"new-a-bytes",
+            "SHA256SUMS.txt": b"new-sums",
+        })
+        originals = [
+            {"id": 1, "name": "UrGLDrv-v0.3.9-a.zip", "size": 99, "state": "uploaded"},
+            {"id": 2, "name": "SHA256SUMS.txt", "size": 88, "state": "uploaded"},
+        ]
+        gh = FakeGitHubCLI(
+            exists=True,
+            is_draft=True,
+            initial_assets=originals,
+            size_override={"staging-444-1-cafebabe-UrGLDrv-v0.3.9-a.zip": 3},
+        )
+        with patch.object(upload_assets.uuid, "uuid4", return_value=Mock(hex="cafebabe" + "0" * 24)):
+            rc, out, _ = self.run_cli(self.upload_argv(run_id="444", attempt="1"), gh)
+        self.assertNotEqual(rc, 0)
+        self.assertIn("Size mismatch", out)
+        self.assertFalse(any(c[2:4] == ["-X", "PATCH"] for c in gh.commands))
+        self.assertEqual(sorted(gh.assets.values(), key=lambda a: a["id"]), originals)
+
+    def test_upload_draft_mid_promotion_failure_rolls_back_cleanly(self):
+        self.write_dist_files({
+            "UrGLDrv-v0.3.9-a.zip": b"new-a",
+            "UrGLDrv-v0.3.9-b.zip": b"new-b",
+            "SHA256SUMS.txt": b"new-sums",
+        })
+        originals = [
+            {"id": 1, "name": "UrGLDrv-v0.3.9-a.zip", "size": 100, "state": "uploaded"},
+            {"id": 2, "name": "UrGLDrv-v0.3.9-b.zip", "size": 200, "state": "uploaded"},
+            {"id": 3, "name": "SHA256SUMS.txt", "size": 300, "state": "uploaded"},
+        ]
+        cases = [
+            (
+                "fail_promoting_second_binary",
+                lambda aid, name: aid >= 100 and name == "UrGLDrv-v0.3.9-b.zip",
+            ),
+            (
+                "fail_promoting_checksums",
+                lambda aid, name: aid >= 100 and name == "SHA256SUMS.txt",
+            ),
+            (
+                "fail_promoting_second_and_rollback_rename_uses_vacated_fallback",
+                lambda aid, name: (
+                    (aid >= 100 and name == "UrGLDrv-v0.3.9-b.zip")
+                    or name.startswith("staging-888-1-")
+                ),
+            ),
+        ]
+        for label, predicate in cases:
+            with self.subTest(case=label):
+                gh = FakeGitHubCLI(
+                    exists=True,
+                    is_draft=True,
+                    initial_assets=originals,
+                    fail_patch_predicate=predicate,
+                )
+                rc, out, _ = self.run_cli(self.upload_argv(run_id="888", attempt="1"), gh)
+                self.assertNotEqual(rc, 0)
+                self.assertIn("::error::", out)
+                # Every original asset ID is restored to its exact original name; zero staging/backup left.
+                self.assertEqual(sorted(gh.assets.values(), key=lambda a: a["id"]), originals)
+                # Every staging DELETE happens strictly AFTER rollback verification list!
+                list_indices = [i for i, c in enumerate(gh.commands) if "--paginate" in c]
+                delete_indices = [i for i, c in enumerate(gh.commands) if c[2:4] == ["-X", "DELETE"]]
+                self.assertTrue(delete_indices)
+                self.assertGreater(min(delete_indices), max(list_indices))
+                if label.endswith("vacated_fallback"):
+                    patch_names = [
+                        c[c.index("-f") + 1][5:] for c in gh.commands if c[2:4] == ["-X", "PATCH"]
+                    ]
+                    self.assertTrue(
+                        any(re.fullmatch(r"vacated-[0-9a-f]{8}-UrGLDrv-v0\.3\.9-a\.zip", n) for n in patch_names),
+                        patch_names,
+                    )
+
+        # If BOTH staging_name and vacated-{nonce}-{final_name} renames fail, NEVER delete staging asset!
+        with self.subTest(case="rollback_vacate_both_renames_fail_no_delete"):
+            gh = FakeGitHubCLI(
+                exists=True,
+                is_draft=True,
+                initial_assets=originals,
+                fail_patch_predicate=lambda aid, name: (
+                    (aid >= 100 and name == "UrGLDrv-v0.3.9-b.zip")
+                    or name.startswith(("staging-888-2-", "vacated-"))
+                ),
+            )
+            rc, out, _ = self.run_cli(self.upload_argv(run_id="888", attempt="2"), gh)
+            self.assertNotEqual(rc, 0)
+            self.assertIn("CRITICAL: ROLLBACK INCOMPLETE", out)
+            self.assertFalse(any(c[2:4] == ["-X", "DELETE"] for c in gh.commands))
+
+    def test_upload_rejects_published_release(self):
+        self.write_dist_files({"UrGLDrv-v0.3.9-a.zip": b"payload"})
+        originals = [{"id": 1, "name": "UrGLDrv-v0.3.9-a.zip", "size": 50, "state": "uploaded"}]
+        gh = FakeGitHubCLI(exists=True, is_draft=False, initial_assets=originals)
+        rc, out, _ = self.run_cli(self.upload_argv(), gh)
+        self.assertNotEqual(rc, 0)
+        self.assertIn("::error::", out)
+        self.assertIn("already published", out)
+        self.assertEqual(len(gh.commands), 1)
+        self.assertEqual(gh.commands[0][:3], ["gh", "release", "view"])
+        self.assertEqual(sorted(gh.assets.values(), key=lambda a: a["id"]), originals)
+
+    def test_upload_rejects_invalid_inputs_and_empty_dist(self):
+        gh = FakeGitHubCLI(exists=False)
+        # Empty dist directory
+        rc, out, _ = self.run_cli(self.upload_argv(), gh)
+        self.assertNotEqual(rc, 0)
+        self.assertIn("empty", out)
+        self.assertEqual(gh.commands, [])
+
+        # Hidden file rejected
+        (self.dist / ".hidden").write_bytes(b"nope")
+        rc, out, _ = self.run_cli(self.upload_argv(), gh)
+        self.assertNotEqual(rc, 0)
+        self.assertIn("Hidden", out)
+        (self.dist / ".hidden").unlink()
+
+        self.write_dist_files({"UrGLDrv-v0.3.9-a.zip": b"ok"})
+        for bad_tag in ("0.3.9", "v0.3.9..1", "v0.3.9;id"):
+            rc, out, _ = self.run_cli(self.upload_argv(tag=bad_tag), gh)
+            self.assertNotEqual(rc, 0)
+            self.assertIn("Invalid release tag", out)
+
+        bad_sha_argv = self.upload_argv()
+        bad_sha_argv[bad_sha_argv.index("--sha") + 1] = "not-a-sha"
+        rc, out, _ = self.run_cli(bad_sha_argv, gh)
+        self.assertNotEqual(rc, 0)
+        self.assertIn("Invalid commit SHA", out)
+        self.assertEqual(gh.commands, [])
+
+    def test_upload_rechecks_draft_and_release_id_before_destructive_phases(self):
+        """H1: Concurrent publish or databaseId swap aborts uploads, promotion, and backup deletion."""
+        self.write_dist_files({
+            "UrGLDrv-v0.3.9-a.zip": b"new-a",
+            "SHA256SUMS.txt": b"new-sums",
+        })
+        originals = [
+            {"id": 1, "name": "UrGLDrv-v0.3.9-a.zip", "size": 100, "state": "uploaded"},
+            {"id": 2, "name": "SHA256SUMS.txt", "size": 200, "state": "uploaded"},
+        ]
+
+        # 1) Published right before staging uploads begin (view #2).
+        def publish_before_upload(call_num, cli):
+            if call_num == 2:
+                cli.is_draft = False
+
+        gh = FakeGitHubCLI(exists=True, is_draft=True, initial_assets=originals, view_hook=publish_before_upload)
+        rc, out, _ = self.run_cli(self.upload_argv(run_id="601", attempt="1"), gh)
+        self.assertNotEqual(rc, 0)
+        self.assertIn("no longer a draft", out)
+        self.assertFalse(any(c[:3] == ["gh", "release", "upload"] for c in gh.commands))
+        self.assertFalse(any(c[2:4] == ["-X", "PATCH"] for c in gh.commands))
+        self.assertFalse(any(c[2:4] == ["-X", "DELETE"] for c in gh.commands))
+
+        # 2) Published BETWEEN staging upload #1 and upload #2 (view #3): aborts immediately WITHOUT running staging cleanup!
+        def publish_mid_staging(call_num, cli):
+            if call_num == 3:
+                cli.is_draft = False
+
+        gh = FakeGitHubCLI(exists=True, is_draft=True, initial_assets=originals, view_hook=publish_mid_staging)
+        rc, out, _ = self.run_cli(self.upload_argv(run_id="602", attempt="1"), gh)
+        self.assertNotEqual(rc, 0)
+        self.assertIn("no longer a draft", out)
+        self.assertEqual(len([c for c in gh.commands if c[:3] == ["gh", "release", "upload"]]), 1)
+        self.assertFalse(any(c[2:4] == ["-X", "PATCH"] for c in gh.commands))
+        self.assertFalse(any(c[2:4] == ["-X", "DELETE"] for c in gh.commands))
+
+        # 3) Published after staging uploads, immediately before promotion (view #4): aborts promotion & deletes.
+        def publish_before_promotion(call_num, cli):
+            if call_num == 4:
+                cli.is_draft = False
+
+        gh = FakeGitHubCLI(exists=True, is_draft=True, initial_assets=originals, view_hook=publish_before_promotion)
+        rc, out, _ = self.run_cli(self.upload_argv(run_id="602", attempt="2"), gh)
+        self.assertNotEqual(rc, 0)
+        self.assertIn("no longer a draft", out)
+        self.assertFalse(any(c[2:4] == ["-X", "PATCH"] for c in gh.commands))
+        self.assertFalse(any(c[2:4] == ["-X", "DELETE"] for c in gh.commands))
+        self.assertEqual(gh.assets[1]["name"], "UrGLDrv-v0.3.9-a.zip")
+        self.assertEqual(gh.assets[2]["name"], "SHA256SUMS.txt")
+
+        # 4) Published mid-promotion (after 1st backup rename, view #5): aborts immediately with ZERO rollback mutations.
+        def publish_mid_promotion(call_num, cli):
+            if call_num == 5:
+                cli.is_draft = False
+
+        gh = FakeGitHubCLI(exists=True, is_draft=True, initial_assets=originals, view_hook=publish_mid_promotion)
+        rc, out, _ = self.run_cli(self.upload_argv(run_id="603", attempt="1"), gh)
+        self.assertNotEqual(rc, 0)
+        self.assertIn("no longer a draft", out)
+        patch_cmds = [c for c in gh.commands if c[2:4] == ["-X", "PATCH"]]
+        # Only the 1st PATCH ran before publication; zero subsequent PATCH or DELETE calls!
+        self.assertEqual(len(patch_cmds), 1)
+        self.assertFalse(any(c[2:4] == ["-X", "DELETE"] for c in gh.commands))
+
+        # 5) Published after all 4 promotion PATCHes, right before backup deletion (view #8): aborts DELETE.
+        def publish_before_delete(call_num, cli):
+            if call_num == 8:
+                cli.is_draft = False
+
+        gh = FakeGitHubCLI(exists=True, is_draft=True, initial_assets=originals, view_hook=publish_before_delete)
+        rc, out, _ = self.run_cli(self.upload_argv(run_id="604", attempt="1"), gh)
+        self.assertNotEqual(rc, 0)
+        self.assertIn("no longer a draft", out)
+        self.assertEqual(len([c for c in gh.commands if c[2:4] == ["-X", "PATCH"]]), 4)
+        self.assertFalse(any(c[2:4] == ["-X", "DELETE"] for c in gh.commands))
+
+        # 6) Release databaseId changes mid-run (view #4): aborts promotion.
+        def swap_id_before_promotion(call_num, cli):
+            if call_num == 4:
+                cli.release_id = 9999
+
+        gh = FakeGitHubCLI(exists=True, is_draft=True, initial_assets=originals, view_hook=swap_id_before_promotion)
+        rc, out, _ = self.run_cli(self.upload_argv(run_id="605", attempt="1"), gh)
+        self.assertNotEqual(rc, 0)
+        self.assertIn("databaseId changed", out)
+        self.assertFalse(any(c[2:4] == ["-X", "PATCH"] for c in gh.commands))
+        self.assertFalse(any(c[2:4] == ["-X", "DELETE"] for c in gh.commands))
+
+        # 7) Publication during rollback (right after promotion error, before rollback's first PATCH):
+        #    aborts immediately without issuing ANY rollback PATCH or DELETE.
+        def publish_during_rollback(call_num, cli):
+            # Views: #1 initial, #2 upload 1, #3 upload 2, #4 backup a.zip, #5 promote a.zip,
+            # #6 backup sums (PATCH fails), #7 first rollback draft check -> published!
+            if call_num == 7:
+                cli.is_draft = False
+
+        gh = FakeGitHubCLI(
+            exists=True,
+            is_draft=True,
+            initial_assets=originals,
+            fail_patch_predicate=lambda aid, name: aid == 2 and name.startswith("backup-606-1-"),
+            view_hook=publish_during_rollback,
+        )
+        rc, out, _ = self.run_cli(self.upload_argv(run_id="606", attempt="1"), gh)
+        self.assertNotEqual(rc, 0)
+        self.assertIn("Aborting rollback without further mutations", out)
+        self.assertIn("no longer a draft", out)
+        # Only the 3 forward PATCHes ran (backup a, promote a, failed backup sums); zero rollback PATCH/DELETE!
+        self.assertEqual(len([c for c in gh.commands if c[2:4] == ["-X", "PATCH"]]), 3)
+        self.assertFalse(any(c[2:4] == ["-X", "DELETE"] for c in gh.commands))
+
+    def test_upload_rollback_reconciles_ambiguous_backup_and_promotion_patches(self):
+        """M1 + M2: Server-applied PATCHes that return network errors still roll back cleanly."""
+        self.write_dist_files({
+            "UrGLDrv-v0.3.9-a.zip": b"new-a",
+            "UrGLDrv-v0.3.9-b.zip": b"new-b",
+            "SHA256SUMS.txt": b"new-sums",
+        })
+        originals = [
+            {"id": 1, "name": "UrGLDrv-v0.3.9-a.zip", "size": 100, "state": "uploaded"},
+            {"id": 2, "name": "UrGLDrv-v0.3.9-b.zip", "size": 200, "state": "uploaded"},
+            {"id": 3, "name": "SHA256SUMS.txt", "size": 300, "state": "uploaded"},
+        ]
+
+        # M1: Backup PATCH for file 2 succeeds server-side, then raises network error.
+        with self.subTest(case="M1_ambiguous_backup_patch"):
+            gh = FakeGitHubCLI(
+                exists=True,
+                is_draft=True,
+                initial_assets=originals,
+                ambiguous_patch_predicate=lambda aid, name: aid == 2 and name.startswith("backup-701-1-"),
+            )
+            rc, out, _ = self.run_cli(self.upload_argv(run_id="701", attempt="1"), gh)
+            self.assertNotEqual(rc, 0)
+            self.assertIn("::error::", out)
+            self.assertIn("verified all original assets restored", out)
+            self.assertEqual(sorted(gh.assets.values(), key=lambda a: a["id"]), originals)
+
+        # M2: Promotion PATCH for file 2 succeeds server-side, then raises network error.
+        with self.subTest(case="M2_ambiguous_promotion_patch"):
+            gh = FakeGitHubCLI(
+                exists=True,
+                is_draft=True,
+                initial_assets=originals,
+                ambiguous_patch_predicate=lambda aid, name: aid >= 100 and name == "UrGLDrv-v0.3.9-b.zip",
+            )
+            rc, out, _ = self.run_cli(self.upload_argv(run_id="702", attempt="1"), gh)
+            self.assertNotEqual(rc, 0)
+            self.assertIn("::error::", out)
+            self.assertIn("verified all original assets restored", out)
+            self.assertEqual(sorted(gh.assets.values(), key=lambda a: a["id"]), originals)
+
+        # Verification failure during rollback emits loud CRITICAL error, never claims success,
+        # and does NOT delete staging assets while originals remain unrestored.
+        with self.subTest(case="M1_M2_incomplete_rollback_emits_critical_error"):
+            gh = FakeGitHubCLI(
+                exists=True,
+                is_draft=True,
+                initial_assets=originals,
+                ambiguous_patch_predicate=lambda aid, name: aid >= 100 and name == "UrGLDrv-v0.3.9-b.zip",
+                fail_patch_predicate=lambda aid, name: aid == 2 and name == "UrGLDrv-v0.3.9-b.zip",
+            )
+            rc, out, _ = self.run_cli(self.upload_argv(run_id="703", attempt="1"), gh)
+            self.assertNotEqual(rc, 0)
+            self.assertIn("CRITICAL: ROLLBACK INCOMPLETE", out)
+            self.assertNotIn("verified all original assets restored", out)
+            self.assertFalse(any(c[2:4] == ["-X", "DELETE"] for c in gh.commands))
+
+        # Failed live-state reconciliation fetch during rollback (both attempts fail) does NOT delete
+        # staging assets and emits CRITICAL: ROLLBACK INCOMPLETE.
+        with self.subTest(case="rollback_failed_live_fetch_preserves_staging"):
+            def fail_rollback_list(call_num, _cli):
+                # #1 snapshot, #2 verify staging, #3 & #4 rollback live fetch retries -> fail both!
+                if call_num >= 3:
+                    return upload_assets.CommandResult(1, "", "HTTP 503: Service Unavailable\n")
+                return None
+
+            gh = FakeGitHubCLI(
+                exists=True,
+                is_draft=True,
+                initial_assets=originals,
+                fail_patch_predicate=lambda aid, name: aid >= 100 and name == "UrGLDrv-v0.3.9-b.zip",
+                list_hook=fail_rollback_list,
+            )
+            rc, out, _ = self.run_cli(self.upload_argv(run_id="704", attempt="1"), gh)
+            self.assertNotEqual(rc, 0)
+            self.assertIn("CRITICAL: ROLLBACK INCOMPLETE", out)
+            self.assertNotIn("verified all original assets restored", out)
+            self.assertEqual(gh.list_calls, 4)
+            self.assertFalse(any(c[2:4] == ["-X", "DELETE"] for c in gh.commands))
+
+        # Transient single failure on rollback live-state fetch recovers on the 1 retry.
+        with self.subTest(case="rollback_live_fetch_retry_recovers"):
+            def fail_first_rollback_list(call_num, _cli):
+                if call_num == 3:
+                    return upload_assets.CommandResult(1, "", "HTTP 503: transient\n")
+                return None
+
+            gh = FakeGitHubCLI(
+                exists=True,
+                is_draft=True,
+                initial_assets=originals,
+                fail_patch_predicate=lambda aid, name: aid >= 100 and name == "UrGLDrv-v0.3.9-b.zip",
+                list_hook=fail_first_rollback_list,
+            )
+            rc, out, _ = self.run_cli(self.upload_argv(run_id="705", attempt="1"), gh)
+            self.assertNotEqual(rc, 0)
+            self.assertIn("verified all original assets restored", out)
+            self.assertEqual(sorted(gh.assets.values(), key=lambda a: a["id"]), originals)
+
+    def test_upload_preserves_preexisting_colliding_staging_asset(self):
+        """M3: Owned staging tracking by ID never deletes pre-existing colliding staging assets."""
+        self.write_dist_files({
+            "UrGLDrv-v0.3.9-a.zip": b"new-a",
+            "UrGLDrv-v0.3.9-b.zip": b"new-b",
+            "SHA256SUMS.txt": b"new-sums",
+        })
+        preexisting = [
+            {"id": 1, "name": "UrGLDrv-v0.3.9-a.zip", "size": 100, "state": "uploaded"},
+            {"id": 2, "name": "UrGLDrv-v0.3.9-b.zip", "size": 200, "state": "uploaded"},
+            {"id": 3, "name": "SHA256SUMS.txt", "size": 300, "state": "uploaded"},
+            {"id": 50, "name": "staging-909-1-deadbeef-UrGLDrv-v0.3.9-b.zip", "size": 42, "state": "uploaded"},
+            {"id": 51, "name": "staging-909-1-deadbeef-unrelated.zip", "size": 43, "state": "uploaded"},
+        ]
+        gh = FakeGitHubCLI(exists=True, is_draft=True, initial_assets=preexisting)
+        with patch.object(upload_assets.uuid, "uuid4", return_value=Mock(hex="deadbeef" + "0" * 24)):
+            rc, out, _ = self.run_cli(self.upload_argv(run_id="909", attempt="1"), gh)
+        self.assertNotEqual(rc, 0)
+        self.assertIn("::error::", out)
+        # File 1 uploaded a new owned asset (id=100) which was deleted; pre-existing id=50 and id=51 remain untouched.
+        deleted_ids = [
+            int(c[4].rsplit("/", 1)[-1]) for c in gh.commands if c[2:4] == ["-X", "DELETE"]
+        ]
+        self.assertEqual(deleted_ids, [100])
+        self.assertEqual(sorted(gh.assets.values(), key=lambda a: a["id"]), preexisting)
+
+    def test_upload_phase4_aborts_without_deleting_backups_if_promoted_asset_missing_or_mismatched(self):
+        """Phase 4 verifies every promoted asset live before queueing or executing ANY backup DELETE."""
+        self.write_dist_files({
+            "UrGLDrv-v0.3.9-a.zip": b"new-a-bytes",
+            "SHA256SUMS.txt": b"new-sums",
+        })
+        originals = [
+            {"id": 1, "name": "UrGLDrv-v0.3.9-a.zip", "size": 100, "state": "uploaded"},
+            {"id": 2, "name": "SHA256SUMS.txt", "size": 200, "state": "uploaded"},
+        ]
+
+        # Subtest 1: Promoted asset vanishes before Phase 4 verification.
+        with self.subTest(case="missing_promoted_asset"):
+            def drop_promoted_on_phase4(call_num, cli):
+                if call_num == 3:
+                    # Drop the newly promoted a.zip asset (id 100) from the live response.
+                    cli.assets.pop(100, None)
+                return None
+
+            gh = FakeGitHubCLI(
+                exists=True,
+                is_draft=True,
+                initial_assets=originals,
+                list_hook=drop_promoted_on_phase4,
+            )
+            rc, out, _ = self.run_cli(self.upload_argv(run_id="951", attempt="1"), gh)
+            self.assertNotEqual(rc, 0)
+            self.assertIn("refusing to delete backups", out)
+            self.assertFalse(any(c[2:4] == ["-X", "DELETE"] for c in gh.commands))
+            # Both backup assets (id 1 and id 2) are still intact on the release!
+            self.assertIn(1, gh.assets)
+            self.assertIn(2, gh.assets)
+
+        # Subtest 2: Promoted asset size mismatches expected size in Phase 4.
+        with self.subTest(case="size_mismatched_promoted_asset"):
+            def corrupt_size_on_phase4(call_num, cli):
+                if call_num == 3:
+                    cli.assets[100]["size"] = 1
+                return None
+
+            gh = FakeGitHubCLI(
+                exists=True,
+                is_draft=True,
+                initial_assets=originals,
+                list_hook=corrupt_size_on_phase4,
+            )
+            rc, out, _ = self.run_cli(self.upload_argv(run_id="952", attempt="1"), gh)
+            self.assertNotEqual(rc, 0)
+            self.assertIn("size mismatch", out)
+            self.assertIn("refusing to delete backups", out)
+            self.assertFalse(any(c[2:4] == ["-X", "DELETE"] for c in gh.commands))
+            self.assertIn(1, gh.assets)
+            self.assertIn(2, gh.assets)
+
+        # Subtest 3: Missing `state` field rejected unconditionally in Phase 2 AND Phase 4.
+        with self.subTest(case="missing_state_rejected_phase2"):
+            def strip_state_phase2(call_num, cli):
+                if call_num == 2:
+                    cli.assets[100].pop("state", None)
+                return None
+
+            gh = FakeGitHubCLI(
+                exists=True,
+                is_draft=True,
+                initial_assets=originals,
+                list_hook=strip_state_phase2,
+            )
+            rc, out, _ = self.run_cli(self.upload_argv(run_id="953", attempt="1"), gh)
+            self.assertNotEqual(rc, 0)
+            self.assertIn("is not uploaded", out)
+            self.assertFalse(any(c[2:4] == ["-X", "PATCH"] for c in gh.commands))
+            self.assertEqual(sorted(gh.assets.values(), key=lambda a: a["id"]), originals)
+
+        with self.subTest(case="missing_state_rejected_phase4"):
+            def strip_state_phase4(call_num, cli):
+                if call_num == 3:
+                    cli.assets[100].pop("state", None)
+                return None
+
+            gh = FakeGitHubCLI(
+                exists=True,
+                is_draft=True,
+                initial_assets=originals,
+                list_hook=strip_state_phase4,
+            )
+            rc, out, _ = self.run_cli(self.upload_argv(run_id="954", attempt="1"), gh)
+            self.assertNotEqual(rc, 0)
+            self.assertIn("is not uploaded", out)
+            self.assertIn("refusing to delete backups", out)
+            self.assertFalse(any(c[2:4] == ["-X", "DELETE"] for c in gh.commands))
+            self.assertIn(1, gh.assets)
+            self.assertIn(2, gh.assets)
+
+        # Subtest 4: Phase 4 stale sweep strictly skips non-pre_existing IDs AND verifies live asset name before DELETE.
+        with self.subTest(case="phase4_skips_new_concurrent_stale_and_refuses_renamed_delete"):
+            def inject_concurrent_staging_on_phase4(call_num, cli):
+                if call_num == 3:
+                    # Asset id=500 was NOT in pre_existing_ids -> must NEVER be queued for stale deletion!
+                    cli.assets[500] = {
+                        "id": 500,
+                        "name": "staging-999-1-aabbccdd-UrGLDrv-v0.3.9-a.zip",
+                        "size": 11,
+                        "state": "uploaded",
+                    }
+                return None
+
+            def rename_backup_before_get_asset(asset_id, cli):
+                if asset_id == 1:
+                    # Simulate asset id=1 concurrently renamed away from backup-* right before DELETE.
+                    cli.assets[1]["name"] = "UrGLDrv-v0.3.9-a.zip"
+                return None
+
+            gh = FakeGitHubCLI(
+                exists=True,
+                is_draft=True,
+                initial_assets=originals,
+                list_hook=inject_concurrent_staging_on_phase4,
+                get_asset_hook=rename_backup_before_get_asset,
+            )
+            rc, out, _ = self.run_cli(self.upload_argv(run_id="955", attempt="1"), gh)
+            self.assertNotEqual(rc, 0)
+            self.assertIn("name changed", out)
+            self.assertIn("refusing to delete", out)
+            deleted_ids = {
+                int(c[4].rsplit("/", 1)[-1]) for c in gh.commands if c[2:4] == ["-X", "DELETE"]
+            }
+            # Asset 1 (renamed before DELETE) and Asset 500 (not in pre_existing_ids) were NOT deleted!
+            self.assertNotIn(1, deleted_ids)
+            self.assertNotIn(500, deleted_ids)
+            self.assertIn(1, gh.assets)
+            self.assertIn(500, gh.assets)
+
+    def test_upload_local_staging_oserror_cleans_owned_uploads_and_sweeps_stale_assets(self):
+        """M4: Local copy OSError cleans owned uploads; next successful run sweeps ONLY known-file stale assets."""
+        self.write_dist_files({
+            "UrGLDrv-v0.3.9-a.zip": b"new-a",
+            "UrGLDrv-v0.3.9-b.zip": b"new-b",
+            "SHA256SUMS.txt": b"new-sums",
+        })
+        originals = [
+            {"id": 1, "name": "UrGLDrv-v0.3.9-a.zip", "size": 100, "state": "uploaded"},
+            {"id": 2, "name": "UrGLDrv-v0.3.9-b.zip", "size": 200, "state": "uploaded"},
+            {"id": 3, "name": "SHA256SUMS.txt", "size": 300, "state": "uploaded"},
+        ]
+
+        # Part A: Local staging OSError on 2nd file cleans up already-uploaded 1st staging asset.
+        real_stage = upload_assets._stage_local_file
+        stage_calls = 0
+
+        def flaky_stage(src, dst):
+            nonlocal stage_calls
+            stage_calls += 1
+            if stage_calls == 2:
+                raise OSError("No space left on device")
+            return real_stage(src, dst)
+
+        gh = FakeGitHubCLI(exists=True, is_draft=True, initial_assets=originals)
+        with patch.object(upload_assets, "_stage_local_file", side_effect=flaky_stage):
+            rc, out, _ = self.run_cli(self.upload_argv(run_id="801", attempt="1"), gh)
+        self.assertNotEqual(rc, 0)
+        self.assertIn("No space left on device", out)
+        self.assertFalse(any(c[2:4] == ["-X", "PATCH"] for c in gh.commands))
+        self.assertEqual(sorted(gh.assets.values(), key=lambda a: a["id"]), originals)
+
+        # Part B: Next successful run sweeps stale staging/backup ONLY for verified packaged filenames,
+        # preserving unrelated staging-* and orphan backup-*.
+        with_stale = [
+            *originals,
+            {"id": 60, "name": "staging-100-1-UrGLDrv-v0.3.9-a.zip", "size": 50, "state": "uploaded"},
+            {"id": 61, "name": "staging-101-2-a1b2c3d4-UrGLDrv-v0.3.9-b.zip", "size": 0, "state": "starter"},
+            {"id": 62, "name": "backup-100-1-a1b2c3d4-UrGLDrv-v0.3.9-a.zip", "size": 99, "state": "uploaded"},
+            {"id": 63, "name": "backup-100-1-a1b2c3d4-orphan-missing.zip", "size": 77, "state": "uploaded"},
+            {"id": 64, "name": "staging-1-1-unrelated.zip", "size": 12, "state": "uploaded"},
+            {"id": 65, "name": "staging-1-1-deadbeef-unrelated.zip", "size": 13, "state": "uploaded"},
+        ]
+        gh2 = FakeGitHubCLI(exists=True, is_draft=True, initial_assets=with_stale)
+        rc, out, _ = self.run_cli(self.upload_argv(run_id="802", attempt="1"), gh2)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("Preserving orphan backup asset backup-100-1-a1b2c3d4-orphan-missing.zip", out)
+        deleted_ids = {
+            int(c[4].rsplit("/", 1)[-1]) for c in gh2.commands if c[2:4] == ["-X", "DELETE"]
+        }
+        # Deleted: our backups (1, 2, 3), known-file stale staging (60, 61), known-file stale backup (62).
+        # Preserved: orphan backup (63) and unrelated staging (64, 65).
+        self.assertEqual(deleted_ids, {1, 2, 3, 60, 61, 62})
+        for kept_id in (63, 64, 65):
+            self.assertIn(kept_id, gh2.assets)
+        self.assertEqual(
+            {a["name"] for a in gh2.assets.values()},
+            {
+                "UrGLDrv-v0.3.9-a.zip",
+                "UrGLDrv-v0.3.9-b.zip",
+                "SHA256SUMS.txt",
+                "backup-100-1-a1b2c3d4-orphan-missing.zip",
+                "staging-1-1-unrelated.zip",
+                "staging-1-1-deadbeef-unrelated.zip",
+            },
+        )
+
+
+class ReleaseWorkflowValidationTests(unittest.TestCase):
+    SHA_PIN_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*@[0-9a-f]{40}$")
+
+    def _load_yaml(self, rel_path: str) -> dict:
+        if yaml is None:
+            if os.environ.get("URGL_REQUIRE_SCRIPT_TESTS") == "1":
+                self.fail("PyYAML is required when URGL_REQUIRE_SCRIPT_TESTS=1")
+            self.skipTest("PyYAML not available")
+        return yaml.safe_load((ROOT / rel_path).read_text(encoding="utf-8"))
+
+    def test_require_script_tests_fails_without_pyyaml(self):
+        with patch.dict(os.environ, {"URGL_REQUIRE_SCRIPT_TESTS": "1"}), \
+                patch.object(sys.modules[__name__], "yaml", None):
+            with self.assertRaises(AssertionError):
+                self._load_yaml(".github/workflows/release.yml")
+
+    def test_release_fanout_asset_suffix_matches_package_release_targets(self):
+        path = ROOT / ".github/workflows/release-fanout.yml"
+        if yaml is not None or os.environ.get("URGL_REQUIRE_SCRIPT_TESTS") == "1":
+            data = self._load_yaml(".github/workflows/release-fanout.yml")
+            asset_suffix = data["jobs"]["fanout"]["with"]["asset_suffix"]
+        else:
+            match = re.search(r'^\s*asset_suffix:\s*["\']?([^"\'\n]+)["\']?\s*$',
+                              path.read_text(encoding="utf-8"), re.MULTILINE)
+            self.assertIsNotNone(match, "asset_suffix not found in release-fanout.yml")
+            asset_suffix = match.group(1).strip()
+        expected = {f"-{target.archive}" for target in package_release.TARGETS}
+        self.assertIn(asset_suffix, expected)
+
+    def test_release_workflow_yaml_hardening(self):
+        data = self._load_yaml(".github/workflows/release.yml")
+        self.assertEqual(
+            data["concurrency"]["group"],
+            "release-${{ inputs.tag || (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/') && github.ref_name) || format('dryrun-{0}-{1}', github.ref_name, github.run_id) }}",
+        )
+        triggers = data.get("on", data.get(True))
+        dispatch_desc = triggers["workflow_dispatch"]["inputs"]["tag"]["description"]
+        self.assertIn("refs/tags/<tag>", dispatch_desc)
+
+        # Every action reference in release.yml must be pinned to a 40-hex commit SHA.
+        for job_name, job in data["jobs"].items():
+            for step in job.get("steps", []):
+                uses = step.get("uses")
+                if uses:
+                    self.assertRegex(
+                        uses,
+                        self.SHA_PIN_RE,
+                        f"Unpinned action in release.yml job {job_name}: {uses}",
+                    )
+
+        steps = data["jobs"]["package-and-release"]["steps"]
+        checkout_idx = next(
+            i for i, s in enumerate(steps) if s.get("uses", "").startswith("actions/checkout@")
+        )
+        checkout_with = steps[checkout_idx]["with"]
+        self.assertEqual(checkout_with["ref"], "${{ needs.prepare.outputs.checkout_sha }}")
+        self.assertIs(checkout_with["persist-credentials"], False)
+        self.assertEqual(checkout_with["sparse-checkout"], "scripts/upload_release_assets.py")
+        self.assertIs(checkout_with["sparse-checkout-cone-mode"], False)
+
+        check_draft_idx = next(
+            i for i, s in enumerate(steps)
+            if "upload_release_assets.py check-draft" in s.get("run", "")
+        )
+        attest_idx = next(
+            i for i, s in enumerate(steps)
+            if s.get("uses", "").startswith("actions/attest-build-provenance@")
+        )
+        upload_idx = next(
+            i for i, s in enumerate(steps)
+            if "upload_release_assets.py" in s.get("run", "") and i != check_draft_idx
+        )
+        self.assertLess(checkout_idx, check_draft_idx)
+        self.assertLess(check_draft_idx, attest_idx)
+        self.assertLess(attest_idx, upload_idx)
+        for step in steps:
+            self.assertNotIn("--clobber", step.get("run", ""))
+
+    def test_release_please_workflow_yaml_hardening(self):
+        data = self._load_yaml(".github/workflows/release-please.yml")
+        rp_job = data["jobs"]["release-please"]
+        for step in rp_job.get("steps", []):
+            uses = step.get("uses")
+            if uses and not uses.startswith("./"):
+                self.assertRegex(uses, self.SHA_PIN_RE)
+
+        self.assertEqual(
+            rp_job["outputs"]["uses_custom_token"],
+            "${{ steps.token_mode.outputs.uses_custom_token }}",
+        )
+        token_step = next(s for s in rp_job["steps"] if s.get("id") == "token_mode")
+        self.assertEqual(token_step["env"]["CUSTOM_TOKEN"], "${{ secrets.RELEASE_PLEASE_TOKEN }}")
+        self.assertIn("uses_custom_token=true", token_step["run"])
+        self.assertIn("uses_custom_token=false", token_step["run"])
+
+        rp_step = next(s for s in rp_job["steps"] if s.get("id") == "release")
+        self.assertEqual(
+            rp_step["with"]["token"],
+            "${{ secrets.RELEASE_PLEASE_TOKEN || github.token }}",
+        )
+
+        release_if = data["jobs"]["release"]["if"]
+        self.assertEqual(
+            release_if.strip(),
+            "${{ needs.release-please.outputs.release_created == 'true' "
+            "&& needs.release-please.outputs.uses_custom_token != 'true' }}",
+        )
 
 
 if __name__ == "__main__":

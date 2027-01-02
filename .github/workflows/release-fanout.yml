@@ -1,0 +1,35 @@
+name: Release Fanout
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to announce (defaults to latest release)"
+        required: false
+        default: ""
+        type: string
+      skip_discord:
+        description: "Skip Discord announcement"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  fanout:
+    if: ${{ !github.event.release.prerelease }}
+    uses: urpackage-org/.github/.github/workflows/reusable-release-fanout.yml@feeae1e54ce4140120c36ba0ba3e732f25f11c76 # main
+    with:
+      product_name: UrGLDrv
+      footer_text: "urPackage • OpenGL 4.3+ renderer for UT2004 & UT99"
+      asset_suffix: "-ut2004-win64-v3374.zip"
+      asset_label: "UT2004 Win64 zip"
+      download_site_url: "https://urpackage.net/#urgldrv"
+      tag: ${{ inputs.tag || '' }}
+      skip_discord: ${{ inputs.skip_discord || false }}
+    secrets:
+      DISCORD_RELEASES_WEBHOOK: ${{ secrets.DISCORD_RELEASES_WEBHOOK }}
